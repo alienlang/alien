@@ -149,3 +149,42 @@ Tightened `cap_check` (selecting zero epoch on missing rights so missing rights 
 - **64 KiB version-17 FDT validator/walker (65,536 B, 385 nodes, 1,152 props, exact digest parity + depth-32/33, `END`-only, two-root & rsvmap negative checks):** Typed Alien-S S2 leaf (`fdt_walk_64k_s2` in `bench/alien_os/alienhal_s2_leaves.aln`) **9.07 us** p50 vs. C11 `-O3` single-pass scanner `10.21 us` (**1.13x faster than C11 `-O3`**, `<= 1.0x` target met); pure Alien full `FdtTree` materializer `428.45 us` p50.
 - **ACPI server table walk (8 tables):** **1.47 us** p50 (immutable Alien record structs) vs. C11 single-pass semantic validator `0.14 us` (target `< 50 us` met).
 - **Open footprint targets:** `T0` HAL linked-delta `.text` (`771,442 B` vs. `<= 24 KiB` freestanding target; `T0` stack `<= 4 KiB` and `T1` `+48 KiB .text / +16 KiB data` remain open pending `D4d`; `0 B` forbidden PCI/ACPI/IOMMU/USB/NVMe/crypto/UI confirmed; `T3-Wasm` stripped `461,871 B` gzip).
+
+## AlienFS & Proven Access (`make bench-alienfs`)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="alienfs_bench_dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="alienfs_bench_light.svg">
+    <img src="alienfs_bench_light.svg" alt="AlienFS Native and Wasm32 p50 Benchmark" width="390">
+  </picture>
+</p>
+
+[`alienfs_bench.aln`](alienfs_bench.aln) (`make bench-alienfs`; `--check` gate in `make verify-alienfs`) measures Section 6.2 AlienFS & Proven Access ops ([design targets](../../docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md#62-design-targets-performance-footprint--wear-validated-once-measured-in-afs-5)) in Native `x86-64 -O2` and Wasm32 Node v24 ([`alienfs_bench_wasm.aln`](alienfs_bench_wasm.aln), [`alienfs_bench_wasm.mjs`](alienfs_bench_wasm.mjs)).
+
+Each op runs `100` samples (`per_op` p99 for slower ops; `batch_mean` p99 for sub-microsecond ops) into [`alienfs_results.json`](alienfs_results.json):
+
+- **Proven Access:**
+  - `os-acc-fs-allowed-core`: **30.84 ns** p50 / `67.97 ns` p99 Native (`x86-64 -O2`), **61.48 ns** p50 / `88.60 ns` p99 Wasm32 (Node v24).
+  - Full typed wrapper + depth-8 `chain-alive`: **281.02 ns** p50 / `367.37 ns` p99 Native, **1.22 us** p50 / `1.34 us` p99 Wasm32.
+- **Hot Verified Storage & Fast Append-Only Logs:**
+  - Cached 4 KiB `BlobRef` read: **165.33 ns** p50 / `199.56 ns` p99 Native (**1.73 us** / `1.88 us` Wasm32).
+  - 128 B hot no-seal `os-fs-log-append`: **775.27 ns** / `1.10 us` Native (**3.57 us** / `4.64 us` Wasm32).
+  - Exact 4,096 B hot `os-fs-log-read-range`: **1.76 us** / `2.57 us` Native (**7.04 us** / `9.77 us` Wasm32).
+- **Cold SHA-256 Read, Inline Put, Snapshot Scaling & Replay (`per_op` p99):**
+  - Cold 4 KiB `BlobRef` + SHA-256: **3.37 us** p50 / `3.66 us` p99 Native (**55.81 us** / `69.97 us` Wasm32).
+  - Inline 1 KiB `put` + SHA-256 + CRC-32C: **117.10 us** / `214.36 us` Native (**388.14 us** / `958.81 us` Wasm32).
+  - `os-fs-snapshot-create`: **219.37 us** (`308.13 us` p99) at 10 objects and **1.19 ms** (`1.37 ms` p99) at 100 objects Native (**928.14 us** and **6.93 ms** Wasm32).
+  - Cold `AOSLOG1` replay (100 x 1 KiB): **16.32 ms** / `20.34 ms` Native (**89.80 ms** / `104.10 ms` Wasm32).
+- **Simulated NOR Flash Durability & Wear:**
+  - Dirty 1 KiB `os-fs-log-flush`: **184.86 us** p50 / `285.84 us` p99 (`per_op`), `1,600 B` physical programmed (`1.56x` write amp including log framing, padding, and dual `AOSB` superblock writes); clean flush `0 B / noop`.
+  - Exact 100-commit NOR wear: `64,000 B` programmed and `4` erase cycles (`per_100_commits`).
+- **Deployable Footprint Deltas & Profiles (`alienfs_results.json`):**
+  - `T0`: `+137 KiB` Wasm gz (`+438 KiB` ELF, `153,998 B` `os_*` `.text`, `0` crypto).
+  - `T1`: `+496 KiB` Wasm gz (`+2,066 KiB` ELF, `1,558,679 B` `os_*` `.text`, `0` crypto).
+  - `T1-Enc`: `+1,125 KiB` Wasm gz (`+4,556 KiB` ELF, `2,858,038 B` `os_*` `.text`).
+  - `T3-Wasm` (`examples/alien_os/fs_wasm.aln`): `1,255,982 B` raw / `489,186 B` (`478 KiB`) Wasm gz (`0` Wasm imports); Cortex-M33 hardware checks reported as `skipped` on hosted x86-64.
+- **Open Section 6.2 targets:**
+  - **Met today:** Native scalar `os-acc-fs-allowed-core` (`30.84 ns` vs `< 50 ns`), Native hot 4 KiB `BlobRef` read (`165.33 ns` vs `< 1 us`), Native cold 4 KiB SHA-256 read (`3.37 us` vs `< 15 us`), and all six Wasm32 read/access/log-append paths (`scalar`, `wrapper`, `hot_read`, `log_append`, `log_read_range`, `cold_read`) meet both p50 and p99 targets.
+  - **Open (footprint):** hosted `T0`, `T1`, and `T1-Enc` ELF `.text` and Wasm gz deltas exceed freestanding targets (`<= 16 / 96 / 384 KiB` `.text`, `<= 12 / 128 / 384 KiB` gz) pending bare-metal freestanding `D4d`.
+  - **Open (latency):** Native p50 on depth-8 wrapper (`281.02 ns` vs `< 250 ns`), 128 B hot log append (`775.27 ns` vs `< 500 ns`), and 4,096 B hot log read (`1.76 us` vs `< 1 us`) (all three meet Native p99), plus Native and Wasm32 `put`, `snapshot` (scaling with checkpoint-budget encoding from 10 to 100 objects), and `replay` pending S2/GC optimization.

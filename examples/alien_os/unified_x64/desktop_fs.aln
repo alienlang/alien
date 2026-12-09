@@ -1,0 +1,250 @@
+;;; examples/alien_os/unified_x64/desktop_fs.aln -- T3-HW (desktop-hw) hosted RAM-backend pure --caps none AlienFS profile root
+;;;
+;;; Hosted RAM-backend (`SimMedia`) T3-HW profile verification root exercising the full T3-HW module
+;;; closure in `--caps none` mode (hardware NVMe/VirtIO-Blk `FLUSH` runs on bare-metal KVM guests).
+;;; Imports strictly satisfy `required-t3-hw` (required-t2 + os_ui_access, os_dev, os_fs_compat)
+;;; with zero forbidden-t3 modules (no os_access_cert, posix*, or libc*).
+;;; Exercises T3-HW profile validation, os_ui_access + os_dev + os_dev_access + os_net_access gates,
+;;; encrypted & plaintext Spaces, os_fs_query, os_fs_sync export, os_fs_compat volatile & read-only
+;;; OsDriver traps, compact, and cold remount.
+
+(import result :as res)
+(import os_sys :as sys)
+(import os_access :as acc)
+(import os_access_profiles :as prof)
+(import os_fs_wire)
+(import os_fs_log)
+(import os_fs_store)
+(import os_fs_core)
+(import os_net_access :as net)
+(import os_dev_access :as dev)
+(import os_fs_query :as qry)
+(import os_fs_sync :as syn)
+(import os_fs_crypto :as fsc)
+(import crypto_safe :as cs)
+(import os_ui_access :as ui)
+(import os_dev :as odev)
+(import os_fs_compat :as compat)
+
+;; Tail-recursively append `n` deterministic bytes starting from `seed` into `!strbuf`.
+(def- fill-bytes-loop ((b !strbuf) (i i64) (n i64) (seed i64)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str b)
+    (fill-bytes-loop (strbuf-push-byte! b (fxmod (fx+ seed i) 251)) (fx+ i 1) n seed)))
+
+;; Build a deterministic `n`-byte binary string without external helpers.
+(def- desktop-bytes ((n i64) (seed i64)) -> str
+  (fill-bytes-loop (strbuf-new n) 0 n seed))
+
+;; Validate T3-HW boot profile plus `os_ui_access`, `os_dev`, `os_dev_access`, and `os_net_access` gates.
+(def- check-t3-hw-gates () -> i64
+  (let* ((rv (prof/os-prof-validate-profile (prof/os-prof-alienpic-spaces-t3)
+                                            (prof/os-prof-alienpic-grants) nil))
+         (ui-ok (ui/os-ui-commit-allowed-core 1 0 1 7 7 6 6 1 1 1 1 1 1 1 5 0 1 3 2 1 4096 4096000 2 0 0 63 0 1000 0))
+         (ui-bad (ui/os-ui-commit-allowed-core 0 0 1 7 7 6 6 1 1 1 1 1 1 1 5 0 1 3 2 1 4096 4096000 2 0 0 63 0 1000 0))
+         (do1 (odev/os-dev-ok 42 0))
+         (do2 (odev/os-dev-project-root23 0 t nil "" 7 0))
+         (bcap (odev/make-brokercap (odev/BROKER-TIME) (odev/TIME-READ-MONO) 0 1))
+         (b-ok (odev/os-dev-broker-op-ok-p bcap (odev/TIME-READ-MONO)))
+         (d-ok (dev/os-dev-lifecycle-ok 1 1 1 1 3 3 1 1 1 1 1 1 100 0 0))
+         (z-lan (net/os-net-zone-v4 10 0 0 2)))
+    (cond
+      ((not (sys/os-ctr-p 65536)) 1)
+      ((not (fx= (prof/OS-BOOT-CHUNK-SIZE-T3) 65536)) 2)
+      ((res/err-p rv) 3)
+      ((or (not ui-ok) ui-bad (not (ui/os-ui-valid-id-p 1)) (ui/os-ui-valid-id-p 0)) 4)
+      ((or (not (odev/os-dev-outcome-valid-p do1))
+           (not (fx= (odev/os-dev-outcome-tag do2) (odev/DEV-OK)))
+           (not b-ok) (not d-ok) (not (fx= z-lan 2))) 5)
+      (t 0))))
+
+;; Create and verify an encrypted Space ("vault") on the T3-HW store.
+(def- setup-enc-space ((st0 FsStore) (cc0 fsc/CryptoContext)) -> (res/Result (vec any) i64)
+  (let ((r-sp (fsc/os-fs-crypto-create-space st0 cc0 1 "vault" 3 (acc/CLS-SPACE-PRIVATE)
+                                             65536 32768 64 4 4096 4096 (desktop-bytes 32 51))))
+    (if (not (os-fs-outcome-ok-p (car r-sp)))
+      (res/Err 7)
+      (let* ((sid (fsoutcome-val (car r-sp)))
+             (rmc (os-fs-mint-root-cap (fsoutcome-store (car r-sp)) sid)))
+        (if (res/err-p rmc)
+          (res/Err 8)
+          (let* ((st1 (car (res/ok-val rmc)))
+                 (slot (acc/caprecord-slot-id (cdr (res/ok-val rmc))))
+                 (r-put (fsc/os-fs-crypto-put st1 (cdr r-sp) slot 3 100 sid (acc/TYPE-TEXT)
+                                              (acc/CLS-SPACE-PRIVATE) (acc/SINK-LOCAL) 0
+                                              "desktop.sec" (list "key") (map) "t3hw-enc=ok")))
+            (if (not (os-fs-outcome-ok-p (car r-put)))
+              (res/Err 9)
+              (let* ((oid (fsoutcome-val (car r-put)))
+                     (rr (fsc/os-fs-crypto-read (fsoutcome-store (car r-put)) (cdr r-put)
+                                                slot 3 101 sid oid)))
+                (if (or (res/err-p (cdr rr)) (not (equal (res/ok-val (cdr rr)) "t3hw-enc=ok")))
+                  (res/Err 10)
+                  (res/Ok (vec (car rr) (cdr r-put) sid slot oid)))))))))))
+
+;; Create a plaintext Space ("photos"), write objects, run `os_fs_query`, and verify `os_fs_sync` export.
+(def- setup-plain-query-sync ((st0 FsStore) (cc0 fsc/CryptoContext)) -> (res/Result (vec any) i64)
+  (let ((r-sp (fsc/os-fs-crypto-create-plain-space st0 cc0 1 "photos" 1 0 t
+                                                   65536 32768 64 4 4096 4096)))
+    (if (not (os-fs-outcome-ok-p (car r-sp)))
+      (res/Err 11)
+      (let* ((sid (fsoutcome-val (car r-sp)))
+             (rmc (os-fs-mint-root-cap (fsoutcome-store (car r-sp)) sid)))
+        (if (res/err-p rmc)
+          (res/Err 12)
+          (let* ((st1 (car (res/ok-val rmc)))
+                 (slot (acc/caprecord-slot-id (cdr (res/ok-val rmc))))
+                 (r1 (fsc/os-fs-crypto-run-plain-op st1 (cdr r-sp) 256 1
+                       (lambda ((s FsStore)) -> FsOutcome
+                         (os-fs-create s slot 1 110 sid (acc/TYPE-PHOTO) 1 63 0
+                                       "sunrise.png" (list "photo" "fav") (map) "PNG-DATA-T3HW"))))
+                 (r2 (if (os-fs-outcome-ok-p (car r1))
+                       (fsc/os-fs-crypto-run-plain-op (fsoutcome-store (car r1)) (cdr r1) 256 1
+                         (lambda ((s FsStore)) -> FsOutcome
+                           (os-fs-create s slot 1 111 sid (acc/TYPE-TEXT) 1 63 0
+                                         "notes.txt" (list "doc") (map) "desktop-notes")))
+                       r1)))
+            (if (or (not (os-fs-outcome-ok-p (car r1))) (not (os-fs-outcome-ok-p (car r2))))
+              (res/Err 13)
+              (let* ((st2 (fsoutcome-store (car r2)))
+                     (oid1 (fsoutcome-val (car r1)))
+                     (sp (os-fs-get-space st2 sid)))
+                (if (null sp)
+                  (res/Err 14)
+                  (let* ((idx (qry/os-fs-query-build-index sp))
+                         (q1 (qry/os-fs-query-by-tag st2 slot 1 112 sid idx "fav" 10)))
+                    (if (or (res/err-p q1)
+                            (not (fx= (qry/queryresult-total-matched (cdr (res/ok-val q1))) 1)))
+                      (res/Err 15)
+                      (let* ((st3 (car (res/ok-val q1)))
+                             (re (fsc/os-fs-crypto-run-plain-op st3 (cdr r2) 256 0
+                                   (lambda ((s FsStore)) -> FsOutcome
+                                     (syn/os-fs-sync-enable-space s slot 1 113 sid t)))))
+                        (if (not (os-fs-outcome-ok-p (car re)))
+                          (res/Err 16)
+                          (let* ((st4 (fsoutcome-store (car re)))
+                                 (rta (syn/os-fs-sync-mint-transport-auth st4 1 10 101 (acc/SINK-LOCAL)))
+                                 (rsc (if (res/ok-p rta)
+                                        (syn/os-fs-sync-mint-cap st4 (res/ok-val rta) slot 1 114 10 sid t nil 33 1)
+                                        (res/Err "no-ta"))))
+                            (if (or (res/err-p rta) (res/err-p rsc))
+                              (res/Err 17)
+                              (let* ((led (syn/os-fs-sync-make-outbound-ledger st4 sid 10))
+                                     (rexp (syn/os-fs-sync-export-manifest st4 (res/ok-val rta)
+                                             (res/ok-val rsc) 1 115 led)))
+                                (if (or (res/err-p rexp)
+                                        (not (fx= (len (syn/syncmanifest-entries
+                                                         (syn/syncexportsession-manifest (cdr (res/ok-val rexp))))) 2)))
+                                  (res/Err 18)
+                                  (res/Ok (vec (car (res/ok-val rexp)) (cdr re) sid slot oid1)))))))))))))))))))
+
+;; Exercise `os_fs_compat` volatile `OsDriver` traps (write/read/stat/list/drain) plus read-only write refusal.
+(def- verify-compat-traps ((ro-st FsStore) (ro-slot i64)) -> i64
+  (let ((rvs (compat/os-fs-compat-make-volatile-store (FS-TIER-T1) 4096 16 131072
+               (desktop-bytes 16 83) "t3-compat-1")))
+    (if (res/err-p rvs)
+      20
+      (let* ((vs0 (res/ok-val rvs))
+             (st0 (os-fs-register-domain (os-fs-register-domain (compat/volatilecompatstore-store vs0) 1 "kernel" nil)
+                                         3 "files" nil))
+             (rs (os-fs-create-space st0 1 "scratch" 3 0 nil nil 65536 32768 64 4 4096 4096)))
+        (if (not (os-fs-outcome-ok-p rs))
+          21
+          (let* ((sid (fsoutcome-val rs))
+                 (rmc (os-fs-mint-root-cap (fsoutcome-store rs) sid)))
+            (if (res/err-p rmc)
+              22
+              (let* ((st1 (car (res/ok-val rmc)))
+                     (slot (acc/caprecord-slot-id (cdr (res/ok-val rmc))))
+                     (ra (compat/os-fs-compat-volatile-adopt vs0 st1)))
+                (if (res/err-p ra)
+                  23
+                  (let* ((drv (compat/os-fs-compat-driver))
+                         (bid (fsstore-boot-id st1))
+                         (p (sys/make-principal bid "files" 1))
+                         (cs0 (compat/os-fs-compat-make-state-volatile (res/ok-val ra) 200 (put (map) "files" 3)))
+                         (sl (str slot))
+                         (rw (sys/svc-fs-write drv cs0 p sl "/hello.txt" "compat-live" bid 0 t))
+                         (rr (sys/svc-fs-read drv (at rw 0) p sl "/hello.txt"))
+                         (rst (sys/svc-fs-stat drv (at rr 0) p sl "/hello.txt"))
+                         (rl (sys/svc-fs-list drv (at rst 0) p sl ""))
+                         (dr (sys/os-drain drv (at rl 0)))
+                         (ro-bid (fsstore-boot-id ro-st))
+                         (ro-p (sys/make-principal ro-bid "kernel" 1))
+                         (cs-ro (compat/os-fs-compat-make-state ro-st 201 (put (map) "kernel" 1)))
+                         (ro-r (sys/svc-fs-read drv cs-ro ro-p (str ro-slot) "/sunrise.png"))
+                         (ro-w (sys/svc-fs-write drv cs-ro ro-p (str ro-slot) "/deny.txt" "x" ro-bid 0 t)))
+                    (cond
+                      ((or (null (at rw 1)) (not (fx= (at rw 2) 1))) 24)
+                      ((or (null (at rr 1)) (not (equal (at rr 2) "compat-live"))) 25)
+                      ((or (null (at rst 1)) (not (fx= (get (at rst 2) "size") 11))) 26)
+                      ((or (null (at rl 1)) (not (fx= (len (at rl 2)) 1))) 27)
+                      ((not (fx= (len (at dr 1)) 1)) 28)
+                      ((or (null (at ro-r 1)) (not (equal (at ro-r 2) "PNG-DATA-T3HW"))) 29)
+                      ((or (not (null (at ro-w 1))) (not (equal (sys/os-err-code (at ro-w 2)) "ERR_KIND"))) 30)
+                      (t 0))))))))))))
+
+;; Compact the T3-HW store, cold-remount via `os-fs-crypto-mount`, and read back encrypted & plain objects.
+(def- verify-t3-compact-remount ((be FsBackend) (st0 FsStore) (cc0 fsc/CryptoContext)
+                                 (kek cs/GcmSiv256Key) (enc-sid i64) (enc-oid i64)
+                                 (pl-sid i64) (pl-oid i64)) -> i64
+  (let ((rcp (fsc/os-fs-crypto-compact st0 cc0)))
+    (if (not (os-fs-outcome-ok-p (car rcp)))
+      31
+      (let* ((st-pre (fsoutcome-store (car rcp)))
+             (prev-bid (fsstore-boot-id st-pre))
+             (rm (fsc/os-fs-crypto-mount be (fsstore-media st-pre) (FS-TIER-T3) prev-bid "t3-hw-boot-2"
+                                         kek (fsstore-domains st-pre) nil nil nil 65536)))
+        (if (res/err-p rm)
+          32
+          (let* ((st1 (car (res/ok-val rm)))
+                 (cc1 (cdr (res/ok-val rm))))
+            (if (not (fx> (fsstore-boot-id st1) prev-bid))
+              33
+              (let ((rm1 (os-fs-mint-root-cap st1 enc-sid)))
+                (if (res/err-p rm1)
+                  34
+                  (let* ((st2 (car (res/ok-val rm1)))
+                         (eslot (acc/caprecord-slot-id (cdr (res/ok-val rm1))))
+                         (rm2 (os-fs-mint-root-cap st2 pl-sid)))
+                    (if (res/err-p rm2)
+                      35
+                      (let* ((st3 (car (res/ok-val rm2)))
+                             (pslot (acc/caprecord-slot-id (cdr (res/ok-val rm2))))
+                             (re (fsc/os-fs-crypto-read st3 cc1 eslot 3 300 enc-sid enc-oid))
+                             (rp (os-fs-read (car re) pslot 1 301 pl-sid pl-oid)))
+                        (cond
+                          ((or (res/err-p (cdr re)) (not (equal (res/ok-val (cdr re)) "t3hw-enc=ok"))) 36)
+                          ((or (res/err-p (cdr rp)) (not (equal (res/ok-val (cdr rp)) "PNG-DATA-T3HW"))) 37)
+                          (t 0))))))))))))))
+
+;; Pure --caps none T3-HW desktop-hw entry point; returns 0 iff all desktop FS, gate, compat & remount checks pass.
+(def xa-cli-main () -> i64
+  (let ((eg (check-t3-hw-gates)))
+    (if (not (fx= eg 0))
+      eg
+      (let ((rk (cs/gcm-siv256-key (desktop-bytes 32 29))))
+        (if (res/err-p rk)
+          6
+          (let* ((kek (res/ok-val rk))
+                 (eb 65536) (usable (fx* 280 eb))
+                 (be (os-fs-make-ram-backend eb 16 usable))
+                 (ri (fsc/os-fs-crypto-init-store be (os-fs-make-sim-media usable) (FS-TIER-T3)
+                                                  (desktop-bytes 16 31) "t3-hw-boot-1" kek)))
+            (if (res/err-p ri)
+              6
+              (let* ((st0 (os-fs-register-domain (os-fs-register-domain (car (res/ok-val ri)) 1 "kernel" nil)
+                                                 3 "files" nil))
+                     (re (setup-enc-space st0 (cdr (res/ok-val ri)))))
+                (if (res/err-p re)
+                  (res/err-err re)
+                  (let* ((ve (res/ok-val re))
+                         (rp (setup-plain-query-sync (at ve 0) (at ve 1))))
+                    (if (res/err-p rp)
+                      (res/err-err rp)
+                      (let* ((vp (res/ok-val rp))
+                             (ec (verify-compat-traps (at vp 0) (at vp 3))))
+                        (if (not (fx= ec 0))
+                          ec
+                          (verify-t3-compact-remount be (at vp 0) (at vp 1)
+                                                     kek (at ve 2) (at ve 4) (at vp 2) (at vp 4)))))))))))))))

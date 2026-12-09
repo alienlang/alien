@@ -176,6 +176,42 @@ static inline int mul48_ok(uint64_t a, uint64_t b, uint64_t *out) {
     return 1;
 }
 
+/* Populate Section 7.4 budget breakdown from computed 6-region slab layout. */
+static int fill_budget_info(const ampk_open_opts *opts, uint32_t wmode, uint64_t w_sz,
+                            uint64_t worker_stack_bytes, const ampk_layout *lay,
+                            ampk_budget_info *binfo, ampk_err *e) {
+    uint64_t spawned = (lay->eff_threads > 1u) ? (uint64_t)(lay->eff_threads - 1u) : 0u;
+    uint64_t stacks = 0u, owned = 0u;
+    if (!mul48_ok(spawned, worker_stack_bytes, &stacks) ||
+        !ampk_add48(lay->slab_size, 65536u, &owned) ||
+        !ampk_add48(owned, stacks, &owned)) {
+        return ampk_set_err(e, AMPK_ERR_FORMAT, "owned budget overflow");
+    }
+    uint64_t va_total = lay->slab_size + ((wmode == AMPK_WEIGHTS_MAP) ? w_sz : 0u);
+    uint64_t pt_est = ((va_total + 511u) / 512u) + 65536u;
+    uint64_t measured = 65536u + (uint64_t)lay->eff_threads * 16384u + pt_est;
+    uint64_t total_b = 0u, b_cg = 0u;
+    if (!ampk_add48(owned, measured, &total_b)) return ampk_set_err(e, AMPK_ERR_FORMAT, "total budget overflow");
+    uint64_t mapped_w = (wmode == AMPK_WEIGHTS_MAP) ? w_sz : 0u;
+    if (!ampk_add48(total_b, mapped_w, &b_cg)) return ampk_set_err(e, AMPK_ERR_FORMAT, "cgroup budget overflow");
+    uint64_t margin = total_b / 20u;
+    if (margin < AMPK_MARGIN_FLOOR) margin = AMPK_MARGIN_FLOOR;
+    if (opts && opts->margin_bytes > margin) margin = opts->margin_bytes;
+    binfo->total_bytes = total_b;
+    binfo->owned_bytes = owned;
+    binfo->measured_bytes = measured;
+    binfo->cgroup_bytes = b_cg;
+    binfo->margin_bytes = margin;
+    binfo->slab_bytes = lay->slab_size;
+    binfo->worker_stack_bytes = worker_stack_bytes;
+    binfo->mapped_weights_bytes = mapped_w;
+    binfo->eff_ctx = lay->eff_ctx;
+    binfo->eff_threads = lay->eff_threads;
+    binfo->wasm_initial_extent = 0u;
+    binfo->wasm_retained_bytes = 0u;
+    return AMPK_OK;
+}
+
 int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *opts, uint64_t r0_struct_bytes,
                         uint64_t worker_stack_bytes, ampk_layout *lay, ampk_budget_info *binfo, ampk_err *e) {
     AMPK_MEMSET(lay, 0, sizeof(*lay));
@@ -264,7 +300,7 @@ int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *opts, 
         }
     }
 
-    /* Region 4: per-thread scratch (64 B aligned). */
+    /* Region 4: per-thread scratch (64 B aligned) + vision WebAssembly image-ingress buffer (Section 7.6). */
     if (!ampk_add48(lay->r3_off, lay->r3_size, &sz) || !ampk_align_up_checked(sz, 64u, &lay->r4_off)) {
         return ampk_set_err(e, AMPK_ERR_FORMAT, "region 4 alignment overflow");
     }
@@ -272,6 +308,19 @@ int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *opts, 
     if (!mul48_ok(eff_t, lay->per_thread_scratch, &lay->r4_size)) {
         return ampk_set_err(e, AMPK_ERR_FORMAT, "region 4 overflow");
     }
+#if defined(__wasm__)
+    if (kind == AMPK_KIND_VISION) {
+        uint32_t mi = (opts && opts->max_input > 0u) ? opts->max_input : 2048u;
+        if (mi > 4096u) return ampk_set_err(e, AMPK_ERR_ARG, "vision max_input exceeds 4096");
+        uint64_t ing_off = 0u, ing_sz = 3ull * (uint64_t)mi * (uint64_t)mi;
+        if (!ampk_align_up_checked(lay->r4_size, 64u, &ing_off) ||
+            !ampk_add48(ing_off, ing_sz, &lay->r4_size)) {
+            return ampk_set_err(e, AMPK_ERR_FORMAT, "region 4 vision ingress overflow");
+        }
+        lay->wasm_ingress_off = ing_off;
+        lay->wasm_ingress_size = ing_sz;
+    }
+#endif
 
     /* Region 5: weights copy (64 KiB aligned; 0 in mapping mode). */
     if (!ampk_add48(lay->r4_off, lay->r4_size, &sz) || !ampk_align_up_checked(sz, 65536u, &lay->r5_off)) {
@@ -284,36 +333,7 @@ int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *opts, 
     }
 
     if (binfo) {
-        /* Owned (Section 7.4 exact): slab (padded to 64 KiB) + (eff_threads - 1) spawned OS worker stacks
-         * (calling thread runs slice 0 and needs no spawned OS stack). */
-        uint64_t spawned = (eff_t > 1u) ? (uint64_t)(eff_t - 1u) : 0u;
-        uint64_t stacks = 0u, owned = 0u;
-        if (!mul48_ok(spawned, worker_stack_bytes, &stacks) ||
-            !ampk_add48(lay->slab_size, 65536u, &owned) ||
-            !ampk_add48(owned, stacks, &owned)) {
-            return ampk_set_err(e, AMPK_ERR_FORMAT, "owned budget overflow");
-        }
-        /* Measured platform allowance (Section 7.4): per-open 64 KiB + 16 KiB/thread + page tables (~1/512 of VA). */
-        uint64_t va_total = lay->slab_size + ((wmode == AMPK_WEIGHTS_MAP) ? w_sz : 0u);
-        uint64_t pt_est = ((va_total + 511u) / 512u) + 65536u;
-        uint64_t measured = 65536u + (uint64_t)eff_t * 16384u + pt_est;
-        uint64_t total_b = 0u, b_cg = 0u;
-        if (!ampk_add48(owned, measured, &total_b)) return ampk_set_err(e, AMPK_ERR_FORMAT, "total budget overflow");
-        uint64_t mapped_w = (wmode == AMPK_WEIGHTS_MAP) ? w_sz : 0u;
-        if (!ampk_add48(total_b, mapped_w, &b_cg)) return ampk_set_err(e, AMPK_ERR_FORMAT, "cgroup budget overflow");
-        uint64_t margin = total_b / 20u;
-        if (margin < AMPK_MARGIN_FLOOR) margin = AMPK_MARGIN_FLOOR;
-        if (opts && opts->margin_bytes > margin) margin = opts->margin_bytes;
-        binfo->total_bytes = total_b;
-        binfo->owned_bytes = owned;
-        binfo->measured_bytes = measured;
-        binfo->cgroup_bytes = b_cg;
-        binfo->margin_bytes = margin;
-        binfo->slab_bytes = lay->slab_size;
-        binfo->worker_stack_bytes = worker_stack_bytes;
-        binfo->mapped_weights_bytes = mapped_w;
-        binfo->eff_ctx = eff_ctx;
-        binfo->eff_threads = eff_t;
+        return fill_budget_info(opts, wmode, w_sz, worker_stack_bytes, lay, binfo, e);
     }
     return AMPK_OK;
 }

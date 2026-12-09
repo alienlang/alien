@@ -85,7 +85,34 @@ typedef struct {
     uint64_t mapped_weights_bytes;  /* WEIGHTS size when AMPK_WEIGHTS_MAP, else 0 */
     uint32_t eff_ctx;
     uint32_t eff_threads;
+    uint64_t wasm_initial_extent;   /* 0 off WebAssembly; fixed initial linear memory bytes on wasm32 */
+    uint64_t wasm_retained_bytes;   /* 0 off WebAssembly; retained high-water linear memory bytes on wasm32 */
 } ampk_budget_info;
+
+/* WebAssembly two-stage async open protocol (Section 7.9). */
+#define AMPK_WASM_STAGE_BYTES (8u * 1024u * 1024u)
+#define AMPK_WASM_MAX_REQ_BYTES (64u * 1024u * 1024u)
+#define AMPK_WASM_MAX_READS 128u
+
+enum {
+    AMPK_WASM_STAGE_STRUCT = 1,
+    AMPK_WASM_STAGE_GAP = 2,
+    AMPK_WASM_STAGE_OPTIONAL = 3,
+    AMPK_WASM_STAGE_WEIGHTS = 4
+};
+
+typedef struct {
+    uint32_t id;
+    uint32_t stage;                 /* AMPK_WASM_STAGE_* */
+    uint64_t offset;                /* file offset in bytes */
+    uint64_t length;                /* <= 64 MiB */
+} ampk_wasm_read_req;
+
+typedef struct {
+    uint32_t count;                 /* total read requests in ascending file order (<= 128) */
+    uint32_t structural_count;      /* count of AMPK_WASM_STAGE_STRUCT requests */
+    ampk_wasm_read_req reqs[AMPK_WASM_MAX_READS];
+} ampk_wasm_reads;
 
 /* Sampling parameters (Section 7.7). */
 typedef struct {
@@ -128,6 +155,25 @@ int ampk_vad_reset(ampk_model *m, ampk_err *e);
 /* Vision (Wave 6). */
 int ampk_image_embed(ampk_model *m, const uint8_t *rgb8, size_t len, int32_t w, int32_t h,
                      int32_t stride, const float **out_embedding, int32_t *out_dim, ampk_err *e);
+
+/* WebAssembly host interface (Wave 3, Section 7.9). */
+int ampk_wasm_open_begin(const uint8_t *prefix, uint32_t prefix_len, uint64_t file_size,
+                         const ampk_open_opts *o, ampk_wasm_reads *out_reads,
+                         uint32_t *out_generation, ampk_err *e);
+uint8_t *ampk_wasm_stage(void);
+uint8_t *ampk_wasm_image_ingress(uint32_t *out_cap);
+int ampk_wasm_open_write(uint32_t generation, uint32_t request, uint32_t offset, uint32_t len, ampk_err *e);
+int ampk_wasm_open_finish(uint32_t generation, uint64_t final_length, ampk_model **out, ampk_err *e);
+void ampk_wasm_open_abort(uint32_t generation);
+uint64_t ampk_wasm_initial_extent(void);
+uint64_t ampk_wasm_retained_bytes(void);
+uint8_t *ampk_wasm_ctl_buf(uint32_t *out_cap);
+int ampk_wasm_budget_prefix(const uint8_t *prefix, uint32_t prefix_len, uint64_t file_size,
+                            const ampk_open_opts *o, ampk_budget_info *out, ampk_err *e);
+
+/* Shipped WASI glue (Wave 3, Sections 7.6, 7.9 and 7.11). */
+int ampk_wasi_open_fd(int32_t fd, const ampk_open_opts *o, ampk_model **out, ampk_err *e);
+int ampk_wasi_load_image_rgb8(int32_t fd, ampk_model *m, int32_t *out_w, int32_t *out_h, ampk_err *e);
 
 #ifdef __cplusplus
 }
