@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 228 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 229 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1276,14 +1276,18 @@ pub fn xct_rt_kind(name: String) -> Val {
         (name == "rt_b_bytes_aes256_gcm_seal") ||
         (name == "rt_b_bytes_aes128_gcm_seal_iv") ||
         (name == "rt_b_bytes_aes256_gcm_seal_iv") ||
-        (name == "rt_b_bytes_chacha20_poly1305_seal")) {
+        (name == "rt_b_bytes_chacha20_poly1305_seal") ||
+        (name == "rt_b_bytes_aes256_gcm_siv_seal")) {
         "aead-seal"
     } else if ((name == "rt_b_bytes_aes128_gcm_open") ||
         (name == "rt_b_bytes_aes256_gcm_open") ||
         (name == "rt_b_bytes_aes128_gcm_open_iv") ||
         (name == "rt_b_bytes_aes256_gcm_open_iv") ||
-        (name == "rt_b_bytes_chacha20_poly1305_open")) {
+        (name == "rt_b_bytes_chacha20_poly1305_open") ||
+        (name == "rt_b_bytes_aes256_gcm_siv_open")) {
         "aead-open"
+    } else if (name == "rt_b_bytes_modexp_ct") {
+        "modexp"
     } else if (name == "rt_b_strbuf_new") {
         "sbnew"
     } else if (name == "rt_alloc") {
@@ -1396,6 +1400,8 @@ pub fn xct_rt_write(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, si
         xct_rt_blake2b(c, name, args, site, where_)
     } else if ((kind == "aead-ecb") || (kind == "aead-seal") || (kind == "aead-open")) {
         xct_rt_aead(c, kind, name, args, site, where_)
+    } else if (kind == "modexp") {
+        xct_rt_modexp(c, name, args, site, where_)
     } else if (kind == "strcopy") {
         xct_rt_strcopy(c, name, args, site, where_)
     } else if (kind == "vmake") {
@@ -1776,6 +1782,24 @@ pub fn xct_rt_aead(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, sit
         xct_with_ln(xct_ptr_av(site, "str"), ln)
     };
     (c3, ret)
+}
+
+/// CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
+/// (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time
+/// linear table gather is data-independent, so content taints of base, exp, and mod join into the fresh len(mod)-byte result.
+pub fn xct_rt_modexp(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
+    let a0 = xct_arg(args, 0);
+    let a1 = xct_arg(args, 1);
+    let a2 = xct_arg(args, 2);
+    let c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, concat("base pointer passed to ", name), where_), a1, concat("exponent pointer passed to ", name), where_), a2, concat("modulus pointer passed to ", name), where_);
+    let ids = append(xct_base_ids(a0), append(xct_base_ids(a1), xct_base_ids(a2)));
+    let (ms, mfx) = xct_rg_read_meta(c1, ids);
+    let (cs, cfx) = xct_rg_read_loop(c1, ids, 16, None, true);
+    (xct_rg_put(if al_truthy(&(ms)) {
+        xct_viol(c1, concat(where_, ": secret string length passed to ", name))
+    } else {
+        c1
+    }, site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), xct_ln(a2)))
 }
 
 /// Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).
