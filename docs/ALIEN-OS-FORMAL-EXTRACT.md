@@ -3,7 +3,7 @@
 Machine-checked **Init-only Lean 4.36.0** proofs that close two gaps left by the hand-written model in [AlienOS Layer-0 Formal Verification](ALIEN-OS-FORMAL.md): the gap between the abstract model and the Typed Alien-S kernel leaves that actually run, and the gap between a sequential model and multi-core weak memory.
 
 - **Zero hand-translation**: [`tools/os_lean_extract.aln`](../tools/os_lean_extract.aln) reads [`tests/alien_s_os_selftest.aln`](../tests/alien_s_os_selftest.aln) directly and emits [`ExtractedS1.lean`](../bench/verify/os/extract/ExtractedS1.lean). `--check` fails closed on one byte of drift.
-- **Zero `sorry`, zero `native_decide` / `bv_decide`, zero custom axioms**: every public theorem (178 in the two proof files) is audited 1-to-1 with `#print axioms` (only `propext`, `Quot.sound`, `Classical.choice`).
+- **Zero `sorry`, zero `native_decide` / `bv_decide`, zero custom axioms**: every public theorem (178 across `S1RefinementProofs.lean` and `ConcurrentSmpProofs.lean`, plus 47 in `UnifiedRefinementProofs.lean`: 225 public total) is audited 1-to-1 with `#print axioms` (only `propext`, `Quot.sound`, `Classical.choice`).
 - **Model fidelity is tested, not assumed**: inside the Lean kernel, the extracted model replays the native self-test vectors. `os_kernel_e2e` and `os_hardening_e2e` both return `42`, and every frame and slot reject probe returns `0`, just as the x86-64 and AArch64 ELFs do.
 
 ## Files

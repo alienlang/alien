@@ -1766,6 +1766,145 @@
                (cat (nth 1 r-sl) (nth 2 r-sl)))))
     t))
 
+;; Populate synthetic bench/verify/** and lib/{browser,touch}/ fixtures for [LEAN-INVENTORY] tests.
+(def- test-sync-lean-inventory-seed ((repo str)) -> bool (!fs !exec)
+  (let* ((_d0 (r13-exec (list "mkdir" "-p" (cat repo "/docs")
+                              (cat repo "/bench/verify/acr")
+                              (cat repo "/bench/verify/os/extract")
+                              (cat repo "/bench/verify/ml_mobile")
+                              (cat repo "/lib/browser")
+                              (cat repo "/lib/touch"))))
+         ;; Root AlienPrelude.lean: 2 public theorems (plus block/line comments & string literals).
+         (_p0 (write-file (cat repo "/bench/verify/AlienPrelude.lean")
+                (cat "-- note: /- not a block comment\n"
+                     "def aFxWrap := 0\n"
+                     "/- theorem ignored_block : True := trivial\n"
+                     "   /- nested block -/ theorem still_ignored : True := trivial -/\n"
+                     "def s := \"/-\"\n"
+                     "@[simp] theorem pre_one : True := trivial\n"
+                     "protected noncomputable lemma pre_two : True := trivial\n")))
+         (_pn (write-file (cat repo "/bench/verify/sample_neg_case.lean")
+                "theorem neg_ignored : True := trivial\n"))
+         (_pa (write-file (cat repo "/bench/verify/acr/Acr.lean")
+                (cat "theorem acr_ok : True := trivial\n"
+                     "private noncomputable lemma acr_priv : True := trivial\n")))
+         (_po1 (write-file (cat repo "/bench/verify/os/Base.lean")
+                 "theorem os_base : True := trivial\n"))
+         (_po2 (write-file (cat repo "/bench/verify/os/extract/Ext.lean")
+                 (cat "theorem os_ext : True := trivial\n"
+                      "private theorem os_ext_p : True := trivial\n")))
+         (_pm (write-file (cat repo "/bench/verify/ml_mobile/Contracts.lean")
+                (cat "def aFxWrap := 0\n"
+                     "theorem pre_one : True := trivial\n"
+                     "theorem pre_two : True := trivial\n"
+                     "theorem own_contract : True := trivial\n")))
+         (_lb (write-file (cat repo "/lib/browser/verify_sec_theorems.lean")
+                (cat "theorem b1 : True := trivial\n"
+                     "theorem b2 : True := trivial\n"
+                     "private theorem bp1 : True := trivial\n")))
+         (_lt (write-file (cat repo "/lib/touch/verify_touch_theorems.lean")
+                (cat "theorem t1 : True := trivial\n"
+                     "theorem t2 : True := trivial\n"
+                     "theorem t3 : True := trivial\n"
+                     "private lemma tp1 : True := trivial\n")))
+         (_dr (write-file (cat repo "/docs/README.md")
+                (cat "# Docs\n\n"
+                     "- [Verification](verification-and-security.md)\n"
+                     "- [CLI](cli-and-tooling.md)\n")))
+         (_rm (write-file (cat repo "/README.md")
+                "# Repo\n\n- Directories: `lib/browser/`, `lib/touch/`\n")))
+    t))
+
+;; Verify [LEAN-INVENTORY] catches stale counts, missing prose summary, and symlinks while allowing exact counts.
+(def- test-sync-lean-inventory-doc ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/lean-inv-repo"))
+         (_seed (test-sync-lean-inventory-seed repo))
+         ;; Negative: missing prose summary, stale Total/acr/os, stale lib/touch & lib/browser.
+         (_vs-bad (write-file (cat repo "/docs/verification-and-security.md")
+                    (cat "# Verification\n\n"
+                         "### Complete Lean 4 Verification Inventory\n\n"
+                         "- **Shared Prelude:**\n"
+                         "  - **Directory / Files:** [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean)\n"
+                         "  - **Files:** 1\n  - **Public Theorems:** 2\n  - **Total Theorems:** 2\n"
+                         "- **ACR:**\n"
+                         "  - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/)\n"
+                         "  - **Files:** 1\n  - **Public Theorems:** 9\n  - **Total Theorems:** 9\n"
+                         "- **OS Base:**\n"
+                         "  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/)\n"
+                         "  - **Files:** 1\n  - **Public Theorems:** 1\n  - **Total Theorems:** 1\n"
+                         "- **ML Mobile:**\n"
+                         "  - **Directory / Files:** [`bench/verify/ml_mobile/`](../bench/verify/ml_mobile/)\n"
+                         "  - **Files:** 1\n  - **Public Theorems:** 1\n  - **Total Theorems:** 1\n"
+                         "- **Total:**\n"
+                         "  - **Directory / Files:** `bench/verify/**/*.lean`\n"
+                         "  - **Files:** **4**\n  - **Public Theorems:** **5**\n  - **Total Theorems:** **7**\n\n"
+                         "**Library-local Lean 4 proofs:**\n"
+                         "- **[`lib/browser/`](../lib/browser/):** `verify_sec_theorems.lean` (**2 public / 9 total**).\n"
+                         "- **[`lib/touch/`](../lib/touch/):** `verify_touch_theorems.lean` (**1 public / 2 total**).\n")))
+         (_cli-bad (write-file (cat repo "/docs/cli-and-tooling.md")
+                     (cat "# CLI\n\n"
+                          "- Browser & Touch: `lib/browser/verify_sec_theorems.lean` (2 public / 3 total), "
+                          "`lib/touch/verify_touch_theorems.lean` (1 public / 4 total).\n")))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (e-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains e-bad "missing Complete Lean 4 Verification Inventory prose summary line")
+                              (r13-contains e-bad "does not equal sum of inventory rows")
+                              (r13-contains e-bad "bench/verify/acr/ documented 1 files / 9 public / 9 total, live tree has 1 files / 1 public / 2 total")
+                              (r13-contains e-bad "bench/verify/os/ documented 1 files / 1 public / 1 total, live tree has 2 files / 2 public / 3 total")
+                              (r13-contains e-bad "stale verify_sec_theorems.lean total theorem count '9' (live file has 3)")
+                              (r13-contains e-bad "stale verify_touch_theorems.lean public theorem count '1' (live file has 3)")
+                              (r13-contains e-bad "stale lib/touch/verify_touch_theorems.lean public theorem count '1' (live file has 3)"))
+               "sync-doc-lean catches stale inventory totals, missing summary, buckets, and library-local counts"
+               (cat (nth 1 r-bad) e-bad)))
+         ;; Positive: exact counts pass; fences, indented code, and HTML comments are ignored.
+         (_vs-ok (write-file (cat repo "/docs/verification-and-security.md")
+                   (cat "# Verification\n\n"
+                        "### Complete Lean 4 Verification Inventory\n\n"
+                        "In Lean 4, across `bench/verify/**/*.lean`, **5** Lean 4 proof files prove **6 public / 8 total**.\n\n"
+                        "- **Shared Prelude:**\n"
+                        "  - **Directory / Files:** [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean)\n"
+                        "  - **Files:** 1\n  - **Public Theorems:** 2\n  - **Total Theorems:** 2\n"
+                        "- **ACR:**\n"
+                        "  - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/)\n"
+                        "  - **Files:** 1\n  - **Public Theorems:** 1\n  - **Total Theorems:** 2\n"
+                        "- **OS Base:**\n"
+                        "  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/)\n"
+                        "  - **Files:** 1\n  - **Public Theorems:** 1\n  - **Total Theorems:** 1\n"
+                        "- **OS Extract:**\n"
+                        "  - **Directory / Files:** [`bench/verify/os/extract/`](../bench/verify/os/extract/)\n"
+                        "  - **Files:** 1\n  - **Public Theorems:** 1\n  - **Total Theorems:** 2\n"
+                        "- **ML Mobile:**\n"
+                        "  - **Directory / Files:** [`bench/verify/ml_mobile/`](../bench/verify/ml_mobile/)\n"
+                        "  - **Files:** 1\n  - **Public Theorems:** 1\n  - **Total Theorems:** 1\n"
+                        "- **Total:**\n"
+                        "  - **Directory / Files:** `bench/verify/**/*.lean`\n"
+                        "  - **Files:** **5**\n  - **Public Theorems:** **6**\n  - **Total Theorems:** **8**\n\n"
+                        "<!-- `verify_touch_theorems.lean` (**99 public / 99 total**) -->\n\n"
+                        "    `verify_touch_theorems.lean` (**88 public / 88 total**)\n\n"
+                        "```md\n`verify_touch_theorems.lean` (**77 public / 77 total**)\n```\n\n"
+                        "**Library-local Lean 4 proofs:**\n"
+                        "- **[`lib/browser/`](../lib/browser/):** `verify_sec_theorems.lean` (**2 public / 3 total**).\n"
+                        "- **[`lib/touch/`](../lib/touch/):** `verify_touch_theorems.lean` (**3 public / 4 total**).\n")))
+         (_cli-ok (write-file (cat repo "/docs/cli-and-tooling.md")
+                    (cat "# CLI\n\n"
+                         "- Browser & Touch: `lib/browser/verify_sec_theorems.lean` (2 public / 3 total), "
+                         "`lib/touch/verify_touch_theorems.lean` (3 public / 4 total).\n")))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-lean passes with exact inventory, inline prelude dedup, comments, and fences"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         (_sl (r13-exec (list "ln" "-s" (cat repo "/bench/verify/acr/Acr.lean")
+                              (cat repo "/bench/verify/acr/Link.lean"))))
+         (r-sl (r13-exec (list runner script "--root" repo "--check")))
+         (_3 (r13-assert (and (fx= (nth 0 r-sl) 1)
+                              (r13-contains (nth 2 r-sl) "[SYMLINK] bench/verify/acr/Link.lean"))
+               "sync-doc-lean fails closed on symlink inside bench/verify/"
+               (cat (nth 1 r-sl) (nth 2 r-sl)))))
+    t))
+
 ;; Run all R13 script, setup-deps, and ML-runner regression checks inside a private scratch dir and return marker.
 (def main () -> str (!io !fs !exec !try)
   (let* ((root (sys-getcwd))
@@ -1786,6 +1925,7 @@
                  (test-sync-rendered-lang-doc-edges root work)
                  (test-sync-compiler-mod-count-doc root work)
                  (test-sync-subsys-mod-count-doc root work)
+                 (test-sync-lean-inventory-doc root work)
                  (test-readme-icon-table root work)
                  (test-readme-icon-table-hardening root work)
                  (test-sync-no-table-policy root work)
