@@ -1,0 +1,113 @@
+;;; bench/ml/bench_a100_listwise_attn.aln -- Reproducible A100 benchmark for
+;;; ml.cuda_listwise_attn + ml.cuda_listwise_attn_tc (Short-List Self-Attention &
+;;; PMA Cross-Attention Flash-Attention PTX with variable-length [B, L_k] masks).
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_listwise_attn :as la)
+
+(def- unwrap ((lbl str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat lbl ": " (format-sexp r)))))
+
+(def- arg-get ((args (list str)) (key str) (dflt str)) -> str
+  (cond ((null args) dflt)
+        ((and (equal (car args) key) (not (null (cdr args)))) (cadr args))
+        (t (arg-get (cdr args) key dflt))))
+
+(def- param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (let* ((kl (rt/rt-kernel-list sess))
+         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
+    (if (fx> dhit 0) (cons 'ok dhit)
+      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
+        (if (eq (car ra) 'err) ra
+          (let* ((sra (str (cdr ra))) (sp (s/index-of sra " "))
+                 (bid (sub sra 0 sp)) (path (sub sra (fx+ sp 1) (len sra)))
+                 (_w (write-file path ptx)))
+            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
+
+(def- mk-dev! ((sess rt/RtSession) (dt sym) (n i64) (val f64)) -> i64 (!io !fs !net !try)
+  (unwrap "fill" (rt/rt-fill sess dt n val)))
+
+(def- fill-varlen-mask ((dst !f32-vec) (b i64) (lk i64) (bi i64) (ki i64)) -> f32-vec
+  (cond
+    ((fx>= bi b) dst)
+    ((fx>= ki lk) (fill-varlen-mask dst b lk (fx+ bi 1) 0))
+    (t
+     (let* ((valid-k (fx+ (fx/ lk 4) (fxmod (fx* bi 17) (fx+ (fx/ (fx* lk 3) 4) 1))))
+            (v (if (fx< ki valid-k) 1.0 0.0)))
+       (fill-varlen-mask (f32-vec-set dst (fx+ (fx* bi lk) ki) v) b lk bi (fx+ ki 1))))))
+
+(def- mk-varlen-mask! ((sess rt/RtSession) (b i64) (lk i64)) -> i64 (!io !fs !net !try)
+  (let* ((mv (let (((d !f32-vec) (f32-vec-make (fx* b lk) 0.0)))
+               (fill-varlen-mask d b lk 0 0))))
+    (unwrap "up-m" (rt/rt-upload-f32 sess mv))))
+
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (progn (unwrap "f" (rt/rt-free sess (car hs))) (free-hs! sess (cdr hs)))))
+
+(def- run-iters! ((sess rt/RtSession) (pid i64) (in-hs (list i64)) (prev (list i64)) (i i64) (n i64)) -> (list i64) (!io !net !try)
+  (if (fx>= i n) prev
+    (run-iters! sess pid in-hs (unwrap "run" (rt/rt-plan-run sess pid in-hs prev)) (fx+ i 1) n)))
+
+(def- bench-cell! ((sess rt/RtSession) (cell str) (dt sym) (train bool)
+                   (b i64) (h i64) (lq i64) (lk i64) (d i64) (iters i64)) -> str (!io !fs !net !try)
+  (let* ((cfg (la/lw-attn-cfg dt 'f32 'bhld b h lq lk d))
+         (nq (fx* (fx* b h) (fx* lq d)))
+         (nk (fx* (fx* b h) (fx* lk d)))
+         (hq (mk-dev! sess dt nq 0.1))
+         (hk (mk-dev! sess dt nk 0.1))
+         (hv (mk-dev! sess dt nk 0.1))
+         (hm (mk-varlen-mask! sess b lk))
+         (hdo (if train (mk-dev! sess dt nq 0.05) 0))
+         (in-hs (if train (list hq hk hv hm hdo) (list hq hk hv hm)))
+         (in-ks (if train (la/lw-attn-train-input-keys cfg) (la/lw-attn-fwd-input-keys cfg)))
+         (n-in (length in-hs))
+         (t-c0 (sys-time-ns))
+         (hp (unwrap "comp"
+               (if train
+                 (la/lw-attn-train-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs in-ks 0 (map)) n-in)
+                 (la/lw-attn-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs in-ks 0 (map)) n-in))))
+         (t-c1 (sys-time-ns))
+         (wo (run-iters! sess (la/listwiseattnhandle-pid hp) in-hs nil 0 25))
+         (_s0 (unwrap "sy0" (rt/rt-sync sess)))
+         (t0 (sys-time-ns))
+         (mo (run-iters! sess (la/listwiseattnhandle-pid hp) in-hs wo 0 iters))
+         (_s1 (unwrap "sy1" (rt/rt-sync sess)))
+         (t1 (sys-time-ns))
+         (step-us (f64/ (f64 (fx- t1 t0)) (f64* (f64 iters) 1000.0)))
+         (comp-ms (f64/ (f64 (fx- t-c1 t-c0)) 1000000.0)))
+    (free-hs! sess (append in-hs mo))
+    (unwrap "fp" (la/lw-attn-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hp))
+    (cat "{\"cell\":\"" cell "\",\"mode\":\"" (if train "train" "fwd")
+         "\",\"dtype\":\"" (str dt) "\",\"batch\":" (str b) ",\"heads\":" (str h)
+         ",\"lq\":" (str lq) ",\"lk\":" (str lk) ",\"head_dim\":" (str d)
+         ",\"compile_ms\":" (str comp-ms) ",\"alien_us\":" (str step-us) "}")))
+
+(def main () -> i64 (!io !fs !net !exec !try)
+  (let* ((out-path (arg-get (cli-args) "--out" "/tmp/aln_listwise_attn.json"))
+         (bin (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt"))
+         (sess (unwrap "rt" (rt/rt-start bin "cuda")))
+         (_fi (rt/rt-enable-fast-ipc! sess))
+         (_cg (unwrap "cg" (rt/rt-set-plan-cgraph sess t)))
+         (r0 (bench-cell! sess "self_20x20_d64_bf16_fwd"    'bf16 nil 2048 4 20 20  64 200))
+         (r1 (bench-cell! sess "self_20x20_d64_bf16_train"  'bf16 t   2048 4 20 20  64 150))
+         (r2 (bench-cell! sess "self_15x15_d64_bf16_fwd"    'bf16 nil 2048 4 15 15  64 200))
+         (r3 (bench-cell! sess "self_15x15_d64_bf16_train"  'bf16 t   2048 4 15 15  64 150))
+         (r4 (bench-cell! sess "self_20x20_d64_f32_train"   'f32  t   2048 4 20 20  64 100))
+         (r5 (bench-cell! sess "pma_16x128_d64_bf16_fwd"    'bf16 nil 2048 4 16 128 64 150))
+         (r6 (bench-cell! sess "pma_32x256_d128_bf16_fwd"   'bf16 nil 1024 4 32 256 128 120))
+         (r7 (bench-cell! sess "pma_32x256_d128_bf16_train" 'bf16 t   1024 4 32 256 128 80))
+         (json (cat "{\"rows\":[" (string-join (list r0 r1 r2 r3 r4 r5 r6 r7) ",") "]}\n")))
+    (write-file out-path json)
+    (rt/rt-stop sess)
+    0))
