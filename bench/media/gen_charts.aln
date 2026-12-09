@@ -1228,7 +1228,7 @@
          "- **Lossless WebP encode time:** Alien takes **" (f2 (car vt)) "x to " (f2 (cdr vt)) "x** the libwebp preset 0 time (`exact = 1`).\n"
          "- **Lossless WebP encode size:** Alien's files are **" (f2 (car vs)) "x to " (f2 (cdr vs)) "x** the preset 0 size.\n"
          (if (publishable-p doc) "- **Status:** publishable under the Section 9.3 run contract.\n"
-           (cat "- **Status:** exploratory (Section 9.3), so these are W1 baselines, not published results:\n" (status-lines doc)))
+           (cat "- **Status:** exploratory (Section 9.3), so these are exploratory measurements, not published results:\n" (status-lines doc)))
          "- **Data:** raw samples, report-only rows, oracle classes, fault tests, and memory telemetry are in [`bench/media/results.json`](../bench/media/results.json).\n"
          "<!-- BENCH:MEDIA:END -->")))
 
