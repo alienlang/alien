@@ -41,13 +41,14 @@
 
   ;; Q1: Fused bucket-0 (i % 6 == 0, i.e. rf=0, ls=0) COUNT(*) & SUM(ep*(1-dc)) for sd <= 2400.
   (def- q1-loop ((i i64) (n i64) (c0 i64) (r0 f64)) -> i64
-    (if (fx>= i n) (fx+ c0 (f64->int r0))
-      (if (and (fx<= (fxmod (fx* i 17) 2500) 2400) (fx= (fxmod i 6) 0))
-        (let* ((q (fx+ 1 (fxmod (fx* i 7) 50)))
-               (e (f64* (f64 q) (f64+ 10.0 (f64 (fxmod i 100)))))
-               (d (f64* (f64 (fxmod (fx* i 3) 11)) 0.01)))
-          (q1-loop (fx+ i 1) n (fx+ c0 1) (f64+ r0 (f64* e (f64- 1.0 d)))))
-        (q1-loop (fx+ i 1) n c0 r0))))
+    (cond
+      ((fx>= i n) (fx+ c0 (f64->int r0)))
+      ((and (fx<= (fxmod (fx* i 17) 2500) 2400) (fx= (fxmod i 6) 0))
+       (let* ((q (fx+ 1 (fxmod (fx* i 7) 50)))
+              (e (f64* (f64 q) (f64+ 10.0 (f64 (fxmod i 100)))))
+              (d (f64* (f64 (fxmod (fx* i 3) 11)) 0.01)))
+         (q1-loop (fx+ i 1) n (fx+ c0 1) (f64+ r0 (f64* e (f64- 1.0 d))))))
+      (t (q1-loop (fx+ i 1) n c0 r0))))
 
   ;; Star-Join: Build direct-indexed 1,000-row supplier dim table (region < 4 else -1) in f64-vec.
   (def- build-dim ((i i64) (ht !f64-vec)) -> f64-vec
@@ -80,14 +81,16 @@
 
   ;; Select and sum the top-k non-negative bucket totals in-place using -1.0 tombstones.
   (def- topk-loop ((sums !f64-vec) (k i64) (i i64) (bi i64) (bv f64) (acc f64)) -> f64
-    (if (fx<= k 0) acc
-      (if (fx>= i 1000)
-        (if (fx< bi 0) acc
-          (topk-loop (f64-vec-set sums bi -1.0) (fx- k 1) 0 -1 -1.0 (f64+ acc bv)))
-        (let ((v (f64-vec-ref sums i)))
-          (if (and (not (f64< v 0.0)) (or (fx< bi 0) (f64> v bv)))
-            (topk-loop sums k (fx+ i 1) i v acc)
-            (topk-loop sums k (fx+ i 1) bi bv acc))))))
+    (cond
+      ((fx<= k 0) acc)
+      ((fx>= i 1000)
+       (if (fx< bi 0) acc
+         (topk-loop (f64-vec-set sums bi -1.0) (fx- k 1) 0 -1 -1.0 (f64+ acc bv))))
+      (t
+       (let ((v (f64-vec-ref sums i)))
+         (if (and (not (f64< v 0.0)) (or (fx< bi 0) (f64> v bv)))
+           (topk-loop sums k (fx+ i 1) i v acc)
+           (topk-loop sums k (fx+ i 1) bi bv acc))))))
 
   ;; Pure HyperLogLog p=10 (m = 1024 registers stored in f64-vec) trailing-zero rank helper (1..52).
   (def- hll-rho ((w i64) (r i64)) -> i64

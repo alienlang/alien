@@ -20,6 +20,7 @@
     dw-raft-gc-s3-keys!)
 
   (import result :as res)
+  (import ct :as ct)
   (import acr_net :as net)
   (import dw.schema :as s)
   (import dw.column :as c)
@@ -55,15 +56,31 @@
   (def dw-net-worker-with-token ((wh DwNetWorkerHandle) (tok str)) -> DwNetWorkerHandle
     (make-dwnetworkerhandle (dwnetworkerhandle-port wh) (dwnetworkerhandle-node-id wh) tok))
 
-  ;; Constant-time equality check for ALNX1 shared-secret bearer tokens.
-  (def- ct-str-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
-    (if (fx>= i n)
-      (fx= diff 0)
-      (ct-str-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i))))))
+  ;; Convert a 4-bit nibble (0..15) to its lowercase ASCII hex byte.
+  (def- hex-nib ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
 
-  ;; Verify ALNX1 auth token in constant time (always rejects if configured token < 16 bytes).
+  ;; Encode raw[i..n) into lowercase hex inside a strbuf.
+  (def- hex-push-lp ((sb !strbuf) (raw str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((b (byte raw i))
+             ((s1 !strbuf) (strbuf-push-byte! sb (hex-nib (fxshr b 4))))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nib (fxand b 15)))))
+        (hex-push-lp s2 raw (fx+ i 1) n))))
+
+  ;; Generate a default 128-bit OS-CSPRNG bearer token (32 lowercase hex chars) for ALNX1 workers.
+  (def- gen-default-auth-token () -> (res/Result str s/DwErr) (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> str (sys-random-bytes 16))))
+      ((res/Err msg) (res/Err (s/DwErrIo (cat "dw-net-worker-start-synth: CSPRNG failed: " msg))))
+      ((res/Ok raw)
+       (if (not (fx= (len raw) 16))
+         (res/Err (s/DwErrIo "dw-net-worker-start-synth: short CSPRNG read (expected 16 bytes)"))
+         (res/Ok (strbuf-to-str (hex-push-lp (strbuf-new 32) raw 0 16)))))))
+
+  ;; Verify ALNX1 auth token in constant time via shared ct/ct-eq (always rejects if configured token < 16 bytes).
   (def- alnx-auth-ok ((want str) (got str)) -> bool
-    (and (fx>= (len want) 16) (fx= (len got) (len want)) (ct-str-eq-loop want got 0 (len want) 0)))
+    (and (fx>= (len want) 16) (ct/ct-eq want got)))
 
   ;; Compute remaining deadline in milliseconds capped to [1..3000], or 0 if expired.
   (def- rem-ms ((dl-ns i64)) -> i64 !io
@@ -176,26 +193,41 @@
       (t (let ((_w (alnx-send-frame cfd 255 "unknown ALNX1 opcode" dl))) (cons nil nil)))))
 
   ;; Handle one accepted TCP client connection on a distributed worker node.
-  ;; Verifies shared-secret bearer token in constant time when configured; returns `(pair stop-flag valid-req-flag)`.
+  ;; Authenticates the bounded (alen <= 256, tok) prefix under a short 2s deadline BEFORE reading
+  ;; the remaining frame payload (up to 32 MiB); returns `(pair stop-flag valid-req-flag)`.
   (def- handle-worker-conn ((cfd i64) (sh dex/DwDistNodeShard) (flight-ipc str) (want-tok str)) -> (pair bool bool) !io
-    (let* ((dl (fx+ (sys-time-ns) 10000000000))
+    (let* ((pre-dl (fx+ (sys-time-ns) 2000000000))
            (res
-             (match (alnx-recv-frame cfd dl)
+             (match (tcp-read-exact cfd 10 0 pre-dl nil)
                ((res/Err _) (cons nil nil))
-               ((res/Ok fr)
-                 (let ((op (car fr))
-                       (pay (cdr fr)))
-                   (cond
-                     ((fx= (len want-tok) 0)
-                      (dispatch-worker-op cfd sh flight-ipc op pay dl))
-                     ((fx< (len pay) 4)
-                      (let ((_w (alnx-send-frame cfd 255 "unauthorized" dl))) (cons nil nil)))
-                     (t
-                      (let ((alen (bytes-u32-at pay 0)))
-                        (if (or (fx< alen 0) (fx> alen 256) (fx> (fx+ 4 alen) (len pay))
-                                (not (alnx-auth-ok want-tok (sub pay 4 (fx+ 4 alen)))))
-                          (let ((_w (alnx-send-frame cfd 255 "unauthorized" dl))) (cons nil nil))
-                          (dispatch-worker-op cfd sh flight-ipc op (sub pay (fx+ 4 alen) (len pay)) dl)))))))))
+               ((res/Ok hdr)
+                 (if (not (equal (sub hdr 0 5) "ALNX1"))
+                   (cons nil nil)
+                   (let ((op (byte hdr 5))
+                         (plen (bytes-u32-at hdr 6)))
+                     (cond
+                       ((or (fx< plen 4) (fx> plen (ALNX-MAX-FRAME)))
+                        (let ((_w (alnx-send-frame cfd 255 "unauthorized" pre-dl))) (cons nil nil)))
+                       (t
+                        (match (tcp-read-exact cfd 4 0 pre-dl nil)
+                          ((res/Err _) (cons nil nil))
+                          ((res/Ok alen-bs)
+                           (let ((alen (bytes-u32-at alen-bs 0)))
+                             (if (or (fx< alen 16) (fx> alen 256) (fx> (fx+ 4 alen) plen))
+                               (let ((_w (alnx-send-frame cfd 255 "unauthorized" pre-dl))) (cons nil nil))
+                               (match (tcp-read-exact cfd alen 0 pre-dl nil)
+                                 ((res/Err _) (cons nil nil))
+                                 ((res/Ok tok)
+                                  (if (not (alnx-auth-ok want-tok tok))
+                                    (let ((_w (alnx-send-frame cfd 255 "unauthorized" pre-dl))) (cons nil nil))
+                                    (let ((dl (fx+ (sys-time-ns) 10000000000))
+                                          (rem-len (fx- plen (fx+ 4 alen))))
+                                      (if (fx= rem-len 0)
+                                        (dispatch-worker-op cfd sh flight-ipc op "" dl)
+                                        (match (tcp-read-exact cfd rem-len 0 dl nil)
+                                          ((res/Err _) (cons nil nil))
+                                          ((res/Ok op-pay)
+                                           (dispatch-worker-op cfd sh flight-ipc op op-pay dl)))))))))))))))))))
            (_c (net/acr-tcp-close cfd)))
       res))
 
@@ -233,10 +265,12 @@
                 (cdr msg)
                 (await-tagged-port tag dl-ns))))))))
 
-  ;; Internal worker launcher shared by legacy loopback and authenticated worker APIs.
+  ;; Internal worker launcher shared by default-authenticated and explicit-token worker APIs.
   (def- start-worker-impl ((nid i64) (lo i64) (nrows i64) (flight-tbl c/DwTable) (max-reqs i64) (auth-tok str))
                           -> (res/Result DwNetWorkerHandle s/DwErr) (!io !actors)
     (cond
+      ((or (fx< (len auth-tok) 16) (fx> (len auth-tok) 256))
+       (res/Err (s/DwErrInvalidArg "dw-net-worker-start-synth: auth-token must be 16..256 bytes")))
       ((or (fx<= max-reqs 0) (fx< nrows 0) (fx> nrows 16777216))
        (res/Err (s/DwErrInvalidArg "dw-net-worker-start-synth: invalid max-reqs or nrows (must be 0..16777216)")))
       (t
@@ -272,10 +306,13 @@
                 (res/Ok (make-dwnetworkerhandle port nid auth-tok))
                 (res/Err (s/DwErrIo "dw-net-worker-start-synth: worker listen failed or startup timed out"))))))))))
 
-  ;; Start a loopback TCP worker serving `ALNX1` Q1 & Arrow IPC Flight stream RPCs (loopback test compatibility).
+  ;; Start a loopback TCP worker serving `ALNX1` Q1 & Arrow IPC Flight stream RPCs.
+  ;; Generates a 128-bit OS-CSPRNG bearer token by default (stored in the returned handle; unauthenticated peers rejected!).
   (def dw-net-worker-start-synth ((nid i64) (lo i64) (nrows i64) (flight-tbl c/DwTable) (max-reqs i64))
-                                 -> (res/Result DwNetWorkerHandle s/DwErr) (!io !actors)
-    (start-worker-impl nid lo nrows flight-tbl max-reqs ""))
+                                 -> (res/Result DwNetWorkerHandle s/DwErr) (!io !fs-ro !actors !try)
+    (match (gen-default-auth-token)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tok) (start-worker-impl nid lo nrows flight-tbl max-reqs tok))))
 
   ;; Start an authenticated loopback TCP worker requiring a 16..256B shared-secret bearer token on every RPC.
   (def dw-net-worker-start-synth-auth ((nid i64) (lo i64) (nrows i64) (flight-tbl c/DwTable)
@@ -396,6 +433,55 @@
       (match (res/from-try (xa-try (lambda () -> bool (let ((_w (write-file tmp data))) (sys-rename tmp path)))))
         ((res/Ok _) (res/Ok t))
         ((res/Err msg) (res/Err (s/DwErrIo (cat "atomic write failed on " path ": " msg)))))))
+
+  ;; Return lstat st_mode (>= 0), -1 if absent, or DwErrIo on error.
+  (def- lstat-mode ((p str)) -> (res/Result i64 s/DwErr) (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> i64
+                                   (let ((st (sys-lstat p)))
+                                     (if (null st) -1 (nth 2 st))))))
+      ((res/Ok m) (res/Ok m))
+      ((res/Err msg) (res/Err (s/DwErrIo (cat "lstat failed on " p ": " msg))))))
+
+  ;; Walk relative path `rel` starting at byte `pos` under `cur`, rejecting symlinks on EVERY component!
+  (def- walk-rel-no-symlinks ((cur str) (rel str) (pos i64) (n i64)) -> (res/Result str s/DwErr) (!fs-ro !try)
+    (let* ((sl (bytes-find-byte rel pos 47))
+           (end (if (fx< sl 0) n sl))
+           (seg (sub rel pos end))
+           (is-last (fx< sl 0)))
+      (cond
+        ((or (fx= (len seg) 0) (equal seg ".") (equal seg ".."))
+         (res/Err (s/DwErrCorrupt (cat "invalid Iceberg relative path segment: " rel))))
+        (t
+         (let ((next-p (cat cur "/" seg)))
+           (match (lstat-mode next-p)
+             ((res/Err e) (res/Err e))
+             ((res/Ok m)
+              (cond
+                ((fx< m 0) (res/Err (s/DwErrNotFound (cat "file not found: " next-p))))
+                ((fx= (fxand m 61440) 40960)
+                 (res/Err (s/DwErrIo (cat "symlink rejected in Iceberg path: " next-p))))
+                (is-last
+                 (if (fx= (fxand m 61440) 32768)
+                   (res/Ok next-p)
+                   (res/Err (s/DwErrIo (cat "non-regular Iceberg file rejected: " next-p)))))
+                ((fx= (fxand m 61440) 16384)
+                 (walk-rel-no-symlinks next-p rel (fx+ sl 1) n))
+                (t (res/Err (s/DwErrIo (cat "non-directory Iceberg path component: " next-p))))))))))))
+
+  ;; Verify `root` is a non-symlink directory and EVERY path component of `rel` under `root` is non-symlink.
+  ;; Stdlib boundary: Alien's `fd-open` currently supports `O_NOFOLLOW` (flag 64) + `sys-lstat` (no `openat(dirfd)`
+  ;; or `O_NONBLOCK` yet), so every component and regular-file `lstat` is checked before every `O_NOFOLLOW` open.
+  (def- check-rel-no-symlinks ((root str) (rel str)) -> (res/Result str s/DwErr) (!fs-ro !try)
+    (cond
+      ((or (fx= (len root) 0) (fx= (len rel) 0) (fx= (byte rel 0) 47))
+       (res/Err (s/DwErrCorrupt (cat "invalid Iceberg path: " rel))))
+      (t
+       (match (lstat-mode root)
+         ((res/Err e) (res/Err e))
+         ((res/Ok m)
+          (if (not (fx= (fxand m 61440) 16384))
+            (res/Err (s/DwErrIo (cat "Iceberg root is missing, symlink, or not a directory: " root)))
+            (walk-rel-no-symlinks root rel 0 (len rel))))))))
 
   ;; Read up to `max-bytes` from an open seekable regular fd via `fd-pread` in <= 16 MiB chunks.
   (def- pread-capped-lp ((fd i64) (off i64) (max-bytes i64) (acc (list str)))
@@ -529,55 +615,71 @@
       ((fx>= i n) (res/Ok (c/make-dwtable meta-sc acc-st tot-rows nil)))
       ((fx<= rem-bytes 0) (res/Err (s/DwErrCorrupt "Iceberg table exceeds 256 MiB aggregate read cap")))
       (t
-       (let ((fpath (cat dir "/" (ice/dwicebergdatafile-path (pvec-ref dfs i)))))
-         (match (safe-read-capped fpath rem-bytes)
-           ((res/Err e) (res/Err e))
-           ((res/Ok pbs)
-            (match (pq/dw-parquet->table sbbf tname pbs)
-              ((res/Err e) (res/Err e))
-              ((res/Ok dt)
-               (if (not (schemas-match-p (c/dwtable-schema dt) meta-sc))
-                 (res/Err (s/DwErrCorrupt "Iceberg Parquet data file schema (name/type) != metadata schema"))
-                 (let ((sts (c/dwtable-stripes dt)))
-                   (read-iceberg-files-lp dir tname sbbf meta-sc dfs (fx+ i 1) n (fx- rem-bytes (len pbs))
-                                          (append-stripes-lp sts 0 (pvec-len sts) acc-st)
-                                          (fx+ tot-rows (c/dwtable-total-rows dt)))))))))))))
+       (let ((frel (ice/dwicebergdatafile-path (pvec-ref dfs i))))
+         (if (not (ice/dw-iceberg-valid-rel-path-p frel))
+           (res/Err (s/DwErrCorrupt (cat "invalid Iceberg data file path: " frel)))
+           (match (check-rel-no-symlinks dir frel)
+             ((res/Err e) (res/Err e))
+             ((res/Ok fpath)
+              (match (safe-read-capped fpath rem-bytes)
+                ((res/Err e) (res/Err e))
+                ((res/Ok pbs)
+                 (match (pq/dw-parquet->table sbbf tname pbs)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok dt)
+                    (if (not (schemas-match-p (c/dwtable-schema dt) meta-sc))
+                      (res/Err (s/DwErrCorrupt "Iceberg Parquet data file schema (name/type) != metadata schema"))
+                      (let ((sts (c/dwtable-stripes dt)))
+                        (read-iceberg-files-lp dir tname sbbf meta-sc dfs (fx+ i 1) n (fx- rem-bytes (len pbs))
+                                               (append-stripes-lp sts 0 (pvec-len sts) acc-st)
+                                               (fx+ tot-rows (c/dwtable-total-rows dt))))))))))))))))
 
   ;; Read an Apache Iceberg v2 table directory back into a validated AlienDW DwTable.
-  ;; Resolves exact `current-snapshot-id`, merges all snapshot Parquet files, and enforces size/path caps!
+  ;; Resolves exact `current-snapshot-id`, rejects symlinks on EVERY path component, merges all snapshot Parquet files, and enforces caps!
   (def dw-iceberg-read-dir ((dir str) (tname str)) -> (res/Result c/DwTable s/DwErr) (!fs !fs-ro !try)
-    (match (safe-read-capped (cat dir "/metadata/version-hint.text") 64)
+    (match (check-rel-no-symlinks dir "metadata/version-hint.text")
       ((res/Err e) (res/Err e))
-      ((res/Ok raw-vh)
-       (let* ((ver (if (and (fx> (len raw-vh) 0) (fx= (byte raw-vh (fx- (len raw-vh) 1)) 10))
-                     (sub raw-vh 0 (fx- (len raw-vh) 1))
-                     raw-vh))
-              (mpath (cat dir "/metadata/v" ver ".metadata.json")))
-         (if (or (not (ascii-digits-p ver 0 (len ver))) (fx> (len ver) 10))
-           (res/Err (s/DwErrCorrupt "invalid Iceberg version-hint.text"))
-           (match (safe-read-capped mpath 4194304)
-             ((res/Err e) (res/Err e))
-             ((res/Ok mraw)
-              (match (ice/dw-iceberg-decode-metadata mraw tname)
+      ((res/Ok vh-path)
+       (match (safe-read-capped vh-path 64)
+         ((res/Err e) (res/Err e))
+         ((res/Ok raw-vh)
+          (let* ((ver (if (and (fx> (len raw-vh) 0) (fx= (byte raw-vh (fx- (len raw-vh) 1)) 10))
+                        (sub raw-vh 0 (fx- (len raw-vh) 1))
+                        raw-vh))
+                 (mrel (cat "metadata/v" ver ".metadata.json")))
+            (if (or (not (ascii-digits-p ver 0 (len ver))) (fx> (len ver) 10))
+              (res/Err (s/DwErrCorrupt "invalid Iceberg version-hint.text"))
+              (match (check-rel-no-symlinks dir mrel)
                 ((res/Err e) (res/Err e))
-                ((res/Ok meta)
-                 (let ((csid (ice/dwicebergmeta-current-snap-id meta))
-                       (sc (ice/dwicebergmeta-schema meta))
-                       (snaps (ice/dwicebergmeta-snapshots meta)))
-                   (if (fx< csid 0)
-                     (res/Ok (c/make-dwtable sc (pvec-empty) 0 nil))
-                     (let ((cur (find-snap-by-id snaps csid 0 (pvec-len snaps))))
-                       (if (null cur)
-                         (res/Err (s/DwErrCorrupt "Iceberg current-snapshot-id not found in snapshots list"))
-                         (let ((mfpath (cat dir "/" (ice/dwicebergsnapshot-manifest-list cur))))
-                           (match (safe-read-capped mfpath 4194304)
-                             ((res/Err e) (res/Err e))
-                             ((res/Ok mfraw)
-                              (match (ice/dw-iceberg-decode-manifest-json mfraw)
-                                ((res/Err e) (res/Err e))
-                                ((res/Ok dfs)
-                                 (read-iceberg-files-lp dir tname (s/dw-sbbf-make-table) sc dfs
-                                                        0 (pvec-len dfs) 268435456 (pvec-empty) 0)))))))))))))))))))
+                ((res/Ok mpath)
+                 (match (safe-read-capped mpath 4194304)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok mraw)
+                    (match (ice/dw-iceberg-decode-metadata mraw tname)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok meta)
+                       (let ((csid (ice/dwicebergmeta-current-snap-id meta))
+                             (sc (ice/dwicebergmeta-schema meta))
+                             (snaps (ice/dwicebergmeta-snapshots meta)))
+                         (if (fx< csid 0)
+                           (res/Ok (c/make-dwtable sc (pvec-empty) 0 nil))
+                           (let ((cur (find-snap-by-id snaps csid 0 (pvec-len snaps))))
+                             (if (null cur)
+                               (res/Err (s/DwErrCorrupt "Iceberg current-snapshot-id not found in snapshots list"))
+                               (let ((mfrel (ice/dwicebergsnapshot-manifest-list cur)))
+                                 (if (not (ice/dw-iceberg-valid-rel-path-p mfrel))
+                                   (res/Err (s/DwErrCorrupt (cat "invalid Iceberg manifest path: " mfrel)))
+                                   (match (check-rel-no-symlinks dir mfrel)
+                                     ((res/Err e) (res/Err e))
+                                     ((res/Ok mfpath)
+                                      (match (safe-read-capped mfpath 4194304)
+                                        ((res/Err e) (res/Err e))
+                                        ((res/Ok mfraw)
+                                         (match (ice/dw-iceberg-decode-manifest-json mfraw)
+                                           ((res/Err e) (res/Err e))
+                                           ((res/Ok dfs)
+                                            (read-iceberg-files-lp dir tname (s/dw-sbbf-make-table) sc dfs
+                                                                   0 (pvec-len dfs) 268435456 (pvec-empty) 0))))))))))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Scoped S3 Lakehouse Orphan Object Garbage Collection Executor
