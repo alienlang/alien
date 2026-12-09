@@ -259,6 +259,13 @@
                             (fx>= cnt 1) (fx<= cnt 127))))
                 (and (fx= (at h 2) 394) (fx>= (len cmd) 12)))))))
 
+  ;; Effective maximum property count for GetCapability(TPM_PROPERTIES, prop, cnt): min(cnt, avail).
+  (def- tpm-tis-prop-eff-cnt ((prop i64) (cnt i64)) -> i64
+    (let ((avail (cond ((and (fx>= prop 256) (fx<= prop 304)) (fx- 305 prop))
+                       ((and (fx>= prop 512) (fx<= prop 532)) (fx- 533 prop))
+                       (t 0))))
+      (if (fx< cnt avail) cnt avail)))
+
   ;; Maximum conforming response byte length producible by benign command cmd under TCG TPM 2.0
   ;; rev 1.59+ bounds (0 if not benign): GetCapability(TPM_PROPERTIES) is bounded by MAX_TPM_PROPERTIES
   ;; (127) and remaining slots in PT_FIXED (0x100..0x130, 49) or PT_VAR (0x200..0x214, 21).
@@ -267,16 +274,12 @@
       (let ((cc (rd-u32-be cmd 6)))
         (cond
           ((fx= cc (TPM-CC-GET-CAPABILITY))
-           (let* ((prop (rd-u32-be cmd 14)) (cnt (rd-u32-be cmd 18))
-                  (avail (cond ((and (fx>= prop 256) (fx<= prop 304)) (fx- 305 prop))
-                               ((and (fx>= prop 512) (fx<= prop 532)) (fx- 533 prop))
-                               (t 0)))
-                  (eff (if (fx< cnt avail) cnt avail)))
+           (let ((eff (tpm-tis-prop-eff-cnt (rd-u32-be cmd 14) (rd-u32-be cmd 18))))
              (if (fx<= eff 0) 0 (fx+ 19 (fx* eff 8)))))
           ((fx= cc 394) (TPM-HDR-BYTES))
           (t 0)))))
 
-  ;; Validate a benign TIS response body against command code cc, capability qcap, and max count qcnt.
+  ;; Validate a benign TIS response body against command code cc, capability qcap, and effective max count qcnt.
   (def tpm-tis-benign-rsp-cc-ok-p ((cc i64) (qcap i64) (qcnt i64) (rsp str)) -> bool
     (match (tpm-rsp-parse-hdr rsp)
       ((res/Err _) nil)
@@ -292,12 +295,15 @@
                 ((fx= cc 394) (fx= rlen 10))
                 (t nil)))))))
 
-  ;; Strictly validate the response body for an approved benign TIS replacement command.
+  ;; Strictly validate the response body for an approved benign TIS replacement command using eff = min(cnt, avail).
   (def tpm-tis-benign-rsp-ok-p ((cmd str) (rsp str)) -> bool
     (if (not (tpm-tis-benign-cmd-p cmd)) nil
-      (tpm-tis-benign-rsp-cc-ok-p (rd-u32-be cmd 6)
-                                  (if (fx>= (len cmd) 14) (rd-u32-be cmd 10) 0)
-                                  (if (fx>= (len cmd) 22) (rd-u32-be cmd 18) 0) rsp)))
+      (let* ((cc (rd-u32-be cmd 6))
+             (qcap (if (fx>= (len cmd) 14) (rd-u32-be cmd 10) 0))
+             (qeff (if (and (fx= cc (TPM-CC-GET-CAPABILITY)) (fx>= (len cmd) 22))
+                     (tpm-tis-prop-eff-cnt (rd-u32-be cmd 14) (rd-u32-be cmd 18))
+                     0)))
+        (tpm-tis-benign-rsp-cc-ok-p cc qcap qeff rsp))))
 
   ;; Build the 22-byte TPM2_GetCapability(TPM_CAP_TPM_PROPERTIES, TPM_PT_STARTUP_CLEAR, 1) command.
   (def tpm-cmd-get-startup-clear () -> str
