@@ -914,14 +914,17 @@
     (match (funcall (rngdrbgops-tx-finish ops) tx-h (res/None))
       ((RngTxAborted st) st) ((RngTxCommitted _ st _) st)))
 
-  ;; Wipe pre-gate !u8-vec buf in place on abort, verify all bytes are 0, notify tx-finish None and zeroize.
-  (def- abort-wiped-tx ((b RngBroker) (l RngKernelLatch) (ops RngDrbgOps)
-                        (tx-h any) (buf !u8-vec) (n i64) (code str)) -> RngStepRes
+  ;; Wipe pre-gate !u8-vec buf in place, verify all bytes are 0, and abort with zeroized DRBG state zst.
+  (def- wipe-and-abort ((b RngBroker) (l RngKernelLatch) (zst any) (buf !u8-vec) (n i64) (code str)) -> RngStepRes
     (let* ((pre-nz (not (u8-buf-zero-p buf 0 n)))
            ((wbuf !u8-vec) (wipe-u8-buf buf 0 n))
-           (post-z (u8-buf-zero-p wbuf 0 n))
-           (zst (tx-abort-st ops tx-h)))
+           (post-z (u8-buf-zero-p wbuf 0 n)))
       (abort-release b l zst (if post-z code "ERR_DEV_FAULT") (and pre-nz post-z))))
+
+  ;; Wipe pre-gate !u8-vec buf in place on pre-finish abort, notify tx-finish None and zeroize DRBG.
+  (def- abort-wiped-tx ((b RngBroker) (l RngKernelLatch) (ops RngDrbgOps)
+                        (tx-h any) (buf !u8-vec) (n i64) (code str)) -> RngStepRes
+    (wipe-and-abort b l (tx-abort-st ops tx-h) buf n code))
 
   ;; Execute one two-phase D5 release transaction under Root 17: allocate and fill pre-gate !u8-vec
   ;; before evaluating the single latch event; wipe that exact !u8-vec in place on approval and abort.
@@ -944,32 +947,34 @@
              ((res/Ok l-live)
               (if (not (and (fx= (rngkernellatch-release-tx-seq l-live) tx0) (release-gate-ok-p b l-live)))
                 (abort-wiped-tx b l-live ops tx-h buf1 n-bytes "ERR_STALE")
-                (let* ((pre-nz (not (u8-buf-zero-p buf1 0 n-bytes)))
-                       (delivered (u8-buf-to-str buf1 0 n-bytes (strbuf-new n-bytes)))
-                       ((wbuf !u8-vec) (wipe-u8-buf buf1 0 n-bytes))
-                       (post-z (u8-buf-zero-p wbuf 0 n-bytes))
-                       (permit (make-rngreleasepermit call-id tx0 l-live)))
+                (let ((permit (make-rngreleasepermit call-id tx0 l-live)))
                   (match (funcall (rngdrbgops-tx-finish ops) tx-h (res/Some permit))
-                    ((RngTxAborted zst) (abort-release b l-live zst "ERR_DEV_FAULT" (and pre-nz post-z)))
+                    ((RngTxAborted zst) (wipe-and-abort b l-live zst buf1 n-bytes "ERR_DEV_FAULT"))
                     ((RngTxCommitted ret-p next-st out)
                      (cond ((not (and (rngreleasepermit-p ret-p)
                                       (eq (rngreleasepermit-call-id ret-p) call-id)
                                       (fx= (rngreleasepermit-tx-seq ret-p) tx0)))
-                            (abort-release b l-live next-st "ERR_STATE" (and pre-nz post-z)))
-                           ((not (and post-z (or (fx= (len out) 0) (fx= (len out) n-bytes))))
-                            (abort-release b l-live next-st "ERR_DEV_FAULT" (and pre-nz post-z)))
-                           (t (let* ((l2 (latch-bump-tx l-live))
-                                     (nq (put (rngbroker-quotas b) dom-id
-                                              (make-rngquotarec sec (fx+ used n-bytes))))
-                                     (b2 (make-rngbroker (rngbroker-boot-id b) (rngbroker-apt-standard b)
-                                                         (rngbroker-reseed-max b) (rngbroker-specs b)
-                                                         (rngbroker-health b) (rngbroker-pending b)
-                                                         ops next-st t (rngbroker-drbg-gen b)
-                                                         (rngbroker-seed-bits b) (rngbroker-credited-srcs b)
-                                                         (fx+ (rngbroker-reseed-ctr b) 1) nil
-                                                         (rngkernellatch-release-tx-seq l2) nq)))
-                                (make-rngstepres b2 l2 (hc/hal-ok (ht/DvBytes delivered) 0)
-                                                 (and pre-nz post-z))))))))))))))))
+                            (wipe-and-abort b l-live next-st buf1 n-bytes "ERR_STATE"))
+                           ((not (or (fx= (len out) 0) (fx= (len out) n-bytes)))
+                            (wipe-and-abort b l-live next-st buf1 n-bytes "ERR_DEV_FAULT"))
+                           (t (let* ((pre-nz (not (u8-buf-zero-p buf1 0 n-bytes)))
+                                     (delivered (u8-buf-to-str buf1 0 n-bytes (strbuf-new n-bytes)))
+                                     ((wbuf !u8-vec) (wipe-u8-buf buf1 0 n-bytes))
+                                     (post-z (u8-buf-zero-p wbuf 0 n-bytes)))
+                                (if (not post-z)
+                                  (abort-release b l-live next-st "ERR_DEV_FAULT" nil)
+                                  (let* ((l2 (latch-bump-tx l-live))
+                                         (nq (put (rngbroker-quotas b) dom-id
+                                                  (make-rngquotarec sec (fx+ used n-bytes))))
+                                         (b2 (make-rngbroker (rngbroker-boot-id b) (rngbroker-apt-standard b)
+                                                             (rngbroker-reseed-max b) (rngbroker-specs b)
+                                                             (rngbroker-health b) (rngbroker-pending b)
+                                                             ops next-st t (rngbroker-drbg-gen b)
+                                                             (rngbroker-seed-bits b) (rngbroker-credited-srcs b)
+                                                             (fx+ (rngbroker-reseed-ctr b) 1) nil
+                                                             (rngkernellatch-release-tx-seq l2) nq)))
+                                    (make-rngstepres b2 l2 (hc/hal-ok (ht/DvBytes delivered) 0)
+                                                     (and pre-nz post-z))))))))))))))))))
 
   ;; Release n-bytes in one affine single-use transaction gated by Root 17 before tx-begin and
   ;; between tx-begin and tx-finish (pre-gate !u8-vec filled via tx-fill and wiped in place).
