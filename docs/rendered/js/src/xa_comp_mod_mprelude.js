@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 201 fns, 0 structs | 37 effectful]
+// [Alien pure view (js) | 205 fns, 0 structs | 37 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1092,7 +1092,7 @@ function xaXaoPass1bWave(uinfos, pubRmap0, hmap, tmap, pubRaw, pending, force_2,
       const pmacs = xaXaoCollectUnitPrivMacs(um0, uid, modExps, rmap, null);
       const mmap = xaXaoIndexMacMap(pmacs, null);
       const todo = xaXaoSeedMacSyms(pmacs, hmap, tmap, null);
-      const h0 = xaXaoReachAll(todo, hmap, tmap, mmap, cons(null, null), cons(null, null), null, null);
+      const h0 = head(xaXaoReachAllExt(todo, hmap, tmap, mmap, cons(null, null), cons(null, null), null, null, null, rmap));
       const blocked = ((force_2 === null) ? xaXaoHasPendingSibP(h0, uid, pending) : null);
       if (al_truthy(blocked)) {
         return xaXaoPass1bWave(tail(uinfos), pubRmap0, hmap, tmap, pubRaw, pending, force_2, xaAvlPut(al_str(uid), true, pendAcc), chg, cons(ui, acc));
@@ -1168,8 +1168,11 @@ function xaXaoPass1Units(units, uid, pubRmap, uinfoAcc, outerTypes, outerMods) {
   return cons(head(fin), xaAppendFast(reverse(uinfoAcc), tail(fin)));
 }
 
-/** Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s. */
-function xaXaoCollectPrivExtHelpers(uinfos, rmaps, hmap, tmap, seen, acc) {
+/**
+ * Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s, expanding sibling
+ * exported macros (`emmap`) a private macro's helpers call while being defined.
+ */
+function xaXaoCollectPrivExtHelpers(uinfos, rmaps, hmap, tmap, emmap, seen, acc) {
   if ((uinfos === null)) {
     return acc;
   } else {
@@ -1181,21 +1184,21 @@ function xaXaoCollectPrivExtHelpers(uinfos, rmaps, hmap, tmap, seen, acc) {
     const rmap = ((rhit === null) ? null : tail(rhit));
     const pmacs = xaXaoCollectUnitPrivMacs(um, uid, modExps, rmap, null);
     if ((pmacs === null)) {
-      return xaXaoCollectPrivExtHelpers(tail(uinfos), rmaps, hmap, tmap, seen, acc);
+      return xaXaoCollectPrivExtHelpers(tail(uinfos), rmaps, hmap, tmap, emmap, seen, acc);
     } else {
-      const mmap = xaXaoIndexMacMap(pmacs, null);
+      const mmap = xaXaoMergeAvl(xaXaoIndexMacMap(pmacs, null), emmap);
       const todo = xaXaoSeedMacSyms(pmacs, hmap, tmap, null);
-      const h0 = xaXaoReachAll(todo, hmap, tmap, mmap, cons(null, null), cons(null, null), null, null);
+      const h0 = head(xaXaoReachAllExt(todo, hmap, tmap, mmap, cons(null, null), cons(null, null), null, null, null, rmap));
       const sibH = xaXaoFilterOtherUid(h0, uid, null);
       const dd = xaXaoDedupTaggedHelpers(sibH, seen, null);
-      return xaXaoCollectPrivExtHelpers(tail(uinfos), rmaps, hmap, tmap, head(dd), xaAppendFast(acc, tail(dd)));
+      return xaXaoCollectPrivExtHelpers(tail(uinfos), rmaps, hmap, tmap, emmap, head(dd), xaAppendFast(acc, tail(dd)));
     }
   }
 }
 
 /**
- * Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers) in one unit,
- * plus whether the unit has an unqualified `(import M)` alongside non-empty references; returns `(cons ext-refs need-full)`.
+ * Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers and reached
+ * local macros) in one unit, plus whether full-prelude extraction is required; returns `(cons ext-refs need-full)`.
  */
 function xaXaoPrivMacExtRefs(u0, typesAvl) {
   const um0 = xaExpandModulesWithModsOpt(u0, typesAvl, null, true);
@@ -1209,10 +1212,15 @@ function xaXaoPrivMacExtRefs(u0, typesAvl) {
   } else {
     const mmap = xaXaoIndexMacMap(pmacs, null);
     const todo = xaXaoSeedMacSyms(pmacs, hmap, tmap, null);
-    const helpers = xaXaoReachAll(todo, hmap, tmap, mmap, cons(null, null), cons(null, null), null, null);
-    const ext0 = xaXaoCollectMacTypeExtRefs(pmacs, hmap, tmap, xaXaoCollectTodoExtRefs(todo, hmap, tmap, mmap, null));
+    const rr = xaXaoReachAllExt(todo, hmap, tmap, mmap, cons(null, null), cons(null, null), null, null, null, null);
+    const helpers = head(rr);
+    const ext0 = xaXaoCollectMacTypeExtRefs(pmacs, hmap, tmap, tail(rr));
     const extRefs = xaXaoCollectHelpersExtRefs(helpers, hmap, tmap, mmap, ext0);
-    const needFull = ((!(extRefs === null)) ? xaXaoUnitHasUnqualImportStk([u0]) : null);
+    const needFull = (
+      (!(xaXaoMacgenSet(pmacs, null) === null))
+        ? true
+        : ((!(extRefs === null)) ? xaXaoUnitHasUnqualImportStk([u0]) : null)
+    );
     return cons(extRefs, needFull);
   }
 }
@@ -1358,10 +1366,66 @@ function xaXaoTaggedExtraSyms(hf, hmap) {
   }
 }
 
-/** Transitive reachability closure across all XAO units collecting every helper and type needed by exported macros. */
-function xaXaoReachAll(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc) {
+/** Record an unresolved type reference into `ext` unless it is a builtin type name. */
+// local
+function xaXaoExtPutType(nm, ext) {
+  if (al_truthy(xaStrIn(
+    nm,
+    "i64",
+    "f64",
+    "bool",
+    "str",
+    "sym",
+    "any",
+    "vec",
+    "list",
+    "map",
+    "pair",
+    "pvec",
+    "slice",
+    "fn"
+  ))) {
+    return ext;
+  } else {
+    return xaAvlPut(nm, true, ext);
+  }
+}
+
+/** Record an unresolved value reference into `ext` unless it is a non-overridable special form. */
+// local
+function xaXaoExtPutVal(nm, ext) {
+  if (al_truthy(xaXaoSpecialFormP(nm))) {
+    return ext;
+  } else {
+    return xaAvlPut(nm, true, ext);
+  }
+}
+
+/** Tag macro body symbols as value requirements, resolving unmangled quoted names through `rmap` into `hmap` keys. */
+// local
+function xaXaoTagMacSyms(syms, mmap, rmap, acc) {
+  if ((syms === null)) {
+    return acc;
+  } else {
+    const nm = head(syms);
+    const rhit = ((rmap === null) ? null : xaAvlGet(nm, rmap));
+    if ((rhit === null)) {
+      return xaXaoTagMacSyms(tail(syms), mmap, rmap, cons(cons(null, nm), acc));
+    } else if ((xaAvlGet(nm, mmap) === null)) {
+      return xaXaoTagMacSyms(tail(syms), mmap, rmap, cons(cons(null, stringDowncase(al_str(tail(rhit)))), acc));
+    } else {
+      return xaXaoTagMacSyms(tail(syms), mmap, rmap, cons(cons(null, stringDowncase(al_str(tail(rhit)))), cons(cons(null, nm), acc)));
+    }
+  }
+}
+
+/**
+ * Transitive reachability closure collecting reached helpers/types and all unresolved external refs (including symbols
+ * surfaced when expanding macros in `mmap`, resolved through `rmap`), returning `(cons helpers ext-avl)`.
+ */
+function xaXaoReachAllExt(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc, ext, rmap) {
   if ((todo === null)) {
-    return reverse(facc);
+    return cons(reverse(facc), ext);
   } else {
     const it = head(todo);
     const isTreq = head(it);
@@ -1371,11 +1435,11 @@ function xaXaoReachAll(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc) {
       const tvis = head(tseen);
       const temit = tail(tseen);
       if ((!(xaAvlGet(nm, tvis) === null))) {
-        return xaXaoReachAll(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc);
+        return xaXaoReachAllExt(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc, ext, rmap);
       } else {
         const hit = xaAvlGet(nm, tmap);
         if ((hit === null)) {
-          return xaXaoReachAll(rem, hmap, tmap, mmap, vseen, cons(xaAvlPut(nm, true, tvis), temit), mseen, facc);
+          return xaXaoReachAllExt(rem, hmap, tmap, mmap, vseen, cons(xaAvlPut(nm, true, tvis), temit), mseen, facc, xaXaoExtPutType(nm, ext), rmap);
         } else {
           const tagf = tail(hit);
           const uid = head(tagf);
@@ -1386,19 +1450,19 @@ function xaXaoReachAll(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc) {
           const tseen1 = cons(xaAvlPut(nm, true, tvis), xaAvlPut(tkey, true, temit));
           const facc1 = (al_truthy(already) ? facc : cons(tagf, facc));
           const hsyms = (al_truthy(already) ? null : xaXaoTaggedExtraSyms(hf, hmap));
-          return xaXaoReachAll(xaRevPrepend(hsyms, rem), hmap, tmap, mmap, vseen, tseen1, mseen, facc1);
+          return xaXaoReachAllExt(xaRevPrepend(hsyms, rem), hmap, tmap, mmap, vseen, tseen1, mseen, facc1, ext, rmap);
         }
       }
     } else {
       const vvis = head(vseen);
       const vemit = tail(vseen);
       if ((!(xaAvlGet(nm, vvis) === null))) {
-        return xaXaoReachAll(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc);
+        return xaXaoReachAllExt(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc, ext, rmap);
       } else {
         const mhit = xaAvlGet(nm, mmap);
         if (((!(mhit === null)) && (xaAvlGet(nm, mseen) === null))) {
           const mf = tail(mhit);
-          const msyms = xaUmacTagValSyms(xaUmacAllSymsLoop([tail(tail(tail(mf)))], null), null);
+          const msyms = xaXaoTagMacSyms(xaUmacAllSymsLoop([tail(tail(tail(mf)))], null), mmap, rmap, null);
           const dhit = xaAvlGet(nm, hmap);
           const isData = (
             al_bool((!(dhit === null))) &&
@@ -1414,11 +1478,11 @@ function xaXaoReachAll(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc) {
             )
           );
           const todo1 = xaRevPrepend(msyms, rem);
-          return xaXaoReachAll((al_truthy(isData) ? cons(it, todo1) : todo1), hmap, tmap, mmap, (al_truthy(isData) ? vseen : cons(xaAvlPut(nm, true, vvis), vemit)), tseen, xaAvlPut(nm, true, mseen), facc);
+          return xaXaoReachAllExt((al_truthy(isData) ? cons(it, todo1) : todo1), hmap, tmap, mmap, (al_truthy(isData) ? vseen : cons(xaAvlPut(nm, true, vvis), vemit)), tseen, xaAvlPut(nm, true, mseen), facc, ext, rmap);
         } else {
           const hit = xaAvlGet(nm, hmap);
           if ((hit === null)) {
-            return xaXaoReachAll(rem, hmap, tmap, mmap, cons(xaAvlPut(nm, true, vvis), vemit), tseen, mseen, facc);
+            return xaXaoReachAllExt(rem, hmap, tmap, mmap, cons(xaAvlPut(nm, true, vvis), vemit), tseen, mseen, facc, xaXaoExtPutVal(nm, ext), rmap);
           } else {
             const tagf = tail(hit);
             const uid = head(tagf);
@@ -1438,7 +1502,7 @@ function xaXaoReachAll(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc) {
               const tseen1 = cons(tvis, xaAvlPut(fkey, true, temit));
               const facc1 = (al_truthy(already) ? facc : cons(tagf, facc));
               const hsyms = (al_truthy(already) ? null : xaXaoTaggedExtraSyms(hf, hmap));
-              return xaXaoReachAll(xaRevPrepend(hsyms, rem), hmap, tmap, mmap, vseen1, tseen1, mseen, facc1);
+              return xaXaoReachAllExt(xaRevPrepend(hsyms, rem), hmap, tmap, mmap, vseen1, tseen1, mseen, facc1, ext, rmap);
             } else {
               const already = al_bool((!(xaAvlGet(fkey, vemit) === null)));
               const vseen1 = cons(xaAvlPut(nm, true, vvis), xaAvlPut(fkey, true, vemit));
@@ -1459,13 +1523,18 @@ function xaXaoReachAll(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc) {
                   : xaUmacTagValSyms(xaUmacScanEvalSyms(xaUmacPushLexList(hbody, hlex, null), null), null)
               );
               const hsyms = (al_truthy(already) ? null : xaRevPrepend(xaXaoTaggedExtraSyms(hf, hmap), hsyms0));
-              return xaXaoReachAll(xaRevPrepend(hsyms, rem), hmap, tmap, mmap, vseen1, tseen, mseen, facc1);
+              return xaXaoReachAllExt(xaRevPrepend(hsyms, rem), hmap, tmap, mmap, vseen1, tseen, mseen, facc1, ext, rmap);
             }
           }
         }
       }
     }
   }
+}
+
+/** Transitive reachability closure across all XAO units collecting every helper and type needed by exported macros. */
+function xaXaoReachAll(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc) {
+  return head(xaXaoReachAllExt(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc, null, null));
 }
 
 /** Identify macro-generating macros (macros whose bodies mention `defmacro`) requiring pre-harvesting across units. */
@@ -1826,13 +1895,13 @@ function xaXaoMacroPreludeWithTypes(units, outerTypes, outerMods) {
   const privRaw = head(rawPair);
   const pubRaw = tail(rawPair);
   const rmaps = nth(4n, p2);
-  const privExtH = xaXaoCollectPrivExtHelpers(uinfos, rmaps, hmap, tmap, null, null);
+  const mmap0 = xaXaoIndexMacMap(tmacs0, null);
+  const privExtH = xaXaoCollectPrivExtHelpers(uinfos, rmaps, hmap, tmap, mmap0, null, null);
   if (((tmacs0 === null) && (privExtH === null))) {
     return null;
   } else {
-    const mmap0 = xaXaoIndexMacMap(tmacs0, null);
     const todo0 = xaXaoSeedMacSyms(tmacs0, hmap, tmap, null);
-    const helpers0a = xaXaoReachAll(todo0, hmap, tmap, mmap0, cons(null, null), cons(null, null), null, null);
+    const helpers0a = head(xaXaoReachAllExt(todo0, hmap, tmap, mmap0, cons(null, null), cons(null, null), null, null, null, pubRmap));
     const helpers0 = (
       (privExtH === null)
         ? helpers0a
@@ -1853,7 +1922,7 @@ function xaXaoMacroPreludeWithTypes(units, outerTypes, outerMods) {
       const tmacs1 = ((extraTmacs === null) ? tmacs0 : xaAppendFast(tmacs0, reverse(extraTmacs)));
       const mmap1 = xaXaoIndexMacMap(tmacs1, null);
       const todo1 = xaRevPrepend(alTodo, xaXaoSeedMacSyms(tmacs1, hmap, tmap, null));
-      const helpers1a = xaXaoReachAll(todo1, hmap, tmap, mmap1, cons(null, null), cons(null, null), null, null);
+      const helpers1a = head(xaXaoReachAllExt(todo1, hmap, tmap, mmap1, cons(null, null), cons(null, null), null, null, null, pubRmap));
       const helpers1 = (
         (privExtH === null)
           ? helpers1a

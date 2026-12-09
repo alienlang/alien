@@ -92,13 +92,25 @@ static bool rt_l3t_cache(RtLlama3Call c, RtLlama3Model *m) {
     for (int i = 0; i < m->shape.layers; i++) {
         RtLlama3Layer *l = &m->layer[i];
         if (m->kv_dtype == L3T_KV_BF16) {
-            if (!rt_llama3_buffer(c, &l->keys, DT_BF16, len) || !rt_llama3_buffer(c, &l->values, DT_BF16, len))
+            if (!rt_llama3_buffer(c, &l->keys, DT_BF16, len) || !rt_llama3_buffer(c, &l->values, DT_BF16, len) ||
+                !rt_llama3_cuda(c, c.st->cu.cuMemsetD16Async(l->keys.dev_ptr, 0, (size_t)len, c.st->cu.stream),
+                                "KV cache zero") ||
+                !rt_llama3_cuda(c, c.st->cu.cuMemsetD16Async(l->values.dev_ptr, 0, (size_t)len, c.st->cu.stream),
+                                "KV cache zero"))
                 return false;
             m->cache_bytes += (size_t)len * 4;
             continue;
         }
         if (!rt_llama3_buffer(c, &l->keys, DT_U8, len) || !rt_llama3_buffer(c, &l->values, DT_U8, len) ||
-            !rt_llama3_buffer(c, &l->kscale, DT_F16, scales) || !rt_llama3_buffer(c, &l->vscale, DT_F16, scales))
+            !rt_llama3_buffer(c, &l->kscale, DT_F16, scales) || !rt_llama3_buffer(c, &l->vscale, DT_F16, scales) ||
+            !rt_llama3_cuda(c, c.st->cu.cuMemsetD16Async(l->keys.dev_ptr, 0, (size_t)len / 2, c.st->cu.stream),
+                            "KV cache zero") ||
+            !rt_llama3_cuda(c, c.st->cu.cuMemsetD16Async(l->values.dev_ptr, 0, (size_t)len / 2, c.st->cu.stream),
+                            "KV cache zero") ||
+            !rt_llama3_cuda(c, c.st->cu.cuMemsetD16Async(l->kscale.dev_ptr, 0, (size_t)scales, c.st->cu.stream),
+                            "KV scale zero") ||
+            !rt_llama3_cuda(c, c.st->cu.cuMemsetD16Async(l->vscale.dev_ptr, 0, (size_t)scales, c.st->cu.stream),
+                            "KV scale zero"))
             return false;
         m->cache_bytes += (size_t)len * 2 + (size_t)scales * 4;
     }

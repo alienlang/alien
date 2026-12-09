@@ -4824,7 +4824,10 @@ function xaXaoSpecialFormP(nm) {
   );
 }
 
-/** Collect top-level (non-module) public def/struct/data/type names defined in a unit into a list of lowercase strings. */
+/**
+ * Collect top-level (non-module) public def/struct/data/type/defmacro names defined in a unit into a list of lowercase
+ * strings; macro names let a sibling's macro-time use of this unit's macro force the full prelude.
+ */
 function xaXaoCollectPubDefs(forms, acc) {
   if ((pairp(forms) === null)) {
     if ((acc === null)) {
@@ -4863,6 +4866,8 @@ function xaXaoCollectPubDefs(forms, acc) {
         (symbolp(nth(1n, f)) || (pairp(nth(1n, f)) && symbolp(head(nth(1n, f))))))) {
         const tn = nth(0n, xaParseTypeHdr(nth(1n, f), "Type error"));
         return xaXaoCollectPubDefs(tail(forms), xaAvlPut(("@t:" + tn), true, xaAvlPut(tn, true, acc)));
+      } else if ((al_equal(hn, "defmacro") && symbolp(nth(1n, f)))) {
+        return xaXaoCollectPubDefs(tail(forms), xaAvlPut(stringDowncase(al_str(nth(1n, f))), true, acc));
       } else {
         return xaXaoCollectPubDefs(tail(forms), acc);
       }
@@ -4979,37 +4984,36 @@ function xaXaoUnitPreludeSlice(uforms, uidStr) {
     const tmap = nth(2n, p2);
     const pubRaw = tail(nth(3n, p2));
     if ((tmacs0 === null)) {
-      return [
-        [
-          sym("xao-unit-pre"),
-          types,
-          mods,
-          null,
-          null,
-          null,
-          pubDefs,
-          (al_truthy(hasm) ? head(xaXaoPrivMacExtRefs(u0, typesAvl)) : null)
-        ]
-      ];
+      const pmr = (al_truthy(hasm) ? xaXaoPrivMacExtRefs(u0, typesAvl) : cons(null, null));
+      return [[sym("xao-unit-pre"), types, mods, null, null, tail(pmr), pubDefs, head(pmr)]];
     } else if ((!(xaXaoMacgenSet(tmacs0, null) === null))) {
       return [[sym("xao-unit-pre"), types, mods, true, null, true, pubDefs, null]];
     } else {
+      const pmr = (al_truthy(hasm) ? xaXaoPrivMacExtRefs(u0, typesAvl) : cons(null, null));
       const mmap0 = xaXaoIndexMacMap(tmacs0, null);
       const todo0 = xaXaoSeedMacSyms(tmacs0, hmap, tmap, null);
-      const helpers0 = xaXaoReachAll(todo0, hmap, tmap, mmap0, cons(null, null), cons(null, null), null, null);
-      const ext0 = xaXaoCollectMacTypeExtRefs(
-        tmacs0,
+      const rr0 = xaXaoReachAllExt(
+        todo0,
         hmap,
         tmap,
-        xaXaoCollectTodoExtRefs(todo0, hmap, tmap, mmap0, null)
+        mmap0,
+        cons(null, null),
+        cons(null, null),
+        null,
+        null,
+        null,
+        head(p1)
       );
-      const extRefs = xaAppendFast(
-        xaXaoCollectHelpersExtRefs(helpers0, hmap, tmap, mmap0, ext0),
-        (al_truthy(hasm) ? head(xaXaoPrivMacExtRefs(u0, typesAvl)) : null)
-      );
+      const helpers0 = head(rr0);
+      const ext0 = xaXaoCollectMacTypeExtRefs(tmacs0, hmap, tmap, tail(rr0));
+      const extRefs = xaAppendFast(xaXaoCollectHelpersExtRefs(helpers0, hmap, tmap, mmap0, ext0), head(pmr));
       const pal = xaXaoCollectPubAliases(helpers0, pubRaw, null, null);
       const items = xaXaoWrapPreItems(xaAppendFast(helpers0, tmacs0), null);
-      return [[sym("xao-unit-pre"), types, mods, true, xaAppendFast(items, tail(pal)), null, pubDefs, extRefs]];
+      if (al_truthy(tail(pmr))) {
+        return [[sym("xao-unit-pre"), types, mods, true, null, true, pubDefs, null]];
+      } else {
+        return [[sym("xao-unit-pre"), types, mods, true, xaAppendFast(items, tail(pal)), null, pubDefs, extRefs]];
+      }
     }
   }
 }

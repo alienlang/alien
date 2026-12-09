@@ -1853,6 +1853,8 @@ private fun xaAcrLibGateRoutines(): Any? {
             listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_cur")), 0L, 0L),
             listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_batches")), 0L, 0L),
             listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tc_attached")), 0L, 0L),
+            listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tc_eff_cap")), 0L, 1024L),
+            listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_glane_any")), 0L, 0L),
             listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_nur_grown")), 0L, 0L),
             listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_cblk_ptr")), 0L, 0L),
             listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_cblk_end")), 0L, 0L),
