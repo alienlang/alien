@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 146 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -161,20 +161,24 @@ func alPut(m any, k, v any) any {
 // element types (`xa-gtyp-het-list-join`), and otherwise keeps the side the other unifies into, bottom-filled.
 func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 	n1 := (n + 1)
-	_c := xaGtypSizeChk(n1, (4 * xaGtypSizeLim()))
+	_c := xaGtypSizeChkIn(n1, (4 * xaGtypSizeLim()), alHead(dyn))
 	subst := alHead(dyn)
-	d1 := xaGtypDeref(t1, subst)
-	d2 := xaGtypDeref(t2, subst)
+	d1 := xaGtypDerefRaw(t1, subst)
+	d2 := xaGtypDerefRaw(t2, subst)
 	if alEqual(d1, "__err__") {
 		return xaGtypJoinCont(d2, kstk, dyn, n1, strictP)
 	} else if alEqual(d2, "__err__") {
 		return xaGtypJoinCont(d1, kstk, dyn, n1, strictP)
-	} else if ((d1 == nil) && pairp(d2) && alEqual(alHead(d2), "eff")) {
+	} else if (((d1 == nil) || alTruthy(xaGtypEaP(d1))) && pairp(d2) && alEqual(alHead(d2), "eff")) {
 		return xaGtypJoinCont(d2, kstk, dyn, n1, strictP)
-	} else if ((d2 == nil) && pairp(d1) && alEqual(alHead(d1), "eff")) {
+	} else if (((d2 == nil) || alTruthy(xaGtypEaP(d2))) && pairp(d1) && alEqual(alHead(d1), "eff")) {
 		return xaGtypJoinCont(d1, kstk, dyn, n1, strictP)
+	} else if (alTruthy(xaGtypEaP(d1)) || alTruthy(xaGtypEaP(d2))) {
+		return xaGtypJoinCont(xaGtypJoinEa(d1, d2, subst), kstk, dyn, n1, strictP)
 	} else if ((d1 == nil) || (d2 == nil)) {
 		return xaGtypJoinCont(xaGtypJoinAnyClaim(d1, d2, subst), kstk, dyn, n1, strictP)
+	} else if (alTruthy(xaGtypJaP(d1)) || alTruthy(xaGtypJaP(d2))) {
+		return xaGtypJoinCont(xaGtypJoinJa(d1, d2, subst), kstk, dyn, n1, strictP)
 	} else if alEqual(d1, "nil") {
 		return xaGtypJoinCont(
 			xaGtypJoinKeepNeg(xaGtypJoinNilWith(d2, strictP), d1, d2, subst),
@@ -226,16 +230,16 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 				strictP,
 			)
 		} else {
-			return xaGtypJoinCont(nil, kstk, dyn, n1, strictP)
+			return xaGtypJoinCont(xaGtypJoinKeepNeg(nil, d1, d2, subst), kstk, dyn, n1, strictP)
 		}
 	} else if ((pairp(d1) && alEqual(alHead(d1), "values")) || (pairp(d2) && alEqual(alHead(d2), "values"))) {
-		return xaGtypJoinCont(nil, kstk, dyn, n1, strictP)
+		return xaGtypJoinCont(xaGtypJoinKeepNeg(nil, d1, d2, subst), kstk, dyn, n1, strictP)
 	} else if ((pairp(d1) && alEqual(alHead(d1), "uv")) || (pairp(d2) && alEqual(alHead(d2), "uv"))) {
 		ur := xaGtypUnifyOne(d1, d2, dyn)
 		if alTruthy(alHead(ur)) {
 			return xaGtypJoinCont(xaGtypResolveEval(d1, alHead(alTail(ur)), nil), kstk, alTail(ur), n1, strictP)
 		} else {
-			return xaGtypJoinCont(nil, kstk, dyn, n1, strictP)
+			return xaGtypJoinCont(xaGtypJoinKeepNeg(nil, d1, d2, subst), kstk, dyn, n1, strictP)
 		}
 	} else if (alTruthy(xaGtrecTermP(d1)) || alTruthy(xaGtrecTermP(d2))) {
 		jr := xaGtrecJoin(d1, d2, dyn, strictP)
@@ -267,7 +271,13 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 	} else if (stringp(d1) && stringp(d2)) {
 		return xaGtypJoinCont(xaGtypJoinKeepNeg(xaGtypJoinStrs(d1, d2), d1, d2, subst), kstk, dyn, n1, strictP)
 	} else if (pairp(d1) && pairp(d2) && alEqual(alHead(d1), "tp") && alEqual(alHead(d2), "tp")) {
-		return xaGtypJoinCont(xaGtypJoinTpTp(d1, d2, subst), kstk, dyn, n1, strictP)
+		return xaGtypJoinCont(
+			xaGtypJoinKeepNeg(xaGtypJoinTpTp(d1, d2, subst), d1, d2, subst),
+			kstk,
+			dyn,
+			n1,
+			strictP,
+		)
 	} else if ((xaGtypSubstStrictP(subst) == nil) &&
 		((alTruthy(xaGtypVecTpP(d1)) && alTruthy(xaGtypVecAnyP(d2, subst))) ||
 			(alTruthy(xaGtypVecTpP(d2)) && alTruthy(xaGtypVecAnyP(d1, subst))))) {
@@ -277,7 +287,7 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 	} else if (alTruthy(xaGtypTpScalarRefP(xaGtypTpRefKind(d2))) && alEqual(xaGtypTpRefKind(d2), d1)) {
 		return xaGtypJoinCont(d1, kstk, dyn, n1, strictP)
 	} else if alTruthy(xaGtypPidSplitP(d1, d2, subst)) {
-		return xaGtypJoinCont(xaGtypMkOr([]any{d1, d2}), kstk, dyn, n1, strictP)
+		return xaGtypJoinCont(xaGtypMkOrIn([]any{d1, d2}, subst), kstk, dyn, n1, strictP)
 	} else if (pairp(d1) &&
 		pairp(d2) &&
 		(alEqual(alHead(d1), "g") || alEqual(alHead(d1), "m")) &&
@@ -361,7 +371,7 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 		return xaGtypJoinCont(
 			func() any {
 				if alTruthy(xaGtypEffEraseBadP(d1, subst)) {
-					return xaGtypMkOr([]any{d1, xaGtypNormBase(d2)})
+					return xaGtypMkOrIn([]any{d1, xaGtypNormBase(d2)}, subst)
 				} else if ((!(strictP == nil)) &&
 					alEq(xaGtypInvMode(nth(1, d1)), alSym("strict")) &&
 					(xaGtypClaimBotP([]any{d1}, subst) == nil)) {
@@ -382,7 +392,7 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 		return xaGtypJoinCont(
 			func() any {
 				if alTruthy(xaGtypEffEraseBadP(d2, subst)) {
-					return xaGtypMkOr([]any{xaGtypNormBase(d1), d2})
+					return xaGtypMkOrIn([]any{xaGtypNormBase(d1), d2}, subst)
 				} else if ((!(strictP == nil)) &&
 					alEq(xaGtypInvMode(nth(1, d2)), alSym("strict")) &&
 					(xaGtypClaimBotP([]any{d2}, subst) == nil)) {
@@ -463,7 +473,7 @@ func xaGtypJoinStrs(d1 any, d2 any) any {
 func xaGtypJoinTpTp(d1 any, d2 any, subst any) any {
 	if (!(alEqual(nth(1, d1), nth(1, d2)))) {
 		if alTruthy(xaGtypSubstStrictP(subst)) {
-			return xaGtypMkOr([]any{xaGtypStripVecTp(d1), xaGtypStripVecTp(d2)})
+			return xaGtypMkOrIn([]any{xaGtypStripVecTp(d1), xaGtypStripVecTp(d2)}, subst)
 		} else {
 			return nil
 		}
@@ -478,27 +488,31 @@ func xaGtypJoinTpTp(d1 any, d2 any, subst any) any {
 // union under `--strict-types` when a typed pid or rigid type parameter would otherwise erase to `any`.
 // local
 func xaGtypJoinEvalFallback(d1 any, d2 any, subst any, dyn any, strictP any) any {
-	ur := xaGtypUnifyOne(d1, d2, dyn)
-	if alTruthy(alHead(ur)) {
-		return alCons(xaGtypBotKeep(d1, d2, alHead(alTail(ur))), alTail(ur))
+	if alTruthy(xaGtypJaWashP(d1, d2, subst)) {
+		return alCons(nil, dyn)
 	} else {
-		ur2 := xaGtypUnifyOne(d2, d1, dyn)
-		if alTruthy(alHead(ur2)) {
-			return alCons(xaGtypBotKeep(d2, d1, alHead(alTail(ur2))), alTail(ur2))
+		ur := xaGtypUnifyOne(d1, d2, dyn)
+		if alTruthy(alHead(ur)) {
+			return alCons(xaGtypBotKeep(d1, d2, alHead(alTail(ur))), alTail(ur))
 		} else {
-			return alCons(func() any {
-				if ((alTruthy(strictP) &&
-						(alTruthy(xaGtypTypeHasTypedPidP(d1, subst)) || alTruthy(xaGtypTypeHasTypedPidP(d2, subst)))) ||
-					(alTruthy(xaGtypSubstStrictP(subst)) &&
-						(alTruthy(xaGtypTpClosedJoinP(d1)) ||
-							alTruthy(xaGtypTpClosedJoinP(d2)) ||
-							(alTruthy(xaGtypTypeHasTpP(d1, subst)) && alTruthy(xaGtypTypeHasBarePidP(d2, subst))) ||
-							(alTruthy(xaGtypTypeHasTpP(d2, subst)) && alTruthy(xaGtypTypeHasBarePidP(d1, subst)))))) {
-					return xaGtypMkOr([]any{xaGtypStripVecTp(d1), xaGtypStripVecTp(d2)})
-				} else {
-					return nil
-				}
-			}(), dyn)
+			ur2 := xaGtypUnifyOne(d2, d1, dyn)
+			if alTruthy(alHead(ur2)) {
+				return alCons(xaGtypBotKeep(d2, d1, alHead(alTail(ur2))), alTail(ur2))
+			} else {
+				return alCons(func() any {
+					if ((alTruthy(strictP) &&
+							(alTruthy(xaGtypTypeHasTypedPidP(d1, subst)) || alTruthy(xaGtypTypeHasTypedPidP(d2, subst)))) ||
+						(alTruthy(xaGtypSubstStrictP(subst)) &&
+							(alTruthy(xaGtypTpClosedJoinP(d1)) ||
+								alTruthy(xaGtypTpClosedJoinP(d2)) ||
+								(alTruthy(xaGtypTypeHasTpP(d1, subst)) && alTruthy(xaGtypTypeHasBarePidP(d2, subst))) ||
+								(alTruthy(xaGtypTypeHasTpP(d2, subst)) && alTruthy(xaGtypTypeHasBarePidP(d1, subst)))))) {
+						return xaGtypMkOrIn([]any{xaGtypStripVecTp(d1), xaGtypStripVecTp(d2)}, subst)
+					} else {
+						return nil
+					}
+				}(), dyn)
+			}
 		}
 	}
 }
@@ -512,7 +526,7 @@ func xaGtypJoinHetKeep(h any, r any, subst any) any {
 	} else if alEqual(nth(1, h), "list") {
 		return xaGtypMkH("list", nil, xaGtypHetOwnObl(h, subst))
 	} else {
-		return xaGtypMkOr([]any{h, r})
+		return xaGtypMkOrIn([]any{h, r}, subst)
 	}
 }
 
@@ -877,7 +891,9 @@ func xaGtypBuiltinHeadP(hs any, env any, state any) any {
 // Maps a canonical union member type to the runtime kind name predicate narrowing reasons about (a record is a
 // `map`), or `nil` when the member's runtime kind is not statically known (rigid type parameters, unification variables).
 func xaGtypMemberKind(m any) any {
-	if stringp(m) {
+	if alEqual(m, "__unk__") {
+		return nil
+	} else if stringp(m) {
 		if alTruthy(xaTypIsStructP(m)) {
 			return "struct"
 		} else if alTruthy(xaSymLitP(m)) {
@@ -1050,9 +1066,8 @@ func xaGtypSpMemberMustP(base any, m any) any {
 
 // Tests whether a union member could be the struct/ADT named `base`: an exact match (a newtype over `base`
 // included, read through its erased base), an unknown runtime kind, or (for a BOXED struct only) an anonymous
-// vector-shaped member. A boxed struct is a tagged vector, so a `(vec ...)` / `(tuple ...)` member can carry the same
-// length and tag slot and must survive the true-branch partition; an unboxed raw all-`i64` / all-`f64` struct is told
-// apart precisely at runtime and keeps the sharper narrowing.
+// vector-shaped member. A boxed struct is a tagged vector, so a `(vec ...)` / `(tuple ...)` or `"__unk__"` member can
+// carry the same length and tag slot and must survive the true-branch partition.
 func xaGtypSpMemberMayP(base any, m any, boxed any, st0 any) any {
 	k := xaGtypMemberKindSt(m, st0)
 	return alOr(
@@ -1082,7 +1097,9 @@ func xaGtypStructBoxedP(base any, st0 any) any {
 	}
 }
 
-// True-branch partition of a union under a `<Struct>-p` / `<Data>-p` predicate.
+// True-branch partition of a union under a `<Struct>-p` / `<Data>-p` predicate. On an unboxed raw struct, which no
+// plain vector can spoof, an opaque `"__unk__"` member becomes the struct itself: the test proves its value is one,
+// but not that it is a value of a newtype member over the struct, so it must not merge into one.
 func xaGtypOrFilterSpMay(base any, ms any, boxed any, st0 any, acc any) any {
 	if (ms == nil) {
 		return reverse(acc)
@@ -1092,7 +1109,15 @@ func xaGtypOrFilterSpMay(base any, ms any, boxed any, st0 any, acc any) any {
 			alTail(ms),
 			boxed,
 			st0,
-			func() any { if alTruthy(xaGtypSpMemberMayP(base, alHead(ms), boxed, st0)) { return alCons(alHead(ms), acc) }; return acc }(),
+			func() any {
+				if ((boxed == nil) && alEqual(alHead(ms), "__unk__")) {
+					return alCons(alCat("struct:", base), acc)
+				} else if alTruthy(xaGtypSpMemberMayP(base, alHead(ms), boxed, st0)) {
+					return alCons(alHead(ms), acc)
+				} else {
+					return acc
+				}
+			}(),
 		)
 	}
 }
@@ -1139,9 +1164,17 @@ func xaGtypNarrowOrSp(base any, ms any, isopt any, truth any, boxed any, st0 any
 // (or pids/closures/generics for rigid params) are never narrowed into.
 func xaGtypNarrowStructType(base any, cur any, truth any, strict any, boxed any, subst any, st0 any) any {
 	isopt := (pairp(cur) && alEqual(alHead(cur), "?"))
-	inner := func() any { if alTruthy(isopt) { return nth(1, cur) }; return cur }()
+	inner0 := func() any { if alTruthy(isopt) { return nth(1, cur) }; return cur }()
+	inner := func() any { if alTruthy(xaGtypEaP(inner0)) { return nil }; return inner0 }()
 	if alTruthy(xaGtypOrP(inner)) {
 		return xaGtypNarrowOrSp(base, nth(1, inner), isopt, truth, boxed, st0)
+	} else if alTruthy(xaGtypJaP(inner)) {
+		if (alTruthy(xaGtypNomClaimP(alCat("struct:", base), subst)) ||
+			alTruthy(xaGtypNomNegclaimP(alCat("struct:", base), subst))) {
+			return nil
+		} else {
+			return xaGtypNarrowStructType(base, nil, truth, strict, boxed, subst, st0)
+		}
 	} else if (pairp(inner) && alEqual(alHead(inner), "u")) {
 		ms := xaGtypUMembers([]any{inner}, nil)
 		if alTruthy(xaGtypUUnkMemberP(ms)) {
@@ -1293,11 +1326,14 @@ func xaGtypNarrowNtPred(bn any, inner any, isopt any, truth any, st0 any) any {
 // never traded for the predicate's bare kind. A non-predicate builtin narrows nothing.
 func xaGtypNarrowPredType(bn any, cur any, truth any, st0 any) any {
 	isopt := (pairp(cur) && alEqual(alHead(cur), "?"))
-	inner := func() any { if alTruthy(isopt) { return nth(1, cur) }; return cur }()
+	inner0 := func() any { if alTruthy(isopt) { return nth(1, cur) }; return cur }()
+	inner := func() any { if alTruthy(xaGtypEaP(inner0)) { return nil }; return inner0 }()
 	if (xaGtypNarrowPredBnP(bn) == nil) {
 		return nil
 	} else if alTruthy(xaGtypOrP(inner)) {
 		return xaGtypNarrowOrPred(bn, nth(1, inner), isopt, truth, st0)
+	} else if alTruthy(xaGtypJaP(inner)) {
+		return xaGtypNarrowJaPred(bn, inner, isopt, truth, st0)
 	} else if (pairp(inner) && alEqual(alHead(inner), "u")) {
 		return xaGtypNarrowUPred(bn, inner, isopt, truth, st0)
 	} else if alTruthy(xaMtyNtMemberP(inner, st0)) {
@@ -1457,6 +1493,8 @@ func xaGtypNarrowPredType(bn any, cur any, truth any, st0 any) any {
 		if (alEqual(inner, "pvec") ||
 			(pairp(inner) && alEqual(alHead(inner), "g") && alEqual(nth(1, inner), "pvec"))) {
 			return alCons(true, inner)
+		} else if (inner0 == nil) {
+			return nil
 		} else {
 			return alCons(true, "pvec")
 		}
@@ -1467,6 +1505,8 @@ func xaGtypNarrowPredType(bn any, cur any, truth any, st0 any) any {
 				(alEqual(alHead(inner), "g") || alEqual(alHead(inner), "m")) &&
 				alEqual(nth(1, inner), "map"))) {
 			return alCons(true, inner)
+		} else if (inner0 == nil) {
+			return nil
 		} else {
 			return alCons(true, "map")
 		}
@@ -1477,12 +1517,16 @@ func xaGtypNarrowPredType(bn any, cur any, truth any, st0 any) any {
 				(alEqual(alHead(inner), "g") || alEqual(alHead(inner), "h")) &&
 				(alEqual(nth(1, inner), "pair") || alEqual(nth(1, inner), "list")))) {
 			return alCons(true, inner)
+		} else if (inner0 == nil) {
+			return nil
 		} else {
 			return alCons(true, "pair")
 		}
 	} else if alEqual(bn, "functionp") {
 		if (alEqual(inner, "fn") || (pairp(inner) && alEqual(alHead(inner), "fn"))) {
 			return alCons(true, inner)
+		} else if (inner0 == nil) {
+			return nil
 		} else {
 			return alCons(true, "fn")
 		}
@@ -1490,6 +1534,8 @@ func xaGtypNarrowPredType(bn any, cur any, truth any, st0 any) any {
 		if (alEqual(inner, "future") ||
 			(pairp(inner) && alEqual(alHead(inner), "g") && alEqual(nth(1, inner), "future"))) {
 			return alCons(true, inner)
+		} else if (inner0 == nil) {
+			return nil
 		} else {
 			return alCons(true, "future")
 		}
@@ -1502,6 +1548,8 @@ func xaGtypNarrowPredType(bn any, cur any, truth any, st0 any) any {
 				alEqual(alHead(inner), "g") &&
 				(!(alTruthy(xaStrIn(nth(1, inner), "list", "pair", "map", "future", "pid")))))) {
 			return alCons(true, inner)
+		} else if (inner0 == nil) {
+			return nil
 		} else {
 			return alCons(true, "vec")
 		}
@@ -1795,7 +1843,7 @@ func xaGtypNarrowEnvLoop(stk any, env any, state any, dyn any) any {
 					if (hit == nil) {
 						return xaGtypNarrowEnvLoop(rem, env, state, dyn)
 					} else {
-						cur := xaGtypDeref(alTail(hit), alHead(dyn))
+						cur := xaGtypDerefRaw(alTail(hit), alHead(dyn))
 						isStdPvecp := (alEqual(rhn, "pvecp") &&
 							(xaAvlGet("pvecp", alHead(env)) == nil) &&
 							((alVecRef(state, 13) == nil) || (xaSbGetVal(" ?user_std:pvecp", alVecRef(state, 3)) == nil)))
@@ -1863,7 +1911,7 @@ func xaGtypNarrowEnvLoop(stk any, env any, state any, dyn any) any {
 						if (hit == nil) {
 							return xaGtypNarrowEnvLoop(rem, env, state, dyn)
 						} else {
-							cur := xaGtypDeref(alTail(hit), alHead(dyn))
+							cur := xaGtypDerefRaw(alTail(hit), alHead(dyn))
 							sres := xaGtypNarrowStructType(base, cur, truth, nil, nil, alHead(dyn), alVecRef(state, 3))
 							if (sres == nil) {
 								return xaGtypNarrowEnvLoop(rem, env, state, dyn)
@@ -2341,19 +2389,52 @@ func xaGtypIsVecLikeP(t0 any) any {
 // lifecycle-only `pid` keeps its protocol at top level and recursively across nested containers whichever comes first.
 func xaGtypJoinListLoop(xs any, acc any, hasany any, dyn any, strictP any) any {
 	if (xs == nil) {
-		return alCons(func() any { if alTruthy(hasany) { return nil }; return acc }(), dyn)
+		return alCons(func() any {
+			if alEq(hasany, alSym("ea")) {
+				return []any{"ea"}
+			} else if alTruthy(hasany) {
+				return nil
+			} else {
+				return acc
+			}
+		}(), dyn)
 	} else {
 		subst := alHead(dyn)
-		d1 := xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(acc, subst)))
-		d2 := xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(alHead(xs), subst)))
+		d1 := xaSymWidenDeep(xaGtypStripVecTp(xaGtypDerefRaw(acc, subst)))
+		d2 := xaSymWidenDeep(xaGtypStripVecTp(xaGtypDerefRaw(alHead(xs), subst)))
 		if alEqual(d2, "__err__") {
 			return xaGtypJoinListLoop(alTail(xs), d1, hasany, dyn, strictP)
 		} else if alEqual(d1, "__err__") {
 			return xaGtypJoinListLoop(alTail(xs), d2, hasany, dyn, strictP)
+		} else if alTruthy(xaGtypEaP(d2)) {
+			return xaGtypJoinListLoop(alTail(xs), d1, alSym("ea"), dyn, strictP)
+		} else if alTruthy(xaGtypEaP(d1)) {
+			return xaGtypJoinListLoop(alTail(xs), d2, alSym("ea"), dyn, strictP)
 		} else if (d2 == nil) {
-			return xaGtypJoinListLoop(alTail(xs), d1, true, dyn, strictP)
+			return xaGtypJoinListLoop(
+				alTail(xs),
+				d1,
+				func() any { if alEq(hasany, alSym("ea")) { return alSym("ea") }; return true }(),
+				dyn,
+				strictP,
+			)
 		} else if (d1 == nil) {
-			return xaGtypJoinListLoop(alTail(xs), d2, true, dyn, strictP)
+			return xaGtypJoinListLoop(
+				alTail(xs),
+				d2,
+				func() any { if alEq(hasany, alSym("ea")) { return alSym("ea") }; return true }(),
+				dyn,
+				strictP,
+			)
+		} else if alTruthy(xaGtypJaWashP(d1, d2, subst)) {
+			jr := xaGtypJoin2Strict(d1, d2, dyn, strictP)
+			if ((alHead(jr) == nil) || alTruthy(xaGtypJaP(alHead(jr)))) {
+				return alCons("__het__", alTail(jr))
+			} else {
+				return xaGtypJoinListLoop(alTail(xs), alHead(jr), hasany, alTail(jr), strictP)
+			}
+		} else if (alTruthy(xaGtypJaP(d1)) || alTruthy(xaGtypJaP(d2))) {
+			return xaGtypJoinListLoop(alTail(xs), xaGtypMkJa([]any{d1, d2}), hasany, dyn, strictP)
 		} else if (alEqual(d1, "nil") && alEqual(d2, "nil")) {
 			return xaGtypJoinListLoop(alTail(xs), "nil", hasany, dyn, strictP)
 		} else if alEqual(d1, "nil") {
@@ -2362,7 +2443,13 @@ func xaGtypJoinListLoop(xs any, acc any, hasany any, dyn any, strictP any) any {
 			return xaGtypJoinListLoop(alTail(xs), xaGtypMkOptK(d1, true), hasany, dyn, strictP)
 		} else if (((pairp(d1) && alEqual(alHead(d1), "uv")) || (pairp(d2) && alEqual(alHead(d2), "uv"))) &&
 			(!(alEqual(d1, d2)))) {
-			return xaGtypJoinListLoop(alTail(xs), d1, true, dyn, strictP)
+			return xaGtypJoinListLoop(
+				alTail(xs),
+				d1,
+				func() any { if alEq(hasany, alSym("ea")) { return alSym("ea") }; return true }(),
+				dyn,
+				strictP,
+			)
 		} else if (alTruthy(strictP) && alTruthy(xaGtypPidGradualPairP(d1, d2))) {
 			return xaGtypJoinListLoop(alTail(xs), xaGtypPidStrictJoin(d1, d2), hasany, dyn, strictP)
 		} else {
@@ -2379,7 +2466,9 @@ func xaGtypJoinListLoop(xs any, acc any, hasany any, dyn any, strictP any) any {
 					alTruthy(xaGtypTypeHasTypedPidP(d1, subst)) &&
 					alTruthy(xaGtypTypeHasTypedPidP(d2, subst))) {
 					jr := xaGtypJoinEval(d1, d2, nil, dyn, 0, true)
-					if ((!(alHead(jr) == nil)) && alTruthy(xaGtypTypeHasTypedPidP(alHead(jr), alHead(alTail(jr))))) {
+					if ((!(alHead(jr) == nil)) &&
+						(!alTruthy(xaGtypJaP(alHead(jr)))) &&
+						alTruthy(xaGtypTypeHasTypedPidP(alHead(jr), alHead(alTail(jr))))) {
 						return xaGtypJoinListLoop(alTail(xs), alHead(jr), hasany, alTail(jr), strictP)
 					} else if (alTruthy(xaGtypIsListLikeP(d1)) && alTruthy(xaGtypIsListLikeP(d2))) {
 						return xaGtypJoinListLoop(alTail(xs), "list", hasany, dyn, strictP)
@@ -2393,7 +2482,7 @@ func xaGtypJoinListLoop(xs any, acc any, hasany any, dyn any, strictP any) any {
 				} else if (alTruthy(xaGtypIsVecLikeP(d1)) && alTruthy(xaGtypIsVecLikeP(d2))) {
 					return xaGtypJoinListLoop(alTail(xs), "vec", hasany, dyn, strictP)
 				} else if (alTruthy(xaGtypTypedPidsP(d1)) && alTruthy(xaGtypTypedPidsP(d2))) {
-					return xaGtypJoinListLoop(alTail(xs), xaGtypMkOr([]any{d1, d2}), hasany, dyn, strictP)
+					return xaGtypJoinListLoop(alTail(xs), xaGtypMkOrIn([]any{d1, d2}, subst), hasany, dyn, strictP)
 				} else {
 					return alCons("__het__", dyn)
 				}
@@ -2432,9 +2521,25 @@ func xaGtypJoinList(xs any, dyn any, strictP any) any {
 	if (xs == nil) {
 		return alCons(nil, dyn)
 	} else {
-		d0 := xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(alHead(xs), alHead(dyn))))
-		hasany := (d0 == nil)
-		return xaGtypJoinListKeepNeg(xs, xaGtypJoinListLoop(alTail(xs), d0, hasany, dyn, strictP))
+		d0 := xaSymWidenDeep(xaGtypStripVecTp(xaGtypDerefRaw(alHead(xs), alHead(dyn))))
+		return xaGtypJoinListKeepNeg(
+			xs,
+			xaGtypJoinListLoop(
+				alTail(xs),
+				d0,
+				func() any {
+					if alTruthy(xaGtypEaP(d0)) {
+						return alSym("ea")
+					} else if (d0 == nil) {
+						return true
+					} else {
+						return nil
+					}
+				}(),
+				dyn,
+				strictP,
+			),
+		)
 	}
 }
 
@@ -2726,7 +2831,8 @@ func xaGtypEvalVec(hn any, args_orig any, arg_vals any, state any, dyn any) any 
 }
 
 // Returns the element type (`"i64"` or `"f64"`) for `at`/`vec-ref` on primitive indexable types
-// (`str`, `slice`, and packed typed vectors), or `nil` otherwise.
+// (`str`, `slice`, and packed typed vectors), `("ja" slots)` for dynamic reads of heterogeneous vector literals,
+// or `nil` otherwise.
 func xaGtypEvalVecrefPrim(t0 any, dyn any) any {
 	if (stringp(t0) &&
 		(alEqual(t0, "str") ||
@@ -2737,8 +2843,42 @@ func xaGtypEvalVecrefPrim(t0 any, dyn any) any {
 		return alCons("i64", dyn)
 	} else if (alEqual(t0, "f64-vec") || alEqual(t0, "f32-vec")) {
 		return alCons("f64", dyn)
+	} else if (pairp(t0) && alEqual(alHead(t0), "h") && alEqual(nth(1, t0), "vec") && pairp(xaNthSafe(2, t0))) {
+		return alCons(xaGtypMkJa(xaGtypResolveList(nth(2, t0), alHead(dyn), nil)), dyn)
 	} else {
 		return alCons(nil, dyn)
+	}
+}
+
+// Merges one key or value slot `t0` into an inferred map builder slot `m0`, preserving join-synthesized `"ja"`
+// provenance on an empty builder's open variable and closing any `"ja"`-vs-negative-obligation slot via join.
+// local
+func xaGtypPutInferredSlot(t0 any, m0 any, dyn any, strictP any) any {
+	subst := alHead(dyn)
+	dm := xaGtypDerefRaw(m0, subst)
+	if alEqual(m0, "__het__") {
+		return alCons("__het__", dyn)
+	} else if (alTruthy(xaGtypOpenUvP(dm)) && (alTruthy(xaGtypJaP(t0)) || alTruthy(xaGtypEaP(t0)))) {
+		return alCons(t0, alCons(xaAvlPut(xaGtypUvKey(nth(1, dm)), t0, subst), alTail(dyn)))
+	} else if alTruthy(xaGtypJaWashP(t0, m0, subst)) {
+		jr := xaGtypJoin2Strict(t0, m0, dyn, true)
+		if ((alHead(jr) == nil) || alTruthy(xaGtypJaP(alHead(jr)))) {
+			return alCons("__het__", alTail(jr))
+		} else {
+			return jr
+		}
+	} else {
+		ur := xaGtypUnifyOne(t0, m0, dyn)
+		if alTruthy(alHead(ur)) {
+			return xaGtypStrictPidMerge2(t0, m0, m0, alTail(ur), strictP)
+		} else {
+			jr := xaGtypJoin2Strict(t0, m0, dyn, true)
+			if ((alHead(jr) == nil) || alTruthy(xaGtypJaP(alHead(jr)))) {
+				return alCons("__het__", alTail(jr))
+			} else {
+				return jr
+			}
+		}
 	}
 }
 
@@ -2746,46 +2886,12 @@ func xaGtypEvalVecrefPrim(t0 any, dyn any) any {
 // preserving typed `(pid M)` protocols recursively under `--strict-types` (`strict-p`), and marking concrete
 // mismatches as `"__het__"` so heterogeneous option maps remain valid as `map` / `(map K any)`.
 func xaGtypPutInferredMap(margs any, tk0 any, tv0 any, dyn any, strictP any) any {
-	tk := xaSymWidenDeep(xaGtypDeref(tk0, alHead(dyn)))
-	tv := xaSymWidenDeep(xaGtypDeref(tv0, alHead(dyn)))
-	mk := nth(0, margs)
-	mv := nth(1, margs)
-	rk := func() any {
-		if alEqual(mk, "__het__") {
-			return alCons("__het__", dyn)
-		} else {
-			ur := xaGtypUnifyOne(tk, mk, dyn)
-			if alTruthy(alHead(ur)) {
-				return xaGtypStrictPidMerge2(tk, mk, mk, alTail(ur), strictP)
-			} else {
-				jr := xaGtypJoin2Strict(tk, mk, dyn, true)
-				if (alHead(jr) == nil) {
-					return alCons("__het__", dyn)
-				} else {
-					return jr
-				}
-			}
-		}
-	}()
+	tk := xaSymWidenDeep(xaGtypDerefRaw(tk0, alHead(dyn)))
+	tv := xaSymWidenDeep(xaGtypDerefRaw(tv0, alHead(dyn)))
+	rk := xaGtypPutInferredSlot(tk, nth(0, margs), dyn, strictP)
 	nk := alHead(rk)
 	dyn1 := alTail(rk)
-	rv := func() any {
-		if alEqual(mv, "__het__") {
-			return alCons("__het__", dyn1)
-		} else {
-			ur := xaGtypUnifyOne(tv, mv, dyn1)
-			if alTruthy(alHead(ur)) {
-				return xaGtypStrictPidMerge2(tv, mv, mv, alTail(ur), strictP)
-			} else {
-				jr := xaGtypJoin2Strict(tv, mv, dyn1, true)
-				if (alHead(jr) == nil) {
-					return alCons("__het__", dyn1)
-				} else {
-					return jr
-				}
-			}
-		}
-	}()
+	rv := xaGtypPutInferredSlot(tv, nth(1, margs), dyn1, strictP)
 	nv := alHead(rv)
 	dyn2 := alTail(rv)
 	return alCons(xaGtypResolveEval([]any{"m", "map", []any{nk, nv}}, alHead(dyn2), nil), dyn2)
@@ -3016,7 +3122,7 @@ func xaGtypEvalVecref(hn any, args_orig any, arg_vals any, env any, state any, d
 				(alTruthy(xaGtypTypeHasEffP(ts)) || alTruthy(xaGtypAnyNegP(ts, alHead(alTail(jr)))))) {
 				return alCons(xaGtypMkOr(xaGtypResolveList(ts, alHead(alTail(jr)), nil)), alTail(jr))
 			} else {
-				return alCons(func() any { if alEqual(alHead(jr), "__het__") { return nil }; return alHead(jr) }(), alTail(jr))
+				return alCons(func() any { if alEqual(alHead(jr), "__het__") { return xaGtypMkJa(xaGtypResolveList(ts, alHead(alTail(jr)), nil)) }; return alHead(jr) }(), alTail(jr))
 			}
 		}
 	} else if (pairp(t0) &&
@@ -3054,7 +3160,7 @@ func xaGtypEvalVecref(hn any, args_orig any, arg_vals any, env any, state any, d
 							return alCons(nil, dyn1)
 						}
 					} else {
-						return alCons(nil, dyn1)
+						return alCons(func() any { if pairp(lits) { return xaGtypMkJa(xaGtypResolveList(lits, alHead(dyn1), nil)) }; return nil }(), dyn1)
 					}
 				}(),
 			)
@@ -3409,10 +3515,10 @@ func xaGtypPutInferredMapChk(hn any, margs any, tk any, tv any, state any, dyn a
 // when the join fails) and refuses (`xa-gtyp-neg-kept-chk`) a slot whose join drops an obligation one side owes.
 func xaGtypMergeInferredMaps(hn any, a0 any, a1 any, state any, dyn any) any {
 	jk := xaGtypJoin2Strict(nth(0, a0), nth(0, a1), dyn, true)
-	nk := func() any { if (alHead(jk) == nil) { return "__het__" }; return alHead(jk) }()
+	nk := func() any { if ((alHead(jk) == nil) || alTruthy(xaGtypJaP(alHead(jk)))) { return "__het__" }; return alHead(jk) }()
 	dyn1 := alTail(jk)
 	jv := xaGtypJoin2Strict(nth(1, a0), nth(1, a1), dyn1, true)
-	nv := func() any { if (alHead(jv) == nil) { return "__het__" }; return alHead(jv) }()
+	nv := func() any { if ((alHead(jv) == nil) || alTruthy(xaGtypJaP(alHead(jv)))) { return "__het__" }; return alHead(jv) }()
 	dyn2 := alTail(jv)
 	_k := xaGtypNegKeptChk(hn, []any{nth(0, a0), nth(0, a1)}, nk, state, alHead(dyn2))
 	_v := xaGtypNegKeptChk(hn, []any{nth(1, a0), nth(1, a1)}, nv, state, alHead(dyn2))
@@ -4218,7 +4324,7 @@ func xaGtypUnwrapOptLoop(t0 any, subst any, optp any) any {
 // Wraps a `car`/`cdr`/`cadr`/`cddr` element type with `nil` when its pair/list receiver was nullable (`optp`).
 func xaGtypOptRes(res any, optp any, subst any) any {
 	if alTruthy(optp) {
-		return xaGtypJoinNilWith(xaGtypDeref(res, subst), true)
+		return xaGtypJoinNilWith(xaGtypDerefRaw(res, subst), true)
 	} else {
 		return res
 	}
@@ -4378,6 +4484,10 @@ func xaGtypChkGetorDef(hn any, tdef any, ev any, ownGid any, state any, dyn any)
 	dev := func() any { if (ev == nil) { return nil }; return xaGtypDeref(ev, alHead(dyn)) }()
 	if (alEqual(ddef, "nil") && (!(dev == nil)) && (!(pairp(dev) && alEqual(alHead(dev), "uv")))) {
 		return alCons(xaGtypJoinNilWith(xaGtypResolveEval(dev, alHead(dyn), nil), true), dyn)
+	} else if ((!(ev == nil)) && alTruthy(xaGtypJaWashP(tdef, ev, alHead(dyn)))) {
+		jr := xaGtypJoin2Strict(ev, tdef, dyn, true)
+		rt := alHead(jr)
+		return alCons(func() any { if (ownGid == nil) { return rt }; return xaGtypOwnUvOrNil(rt, ownGid) }(), alTail(jr))
 	} else {
 		dyn2 := xaGtypChkArgPairs(hn, []any{tdef}, []any{xaGtypBotExp(tdef, ev, alHead(dyn))}, state, dyn)
 		rt0 := func() any { if (ev == nil) { return nil }; return xaGtypBotKeep(tdef, ev, alHead(dyn2)) }()

@@ -469,6 +469,7 @@ static void rt_cuda_shutdown(RtState *st) {
             st->cu.cuModuleUnload(st->cu.vlm_flash_d80_mod);
             st->cu.vlm_flash_d80_mod = NULL;
             st->cu.vlm_flash_d80_fn = NULL;
+            st->cu.vlm_flash_d80_bm128_fn = NULL;
         }
         if (st->cu.vlm_mod) {
             st->cu.cuModuleUnload(st->cu.vlm_mod);

@@ -752,20 +752,28 @@ pub fn xa_be_a64_use_lse_p(cmod: Val) -> Val {
     }
 }
 
-/// Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), last flag wins, else `nil`.
+/// Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), skipping value-taking object flags;
+/// last flag wins, else `nil`.
 pub fn xa_be_a64_cli_lse_after_dd_p(argv: Val, seen_dd: Val, mode: Val) -> Val {
     if (!pairp(argv)) {
         mode
     } else {
         let a = head(argv);
-        if (al_truthy(&(seen_dd)) && (a == "--a64-lse")) {
-            xa_be_a64_cli_lse_after_dd_p(tail(argv), true, sym("on"))
-        } else if (al_truthy(&(seen_dd)) && (a == "--no-a64-lse")) {
-            xa_be_a64_cli_lse_after_dd_p(tail(argv), true, sym("off"))
-        } else if (a == "--") {
-            xa_be_a64_cli_lse_after_dd_p(tail(argv), true, mode)
+        let rest = tail(argv);
+        if (!al_truthy(&(seen_dd))) {
+            xa_be_a64_cli_lse_after_dd_p(rest, (a == "--"), mode)
+        } else if (a == "--a64-lse") {
+            xa_be_a64_cli_lse_after_dd_p(rest, true, sym("on"))
+        } else if (a == "--no-a64-lse") {
+            xa_be_a64_cli_lse_after_dd_p(rest, true, sym("off"))
+        } else if al_truthy(&(xa_ffi_cli_obj_val_flag_p(a))) {
+            if pairp(rest) {
+                xa_be_a64_cli_lse_after_dd_p(tail(rest), true, mode)
+            } else {
+                mode
+            }
         } else {
-            xa_be_a64_cli_lse_after_dd_p(tail(argv), seen_dd, mode)
+            xa_be_a64_cli_lse_after_dd_p(rest, true, mode)
         }
     }
 }

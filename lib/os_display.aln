@@ -460,12 +460,14 @@
                    (vec-push (vec-push (vec-push (vec-push acc (fx+ (vec-ref rs i) dx)) (fx+ (vec-ref rs (fx+ i 1)) dy))
                                        (vec-ref rs (fx+ i 2))) (vec-ref rs (fx+ i 3))))))
 
-  ;; True when each flattened rectangle of rs from i lies inside s's content.
-  (def- rects-in-p ((s Surface) (rs (vec i64)) (i i64)) -> bool
-    (or (fx> (fx+ i 4) (vec-len rs))
-        (and (os-display-rect-in-p (vec-ref rs i) (vec-ref rs (fx+ i 1)) (vec-ref rs (fx+ i 2)) (vec-ref rs (fx+ i 3))
-                                   (surface-x s) (surface-y s) (surface-w s) (surface-h s))
-             (rects-in-p s rs (fx+ i 4)))))
+  ;; True when each flattened rectangle of rs from i has fixnum coordinates inside (sx, sy, sw, sh).
+  (def- rects-in-p ((rs (vec any)) (n i64) (i i64) (sx i64) (sy i64) (sw i64) (sh i64)) -> bool
+    (or (fx>= i n)
+        (let ((x (vec-ref rs i)) (y (vec-ref rs (fx+ i 1)))
+              (w (vec-ref rs (fx+ i 2))) (h (vec-ref rs (fx+ i 3))))
+          (and (fixnump x) (fixnump y) (fixnump w) (fixnump h)
+               (os-display-rect-in-p x y w h sx sy sw sh)
+               (rects-in-p rs n (fx+ i 4) sx sy sw sh)))))
 
   ;; True when no flattened rectangle of rs from i overlaps any existing child of s.
   (def- rects-clear-children-p ((d UiDisplay) (s Surface) (rs (vec i64)) (i i64)) -> bool
@@ -480,10 +482,11 @@
     (let ((sr (os-display-surface d sid)))
       (if (res/err-p sr)
         (res/Err (res/err-err sr))
-        (let ((s (res/ok-val sr)))
+        (let ((s (res/ok-val sr)) (n (vec-len rs)))
           (cond
-            ((not (and (fx= (surface-kind s) (ui/KIND-WINDOW)) (fx= (fxmod (vec-len rs) 4) 0)
-                       (fx<= (vec-len rs) (fx* 4 (UI-MAX-RESERVED-RECTS))) (rects-in-p s rs 0)))
+            ((not (and (fx= (surface-kind s) (ui/KIND-WINDOW)) (fx= (fxand n 3) 0)
+                       (fx<= n (fx* 4 (UI-MAX-RESERVED-RECTS)))
+                       (rects-in-p rs n 0 (surface-x s) (surface-y s) (surface-w s) (surface-h s))))
              (res/Err (err "ERR_ARG" "reserved rectangles")))
             ((not (rects-clear-children-p d s rs 0))
              (res/Err (err "ERR_STATE" "reserved rectangle intersects an existing child")))

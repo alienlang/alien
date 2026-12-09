@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 99 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 100 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -286,6 +286,7 @@ func xaGtypEval(expr any, env any, kstk any, state any, dyn any) any {
 					return xaGtypCont(nil, env, kstk, state, dyn)
 				} else {
 					scrut := alHead(args)
+					_lchk := func() any { if (pairp(scrut) && alEqual(alHead(scrut), alSym("if"))) { return xaMtyChkLegacyCase(scrut, alTail(args), env, state, dyn) }; return true }()
 					hasdef := xaGtypCaseHasDefP(alTail(args), nil)
 					return xaGtypEval(scrut, env, alCons([]any{8, scrut, alTail(args), hasdef, env}, kstk), state, dyn)
 				}
@@ -295,6 +296,15 @@ func xaGtypEval(expr any, env any, kstk any, state any, dyn any) any {
 				} else if (alTail(args) == nil) {
 					return xaGtypEval(alHead(args), env, alCons([]any{9, env, nil}, kstk), state, dyn)
 				} else {
+					_lchk := func() any {
+						if (pairp(alHead(args)) &&
+							symbolp(alHead(alHead(args))) &&
+							alEqual(alStr(alHead(alHead(args))), "__xa_plain_vec_p")) {
+							return xaMtyChkLegacyAnd(expr, env, state, dyn)
+						} else {
+							return true
+						}
+					}()
 					items := xaGtypShortCircuitItems(args, true, env, state, dyn, nil)
 					return xaGtypEval(
 						alHead(args),
@@ -672,10 +682,14 @@ func xaGtypContAt(val any, env any, kstk any, state any, dyn any) any {
 				dyn,
 			)
 		default:
-			dval := xaGtypDeref(val, alHead(dyn))
+			dval := xaGtypDerefRaw(val, alHead(dyn))
 			multi := alVecRef(fr, 2)
 			if (alEqual(dval, "bool") || alEqual(dval, "nil")) {
 				return xaGtypCont("bool", alVecRef(fr, 1), rem, state, dyn)
+			} else if (alTruthy(multi) && alTruthy(xaGtypEaP(dval))) {
+				return xaGtypCont([]any{"ea"}, alVecRef(fr, 1), rem, state, dyn)
+			} else if (alTruthy(multi) && alTruthy(xaGtypJaP(dval))) {
+				return xaGtypCont(xaGtypMkJa([]any{dval, "nil"}), alVecRef(fr, 1), rem, state, dyn)
 			} else if (alTruthy(multi) && (!(dval == nil)) && (!(alEqual(dval, "__err__")))) {
 				return xaGtypCont(xaGtypMkOptK(dval, true), alVecRef(fr, 1), rem, state, dyn)
 			} else {
@@ -692,16 +706,19 @@ func xaGtypContAt(val any, env any, kstk any, state any, dyn any) any {
 }
 
 // `cont-at` kind-1 frame (branch join): widens `or` operands, joins the per-branch value into `nacc` with the current
-// strictness mode, and either finalizes (last branch) or evaluates the next queued branch.
+// strictness mode, and either finalizes (last branch, preserving non-exhaustive obligations/provenance via
+// `xa-gtyp-join-nonexh`) or evaluates the next queued branch.
 // local
 func xaGtypContAt1(val any, env any, fr any, rem any, state any, dyn any) any {
 	todo := alVecRef(fr, 2)
 	keep := alVecRef(fr, 3)
 	jval := func() any {
 		if (alEq(keep, alSym("or")) && (!(todo == nil))) {
-			dv := xaGtypDeref(val, alHead(dyn))
+			dv := xaGtypDerefRaw(val, alHead(dyn))
 			if alEqual(dv, "nil") {
 				return "__err__"
+			} else if alTruthy(xaGtypJaP(dv)) {
+				return xaGtypJaStripNil(dv)
 			} else if (pairp(dv) && alEqual(alHead(dv), "?")) {
 				return nth(1, dv)
 			} else {
@@ -722,7 +739,7 @@ func xaGtypContAt1(val any, env any, fr any, rem any, state any, dyn any) any {
 	dyn1 := alTail(jr)
 	if (todo == nil) {
 		return xaGtypCont(
-			func() any { if alTruthy(keep) { return func() any { if (nacc == nil) { return nil }; return nacc }() }; return nil }(),
+			func() any { if alTruthy(keep) { return func() any { if (nacc == nil) { return nil }; return nacc }() }; return xaGtypJoinNonexh(nacc, alHead(dyn1)) }(),
 			env,
 			rem,
 			state,
@@ -810,8 +827,9 @@ func xaGtypContAt3(val any, fr any, rem any, state any, dyn any) any {
 	}
 }
 
-// `cont-at` kind-7 frame (`cond` arm continuation): joins the just-finished test's result into `tacc`, decides whether
-// the fallthrough is closed, and either runs the next clause or finalizes via `xa-gtyp-join-cond-arms`.
+// `cont-at` kind-7 frame (`cond` arm continuation): joins the just-finished test's result into `tacc` (preserving
+// join-synthesized `"ja"` provenance), decides whether the fallthrough is closed, and either runs the next clause or
+// finalizes via `xa-gtyp-join-cond-arms`.
 // local
 func xaGtypContAt7(val any, fr any, rem any, state any, dyn any) any {
 	cls := alVecRef(fr, 1)
@@ -829,12 +847,14 @@ func xaGtypContAt7(val any, fr any, rem any, state any, dyn any) any {
 	tonly := alAnd(branch, func() any { return (alTail(cl) == nil) })
 	narms := func() any { if (alTruthy(branch) && (!alTruthy(tonly))) { return alCons(alCons(xaMacMkProgn(alTail(cl)), tenv), arms) }; return arms }()
 	strictP := alVecRef(state, 10)
-	dt := xaGtypDeref(xaGtypPrimaryType(val, alHead(dyn)), alHead(dyn))
+	dt := xaGtypDerefRaw(xaGtypPrimaryType(val, alHead(dyn)), alHead(dyn))
 	vt0 := func() any {
 		if alTruthy(isdef) {
 			return "bool"
+		} else if alTruthy(xaGtypJaP(dt)) {
+			return xaGtypJaStripNil(dt)
 		} else if (pairp(dt) && alEqual(alHead(dt), "?") && pairp(alTail(dt))) {
-			return xaGtypDeref(nth(1, dt), alHead(dyn))
+			return xaGtypDerefRaw(nth(1, dt), alHead(dyn))
 		} else {
 			return dt
 		}
@@ -866,8 +886,14 @@ func xaGtypContAt11(val any, fr any, rem any, state any, dyn any) any {
 	declt := alVecRef(fr, 1)
 	oenv := alVecRef(fr, 2)
 	cval := xaGtypPrimaryType(val, alHead(dyn))
-	if (declt == nil) {
-		return xaGtypCont(cval, oenv, rem, state, dyn)
+	if ((declt == nil) || alTruthy(xaGtypEaP(declt))) {
+		return xaGtypCont(
+			func() any { if (alTruthy(xaGtypEaP(declt)) && (xaGtypDerefRaw(cval, alHead(dyn)) == nil)) { return declt }; return cval }(),
+			oenv,
+			rem,
+			state,
+			dyn,
+		)
 	} else if alEqual(cval, "__err__") {
 		return xaGtypCont(declt, oenv, rem, state, dyn)
 	} else {
@@ -909,7 +935,7 @@ func xaGtypChkRet(expr any, env any, exp any, state any, dyn any) any {
 	tr := alHead(er)
 	dyn1 := alTail(er)
 	_nt := xaNtGchkRefined(tr, exp, state, dyn1)
-	if ((exp == nil) && (xaGtypEffClaimNegP(tr, alHead(dyn1)) == nil)) {
+	if (((exp == nil) || alTruthy(xaGtypEaP(exp))) && (xaGtypEffClaimNegP(tr, alHead(dyn1)) == nil)) {
 		return dyn1
 	} else {
 		dtr := xaGtypDeref(tr, alHead(dyn1))
@@ -1205,6 +1231,16 @@ func xaGtypChkLoop(stk any, state any, dyn any) any {
 					cr := xaGtypChkCondCls(args, env, exp, state, dyn, rem, nil)
 					return xaGtypChkLoop(alTail(cr), state, alHead(cr))
 				case alSym("case"):
+					_lchk := func() any {
+						if (pairp(args) &&
+							pairp(alTail(args)) &&
+							pairp(alHead(args)) &&
+							alEqual(alHead(alHead(args)), alSym("if"))) {
+							return xaMtyChkLegacyCase(alHead(args), alTail(args), env, state, dyn)
+						} else {
+							return true
+						}
+					}()
 					sr := func() any { if pairp(args) { return xaGtypEval(alHead(args), env, nil, state, dyn) }; return alCons(nil, dyn) }()
 					dyn1 := alTail(sr)
 					s1 := func() any {
@@ -1676,7 +1712,7 @@ func xaGtypInferOne(fn any, params any, body any, ptypes any, sktmap any, funs a
 		env0,
 		nil,
 		state,
-		xaVluWithFacts(xaGtypInitDyn(st0, wlim, w), ptypes, nil),
+		xaVluWithFacts(xaGtypWithFn(fn, xaGtypInitDyn(st0, wlim, w)), ptypes, nil),
 	)
 	w1 := func() any { if (wlim == nil) { return w }; return alTail(alTail(er)) }()
 	inf0 := xaGtypResolveEval(alHead(er), alHead(alTail(er)), nil)
@@ -1993,14 +2029,26 @@ func xaGtypInferFix(names any, funs any, ft2 any, st0 any, hasGen any, msets any
 	}
 }
 
-// True when any element in type list `ts` is a compound pair (`(g ...)`, `(fn ...)`, `(or ...)`, etc.).
+// True when any element in type list `ts` is a compound pair (`(g ...)`, `(fn ...)`, `(or ...)`, etc.), ignoring `("ea")`.
 func xaGtypListHasPairP(ts any) any {
 	if (ts == nil) {
 		return nil
-	} else if pairp(alHead(ts)) {
+	} else if (pairp(alHead(ts)) && (!alTruthy(xaGtypEaP(alHead(ts))))) {
 		return true
 	} else {
 		return xaGtypListHasPairP(alTail(ts))
+	}
+}
+
+// Predicate returning `t` when every element in an evaluated parameter type list is `nil` or explicit `("ea")`.
+// local
+func xaGtypAllAnyP(xs any) any {
+	if (xs == nil) {
+		return true
+	} else if ((!(alHead(xs) == nil)) && (!alTruthy(xaGtypEaP(alHead(xs))))) {
+		return nil
+	} else {
+		return xaGtypAllAnyP(alTail(xs))
 	}
 }
 
@@ -2109,7 +2157,7 @@ func xaGtypChkDefunsIdx(names any, funs any, ft2 any, st0 any, hasGen any, gidx 
 			dyn0 := xaGtypChkLoop(
 				xaGtypChkPushSeq(body, env0, ret, nil),
 				state,
-				xaVluWithFacts(xaGtypInitDyn(st0, wlim, w), ptypes, ret),
+				xaVluWithFacts(xaGtypWithFn(fn, xaGtypInitDyn(st0, wlim, w)), ptypes, ret),
 			)
 			dyn := xaGtypEffTpDrain(state, dyn0)
 			return xaGtypChkDefunsIdx(
@@ -2221,7 +2269,7 @@ func xaGtypBuildMono(ks any, gidx any, tpidx any, efidx any, alltp any, st0 any,
 				return xaGtypBuildMono(alTail(ks), gidx, tpidx, efidx, alltp, st0, acc)
 			} else {
 				hasc := xaGtypListHasPairP(iptypes)
-				allnil := xaGtypAllNilP(iptypes)
+				allnil := xaGtypAllAnyP(iptypes)
 				return xaGtypBuildMono(
 					alTail(ks),
 					gidx,
@@ -2250,7 +2298,7 @@ func xaGtypBuildFt2Norm(ks any, ft2 any, gidx any, hasGen any, st0 any, acc any)
 			rbase := xaGtypNormBase(alTail(fhit))
 			rt := func() any { if (alTruthy(hasGen) && alTruthy(xaTypStypesGenericP(rbase, st0))) { return nil }; return rbase }()
 			hasc := xaGtypListHasPairP(ptypes)
-			allnil := xaGtypAllNilP(ptypes)
+			allnil := xaGtypAllAnyP(ptypes)
 			return xaGtypBuildFt2Norm(
 				alTail(ks),
 				ft2,
@@ -2324,7 +2372,7 @@ func xaGtypCheckModLim(names any, funs any, tops any, ft2 any, st0 any, msets an
 		tdyn := xaGtypChkLoop(
 			xaGtypChkPushSeq(tops, alCons(nil, nil), nil, nil),
 			tstate,
-			xaGtypInitDyn(st0_2, wlim, w3),
+			xaGtypWithFn("<top>", xaGtypInitDyn(st0_2, wlim, w3)),
 		)
 		_dr := xaGtypEffTpDrain(tstate, tdyn)
 		return true

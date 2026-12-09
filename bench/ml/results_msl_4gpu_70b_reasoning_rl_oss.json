@@ -7,7 +7,7 @@
     "interconnect": "PCIe/SYS + symmetric NCCL_SHM_DISABLE=0; Alien-ML PCIe/SHM oneshot/twoshot AllReduce",
     "nccl_version": "2.27.3",
     "nccl_shm_disable": 0,
-    "alien_weight_storage": "W4A16_group128 (18.43-22.62 GiB/GPU peak, real checkpoint)",
+    "alien_weight_storage": "W4A16_group128 (21.48-28.71 GiB/GPU peak, real checkpoint)",
     "pytorch_weight_storage": "BF16_frozen_base (39.56-43.92 GiB/GPU peak; fastest PyTorch TP4 BF16 path)",
     "pytorch_version": "2.8.0+cu128",
     "pytorch_rollout": "shared_prefix_prefill + static_KV + full_80L_TP4_CUDAGraph_decode",
@@ -45,20 +45,20 @@
         "gen_tokens": 2048
       },
       "alien_ml": {
-        "total_ms": 21889.5765,
+        "total_ms": 18771.0968,
         "reps_ms": [
-          21897.5252,
-          21889.5765,
-          21879.1315
+          18767.0133,
+          18771.7625,
+          18771.0968
         ],
-        "rollout_ms": 10145.7784,
-        "ref_ms": 2620.2156,
-        "policy_ms": 9121.5246,
-        "rollout_share_pct": 46.35,
-        "rollout_tok_per_s": 201.86,
+        "rollout_ms": 10064.1691,
+        "ref_ms": 2716.316,
+        "policy_ms": 5988.1514,
+        "rollout_share_pct": 53.62,
+        "rollout_tok_per_s": 203.49,
         "weight_sync_ms": 0.0,
         "model_vram_gib": 12.3833,
-        "vram_peak_gib": 18.4349
+        "vram_peak_gib": 21.4818
       },
       "pytorch": {
         "total_ms": 29586.0917,
@@ -76,8 +76,8 @@
         "model_vram_gib": 34.606,
         "vram_peak_gib": 39.557
       },
-      "speedup_vs_pt": 1.35,
-      "rollout_speedup_vs_pt": 1.93
+      "speedup_vs_pt": 1.58,
+      "rollout_speedup_vs_pt": 1.95
     },
     "grpo_70b_reason_p2_g8_gen256": {
       "config": {
@@ -90,20 +90,20 @@
         "gen_tokens": 4096
       },
       "alien_ml": {
-        "total_ms": 37180.8989,
+        "total_ms": 31086.1907,
         "reps_ms": [
-          37174.3711,
-          37180.8989,
-          37209.1373
+          31085.6657,
+          31086.1907,
+          31100.7649
         ],
-        "rollout_ms": 14256.5949,
-        "ref_ms": 5119.5779,
-        "policy_ms": 17807.0235,
-        "rollout_share_pct": 38.34,
-        "rollout_tok_per_s": 287.31,
+        "rollout_ms": 14189.8141,
+        "ref_ms": 5320.3359,
+        "policy_ms": 11580.0798,
+        "rollout_share_pct": 45.65,
+        "rollout_tok_per_s": 288.66,
         "weight_sync_ms": 0.0,
         "model_vram_gib": 12.3833,
-        "vram_peak_gib": 22.6165
+        "vram_peak_gib": 28.7103
       },
       "pytorch": {
         "total_ms": 43032.8655,
@@ -121,8 +121,8 @@
         "model_vram_gib": 34.606,
         "vram_peak_gib": 43.9174
       },
-      "speedup_vs_pt": 1.16,
-      "rollout_speedup_vs_pt": 1.64
+      "speedup_vs_pt": 1.38,
+      "rollout_speedup_vs_pt": 1.65
     },
     "grpo_70b_reason_p2_g4_gen512": {
       "config": {
@@ -135,20 +135,20 @@
         "gen_tokens": 4096
       },
       "alien_ml": {
-        "total_ms": 43050.3429,
+        "total_ms": 37376.4836,
         "reps_ms": [
-          43050.3429,
-          43053.9529,
-          43045.9656
+          37376.4836,
+          37371.1905,
+          37412.243
         ],
-        "rollout_ms": 22227.0078,
-        "ref_ms": 4647.0576,
-        "policy_ms": 16179.7176,
-        "rollout_share_pct": 51.63,
-        "rollout_tok_per_s": 184.28,
+        "rollout_ms": 22028.0392,
+        "ref_ms": 4826.2639,
+        "policy_ms": 10529.9167,
+        "rollout_share_pct": 58.94,
+        "rollout_tok_per_s": 185.94,
         "weight_sync_ms": 0.0,
         "model_vram_gib": 12.3833,
-        "vram_peak_gib": 21.7738
+        "vram_peak_gib": 27.2582
       },
       "pytorch": {
         "total_ms": 60770.1352,
@@ -166,8 +166,8 @@
         "model_vram_gib": 34.606,
         "vram_peak_gib": 43.0554
       },
-      "speedup_vs_pt": 1.41,
-      "rollout_speedup_vs_pt": 1.93
+      "speedup_vs_pt": 1.63,
+      "rollout_speedup_vs_pt": 1.95
     },
     "grpo_70b_reason_p1_g4_gen1024": {
       "config": {
@@ -180,20 +180,20 @@
         "gen_tokens": 4096
       },
       "alien_ml": {
-        "total_ms": 66183.5439,
+        "total_ms": 60769.8134,
         "reps_ms": [
-          66172.3751,
-          66208.0248,
-          66183.5439
+          60769.8134,
+          60803.8863,
+          60768.9378
         ],
-        "rollout_ms": 46454.5112,
-        "ref_ms": 4408.5329,
-        "policy_ms": 15322.1885,
-        "rollout_share_pct": 70.19,
-        "rollout_tok_per_s": 88.17,
+        "rollout_ms": 46209.2247,
+        "ref_ms": 4570.926,
+        "policy_ms": 10001.1829,
+        "rollout_share_pct": 76.04,
+        "rollout_tok_per_s": 88.64,
         "weight_sync_ms": 0.0,
         "model_vram_gib": 12.3833,
-        "vram_peak_gib": 21.3453
+        "vram_peak_gib": 26.5249
       },
       "pytorch": {
         "total_ms": 89781.0573,
@@ -211,16 +211,16 @@
         "model_vram_gib": 34.606,
         "vram_peak_gib": 42.6268
       },
-      "speedup_vs_pt": 1.36,
-      "rollout_speedup_vs_pt": 1.57
+      "speedup_vs_pt": 1.48,
+      "rollout_speedup_vs_pt": 1.58
     }
   },
   "summary": {
     "alien_wins": 4,
     "total_cells": 4,
-    "avg_speedup_vs_pt_bf16": 1.32,
-    "avg_rollout_speedup_vs_pt_bf16": 1.77,
-    "max_speedup_vs_pt_bf16": 1.41,
+    "avg_speedup_vs_pt_bf16": 1.52,
+    "avg_rollout_speedup_vs_pt_bf16": 1.78,
+    "max_speedup_vs_pt_bf16": 1.63,
     "vram_reduction_factor": 2.79
   }
 }

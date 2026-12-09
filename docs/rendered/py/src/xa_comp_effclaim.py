@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 27 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 40 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -153,9 +153,13 @@ def xa_gtyp_eff_claim_either_p(a, subst):
 
 # True when one call argument needs no unification: an expected `any` takes any actual that owes no effect obligation, and an unknown actual meets any expected type that claims nothing.
 def xa_gtyp_arg_skip_p(ta, tk, dyn):
-    return (
-        (al_bool((tk is None)) and al_bool((xa_gtyp_eff_claim_neg_p(ta, head(dyn)) is None))) or
+    return al_or(
         (
+            al_bool((xa_gtyp_eff_claim_neg_p(ta, head(dyn)) is None))
+            if al_truthy((True if (tk is None) else al_or(xa_gtyp_ja_p(tk), lambda: xa_gtyp_ea_p(tk))))
+            else None
+        ),
+        lambda: (
             al_bool((ta is None)) and
             al_bool((xa_gtyp_eff_cast_bad_p(tk, xa_gtyp_absorb_unk_deep(tk, head(dyn))) is None))
         )
@@ -208,12 +212,15 @@ def xa_gtyp_any_neg_p(ts, subst):
 # `r` no longer owes (the gradual join widened it to `any`, a bare `fn` or a bare container): `(if c 1 pure-g)` is no
 # `any` for `funcall` to feed, and `(if c (vec 1 2) (make-Box pure-g))` no bare `vec` for `at` to read. A result
 # demanding bottom where a side owed the obligation (a function meet taking `(Opt __err__)`) accepts nothing there,
-# so it stands.
+# so it stands. When two non-`any` sides widen to `nil`, preserves join-synthesized provenance `("ja" (d1 d2))` so
+# no enclosing join can later treat that widened `any` as an explicit `any` and wash it into a claiming member.
 def xa_gtyp_join_keep_neg(r, d1, d2, subst):
     if ((al_truthy(xa_gtyp_eff_claim_neg_p(d1, subst)) or al_truthy(xa_gtyp_eff_claim_neg_p(d2, subst))) and
         (xa_gtyp_eff_claim_neg_p(r, subst) is None) and
         (xa_gtyp_bot_pos_loop([cons(r, None)], subst, 0, None) is None)):
-        return xa_gtyp_mk_or([d1, d2])
+        return xa_gtyp_mk_or_in([d1, d2], subst)
+    elif ((r is None) and (not (d1 is None)) and (not (d2 is None))):
+        return xa_gtyp_mk_ja([d1, d2])
     else:
         return r
 
@@ -234,7 +241,7 @@ def xa_gtyp_join_top_keep_neg(t1, t2, res):
 # i64)))`, or an index into a union holding one, would read `f` as `any` for `funcall` to feed an impure callback.
 # Slot 0 of a struct or ADT is its tag, which every generated predicate and accessor reads.
 def xa_gtyp_vecref_neg_chk(hn, t0, idx, state, res):
-    if ((head(res) is None) and
+    if ((xa_gtyp_deref(head(res), head(tail(res))) is None) and
         (not (al_equal(idx, 0) and stringp(t0) and al_truthy(xa_typ_is_struct_p(t0)))) and
         al_truthy(xa_gtyp_eff_claim_neg_p(t0, head(tail(res))))):
         raise RuntimeError(("Type error in " + (state[0] + (": " + (hn + (" cannot type an element of " + (xa_gtyp_fmt_eval(t0, head(tail(res)), None) + (", which holds a value owing an effect obligation (give it a precise type, or read a struct field" + " with a literal index or its accessor)"))))))))
@@ -300,12 +307,26 @@ def xa_gtyp_any_params(n, acc):
     else:
         return xa_gtyp_any_params((n - 1), cons(None, acc))
 
-# Join of a gradual `any` with the other branch's type: the claiming side when that side owes an effect obligation (widening it away would drop it), else `any` as before.
+# Join of an explicit user-written `any` (`("ea")`) with the other branch's type: keeps the claiming side when it owes
+# a negative effect obligation (after message 18 and positive-claim checks in `xa-gtyp-join-any-keep`), else stays `("ea")`.
+def xa_gtyp_join_ea(d1, d2, subst):
+    if (al_truthy(xa_gtyp_ea_p(d1)) and al_truthy(xa_gtyp_eff_claim_neg_p(d2, subst))):
+        return xa_gtyp_join_any_keep(d2, subst)
+    elif (al_truthy(xa_gtyp_ea_p(d2)) and al_truthy(xa_gtyp_eff_claim_neg_p(d1, subst))):
+        return xa_gtyp_join_any_keep(d1, subst)
+    else:
+        return ["ea"]
+
+# Join of an inferred/eliminated gradual `any` (`nil`, not user-written `("ea")`) with the other branch's type: when
+# the other side owes a negative effect obligation, runs `xa-gtyp-join-any-keep`'s guards and materializes the closed
+# union with opaque `"__unk__"` instead of collapsing to the claiming member; otherwise stays `nil`.
 def xa_gtyp_join_any_claim(d1, d2, subst):
     if ((d1 is None) and al_truthy(xa_gtyp_eff_claim_neg_p(d2, subst))):
-        return xa_gtyp_join_any_keep(d2, subst)
+        _k = xa_gtyp_join_any_keep(d2, subst)
+        return xa_gtyp_mk_or_in(["__unk__", d2], subst)
     elif ((d2 is None) and al_truthy(xa_gtyp_eff_claim_neg_p(d1, subst))):
-        return xa_gtyp_join_any_keep(d1, subst)
+        _k = xa_gtyp_join_any_keep(d1, subst)
+        return xa_gtyp_mk_or_in([d1, "__unk__"], subst)
     else:
         return None
 
@@ -321,14 +342,22 @@ def xa_gtyp_join_any_keep(d, subst):
     else:
         return d
 
-# Result of a fold (`map-fold`, `pfold`) whose initial value or step result `d` meets an unknown other side: `d` when
-# it owes a negative effect obligation (the join with `any` keeps it, `xa-gtyp-join-any-claim`), `any` when it makes a
-# positive claim or holds bottom (the unknown side may be returned), else `d`.
-def xa_gtyp_fold_unk_join(d, subst):
+# Result of a fold (`map-fold`, `pfold`) whose unknown side `u` (`("ea")`, `("ja" ...)`, or `nil`) meets concrete `d`:
+# an explicit `("ea")` keeps a negative-obligation `d` (`xa-gtyp-join-any-keep`), while `"ja"` or inferred `nil` closes
+# to an honest union instead of collapsing to `d`; a positive claim or bottom widens to `u`'s kind, else `d`.
+def xa_gtyp_fold_unk_join(u, d, subst):
     if al_truthy(xa_gtyp_eff_claim_neg_p(d, subst)):
-        return xa_gtyp_join_any_claim(None, d, subst)
+        if al_truthy(xa_gtyp_ea_p(u)):
+            return xa_gtyp_join_any_keep(d, subst)
+        elif al_truthy(xa_gtyp_ja_p(u)):
+            return xa_gtyp_mk_or_in([u, d], subst)
+        else:
+            return xa_gtyp_join_any_claim(None, d, subst)
     elif al_truthy(xa_gtyp_claim_bot_p([d], subst)):
-        return None
+        if al_truthy(xa_gtyp_ea_p(u)):
+            return ["ea"]
+        else:
+            return None
     else:
         return d
 
@@ -341,11 +370,25 @@ def xa_gtyp_tp_fn_neg_chk(hn, ft, state, subst):
     else:
         return True
 
-# Refines a surviving closed-union member under a numeric predicate outcome, matching scalar narrowing: a held
-# `fixnump` makes an `int` or `num` member `i64`, a held `integerp` / `numberp` makes a `num` member `int` and a held
-# `f64p` makes it `f64`, while a failed `f64p` leaves a `num` member `int` and a failed `integerp` / `numberp` `f64`.
+# Refines a surviving closed-union member under a predicate outcome, matching scalar narrowing: a held `fixnump` makes
+# `int`, `num`, or `"__unk__"` into `i64`; a held `integerp` / `numberp` makes `num` or `"__unk__"` into `int`; a held
+# `f64p` / `stringp` / `symbolp` refines `"__unk__"` (and `f64p` refines `num`) to its scalar type; and a failed `f64p`
+# or `integerp` / `numberp` narrows `num` to the remaining half.
 def xa_gtyp_or_refine_mem(bn, m, truth):
-    if (al_truthy(truth) and al_equal(bn, "fixnump") and (al_equal(m, "int") or al_equal(m, "num"))):
+    if (al_truthy(truth) and al_equal(m, "__unk__")):
+        if al_equal(bn, "fixnump"):
+            return "i64"
+        elif (al_equal(bn, "integerp") or al_equal(bn, "numberp")):
+            return "int"
+        elif al_equal(bn, "f64p"):
+            return "f64"
+        elif al_equal(bn, "stringp"):
+            return "str"
+        elif al_equal(bn, "symbolp"):
+            return "sym"
+        else:
+            return m
+    elif (al_truthy(truth) and al_equal(bn, "fixnump") and (al_equal(m, "int") or al_equal(m, "num"))):
         return "i64"
     elif (not al_equal(m, "num")):
         return m
@@ -413,4 +456,161 @@ def xa_gtyp_chk_any_args_loop(hn, args, state, dyn):
             raise RuntimeError(("Type error in " + (state[0] + (": argument to " + (hn + (" expected any, got " + xa_gtyp_fmt_eval(ta, head(dyn), None)))))))
         else:
             return xa_gtyp_chk_any_args_loop(hn, tail(args), state, dyn)
+
+# True when `tp` is an explicit user-written gradual `any` term `("ea")`.
+def xa_gtyp_ea_p(tp):
+    return (pairp(tp) and al_equal(head(tp), "ea"))
+
+# True when `tp` is a join-synthesized gradual `any` term `("ja" ms)` carrying concrete source members (or `'over`).
+def xa_gtyp_ja_p(tp):
+    return (pairp(tp) and al_equal(head(tp), "ja"))
+
+# Records `"nil"` in a join-synthesized `any` accumulator without charging the non-nil member budget.
+# local
+def xa_gtyp_ja_add_nil(acc):
+    if (al_eq(acc, sym("ea")) or al_eq(acc, sym("any")) or al_eq(acc, sym("over"))):
+        return acc
+    elif al_truthy(xa_gtyp_or_member_p("nil", head(acc))):
+        return acc
+    else:
+        return cons(cons("nil", head(acc)), tail(acc))
+
+# Adds one member to a join-synthesized `any` accumulator `(rev-members . non-nil-count)` capped at `xa-gtyp-or-lim`;
+# explicit `("ea")` promotes to `'ea`, inferred `nil` poisons to `'any`, and exceeding the budget marks `'over`.
+def xa_gtyp_ja_add(m, acc):
+    if al_eq(acc, sym("ea")):
+        return sym("ea")
+    elif al_truthy(xa_gtyp_ea_p(m)):
+        return sym("ea")
+    elif al_eq(acc, sym("any")):
+        return sym("any")
+    elif (m is None):
+        return sym("any")
+    elif al_eq(acc, sym("over")):
+        return sym("over")
+    elif al_equal(m, "__err__"):
+        return acc
+    elif al_truthy(xa_gtyp_ja_p(m)):
+        if al_eq(nth(1, m), sym("over")):
+            return sym("over")
+        else:
+            return xa_gtyp_ja_add_list(nth(1, m), acc)
+    elif (pairp(m) and al_equal(head(m), "?")):
+        return xa_gtyp_ja_add(nth(1, m), xa_gtyp_ja_add_nil(acc))
+    elif (pairp(m) and al_equal(head(m), "or")):
+        return xa_gtyp_ja_add_list(nth(1, m), acc)
+    elif al_truthy(xa_gtyp_or_member_p(m, head(acc))):
+        return acc
+    elif al_equal(m, "nil"):
+        return cons(cons("nil", head(acc)), tail(acc))
+    elif (tail(acc) >= xa_gtyp_or_lim()):
+        return sym("over")
+    else:
+        return cons(cons(m, head(acc)), (tail(acc) + 1))
+
+# Folds a member list into a join-synthesized `any` accumulator.
+def xa_gtyp_ja_add_list(ms, acc):
+    if (ms is None):
+        return acc
+    else:
+        return xa_gtyp_ja_add_list(tail(ms), xa_gtyp_ja_add(head(ms), acc))
+
+# Builds a join-synthesized gradual `any` term `("ja" ms)` (or `("ja" 'over)` past the union or deep-size budget,
+# `("ea")` when poisoned by explicit `any`, or `nil` when poisoned by inferred `nil` or empty).
+def xa_gtyp_mk_ja(ms):
+    acc = xa_gtyp_ja_add_list(ms, cons(None, 0))
+    if al_eq(acc, sym("ea")):
+        return ["ea"]
+    elif al_eq(acc, sym("any")):
+        return None
+    elif al_eq(acc, sym("over")):
+        return ["ja", sym("over")]
+    elif (head(acc) is None):
+        return None
+    else:
+        rs = reverse(head(acc))
+        if (xa_gtyp_sexp_n([rs], 0, xa_gtyp_ja_deep_lim()) > xa_gtyp_ja_deep_lim()):
+            return ["ja", sym("over")]
+        else:
+            return ["ja", rs]
+
+# Deep-size cap (cons cells, nested join provenance included) of the member list one `("ja" ms)` may carry; a larger
+# list collapses to the fail-closed `("ja" 'over)`, so `"ja"` (one node in the size budget) never hides growth.
+def xa_gtyp_ja_deep_lim():
+    return 256
+
+# Counts the cons cells of the trees on worklist `stk`, stopping once the count passes `lim`.
+def xa_gtyp_sexp_n(stk, n, lim):
+    if (stk is None):
+        return n
+    elif (n > lim):
+        return n
+    elif pairp(head(stk)):
+        return xa_gtyp_sexp_n(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), (n + 1), lim)
+    else:
+        return xa_gtyp_sexp_n(tail(stk), n, lim)
+
+# Drops `"nil"` entries from a member list tail-recursively.
+# local
+def xa_gtyp_drop_nil_loop(ms, acc):
+    if (ms is None):
+        return reverse(acc)
+    elif al_equal(head(ms), "nil"):
+        return xa_gtyp_drop_nil_loop(tail(ms), acc)
+    else:
+        return xa_gtyp_drop_nil_loop(tail(ms), cons(head(ms), acc))
+
+# Removes `"nil"` from a join-synthesized `("ja" ms)` term for truthy short-circuit positions (`or` non-last operands
+# and non-default test-only `cond` clauses), collapsing a lone survivor to itself and an all-`nil` set to `"__err__"`.
+def xa_gtyp_ja_strip_nil(tp):
+    if (not al_truthy(xa_gtyp_ja_p(tp))):
+        return tp
+    else:
+        ms = nth(1, tp)
+        if al_eq(ms, sym("over")):
+            return tp
+        else:
+            rs = xa_gtyp_drop_nil_loop(ms, None)
+            if (rs is None):
+                return "__err__"
+            elif (tail(rs) is None):
+                return head(rs)
+            else:
+                return ["ja", rs]
+
+# Joins two dereferenced branch/slot types when at least one is join-synthesized `("ja" ...)` and neither is explicit
+# `any` (`("ea")`) or inferred `nil`: materializes the honest closed union when the other side owes a negative effect
+# obligation, otherwise extends the join-synthesized provenance.
+def xa_gtyp_join_ja(d1, d2, subst):
+    if (al_truthy(xa_gtyp_ja_p(d1)) and al_truthy(xa_gtyp_ja_p(d2))):
+        return xa_gtyp_mk_ja([d1, d2])
+    elif (al_truthy(xa_gtyp_eff_claim_neg_p(d1, subst)) or al_truthy(xa_gtyp_eff_claim_neg_p(d2, subst))):
+        return xa_gtyp_mk_or_in([d1, d2], subst)
+    else:
+        return xa_gtyp_mk_ja([d1, d2])
+
+# Narrows a join-synthesized `("ja" ms)` local through 1-arg builtin predicate `bn`: container/callable/`pidp` tests
+# filter `ms` member by member (keeping `"ja"` provenance instead of widening to bare `"pair"`/`"vec"`/`"fn"`, and
+# leaving `'over` un-widened), while scalar tests narrow like `nil`.
+def xa_gtyp_narrow_ja_pred(bn, inner, isopt, truth, st0):
+    if al_truthy(xa_str_in(bn, "pairp", "vecp", "__xa_plain_vec_p", "mapp", "pvecp", "functionp", "futurep", "pidp")):
+        ms = nth(1, inner)
+        if (pairp(ms) is None):
+            return None
+        elif al_truthy(truth):
+            sel = xa_gtyp_or_filter_may(bn, ms, st0, None)
+            if (sel is None):
+                return None
+            else:
+                return cons(True, ["ja", sel])
+        else:
+            sel = xa_gtyp_or_filter_keep(bn, ms, st0, None)
+            if al_equal(sel, ms):
+                return None
+            elif ((sel is None) and (isopt is None)):
+                return None
+            else:
+                return cons(True, ["ja", (cons("nil", sel) if al_truthy(isopt) else sel)])
+    else:
+        return xa_gtyp_narrow_pred_type(bn, None, truth, st0)
 

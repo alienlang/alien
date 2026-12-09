@@ -412,6 +412,8 @@ def xac_check_only_conflict_err(opts: XacOpts) -> Any:
         return "--check-only cannot be combined with --lib"
     elif al_truthy(opts.get("strict-c-abi")):
         return "--check-only cannot be combined with --strict-c-abi"
+    elif (not (opts.get("a64-lse") is None)):
+        return ("--check-only cannot be combined with " + ("--no-a64-lse" if al_equal(opts.get("a64-lse"), "off") else "--a64-lse"))
     elif (not (opts.get("assemble") is None)):
         return "--check-only cannot be combined with --assemble"
     else:
@@ -1192,6 +1194,10 @@ def xac_mt_conflict_err(opts: XacOpts) -> Any:
         return cons("jit", ("--jit-aln is not supported on " + tgt))
     elif ((not (nc_flag is None)) and (not (mt_flag is None))):
         return cons("cli", (mt_flag + " cannot be combined with " + nc_flag))
+    elif ((not (opts.get("assemble") is None)) and
+        (not al_truthy(xac_has_action_after_assemble(opts))) and
+        (not (mt_flag is None))):
+        return cons("cli", (mt_flag + " cannot be combined with --assemble"))
     elif ((not al_truthy(xac_elf_exe_target_p(opts))) and (not (opts.get("bin") is None))):
         return cons("compile", ("--out-elf is not supported on " + tgt + " (" + xac_obj_only_hint(opts) + ")"))
     elif (al_truthy(wasm) and (not (xac_link_mode(opts) is None))):

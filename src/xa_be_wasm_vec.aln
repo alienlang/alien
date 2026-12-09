@@ -255,6 +255,15 @@
       ((or (fx= fop 46) (fx= fop 47) (fx= fop 49)) (cons (list 50) body))
       (t body))))
 
+;; True when reversed block body `body` contains any data payload op (anything other than label/align8/align16).
+(def- xa-be-wasm-body-has-payload-p (body)
+  (if (null body)
+    nil
+    (let ((op (car (car body))))
+      (if (or (fx= op 0) (fx= op 50) (fx= op 51))
+        (xa-be-wasm-body-has-payload-p (cdr body))
+        t))))
+
 ;; Split normalized data IR into atomic `(list labels insts)` blocks, keeping `rt_static_roots_start..end` contiguous.
 ;; Fails closed if any data payload appears without a preceding label.
 (def xa-be-wasm-split-data-blocks (ins al lbls body in-roots acc)
@@ -273,12 +282,15 @@
                (cons (list lbls1 (xa-be-wasm-finalize-blk al body1)) acc))
              (xa-be-wasm-split-data-blocks (cdr ins) al lbls1 body1 t acc))))
         ((or (fx= op 50) (fx= op 51))
-         (if (pairp body)
-           (if (null lbls)
-             (error "xa-be-wasm-split-data-blocks: unlabeled data item")
-             (xa-be-wasm-split-data-blocks (cdr ins) (list x) nil nil nil
-               (cons (list lbls (xa-be-wasm-finalize-blk al body)) acc)))
-           (xa-be-wasm-split-data-blocks (cdr ins) (cons x al) lbls body nil acc)))
+         (cond
+           ((xa-be-wasm-body-has-payload-p body)
+            (if (null lbls)
+              (error "xa-be-wasm-split-data-blocks: unlabeled data item")
+              (xa-be-wasm-split-data-blocks (cdr ins) (list x) nil nil nil
+                (cons (list lbls (xa-be-wasm-finalize-blk al body)) acc))))
+           ((pairp body)
+            (xa-be-wasm-split-data-blocks (cdr ins) al lbls (cons x body) nil acc))
+           (t (xa-be-wasm-split-data-blocks (cdr ins) (cons x al) lbls body nil acc))))
         ((fx= op 0)
          (let ((nm (nth 1 x)))
            (cond
@@ -287,7 +299,7 @@
                 (error "xa-be-wasm-split-data-blocks: unlabeled data item")
                 (let ((acc1 (if (pairp lbls) (cons (list lbls (xa-be-wasm-finalize-blk al body)) acc) acc)))
                   (xa-be-wasm-split-data-blocks (cdr ins) (if (pairp body) nil al) (list nm) (list x) t acc1))))
-             ((and (pairp body) (not (fx= (car (car body)) 0)))
+             ((xa-be-wasm-body-has-payload-p body)
               (if (null lbls)
                 (error "xa-be-wasm-split-data-blocks: unlabeled data item")
                 (xa-be-wasm-split-data-blocks (cdr ins) nil (list nm) (list x) nil

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 142 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 147 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -274,9 +274,11 @@ func xaMtyNomClasses(nm any, st0 any) any {
 	}
 }
 
-// Classes a base-type string occupies.
+// Classes a base-type string occupies (`"__unk__"` is an opaque unknown value of any runtime class).
 func xaMtyBaseClasses(m any, st0 any) any {
-	if alTruthy(xaNtCodeP(m)) {
+	if alEqual(m, "__unk__") {
+		return []any{"ANY"}
+	} else if alTruthy(xaNtCodeP(m)) {
 		return xaMtyNtClasses(xaNtCodeName(m), st0)
 	} else if alTruthy(xaStrIn(m, "i64", "fixnum")) {
 		return []any{"FIX"}
@@ -507,9 +509,9 @@ func xaMtyPfxP(s any, pfx any) any {
 // `(__xa_refined T)` because refinement aliases are erased to their base before this point.
 func xaMtyTyTerm(rawt any, cx any) any {
 	if alEqual(xaMpatHn(rawt), "__xa_refined") {
-		return alCons(xaGtypRawEval(nth(1, rawt), nth(2, cx), nth(1, cx), nil), true)
+		return alCons(xaGtypDeref(xaGtypRawEval(nth(1, rawt), nth(2, cx), nth(1, cx), nil), nil), true)
 	} else {
-		return alCons(xaGtypRawEval(rawt, nth(2, cx), nth(1, cx), nil), nil)
+		return alCons(xaGtypDeref(xaGtypRawEval(rawt, nth(2, cx), nth(1, cx), nil), nil), nil)
 	}
 }
 
@@ -517,9 +519,9 @@ func xaMtyTyTerm(rawt any, cx any) any {
 // member with an `any` hole (`(vec any)`, `(fn (any) i64)`) unless it equals `tm`: gradual unification would accept
 // it, but the runtime test checks no element, so the pattern would launder `any` into the narrower type.
 func xaMtySubP(m any, tm any, cx any) any {
-	if (tm == nil) {
+	if ((tm == nil) || alTruthy(xaGtypEaP(tm))) {
 		return true
-	} else if (m == nil) {
+	} else if ((m == nil) || alTruthy(xaGtypEaP(m)) || alEqual(m, "__unk__")) {
 		return nil
 	} else if alEqual(m, tm) {
 		return true
@@ -539,7 +541,9 @@ func xaMtyHolesP(stk any, subst any, n any) any {
 	} else {
 		d := xaGtypDeref(alHead(stk), subst)
 		rem := alTail(stk)
-		if (pairp(d) &&
+		if ((n > 0) && (d == nil)) {
+			return true
+		} else if (pairp(d) &&
 			alTruthy(xaStrIn(alHead(d), "g", "h", "m")) &&
 			pairp(alTail(d)) &&
 			pairp(alTail(alTail(d)))) {
@@ -1454,7 +1458,7 @@ func xaMtyAdmHint(m any, nt any, cx any) any {
 		return " (a newtype is erased to its base representation, so no runtime test tells them apart)"
 	} else if alTruthy(xaMtyRigidP(m)) {
 		return " (its values may have any representation, so no runtime test tells them apart)"
-	} else if (m == nil) {
+	} else if ((m == nil) || alEqual(m, "__unk__")) {
 		return " (an any value may be a vector forging its header, so no runtime test decides it; give the value a precise type)"
 	} else {
 		return alCat(" (match ", alCat(xaMtyFmt(m, cx), " first or test the elements)"))
@@ -1564,9 +1568,10 @@ func xaMtyNomForgeP(s any, m any, cls any, cx any) any {
 // plain vector that may hold the header (`xa-mty-vec-sym-p`) when `nm` is inexact (parameterized, or holding a refined
 // newtype or an effect claim) or its slots do not soundly fill the fields (`xa-mty-vec-forge-bad-p`; the header test
 // checks the tag and the length, never a field, while no plain vector passes the test of a raw unboxed struct,
-// `xa-mty-raw-struct-p`), a value of a known type whose classes are unknown (`xa-mty-rigid-p`), or an `any` value
-// when no unknown value may be cast to `nm` (`xa-gtyp-eff-cast-bad-p`) or, under `--strict-types`, when the pattern
-// would type a declared field (`xa-mty-payload-p`), the rules type patterns and calls follow.
+// `xa-mty-raw-struct-p`), a value of a known type whose classes are unknown (`xa-mty-rigid-p`), or an `any` / `"__unk__"`
+// value when no unknown value may be cast to `nm` (`xa-gtyp-eff-cast-bad-p`), when `m` is `"__unk__"` on a boxed nominal,
+// or under `--strict-types` when a boxed nominal pattern would type a declared field (`xa-mty-payload-p`). Unboxed raw
+// structs are exempt for both `any` and `"__unk__"` because their module-qualified raw tag cannot be forged by a vector.
 func xaMtyForgeP(nm any, v any, m any, cls any, cx any) any {
 	nt := xaMtyOpenAdt(alCat("struct:", nm), cx)
 	if alEqual(cls, "VEC") {
@@ -1586,12 +1591,22 @@ func xaMtyForgeP(nm any, v any, m any, cls any, cx any) any {
 			xaMtyRigidP(m),
 			func() any {
 				return alOr(
-					xaGtypEffCastBadP(nt, nth(0, cx)),
+					(alEqual(m, "__unk__") && (xaMtyRawStructP(nm, cx) == nil)),
 					func() any {
-						return alAnd(
-							(m == nil),
+						return alOr(
+							xaGtypEffCastBadP(nt, nth(0, cx)),
 							func() any {
-								return alAnd(xaGtypSubstStrictP(nth(0, cx)), func() any { return xaMtyPayloadP(nm, v, cx) })
+								return alAnd(
+									(m == nil),
+									func() any {
+										return alAnd(
+											(xaMtyRawStructP(nm, cx) == nil),
+											func() any {
+												return alAnd(xaGtypSubstStrictP(nth(0, cx)), func() any { return xaMtyPayloadP(nm, v, cx) })
+											},
+										)
+									},
+								)
 							},
 						)
 					},
@@ -1785,7 +1800,12 @@ func xaMtySlotOkP(s any, f any, cx any) any {
 				(xaGtypSubstStrictP(nth(0, cx)) == nil),
 				func() any {
 					return alAnd(
-						alOr((s == nil), func() any { return xaMtyHolesP([]any{s}, nth(0, cx), 0) }),
+						alOr(
+							(xaGtypDeref(s, nth(0, cx)) == nil),
+							func() any {
+								return xaMtyHolesP([]any{s}, nth(0, cx), 0)
+							},
+						),
 						func() any {
 							return (!(alHead(xaGtypUnifyOne(s, f, nth(3, cx))) == nil))
 						},
@@ -1973,6 +1993,149 @@ func xaMtyChkNomMember(t0 any, nm any, cx any) any {
 	}
 }
 
+// Resolves an ADT discriminant integer `tagk` to `(adt-name . variant-name)` via `st0`, or nil when unknown.
+func xaMtyTagVarInfo(tagk any, st0 any) any {
+	dt := xaSbGetVal(alCat("datatag:", alStr(tagk)), st0)
+	if (stringp(dt) && alTruthy(xaTypIsStructP(dt))) {
+		adt := alSub(dt, 7, alLen(dt))
+		dhit := xaSbGetVal(alCat("data:", adt), st0)
+		tm := xaSbGetVal(alCat(" ?typmeta:", adt), st0)
+		if (pairp(dhit) && numberp(alHead(dhit)) && pairp(tm) && pairp(nth(2, tm))) {
+			idx := (tagk - alHead(dhit))
+			rvs := nth(2, tm)
+			if ((idx >= 0) && (idx < xaListLen(rvs))) {
+				v := nth(idx, rvs)
+				return alCons(adt, stringDowncase(alStr(func() any { if pairp(v) { return alHead(v) }; return v }())))
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Runs `xa-mty-chk-nom-adm` for a legacy struct/variant pattern when local `vnm` contains opaque `"__unk__"`.
+func xaMtyChkLegacyUnkNom(vnm any, sum any, pat any, env any, state any, dyn any) any {
+	hit := xaAvlGet(vnm, alHead(env))
+	if (hit == nil) {
+		return true
+	} else {
+		st := xaGtypDeref(alTail(hit), alHead(dyn))
+		ms := xaMtyMembers(st, alHead(dyn))
+		if (xaMpatMemberEqualP("__unk__", ms) == nil) {
+			return true
+		} else {
+			cx := xaMtyCx(state, dyn)
+			atoms := xaMtyAtoms(ms, 0, nth(1, cx), nil)
+			return xaMtyChkNomAdm(sum, pat, atoms, ms, st, cx)
+		}
+	}
+}
+
+// Admissibility check for a legacy `match` boxed-struct or ADT-variant header `and`-test against `"__unk__"`,
+// emitting the clean typed-match diagnostic before the lowered `vec-len`/`vec-ref` checks run.
+func xaMtyChkLegacyAnd(expr any, env any, state any, dyn any) any {
+	spr := xaStructMatchTestPair(expr)
+	if (!(spr == nil)) {
+		return xaMtyChkLegacyUnkNom(
+			alHead(spr),
+			[]any{"struct", alTail(spr), true},
+			alSym(alTail(spr)),
+			env,
+			state,
+			dyn,
+		)
+	} else if (alEqual(xaListLen(alTail(expr)), 2) &&
+		pairp(nth(1, expr)) &&
+		alEqual(xaListLen(alTail(nth(1, expr))), 1) &&
+		symbolp(nth(1, nth(1, expr))) &&
+		pairp(nth(2, expr)) &&
+		symbolp(alHead(nth(2, expr))) &&
+		alEqual(alStr(alHead(nth(2, expr))), "and") &&
+		alEqual(xaListLen(alTail(nth(2, expr))), 2)) {
+		p2b := nth(2, nth(2, expr))
+		if (pairp(p2b) &&
+			symbolp(alHead(p2b)) &&
+			alEqual(alStr(alHead(p2b)), "__xa_b_eq") &&
+			alEqual(xaListLen(alTail(p2b)), 2) &&
+			numberp(nth(2, p2b))) {
+			vi := xaMtyTagVarInfo(nth(2, p2b), alVecRef(state, 3))
+			if (vi == nil) {
+				return true
+			} else {
+				return xaMtyChkLegacyUnkNom(
+					alStr(nth(1, nth(1, expr))),
+					[]any{"var", alHead(vi), alTail(vi), true},
+					alSym(alTail(vi)),
+					env,
+					state,
+					dyn,
+				)
+			}
+		} else {
+			return true
+		}
+	} else {
+		return true
+	}
+}
+
+// Tail-recursive arm loop for `xa-mty-chk-legacy-case` checking each numeric ADT tag clause against `"__unk__"`.
+func xaMtyChkLegacyCaseArms(cls any, atoms any, ms any, st any, cx any) any {
+	if (cls == nil) {
+		return true
+	} else {
+		cl := alHead(cls)
+		ks := func() any { if pairp(cl) { return alHead(cl) }; return nil }()
+		if (pairp(ks) && (alTail(ks) == nil) && numberp(alHead(ks))) {
+			vi := xaMtyTagVarInfo(alHead(ks), nth(1, cx))
+			_c := func() any { if (vi == nil) { return true }; return xaMtyChkNomAdm([]any{"var", alHead(vi), alTail(vi), true}, alSym(alTail(vi)), atoms, ms, st, cx) }()
+			return xaMtyChkLegacyCaseArms(alTail(cls), atoms, ms, st, cx)
+		} else {
+			return xaMtyChkLegacyCaseArms(alTail(cls), atoms, ms, st, cx)
+		}
+	}
+}
+
+// Admissibility check for a legacy `match` ADT jump-table `case` against `"__unk__"`, emitting the clean typed-match
+// diagnostic before the lowered `vec-len`/`vec-ref` tag probe runs.
+func xaMtyChkLegacyCase(scrut any, cls any, env any, state any, dyn any) any {
+	if (pairp(scrut) &&
+		alEqual(alHead(scrut), alSym("if")) &&
+		alEqual(xaListLen(alTail(scrut)), 3) &&
+		alEqual(nth(3, scrut), -1)) {
+		vref := nth(2, scrut)
+		if (pairp(vref) &&
+			symbolp(alHead(vref)) &&
+			alEqual(alStr(alHead(vref)), "__xa_b_vec-ref") &&
+			alEqual(xaListLen(alTail(vref)), 2) &&
+			symbolp(nth(1, vref)) &&
+			alEqual(nth(2, vref), 0)) {
+			hit := xaAvlGet(alStr(nth(1, vref)), alHead(env))
+			if (hit == nil) {
+				return true
+			} else {
+				st := xaGtypDeref(alTail(hit), alHead(dyn))
+				ms := xaMtyMembers(st, alHead(dyn))
+				if (xaMpatMemberEqualP("__unk__", ms) == nil) {
+					return true
+				} else {
+					cx := xaMtyCx(state, dyn)
+					atoms := xaMtyAtoms(ms, 0, nth(1, cx), nil)
+					return xaMtyChkLegacyCaseArms(cls, atoms, ms, st, cx)
+				}
+			}
+		} else {
+			return true
+		}
+	} else {
+		return true
+	}
+}
+
 // Analysis context from the checker state and the current `dyn`.
 func xaMtyCx(state any, dyn any) any {
 	return []any{alHead(dyn), alVecRef(state, 3), alVecRef(state, 7), dyn, alVecRef(state, 0)}
@@ -2057,7 +2220,8 @@ func xaMtyJoinFold(ts any, dyn any, bailP any) any {
 		r := xaGtypJoin2(alHead(ts), nth(1, ts), dyn)
 		if (alTruthy(bailP) &&
 			pairp(alTail(alTail(ts))) &&
-			((alHead(r) == nil) || alTruthy(xaMtyLooseP(alHead(r), alHead(alTail(r)))))) {
+			((xaGtypDeref(alHead(r), alHead(alTail(r))) == nil) ||
+				alTruthy(xaMtyLooseP(alHead(r), alHead(alTail(r)))))) {
 			return alCons(nil, alTail(r))
 		} else {
 			return xaMtyJoinFold(alCons(alHead(r), alTail(alTail(ts))), alTail(r), bailP)
@@ -2073,7 +2237,7 @@ func xaMtyJoinFold(ts any, dyn any, bailP any) any {
 func xaMtyJoinLossyP(r any, ts any, subst any) any {
 	if alTruthy(xaMtyAnyCandP(ts, subst)) {
 		return nil
-	} else if (r == nil) {
+	} else if (xaGtypDeref(r, subst) == nil) {
 		return true
 	} else if (xaMtyLooseP(r, subst) == nil) {
 		return nil
@@ -2170,7 +2334,7 @@ func xaMtyClip(idxs any, ms any, term any, cx any, acc any) any {
 // `(record (:f any))`, ...) widens `m`, so a function inside `m` expecting a refined newtype would then take any value
 // (message 18) and a value owing a negative effect obligation would lose it; both are refused.
 func xaMtyChkWiden(m any, term any, cx any) any {
-	if (m == nil) {
+	if ((m == nil) || alTruthy(xaGtypEaP(m))) {
 		return term
 	} else {
 		_nt := xaNtGchkRefinedIn(m, term, nth(1, cx), nth(0, cx))
