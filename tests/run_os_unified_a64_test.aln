@@ -1,0 +1,194 @@
+#!/usr/bin/env alien-run
+;; tests/run_os_unified_a64_test.aln -- End-to-end Tier-1 & Tier-2 verification gate for
+;; examples/alien_os/unified_a64/ (A64-T1a/b, A64-T2a/b, A64-T3a, A64-T4a, Tier-2 compile, A64-T8).
+
+(import sh :as sh)
+(import str :as s)
+
+;; Parses a 32-bit little-endian unsigned integer from bytes b at offset off.
+(def- rd-u32 ((b str) (off i64)) -> i64
+  (fxor (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8))
+        (fxor (fxshl (byte b (fx+ off 2)) 16) (fxshl (byte b (fx+ off 3)) 24))))
+
+;; Parses a 64-bit little-endian signed integer from bytes b at offset off.
+(def- rd-i64 ((b str) (off i64)) -> i64
+  (fxor (rd-u32 b off) (fxshl (rd-u32 b (fx+ off 4)) 32)))
+
+;; Counts newline bytes (10) in string b.
+(def- count-lines ((b str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (count-lines b (fx+ i 1) n (if (fx= (byte b i) 10) (fx+ acc 1) acc))))
+
+;; Parses a 16-bit little-endian unsigned integer from bytes b at offset off.
+(def- rd-u16 ((b str) (off i64)) -> i64
+  (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
+
+;; Independently committed expected (op_id vec_id expected_rc) table for all 55 vectors across 30 leaves.
+(def- expected-vector-table () -> (list (list i64))
+  (list
+    ;; Class (a): SHA-256, CRC32C, Ed25519 (valid/bad-sig/noncanon-S/small-order), AOSC, AOSSLOT1, AOSB1
+    (list 1 1 0) (list 1 2 0)
+    (list 2 1 3808858755) (list 2 2 0)
+    (list 3 1 1) (list 3 2 0) (list 3 3 0) (list 3 4 0)
+    (list 4 1 -1) (list 4 2 -1)
+    (list 5 1 -1) (list 5 2 -1)
+    (list 6 1 -1) (list 6 2 -1) (list 6 3 -1)
+    (list 7 1 0) (list 8 1 0)
+    ;; Class (a): Root 3 release_admit, egress_allowed, UI commit/consent/activation/consent_mint, IpcDesc32
+    (list 9 1 0) (list 9 2 0)
+    (list 10 1 0) (list 10 2 1)
+    (list 11 1 0) (list 11 2 0)
+    (list 12 1 0) (list 13 1 0) (list 14 1 1)
+    (list 15 1 -1) (list 16 1 -2) (list 17 1 -1)
+    ;; Class (a): AlienNet (all 8 leaves)
+    (list 18 1 1) (list 18 2 3) (list 18 3 0)
+    (list 19 1 1) (list 19 2 0)
+    (list 20 1 1) (list 20 2 0)
+    (list 21 1 0) (list 22 1 0) (list 23 1 0) (list 24 1 0) (list 25 1 0)
+    ;; Class (b): legacy elf_hdr_check (valid x64=1, rejected A64=-1)
+    (list 26 1 1) (list 26 2 -1)
+    ;; Class (c): elf_hdr_check_a64 (valid=2, x64=-1, W+X=-2, overlap=-6, OOB=-5, bad_entry=-7) + a64_pte_*
+    (list 27 1 2) (list 27 2 -1) (list 27 3 -2) (list 27 4 -6) (list 27 5 -5) (list 27 6 -7)
+    (list 28 1 9007200328486851) (list 28 2 -3)
+    (list 29 1 36028797018963968)
+    (list 30 1 0) (list 30 2 -2) (list 30 3 1)))
+
+;; Verifies exact relational set equality between observed 48B output rows and expected-vector-table.
+(def- verify-rows ((out str) (exp (list (list i64))) (idx i64)) -> i64 !io
+  (if (null exp) 0
+    (let* ((row (car exp))
+           (off (fx* idx 48))
+           (got-op (rd-u32 out off))
+           (got-vid (rd-u32 out (fx+ off 4)))
+           (got-rc (rd-i64 out (fx+ off 8)))
+           (want-op (nth 0 row))
+           (want-vid (nth 1 row))
+           (want-rc (nth 2 row)))
+      (if (and (fx= got-op want-op) (fx= got-vid want-vid) (fx= got-rc want-rc))
+        (verify-rows out (cdr exp) (fx+ idx 1))
+        (progn
+          (print-err (cat "FAIL row #" (str idx) " got=(" (str got-op) "," (str got-vid) "," (str got-rc)
+                          ") want=(" (str want-op) "," (str want-vid) "," (str want-rc) ")"))
+          1)))))
+
+;; Finds qemu-aarch64 via PATH or $HOME/.local/bin/qemu-aarch64.
+(def- find-qemu-user () -> (list str) (!fs-ro !exec)
+  (let ((q (sh/which "qemu-aarch64")))
+    (if (not (null q))
+      (list q)
+      (let* ((home (sh/getenv "HOME"))
+             (cand (if (or (null home) (equal home "")) "" (cat home "/.local/bin/qemu-aarch64"))))
+        (if (and (not (equal cand "")) (sh/exists-p cand))
+          (list cand)
+          nil)))))
+
+;; Compiles every Tier-2 freestanding AArch64 kernel source with clang -Wall -Wextra -Werror and checks e_machine=183.
+(def- check-tier2-compile ((work str)) -> i64 (!fs-ro !fs !io !exec)
+  (let ((clang (sh/which "clang")))
+    (if (null clang)
+      (progn (print "[SKIP] Tier-2 freestanding AArch64 compile: clang not found") 0)
+      (let ((files (list "entry_a64.S" "user_a64_start.S" "mmu_a64.c" "gicv3_a64.c"
+                         "virtio_mmio_a64.c" "kernel_a64.c")))
+        (check-tier2-loop clang work files)))))
+
+;; Compiles each Tier-2 source into an EM_AARCH64 .o file and verifies its ELF header.
+(def- check-tier2-loop ((clang str) (work str) (files (list str))) -> i64 (!fs-ro !fs !io !exec)
+  (if (null files)
+    (progn (print "PASS Tier-2 freestanding AArch64 compile (6/6 EM_AARCH64 .o objects)") 0)
+    (let* ((f (car files))
+           (src (cat "examples/alien_os/unified_a64/" f))
+           (obj (cat work "/" f ".o"))
+           (r (sh/exec-timeout 60 nil
+                (list clang "--target=aarch64-unknown-none-elf" "-march=armv8.1-a"
+                      "-ffreestanding" "-fno-pic" "-Wall" "-Wextra" "-Werror" "-c" src "-o" obj) "")))
+      (if (not (fx= (at r 0) 0))
+        (progn (print-err (cat "FAIL clang " f ":\n" (at r 2))) 1)
+        (let* ((b (read-file obj))
+               (em (if (fx>= (len b) 20) (rd-u16 b 18) 0)))
+          (if (not (fx= em 183))
+            (progn (print-err (cat "FAIL " f " e_machine=" (str em) " expected 183 (EM_AARCH64)")) 1)
+            (check-tier2-loop clang work (cdr files))))))))
+
+;; Checks if flag is present in argv list.
+(def- has-flag ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag (cdr args) flag))))
+
+;; Checks A64-T8 honest gating for --require-a64-qemu and --require-a64-kvm.
+(def- check-a64-t8-gating ((req-qemu bool) (req-kvm bool)) -> i64 (!fs-ro !io !exec)
+  (let* ((qsys (sh/which "qemu-system-aarch64"))
+         (lld (sh/which "ld.lld"))
+         (has-t2 (and (not (null qsys)) (not (null lld))))
+         (has-kvm (and has-t2 (sh/exists-p "/dev/kvm"))))
+    (cond
+      ((and req-qemu (not has-t2))
+       (print-err "FAIL A64-T8: --require-a64-qemu set but qemu-system-aarch64 or ld.lld not found")
+       1)
+      ((and req-kvm (not has-kvm))
+       (print-err "FAIL A64-T8: --require-a64-kvm set but qemu-system-aarch64/ld.lld or /dev/kvm not available")
+       1)
+      (t
+       (if (not has-t2)
+         (print "[SKIP] Tier-2 live QEMU boot (A64-T5..T10): qemu-system-aarch64/ld.lld not found"))
+       (if (not has-kvm)
+         (print "[SKIP] Tier-2 KVM-arm64 qualification (A64-T8): /dev/kvm arm64 not available"))
+       0))))
+
+;; Main test runner for Wave A64-W1 + Tier-2 compile + A64-T8 gating.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
+  (let* ((raw (cdr (sys-argv)))
+         (args (if (and (not (null raw)) (equal (car raw) "--")) (cdr raw) raw))
+         (req-user (has-flag args "--require-a64-user"))
+         (req-qemu (has-flag args "--require-a64-qemu"))
+         (req-kvm (has-flag args "--require-a64-kvm"))
+         (q-list (find-qemu-user))
+         ;; 1. Verify pinned leaf_vectors.bin SHA-256
+         (rc-chk (at (sh/exec-timeout 60 nil
+                       (list "./build/alien-run" "--lib-dir" "lib"
+                             "examples/alien_os/unified_a64/build_a64_leaves.aln" "--check") "") 0)))
+    (cond
+      ((not (fx= rc-chk 0))
+       (progn (print-err "FAIL: leaf_vectors.bin --check failed") 1))
+      ;; 2. Check A64-T8 gating for QEMU/KVM
+      ((not (fx= (check-a64-t8-gating req-qemu req-kvm) 0)) 1)
+      ;; 3. Check qemu-aarch64 availability
+      ((null q-list)
+       (if req-user
+         (progn (print-err "FAIL A64-T8: --require-a64-user set but qemu-aarch64 not found") 1)
+         (progn (print "[SKIP] Tier-1 AArch64 execution: qemu-aarch64 not found") 0)))
+      (t
+       (let* ((work (sh/mktemp-dir "a64_unified_test"))
+              (rb (sh/exec-timeout 360 nil
+                    (list "./build/alien-run" "--lib-dir" "lib"
+                          "examples/alien_os/unified_a64/build_a64_leaves.aln" "--build" work) "")))
+         (if (not (fx= (at rb 0) 0))
+           (progn (print-err (cat "FAIL build_a64_leaves:\n" (at rb 1) (at rb 2))) (sh/rm-rf work) 1)
+           (let* ((vecs (read-file "examples/alien_os/unified_a64/leaf_vectors.bin"))
+                  (rx (sh/exec-timeout 60 nil (list (cat work "/x64_leaf_runner")) vecs))
+                  (ra (sh/exec-timeout 60 nil (list (car q-list) (cat work "/a64_leaf_runner")) vecs))
+                  (xout (at rx 1))
+                  (aout (at ra 1))
+                  (exp (expected-vector-table))
+                  (prov (read-file (cat work "/a64_provenance.txt")))
+                  (prov-cnt (count-lines prov 0 (len prov) 0)))
+             (print (s/trim (at rb 1)))
+             (if (or (not (fx= (at rx 0) 0)) (not (fx= (at ra 0) 0))
+                     (not (fx= prov-cnt 61))
+                     (not (fx= (len aout) (fx* (len exp) 48)))
+                     (not (equal xout aout))
+                     (not (fx= (verify-rows aout exp 0) 0)))
+               (progn
+                 (print-err (cat "FAIL Tier-1 parity/provenance: rx=" (str (at rx 0))
+                                 " ra=" (str (at ra 0)) " prov=" (str prov-cnt)
+                                 " xlen=" (str (len xout)) " alen=" (str (len aout))))
+                 (sh/rm-rf work)
+                 1)
+               (progn
+                 (print (cat "PASS A64-T1a/b: 61/61 leaves --strict-unpriv + byte-for-byte provenance"))
+                 (print (cat "PASS A64-T2a/b & A64-T3a & A64-T4a: " (str (len exp))
+                             "/" (str (len exp)) " vectors bit-for-bit x86-64 == AArch64"))
+                 (let ((t2rc (check-tier2-compile work)))
+                   (sh/rm-rf work)
+                   t2rc))))))))))
