@@ -163,7 +163,11 @@
                   (rt/ref-tokenize (rt/init-reftok 3 (sparse-f3-vocab-loop 0 4 241 nil) (sparse-f3-merges)
                                                    (tu/unicode-ranges-vec) (tu/unicode-range-count))
                                    (cat "!" (cat (bs (list 4)) "!")) nil)
-                  (list 256)))))
+                  (list 256))
+            (list "f1 empty ordinary token does not match empty piece"
+                  (rt/ref-bpe-piece (rt/init-reftok 1 (append (std-vocab) (list (cons "" nil))) (std-merges)
+                                                    (tu/unicode-ranges-vec) (tu/unicode-range-count)) "")
+                  nil))))
     (check-exp-loop cases)))
 
 ;; Verify each (label got want) tuple.
@@ -255,10 +259,13 @@
     (build-dense-f1-vocab (fx+ i 1)
                           (cons (cons (cat "pppppppppppppppp_" (cat (hex2 (fxmod i 255)) (str i))) nil) acc))))
 
-;; Qwen3-style flagged vocab: 256 bytes + merged tokens + CONTROL "<|im_end|>" (1) + USER_DEFINED "<think>" (2).
+;; Qwen3-style flagged vocab: 256 bytes + merged tokens + CONTROL/USER_DEFINED prefix, overlap, & UTF-8 tokens.
 (def- qwen3-ud-vocab ((vs (list (pair str bool))) (acc (list (pair str i64)))) -> (list (pair str i64))
   (if (null vs)
-    (append (reverse acc) (list (cons "<|im_end|>" 1) (cons "<think>" 2)))
+    (append (reverse acc)
+            (list (cons "<|im_end|>" 1) (cons "<think>" 2) (cons "<|a|>b" 2)
+                  (cons "<|u|>" 2) (cons "<|u|>c" 1) (cons "a<think>" 1)
+                  (cons (bs (list 226 156 147)) 2)))
     (qwen3-ud-vocab (cdr vs) (cons (cons (car (car vs)) (if (cdr (car vs)) 1 0)) acc))))
 
 ;; Encode one negative tokenizer-validation model (n_cases = 0xFFFFFFFF -> must fail ampk_validate_tokenizer).
@@ -285,7 +292,7 @@
 (def- sparse-f3-merges () -> (list (list i64))
   (list (list 33 33 256 0) (list 144 128 257 1)))
 
-;; Build all 15 test models (10 valid + 5 negative validator models) and write tok_cases.bin; returns (r1 r2 r3).
+;; Build all 17 test models (10 valid + 7 negative validator models) and write tok_cases.bin; returns (r1 r2 r3).
 (def- emit-tok-fixture ((path str)) -> (list rt/RefTok) !fs
   (let* ((rv (tu/unicode-ranges-vec))
          (nr (tu/unicode-range-count))
@@ -342,11 +349,15 @@
          (c-wh (list (enc-neg-case "hello" 0 16 4))) ;; Whisper family 4 -> AMPK_ERR_UNSUPPORTED (4)
          ;; Legacy / decode-only text package (ranges == 0): opens cleanly, token_bytes works, ampk_tokenize returns UNSUPPORTED (4).
          (c-dec (list (enc-neg-case "hello" 0 16 4)))
-         ;; Model 8: Qwen3 USER_DEFINED "<think>" (flag=2) + CONTROL "<|im_end|>" (flag=1) in BOTH flags=0 and flags=1!
+         ;; Model 8: Qwen3 USER_DEFINED vs CONTROL prefix/overlap/UTF-8 stress in BOTH flags=0 and flags=1!
          (qv (qwen3-ud-vocab sv nil))
          (rq (rt/init-reftok-flags 2 qv sm rv nr))
+         (utf-chk (bs (list 226 156 147)))
          (cq (list (enc-pos-case rq "<think>hello<|im_end|>" nil)
-                   (enc-pos-case rq "<think>hello<|im_end|>" t)))
+                   (enc-pos-case rq "<think>hello<|im_end|>" t)
+                   (enc-pos-case rq "<|a|>b<|u|>ca<think>" nil)
+                   (enc-pos-case rq "<|a|>b<|u|>ca<think>" t)
+                   (enc-pos-case rq (cat "x" (cat utf-chk "<|u|>")) nil)))
          ;; Model 9: Family 1 dense-prefix + duplicate ordinary token stress (791 tokens -> O(V log V) sort + lowest-ID wins).
          (dv (build-dense-f1-vocab 0 nil))
          (rd (rt/init-reftok 1 dv sm rv nr))
@@ -382,7 +393,12 @@
          ;;   Model 15: Family 3 missing newline '\n' (10) -> AMPK_ERR_FORMAT
          (bad-f3-ascii (sparse-f3-vocab-loop 0 97 97 nil))
          (bad-f3-nl (sparse-f3-vocab-loop 0 10 10 nil))
-         (bin (bytes-concat (list (ad/le32 1414482737) (ad/le32 15)
+         ;; Model 16: Negative validator model with zero-length ordinary merge operand ("" + "a" -> "a") must be rejected!
+         (emp-v (append sv (list (cons "" nil))))
+         (bad-merge-emp (list (list (len sv) 97 97 0)))
+         ;; Model 17: the mirror case ("a" + "" -> "a", zero-length right operand) must be rejected too!
+         (bad-merge-emp-r (list (list 97 (len sv) 97 0)))
+         (bin (bytes-concat (list (ad/le32 1414482737) (ad/le32 17)
                                   (enc-model 1 sv sm rb nr c1)
                                   (enc-model 2 sv sm rb nr c2)
                                   (enc-model 3 sv sm rb nr c3)
@@ -397,7 +413,9 @@
                                   (enc-bad-model 1 sf3v sf3m rb nr)
                                   (enc-bad-model 2 sf3v sf3m rb nr)
                                   (enc-bad-model 3 bad-f3-ascii sf3m rb nr)
-                                  (enc-bad-model 3 bad-f3-nl sf3m rb nr)))))
+                                  (enc-bad-model 3 bad-f3-nl sf3m rb nr)
+                                  (enc-bad-model 1 emp-v bad-merge-emp rb nr)
+                                  (enc-bad-model 1 emp-v bad-merge-emp-r rb nr)))))
     (write-file path bin)
     (list r1 r2 r3)))
 
