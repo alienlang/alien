@@ -21,7 +21,10 @@
           g4config-k-eq-v g4config-layer-types
           g4-config-31b g4-config-mini g4-parse-config-json g4-layer-full-p
           nvfp4-prepare! nvfp4-dequant-bf16! nvfp4-gemv-bf16! nvfp4-gemm-bf16!
-          g4-embed-scale! g4-rmsnorm! g4-post-norm-res! g4-geglu! g4-softcap!
+          nvfp4-gate-up-geglu-bf16! nvfp4-gemm-splitk-bf16!
+          nvfp4-deq-async! nvfp4-deq-wait! nvfp4-deq-mark! nvfp4-deq-sync!
+          g4-bf16-gemv-m1!
+          g4-embed-scale! g4-rmsnorm! g4-post-norm-res! g4-post-norm-res-rmsnorm! g4-geglu! g4-softcap!
           g4-rope-table! g4-qk-norm-rope-kv! g4-attn-prefill! g4-attn-decode!
           g4-step-inc! g4-argmax! g4-kv-copy-ring! g4-slice-last-bf16!
           G4Layer make-g4layer g4layer-is-full g4layer-in-norm g4layer-post-attn-norm
@@ -189,6 +192,44 @@
     (g4-rpc! sess (string-join (list "NVFP4_GEMM_BF16" (str x) (str w) (str s1) (str s2)
                                      (str res) (str out) (str m) (str n) (str k)) " ")))
 
+  ;; Fused native NVFP4 Gate+Up+GeGLU (M <= 64) directly into BF16[M,N].
+  (def nvfp4-gate-up-geglu-bf16! ((sess rt/RtSession) (x i64) (gw i64) (gs1 i64) (gs2 i64)
+                                  (uw i64) (us1 i64) (us2 i64) (out i64) (m i64) (n i64) (k i64))
+    -> (pair sym any) (!io !net !try)
+    (g4-rpc! sess (string-join (list "NVFP4_GATE_UP_GEGLU_BF16" (str x) (str gw) (str gs1) (str gs2)
+                                     (str uw) (str us1) (str us2) (str out) (str m) (str n) (str k)) " ")))
+
+  ;; Split-K 3-stage Tensor-Core native NVFP4 GEMM (M <= 64) with deterministic FP32 partial reduce.
+  (def nvfp4-gemm-splitk-bf16! ((sess rt/RtSession) (x i64) (w i64) (s1 i64) (s2 i64) (res i64)
+                                (scratch i64) (out i64) (m i64) (n i64) (k i64) (splits i64))
+    -> (pair sym any) (!io !net !try)
+    (g4-rpc! sess (string-join (list "NVFP4_GEMM_SPLITK_BF16" (str x) (str w) (str s1) (str s2)
+                                     (str res) (str scratch) (str out) (str m) (str n) (str k)
+                                     (str splits)) " ")))
+
+  ;; Launches NVFP4 BF16 dequantization on the async aux stream into ping-pong slot (0 or 1).
+  (def nvfp4-deq-async! ((sess rt/RtSession) (w i64) (s1 i64) (s2 i64) (out i64) (n i64) (k i64) (slot i64))
+    -> (pair sym any) (!io !net !try)
+    (g4-rpc! sess (string-join (list "NVFP4_DEQ_ASYNC" (str w) (str s1) (str s2)
+                                     (str out) (str n) (str k) (str slot)) " ")))
+
+  ;; Orders the main compute stream after async dequantization of ping-pong slot (0 or 1).
+  (def nvfp4-deq-wait! ((sess rt/RtSession) (slot i64)) -> (pair sym any) (!io !net !try)
+    (g4-rpc! sess (cat "NVFP4_DEQ_WAIT " (str slot))))
+
+  ;; Marks ping-pong slot (0 or 1) free after main-stream GEMM finishes reading it.
+  (def nvfp4-deq-mark! ((sess rt/RtSession) (slot i64)) -> (pair sym any) (!io !net !try)
+    (g4-rpc! sess (cat "NVFP4_DEQ_MARK " (str slot))))
+
+  ;; Fast M=1 BF16 GEMV (128-bit streaming weight loads + fma.rn.bf16x2) for B=1 QKV/O/lm_head.
+  (def g4-bf16-gemv-m1! ((sess rt/RtSession) (x i64) (w i64) (out i64) (n i64) (k i64))
+    -> (pair sym any) (!io !net !try)
+    (g4-rpc! sess (string-join (list "G4_BF16_GEMV_M1" (str x) (str w) (str out) (str n) (str k)) " ")))
+
+  ;; Drains the aux dequantization stream before releasing temporary ping-pong buffers.
+  (def nvfp4-deq-sync! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
+    (g4-rpc! sess "NVFP4_DEQ_SYNC"))
+
   ;; Gathers BF16 token embeddings and multiplies by bf16(scale).
   (def g4-embed-scale! ((sess rt/RtSession) (ids i64) (emb i64) (out i64) (m i64) (h i64) (scale f64))
     -> (pair sym any) (!io !net !try)
@@ -206,6 +247,13 @@
                           (m i64) (d i64) (eps f64)) -> (pair sym any) (!io !net !try)
     (g4-rpc! sess (string-join (list "G4_POST_NORM_RES" (str x) (str w) (str res) (str ls)
                                      (str out) (str m) (str d) (str eps)) " ")))
+
+  ;; Fuses post-block RMSNorm+residual+layer_scalar with the subsequent RMSNorm without re-reading h.
+  (def g4-post-norm-res-rmsnorm! ((sess rt/RtSession) (x i64) (w1 i64) (res i64) (ls i64) (w2 i64)
+                                  (h-out i64) (xn-out i64) (m i64) (d i64) (eps f64))
+    -> (pair sym any) (!io !net !try)
+    (g4-rpc! sess (string-join (list "G4_POST_NORM_RES_RMSNORM" (str x) (str w1) (str res) (str ls)
+                                     (str w2) (str h-out) (str xn-out) (str m) (str d) (str eps)) " ")))
 
   ;; Computes GeGLU activation gelu_pytorch_tanh(gate) * up in BF16.
   (def g4-geglu! ((sess rt/RtSession) (gate i64) (up i64) (out i64) (m i64) (i i64))
@@ -474,9 +522,8 @@
     (q-buf i64)
     (attn-buf i64)
     (h2-buf i64)
-    (gate-buf i64)
-    (up-buf i64)
     (act-buf i64)
+    (splitk-buf i64)
     (partial-o i64)
     (partial-ml i64)
     (logits-bf16 i64)
@@ -493,8 +540,8 @@
            (c2 (if (fx> c1 (fx/ cap 32)) (fx/ cap 32) c1)))
       (if (fx< c2 1) 1 c2)))
 
-  ;; Runs one Gemma-4 decoder layer on M=B decode tokens (capturable inside a CUDA Graph).
-  (def- run-decode-layer! ((sess rt/RtSession) (e G4Engine) (l i64)) -> nil (!io !net !try)
+  ;; Runs one Gemma-4 decoder layer on M=B decode tokens (expects xn-buf pre-normed, produces next xn-buf).
+  (def- run-decode-layer! ((sess rt/RtSession) (e G4Engine) (l i64) (nl i64)) -> nil (!io !net !try)
     (let* ((md (g4engine-model e))
            (c (g4model-cfg md))
            (ly (pvec-ref (g4model-layers md) l))
@@ -518,10 +565,16 @@
            (st-t (if is-full (g4engine-sin-f e) (g4engine-sin-s e)))
            (kc (pvec-ref (g4engine-kc-vec e) l))
            (vc (pvec-ref (g4engine-vc-vec e) l))
-           (eps (g4config-eps c)))
-      (ok! "in_norm" (g4-rmsnorm! sess (g4engine-h-buf e) (g4layer-in-norm ly) (g4engine-xn-buf e) b d eps))
-      (ok! "qkv_gemm" (lt/lt-gemm! sess (g4engine-xn-buf e) (g4layer-qkv-proj ly) (g4engine-qkv-buf e)
-                                   b qkv-w d nil t))
+           (eps (g4config-eps c))
+           (next-nw (if (fx< (fx+ l 1) nl)
+                      (g4layer-in-norm (pvec-ref (g4model-layers md) (fx+ l 1)))
+                      (g4model-final-norm md)))
+           (use-splitk (and (fx> b 4) (fx> (g4engine-splitk-buf e) 0) (fx>= f 128)
+                            (fx= (fxand f 63) 0) (fx= (fxand d 7) 0))))
+      (if (and (fx= b 1) (fx= (fxand d 7) 0))
+        (ok! "qkv_gemm" (g4-bf16-gemv-m1! sess (g4engine-xn-buf e) (g4layer-qkv-proj ly) (g4engine-qkv-buf e) qkv-w d))
+        (ok! "qkv_gemm" (lt/lt-gemm! sess (g4engine-xn-buf e) (g4layer-qkv-proj ly) (g4engine-qkv-buf e)
+                                     b qkv-w d nil t)))
       (ok! "qk_norm_rope" (g4-qk-norm-rope-kv! sess (g4engine-qkv-buf e) (g4engine-q-buf e)
                                                (g4layer-q-norm ly) (g4layer-k-norm ly) ct st-t kc vc
                                                (g4engine-pos-buf e) b 1 nh nkv hd 0 qw v-off qkv-w
@@ -529,21 +582,26 @@
       (ok! "attn_dec" (g4-attn-decode! sess (g4engine-q-buf e) kc vc (g4engine-pos-buf e)
                                        (g4engine-partial-o e) (g4engine-partial-ml e)
                                        (g4engine-attn-buf e) b nh nkv hd kcap win kv-fp8-i sp 1.0))
-      (ok! "o_gemm" (lt/lt-gemm! sess (g4engine-attn-buf e) (g4layer-o-proj ly) (g4engine-h2-buf e)
-                                 b d qw nil t))
-      (ok! "post_attn" (g4-post-norm-res! sess (g4engine-h2-buf e) (g4layer-post-attn-norm ly)
-                                          (g4engine-h-buf e) 0 (g4engine-h-buf e) b d eps))
-      (ok! "pre_ff" (g4-rmsnorm! sess (g4engine-h-buf e) (g4layer-pre-ff-norm ly) (g4engine-xn-buf e) b d eps))
-      (ok! "gate_nvfp4" (nvfp4-gemm-bf16! sess (g4engine-xn-buf e) (g4layer-gate-w ly) (g4layer-gate-s1 ly)
-                                          (g4layer-gate-s2 ly) 0 (g4engine-gate-buf e) b f d))
-      (ok! "up_nvfp4" (nvfp4-gemm-bf16! sess (g4engine-xn-buf e) (g4layer-up-w ly) (g4layer-up-s1 ly)
-                                        (g4layer-up-s2 ly) 0 (g4engine-up-buf e) b f d))
-      (ok! "geglu" (g4-geglu! sess (g4engine-gate-buf e) (g4engine-up-buf e) (g4engine-act-buf e) b f))
-      (ok! "down_nvfp4" (nvfp4-gemm-bf16! sess (g4engine-act-buf e) (g4layer-down-w ly) (g4layer-down-s1 ly)
-                                          (g4layer-down-s2 ly) 0 (g4engine-h2-buf e) b d f))
-      (ok! "post_ff" (g4-post-norm-res! sess (g4engine-h2-buf e) (g4layer-post-ff-norm ly)
-                                        (g4engine-h-buf e) (g4layer-layer-scalar ly)
-                                        (g4engine-h-buf e) b d eps))
+      (if (and (fx= b 1) (fx= (fxand qw 7) 0))
+        (ok! "o_gemm" (g4-bf16-gemv-m1! sess (g4engine-attn-buf e) (g4layer-o-proj ly) (g4engine-h2-buf e) d qw))
+        (ok! "o_gemm" (lt/lt-gemm! sess (g4engine-attn-buf e) (g4layer-o-proj ly) (g4engine-h2-buf e)
+                                   b d qw nil t)))
+      (ok! "post_attn_ff" (g4-post-norm-res-rmsnorm! sess (g4engine-h2-buf e) (g4layer-post-attn-norm ly)
+                                                     (g4engine-h-buf e) 0 (g4layer-pre-ff-norm ly)
+                                                     (g4engine-h-buf e) (g4engine-xn-buf e) b d eps))
+      (ok! "gu_geglu" (nvfp4-gate-up-geglu-bf16! sess (g4engine-xn-buf e)
+                                                 (g4layer-gate-w ly) (g4layer-gate-s1 ly) (g4layer-gate-s2 ly)
+                                                 (g4layer-up-w ly) (g4layer-up-s1 ly) (g4layer-up-s2 ly)
+                                                 (g4engine-act-buf e) b f d))
+      (if use-splitk
+        (ok! "down_splitk" (nvfp4-gemm-splitk-bf16! sess (g4engine-act-buf e) (g4layer-down-w ly)
+                                                    (g4layer-down-s1 ly) (g4layer-down-s2 ly) 0
+                                                    (g4engine-splitk-buf e) (g4engine-h2-buf e) b d f 12))
+        (ok! "down_nvfp4" (nvfp4-gemm-bf16! sess (g4engine-act-buf e) (g4layer-down-w ly) (g4layer-down-s1 ly)
+                                           (g4layer-down-s2 ly) 0 (g4engine-h2-buf e) b d f)))
+      (ok! "post_ff_nxt" (g4-post-norm-res-rmsnorm! sess (g4engine-h2-buf e) (g4layer-post-ff-norm ly)
+                                                    (g4engine-h-buf e) (g4layer-layer-scalar ly)
+                                                    next-nw (g4engine-h-buf e) (g4engine-xn-buf e) b d eps))
       nil))
 
   ;; Runs decode layers l..nl-1 sequentially.
@@ -551,7 +609,7 @@
     (if (fx>= l nl)
       nil
       (progn
-        (run-decode-layer! sess e l)
+        (run-decode-layer! sess e l nl)
         (run-decode-layers! sess e (fx+ l 1) nl))))
 
   ;; Runs the entire Gemma-4 decode step (embed -> all layers -> norm -> lm_head -> softcap -> argmax -> inc).
@@ -561,14 +619,18 @@
            (b (g4engine-max-batch e))
            (d (g4config-dim c))
            (v (g4config-vocab c))
-           (nl (g4config-n-layers c)))
+           (nl (g4config-n-layers c))
+           (ly0 (pvec-ref (g4model-layers md) 0)))
       (ok! "embed" (g4-embed-scale! sess (g4engine-tok-ids e) (g4model-embed md)
                                     (g4engine-h-buf e) b d (f64sqrt (f64 d))))
+      (ok! "in_norm0" (g4-rmsnorm! sess (g4engine-h-buf e) (g4layer-in-norm ly0)
+                                   (g4engine-xn-buf e) b d (g4config-eps c)))
       (run-decode-layers! sess e 0 nl)
-      (ok! "final_norm" (g4-rmsnorm! sess (g4engine-h-buf e) (g4model-final-norm md)
-                                     (g4engine-xn-buf e) b d (g4config-eps c)))
-      (ok! "lm_head" (lt/lt-gemm! sess (g4engine-xn-buf e) (g4model-embed md)
-                                  (g4engine-logits-bf16 e) b v d nil t))
+      (if (and (fx= b 1) (fx= (fxand d 7) 0))
+        (ok! "lm_head" (g4-bf16-gemv-m1! sess (g4engine-xn-buf e) (g4model-embed md)
+                                         (g4engine-logits-bf16 e) v d))
+        (ok! "lm_head" (lt/lt-gemm! sess (g4engine-xn-buf e) (g4model-embed md)
+                                    (g4engine-logits-bf16 e) b v d nil t)))
       (ok! "softcap" (g4-softcap! sess (g4engine-logits-bf16 e) (g4engine-logits-f32 e)
                                   b v (g4config-softcap c)))
       (ok! "argmax" (g4-argmax! sess (g4engine-logits-f32 e) (g4engine-next-ids e) b v))
@@ -685,24 +747,25 @@
            (q-buf (ok! "q" (cg/cg-alloc! sess "bf16" (fx* max-batch (fx* nh max-hd)))))
            (attn-buf (ok! "attn" (cg/cg-alloc! sess "bf16" (fx* max-batch (fx* nh max-hd)))))
            (h2-buf (ok! "h2" (cg/cg-alloc! sess "bf16" (fx* max-batch d))))
-           (gate-buf (ok! "gate" (cg/cg-alloc! sess "bf16" (fx* max-batch f))))
-           (up-buf (ok! "up" (cg/cg-alloc! sess "bf16" (fx* max-batch f))))
            (act-buf (ok! "act" (cg/cg-alloc! sess "bf16" (fx* max-batch f))))
+           (splitk-buf (if (fx> max-batch 4)
+                         (ok! "splitk" (cg/cg-alloc! sess "f32" (fx* 12 (fx* max-batch d))))
+                         0))
            (po-buf (ok! "po" (cg/cg-alloc! sess "f32" (fx* (fx* max-batch nh) (fx* max-sp max-hd)))))
            (pml-buf (ok! "pml" (cg/cg-alloc! sess "f32" (fx* (fx* max-batch nh) (fx* max-sp 2)))))
            (l-bf16 (ok! "lbf16" (cg/cg-alloc! sess "bf16" (fx* max-batch v))))
            (l-f32 (ok! "lf32" (cg/cg-alloc! sess "f32" (fx* max-batch v))))
-           (all-hs (append (list cos-s sin-s cos-f sin-f pos-buf tok-ids next-ids h-buf xn-buf
-                                 qkv-buf q-buf attn-buf h2-buf gate-buf up-buf act-buf
-                                 po-buf pml-buf l-bf16 l-f32)
-                           kv-hs)))
+           (base-hs (list cos-s sin-s cos-f sin-f pos-buf tok-ids next-ids h-buf xn-buf
+                          qkv-buf q-buf attn-buf h2-buf act-buf
+                          po-buf pml-buf l-bf16 l-f32))
+           (all-hs (append (if (fx> splitk-buf 0) (cons splitk-buf base-hs) base-hs) kv-hs)))
       (ok! "rope_s" (g4-rope-table! sess cos-s sin-s max-ctx hd (g4config-sliding-theta c) 1.0))
       (ok! "rope_f" (g4-rope-table! sess cos-f sin-f max-ctx ghd
                                     (g4config-global-theta c) (g4config-global-partial c)))
       (let ((e0 (make-g4engine md max-batch max-ctx kv-fp8 use-graph 0 scap sp-s sp-f
                                cos-s sin-s cos-f sin-f kc-vec vc-vec
                                pos-buf tok-ids next-ids h-buf xn-buf qkv-buf q-buf
-                               attn-buf h2-buf gate-buf up-buf act-buf
+                               attn-buf h2-buf act-buf splitk-buf
                                po-buf pml-buf l-bf16 l-f32 kv-b all-hs)))
         (prepare-decode-cublaslt! sess e0)
         (if (not use-graph)
@@ -715,7 +778,7 @@
               (make-g4engine md max-batch max-ctx kv-fp8 t gid scap sp-s sp-f
                              cos-s sin-s cos-f sin-f kc-vec vc-vec
                              pos-buf tok-ids next-ids h-buf xn-buf qkv-buf q-buf
-                             attn-buf h2-buf gate-buf up-buf act-buf
+                             attn-buf h2-buf act-buf splitk-buf
                              po-buf pml-buf l-bf16 l-f32 kv-b all-hs)))))))
 
   ;; Creates a G4Engine for batch size max-batch and context max-ctx, capturing its decode CUDA Graph.
@@ -769,22 +832,11 @@
     -> (pair sym any) (!io !fs !net !try)
     (try-pair (xa-try (lambda () (upload-into-i32! sess (g4engine-tok-ids e) toks) ""))))
 
-  ;; Runs one NVFP4 MLP linear layer for arbitrary M (direct NVFP4 for M <= 64, dequant+cuBLASLt for M > 64).
-  (def- prefill-nvfp4-linear! ((sess rt/RtSession) (x i64) (w i64) (s1 i64) (s2 i64)
-                               (deq i64) (out i64) (m i64) (n i64) (k i64)) -> nil (!io !net !try)
-    (if (fx<= m 64)
-      (progn
-        (ok! "pf nvfp4_gemm" (nvfp4-gemm-bf16! sess x w s1 s2 0 out m n k))
-        nil)
-      (progn
-        (ok! "pf nvfp4_deq" (nvfp4-dequant-bf16! sess w s1 s2 deq n k))
-        (ok! "pf lt_gemm" (lt/lt-gemm! sess x deq out m n k nil t))
-        nil)))
-
-  ;; Runs one Gemma-4 decoder layer during prefill on M = B * S tokens.
-  (def- run-prefill-layer! ((sess rt/RtSession) (e G4Engine) (l i64) (b i64) (sl i64)
+  ;; Runs one Gemma-4 decoder layer during prefill on M = B * S tokens with 2-stream overlapped dequant.
+  (def- run-prefill-layer! ((sess rt/RtSession) (e G4Engine) (l i64) (nl i64) (b i64) (sl i64)
                             (h i64) (xn i64) (qkv i64) (q i64) (ao i64) (h2 i64)
-                            (gb i64) (ub i64) (ab i64) (deq i64) (pf-k i64) (pf-v i64)) -> nil (!io !net !try)
+                            (gb i64) (ub i64) (ab i64) (deq0 i64) (deq1 i64)
+                            (pf-k i64) (pf-v i64)) -> nil (!io !net !try)
     (let* ((md (g4engine-model e))
            (c (g4model-cfg md))
            (ly (pvec-ref (g4model-layers md) l))
@@ -812,8 +864,11 @@
            (use-v (if need-lin pf-v vc))
            (use-cap (if need-lin sl kcap))
            (eps (g4config-eps c)))
-      (ok! "pf in_norm" (g4-rmsnorm! sess h (g4layer-in-norm ly) xn m d eps))
       (ok! "pf qkv" (lt/lt-gemm! sess xn (g4layer-qkv-proj ly) qkv m qkv-w d nil t))
+      (if (fx> m 64)
+        (ok! "pf deq gate" (nvfp4-deq-async! sess (g4layer-gate-w ly) (g4layer-gate-s1 ly)
+                                             (g4layer-gate-s2 ly) deq0 f d 0))
+        nil)
       (ok! "pf qk_rope" (g4-qk-norm-rope-kv! sess qkv q (g4layer-q-norm ly) (g4layer-k-norm ly)
                                              ct st-t use-k use-v 0 b sl nh nkv hd 0 qw v-off qkv-w
                                              use-cap kv-fp8-i eps))
@@ -825,25 +880,53 @@
           nil)
         nil)
       (ok! "pf o" (lt/lt-gemm! sess ao (g4layer-o-proj ly) h2 m d qw nil t))
-      (ok! "pf post_attn" (g4-post-norm-res! sess h2 (g4layer-post-attn-norm ly) h 0 h m d eps))
-      (ok! "pf pre_ff" (g4-rmsnorm! sess h (g4layer-pre-ff-norm ly) xn m d eps))
-      (prefill-nvfp4-linear! sess xn (g4layer-gate-w ly) (g4layer-gate-s1 ly) (g4layer-gate-s2 ly) deq gb m f d)
-      (prefill-nvfp4-linear! sess xn (g4layer-up-w ly) (g4layer-up-s1 ly) (g4layer-up-s2 ly) deq ub m f d)
-      (ok! "pf geglu" (g4-geglu! sess gb ub ab m f))
-      (prefill-nvfp4-linear! sess ab (g4layer-down-w ly) (g4layer-down-s1 ly) (g4layer-down-s2 ly) deq h2 m d f)
-      (ok! "pf post_ff" (g4-post-norm-res! sess h2 (g4layer-post-ff-norm ly) h
-                                           (g4layer-layer-scalar ly) h m d eps))
+      (if (fx> m 64)
+        (ok! "pf deq up" (nvfp4-deq-async! sess (g4layer-up-w ly) (g4layer-up-s1 ly)
+                                           (g4layer-up-s2 ly) deq1 f d 1))
+        nil)
+      (ok! "pf post_attn_ff" (g4-post-norm-res-rmsnorm! sess h2 (g4layer-post-attn-norm ly) h 0
+                                                        (g4layer-pre-ff-norm ly) h xn m d eps))
+      (if (fx<= m 64)
+        (progn
+          (ok! "pf gu_geglu" (nvfp4-gate-up-geglu-bf16! sess xn
+                                                        (g4layer-gate-w ly) (g4layer-gate-s1 ly) (g4layer-gate-s2 ly)
+                                                        (g4layer-up-w ly) (g4layer-up-s1 ly) (g4layer-up-s2 ly)
+                                                        ab m f d))
+          (ok! "pf down_nvfp4" (nvfp4-gemm-bf16! sess ab (g4layer-down-w ly) (g4layer-down-s1 ly)
+                                                 (g4layer-down-s2 ly) 0 h2 m d f))
+          nil)
+        (progn
+          (ok! "pf wait gate" (nvfp4-deq-wait! sess 0))
+          (ok! "pf lt gate" (lt/lt-gemm! sess xn deq0 gb m f d nil t))
+          (ok! "pf mark gate" (nvfp4-deq-mark! sess 0))
+          (ok! "pf deq down" (nvfp4-deq-async! sess (g4layer-down-w ly) (g4layer-down-s1 ly)
+                                               (g4layer-down-s2 ly) deq0 d f 0))
+          (ok! "pf wait up" (nvfp4-deq-wait! sess 1))
+          (ok! "pf lt up" (lt/lt-gemm! sess xn deq1 ub m f d nil t))
+          (ok! "pf mark up" (nvfp4-deq-mark! sess 1))
+          (ok! "pf geglu" (g4-geglu! sess gb ub ab m f))
+          (ok! "pf wait down" (nvfp4-deq-wait! sess 0))
+          (ok! "pf lt down" (lt/lt-gemm! sess ab deq0 h2 m d f nil t))
+          (ok! "pf mark down" (nvfp4-deq-mark! sess 0))
+          nil))
+      (if (fx< (fx+ l 1) nl)
+        (let ((next-in (g4layer-in-norm (pvec-ref (g4model-layers md) (fx+ l 1)))))
+          (ok! "pf post_ff_nxt" (g4-post-norm-res-rmsnorm! sess h2 (g4layer-post-ff-norm ly) h
+                                                           (g4layer-layer-scalar ly) next-in h xn m d eps)))
+        (ok! "pf post_ff" (g4-post-norm-res! sess h2 (g4layer-post-ff-norm ly) h
+                                             (g4layer-layer-scalar ly) h m d eps)))
       nil))
 
   ;; Runs prefill layers l..nl-1 sequentially.
   (def- run-prefill-layers! ((sess rt/RtSession) (e G4Engine) (l i64) (nl i64) (b i64) (sl i64)
                              (h i64) (xn i64) (qkv i64) (q i64) (ao i64) (h2 i64)
-                             (gb i64) (ub i64) (ab i64) (deq i64) (pf-k i64) (pf-v i64)) -> nil (!io !net !try)
+                             (gb i64) (ub i64) (ab i64) (deq0 i64) (deq1 i64)
+                             (pf-k i64) (pf-v i64)) -> nil (!io !net !try)
     (if (fx>= l nl)
       nil
       (progn
-        (run-prefill-layer! sess e l b sl h xn qkv q ao h2 gb ub ab deq pf-k pf-v)
-        (run-prefill-layers! sess e (fx+ l 1) nl b sl h xn qkv q ao h2 gb ub ab deq pf-k pf-v))))
+        (run-prefill-layer! sess e l nl b sl h xn qkv q ao h2 gb ub ab deq0 deq1 pf-k pf-v)
+        (run-prefill-layers! sess e (fx+ l 1) nl b sl h xn qkv q ao h2 gb ub ab deq0 deq1 pf-k pf-v))))
 
   ;; Concatenates B prompt token lists into one flat list of length B*S.
   (def- concat-prompts ((ps (list (list i64))) (acc (list i64))) -> (list i64)
@@ -883,16 +966,25 @@
              (q (ok! "pf q" (cg/cg-alloc! sess "bf16" (fx* m (fx* nh max-hd)))))
              (ao (ok! "pf ao" (cg/cg-alloc! sess "bf16" (fx* m (fx* nh max-hd)))))
              (h2 (ok! "pf h2" (cg/cg-alloc! sess "bf16" (fx* m d))))
-             (gb (ok! "pf gb" (cg/cg-alloc! sess "bf16" (fx* m f))))
-             (ub (ok! "pf ub" (cg/cg-alloc! sess "bf16" (fx* m f))))
+             (gb (if (fx> m 64) (ok! "pf gb" (cg/cg-alloc! sess "bf16" (fx* m f))) 0))
+             (ub (if (fx> m 64) (ok! "pf ub" (cg/cg-alloc! sess "bf16" (fx* m f))) 0))
              (ab (ok! "pf ab" (cg/cg-alloc! sess "bf16" (fx* m f))))
-             (deq (if (fx> m 64) (ok! "pf deq" (cg/cg-alloc! sess "bf16" (fx* f d))) 0))
+             (deq0 (if (fx> m 64) (ok! "pf deq0" (cg/cg-alloc! sess "bf16" (fx* f d))) 0))
+             (deq1 (if (fx> m 64) (ok! "pf deq1" (cg/cg-alloc! sess "bf16" (fx* f d))) 0))
              (kv-dt (if (g4engine-kv-fp8 e) "u8" "bf16"))
              (need-pf-kv (fx> sl (g4engine-sliding-cap e)))
              (pf-k (if need-pf-kv (ok! "pf k" (cg/cg-alloc! sess kv-dt (fx* (fx* b nkv) (fx* sl hd)))) 0))
-             (pf-v (if need-pf-kv (ok! "pf v" (cg/cg-alloc! sess kv-dt (fx* (fx* b nkv) (fx* sl hd)))) 0)))
+             (pf-v (if need-pf-kv (ok! "pf v" (cg/cg-alloc! sess kv-dt (fx* (fx* b nkv) (fx* sl hd)))) 0))
+             (ly0 (pvec-ref (g4model-layers md) 0)))
+        (if (fx> m 64)
+          (progn
+            (ok! "pf prep mlp1" (lt/lt-gemm-prepare! sess "none" xn deq0 gb m f d nil t 0 0))
+            (ok! "pf prep mlp2" (lt/lt-gemm-prepare! sess "none" ab deq0 h2 m d f nil t 0 0))
+            nil)
+          nil)
         (ok! "pf embed" (g4-embed-scale! sess ids-h (g4model-embed md) h m d (f64sqrt (f64 d))))
-        (run-prefill-layers! sess e 0 nl b sl h xn qkv q ao h2 gb ub ab deq pf-k pf-v)
+        (ok! "pf in_norm0" (g4-rmsnorm! sess h (g4layer-in-norm ly0) xn m d (g4config-eps c)))
+        (run-prefill-layers! sess e 0 nl b sl h xn qkv q ao h2 gb ub ab deq0 deq1 pf-k pf-v)
         (ok! "pf slice_last" (g4-slice-last-bf16! sess h (g4engine-h-buf e) b sl d))
         (ok! "pf final_norm" (g4-rmsnorm! sess (g4engine-h-buf e) (g4model-final-norm md)
                                           (g4engine-xn-buf e) b d (g4config-eps c)))
@@ -911,6 +1003,7 @@
     -> (pair sym any) (!io !fs !net !try)
     (let* ((_ep (rt/rt-epoch-push sess))
            (r (xa-try (lambda () (prefill-body! sess e prompts)))))
+      (nvfp4-deq-sync! sess)
       (rt/rt-epoch-pop sess nil)
       (try-pair r)))
 
