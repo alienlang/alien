@@ -210,7 +210,7 @@
 
 ;; Compute the content-addressed cache path ('xme_<sha256>.xme') for one macro-expanded unit using narrow keys.
 (def xal-xme-path-narrow ((cache-dir str) (comp-key str) (idx i64) (src-sha str) (types-sha str) (mac-sha str) (mods-sha str)) -> str
-  (xal-path-join cache-dir (cat "xme_" (xal-sha256-multi-hex (list comp-key "xme5" (str idx) src-sha types-sha mac-sha mods-sha)) ".xme")))
+  (xal-path-join cache-dir (cat "xme_" (xal-sha256-multi-hex (list comp-key "xme6" (str idx) src-sha types-sha mac-sha mods-sha)) ".xme")))
 
 ;; Index `(mname exps typs nullaries macs)` entries of `(xao-pre-mods (...))` into `lowercase-mname -> formatted-entry`.
 (def xal-index-pre-mod-entries (ents acc)
@@ -348,7 +348,7 @@
 
 ;; Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear.
 (def xal-upre-path ((cache-dir str) (comp-key str) (idx i64) (src-sha str) (may-mac bool)) -> str
-  (let ((parts (if may-mac (list comp-key "xpu3" (str idx) src-sha) (list comp-key "xpu3" src-sha))))
+  (let ((parts (if may-mac (list comp-key "xpu4" (str idx) src-sha) (list comp-key "xpu4" src-sha))))
     (xal-path-join cache-dir (cat "xpu_" (xal-sha256-multi-hex parts) ".xpu"))))
 
 ;; Validate and parse one cached `(xao-unit-pre types mods has-exp self-items need-full pub-defs ext-refs)` record.
@@ -465,12 +465,15 @@
            (exps (if (and (pairp e) (pairp (cdr e))) (cadr e) nil)))
       (xal-upre-put-mod-pubs (cdr ms) (if (fx= (len mnm) 0) pub-set (xal-upre-put-mod-exps mnm exps pub-set))))))
 
-;; Insert `mnm/exp` entries for one module's export list into `pub-set`.
+;; Insert `mnm/exp` and `@t:mnm/exp` entries for one module's export list into `pub-set`.
 (def xal-upre-put-mod-exps ((mnm str) exps pub-set)
   (if (not (pairp exps))
     pub-set
     (xal-upre-put-mod-exps mnm (cdr exps)
-      (if (stringp (car exps)) (put pub-set (cat mnm "/" (string-downcase (car exps))) t) pub-set))))
+      (if (stringp (car exps))
+        (let ((q (cat mnm "/" (string-downcase (car exps)))))
+          (put (put pub-set q t) (cat "@t:" q) t))
+        pub-set))))
 
 ;; Return true if any external macro reference in `refs` matches a public definition in `pub-set`.
 (def xal-upre-refs-hit-pub-p ((refs xal-StrList) pub-set) -> bool
