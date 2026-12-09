@@ -95,21 +95,27 @@ AmVal am_rt_const_str(AmExecCtx *ctx, uint32_t str_idx,
                       const uint8_t *utf8, uint32_t byte_len, int *err) {
     AmApp *app;
     if (ctx != NULL && (app = ctx->app) != NULL) {
-        const AmArena *sa0 = &app->code[0].str_arena;
-        const AmArena *sa1 = &app->code[1].str_arena;
         AmCodeSlot *slot = NULL;
-        uint32_t matches = 0U;
-        for (uint32_t i = 0; i < ctx->nspaces; ++i) {
-            const AmArena *sa = ctx->spaces[i];
-            if (sa == sa0) {
-                slot = &app->code[0];
-                matches += 1U;
-            } else if (sa == sa1) {
-                slot = &app->code[1];
-                matches += 1U;
+        /* O(1) fast path for standard turns set up via am_ctx_setup / ctx_use_staged
+         * (frame + nursery + old + at most 1 code str_arena => nspaces <= 4). */
+        if (ctx->code_slot != NULL && ctx->nspaces <= 4U) {
+            slot = (AmCodeSlot *)ctx->code_slot;
+        } else {
+            const AmArena *sa0 = &app->code[0].str_arena;
+            const AmArena *sa1 = &app->code[1].str_arena;
+            uint32_t matches = 0U;
+            for (uint32_t i = 0; i < ctx->nspaces; ++i) {
+                const AmArena *sa = ctx->spaces[i];
+                if (sa == sa0) {
+                    slot = &app->code[0];
+                    matches += 1U;
+                } else if (sa == sa1) {
+                    slot = &app->code[1];
+                    matches += 1U;
+                }
             }
+            if (matches > 1U) return rt_err(ctx, err, AM_ERR_INVALID);
         }
-        if (matches > 1U) return rt_err(ctx, err, AM_ERR_INVALID);
         if (slot != NULL && slot->loaded && slot->is_aot) {
             if (str_idx >= app->cfg.bc_max_strs) return rt_err(ctx, err, AM_ERR_OOM);
             AmVal cached = slot->strs[str_idx];
@@ -421,64 +427,59 @@ static int vn_parse_style(AmExecCtx *ctx, AmVal sv, AmLayoutStyle *s) {
     uint32_t n;
     if (!am_val_get_vec(ctx, sv, &el, &n) ||
         (n != AM_VN_STYLE_FIELDS && n != AM_VN_STYLE_FIELDS_V2)) return AM_ERR_INVALID;
-    /* Parse each field directly into *s with a single unsigned-range check
-     * per field. Eliminates a 136-byte int64_t f[17] stack copy plus the old
-     * two-pass (decode then check) traversal. (uint64_t)v > MAX catches both
-     * negative values and overflow in one compare. */
-    int64_t v;
-#define VN_RANGE_OK_AUTO(x) ((x) == INT64_C(-1) || (uint64_t)(x) <= (uint64_t)AM_Q4_COORD_MAX)
-#define VN_RANGE_OK(x)      ((uint64_t)(x) <= (uint64_t)AM_Q4_COORD_MAX)
-    if (!am_val_get_i64(el[0],  &v) || !VN_RANGE_OK_AUTO(v)) return AM_ERR_INVALID;
-    s->w_q4 = (int32_t)v;
-    if (!am_val_get_i64(el[1],  &v) || !VN_RANGE_OK_AUTO(v)) return AM_ERR_INVALID;
-    s->h_q4 = (int32_t)v;
-    if (!am_val_get_i64(el[2],  &v) || !VN_RANGE_OK(v)) return AM_ERR_INVALID;
-    s->min_w_q4 = (int32_t)v;
-    if (!am_val_get_i64(el[3],  &v) || !VN_RANGE_OK(v)) return AM_ERR_INVALID;
-    s->max_w_q4 = (int32_t)v;
-    if (!am_val_get_i64(el[4],  &v) || !VN_RANGE_OK(v)) return AM_ERR_INVALID;
-    s->min_h_q4 = (int32_t)v;
-    if (!am_val_get_i64(el[5],  &v) || !VN_RANGE_OK(v)) return AM_ERR_INVALID;
-    s->max_h_q4 = (int32_t)v;
-    if (!am_val_get_i64(el[6],  &v) || !VN_RANGE_OK(v)) return AM_ERR_INVALID;
-    s->pad_top_q4 = (int32_t)v;
-    if (!am_val_get_i64(el[7],  &v) || !VN_RANGE_OK(v)) return AM_ERR_INVALID;
-    s->pad_right_q4 = (int32_t)v;
-    if (!am_val_get_i64(el[8],  &v) || !VN_RANGE_OK(v)) return AM_ERR_INVALID;
-    s->pad_bot_q4 = (int32_t)v;
-    if (!am_val_get_i64(el[9],  &v) || !VN_RANGE_OK(v)) return AM_ERR_INVALID;
-    s->pad_left_q4 = (int32_t)v;
-    if (!am_val_get_i64(el[10], &v) || !VN_RANGE_OK(v)) return AM_ERR_INVALID;
-    s->gap_q4 = (int32_t)v;
-    if (!am_val_get_i64(el[11], &v) ||
-        (uint64_t)v > (uint64_t)AM_FLEX_WEIGHT_MAX) return AM_ERR_INVALID;
-    s->flex_grow = (int32_t)v;
-    if (!am_val_get_i64(el[12], &v) ||
-        (uint64_t)v > (uint64_t)AM_FLEX_WEIGHT_MAX) return AM_ERR_INVALID;
-    s->flex_shrink = (int32_t)v;
-    if (!am_val_get_i64(el[13], &v) || !VN_RANGE_OK_AUTO(v)) return AM_ERR_INVALID;
-    s->flex_basis_q4 = (int32_t)v;
-    if (!am_val_get_i64(el[14], &v) ||
-        (uint64_t)v > (uint64_t)AM_ALIGN_STRETCH) return AM_ERR_INVALID;
-    s->align_items = (uint8_t)v;
-    if (!am_val_get_i64(el[15], &v) ||
-        (uint64_t)v > (uint64_t)AM_JUSTIFY_EVENLY) return AM_ERR_INVALID;
-    s->justify = (uint8_t)v;
-    if (!am_val_get_i64(el[16], &v) ||
-        !(v == INT64_C(255) || (uint64_t)v <= (uint64_t)AM_ALIGN_STRETCH)) {
+    /* AM_Q4_COORD_MAX == (1 << 29) - 1, so valid non-negative coord fixnums
+     * occupy exactly bits [31:3] with tag [2:0] == 0 and upper bits [63:32] == 0.
+     * -1 (auto) encodes as 0xFFFFFFFFFFFFFFF8ULL. */
+    const uint64_t coord_bad = ~UINT64_C(0xFFFFFFF8);
+    const uint64_t auto_val  = UINT64_C(0xFFFFFFFFFFFFFFF8);
+    /* Validate all 9 non-negative coordinate fields in one branch. */
+    if (((el[2] | el[3] | el[4] | el[5] | el[6] | el[7] | el[8] | el[9] | el[10]) & coord_bad) != 0U) {
         return AM_ERR_INVALID;
     }
-    s->align_self = (uint8_t)v;
+    AmVal v0 = el[0], v1 = el[1], v13 = el[13];
+    if (v0 == auto_val) s->w_q4 = -1;
+    else if ((v0 & coord_bad) == 0U) s->w_q4 = (int32_t)(v0 >> 3);
+    else return AM_ERR_INVALID;
+    if (v1 == auto_val) s->h_q4 = -1;
+    else if ((v1 & coord_bad) == 0U) s->h_q4 = (int32_t)(v1 >> 3);
+    else return AM_ERR_INVALID;
+    s->min_w_q4     = (int32_t)(el[2]  >> 3);
+    s->max_w_q4     = (int32_t)(el[3]  >> 3);
+    s->min_h_q4     = (int32_t)(el[4]  >> 3);
+    s->max_h_q4     = (int32_t)(el[5]  >> 3);
+    s->pad_top_q4   = (int32_t)(el[6]  >> 3);
+    s->pad_right_q4 = (int32_t)(el[7]  >> 3);
+    s->pad_bot_q4   = (int32_t)(el[8]  >> 3);
+    s->pad_left_q4  = (int32_t)(el[9]  >> 3);
+    s->gap_q4       = (int32_t)(el[10] >> 3);
+    AmVal v11 = el[11], v12 = el[12];
+    if (((v11 | v12) & AM_TAG_MASK) != 0U ||
+        v11 > ((uint64_t)AM_FLEX_WEIGHT_MAX << 3) ||
+        v12 > ((uint64_t)AM_FLEX_WEIGHT_MAX << 3)) return AM_ERR_INVALID;
+    s->flex_grow = (int32_t)(v11 >> 3);
+    s->flex_shrink = (int32_t)(v12 >> 3);
+    if (v13 == auto_val) s->flex_basis_q4 = -1;
+    else if ((v13 & coord_bad) == 0U) s->flex_basis_q4 = (int32_t)(v13 >> 3);
+    else return AM_ERR_INVALID;
+    AmVal v14 = el[14], v15 = el[15], v16 = el[16];
+    if (((v14 | v15 | v16) & AM_TAG_MASK) != 0U ||
+        v14 > ((uint64_t)AM_ALIGN_STRETCH << 3) ||
+        v15 > ((uint64_t)AM_JUSTIFY_EVENLY << 3) ||
+        (v16 != (UINT64_C(255) << 3) && v16 > ((uint64_t)AM_ALIGN_STRETCH << 3))) {
+        return AM_ERR_INVALID;
+    }
+    s->align_items = (uint8_t)(v14 >> 3);
+    s->justify = (uint8_t)(v15 >> 3);
+    s->align_self = (uint8_t)(v16 >> 3);
     if (n == AM_VN_STYLE_FIELDS_V2) {
-        if (!am_val_get_i64(el[17], &v) || !am_layout_flags_valid_i64(v)) {
-            return AM_ERR_INVALID;
-        }
-        s->layout_flags = (uint8_t)v;
+        AmVal v17 = el[17];
+        if ((v17 & AM_TAG_MASK) != 0U || v17 > (UINT64_C(63) << 3)) return AM_ERR_INVALID;
+        uint32_t f = (uint32_t)(v17 >> 3);
+        if ((f & 0x03U) > 2U || ((f >> 2U) & 0x07U) > 5U) return AM_ERR_INVALID;
+        s->layout_flags = (uint8_t)f;
     } else {
         s->layout_flags = 0U;
     }
-#undef VN_RANGE_OK_AUTO
-#undef VN_RANGE_OK
     if (s->max_w_q4 < s->min_w_q4) s->max_w_q4 = s->min_w_q4;
     if (s->max_h_q4 < s->min_h_q4) s->max_h_q4 = s->min_h_q4;
     return AM_OK;
@@ -493,26 +494,29 @@ static uint32_t ctx_profile(const AmExecCtx *ctx) {
 AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err) {
     if (argc < AM_VN_ARGC_MIN || argc > AM_VN_ARGC_MAX || args == NULL) return rt_err(ctx, err, AM_ERR_INVALID);
     uint32_t profile = ctx_profile(ctx);
-    AmVal a[AM_VN_ARGC_MAX];
-    for (uint32_t i = 0; i < AM_VN_ARGC_MAX; ++i) a[i] = (i < argc) ? args[i] : AM_NIL;
+    AmVal arg_props = (argc > AM_VN_ARG_PROPS) ? args[AM_VN_ARG_PROPS] : AM_NIL;
+    AmVal arg_binds = (argc > AM_VN_ARG_BINDS) ? args[AM_VN_ARG_BINDS] : AM_NIL;
+    AmVal arg_children = (argc > AM_VN_ARG_CHILDREN) ? args[AM_VN_ARG_CHILDREN] : AM_NIL;
+    AmVal arg_style = (argc > AM_VN_ARG_STYLE) ? args[AM_VN_ARG_STYLE] : AM_NIL;
+    AmVal arg_extra = (argc > AM_VN_ARG_EXTRA) ? args[AM_VN_ARG_EXTRA] : AM_NIL;
     int64_t kind, key;
-    if (!am_val_get_i64(a[AM_VN_ARG_KIND], &kind) || kind < 0 ||
+    if (!am_val_get_i64(args[AM_VN_ARG_KIND], &kind) || kind < 0 ||
         !am_profile_view_admitted(profile, (uint32_t)kind)) {
         return rt_err(ctx, err, AM_ERR_INVALID);
     }
-    if (!am_val_get_i64(a[AM_VN_ARG_KEY], &key)) return rt_err(ctx, err, AM_ERR_INVALID);
+    if (!am_val_get_i64(args[AM_VN_ARG_KEY], &key)) return rt_err(ctx, err, AM_ERR_INVALID);
     uint8_t k = (uint8_t)kind;
 
     AmVal *pv = NULL, *bv = NULL, *cv = NULL;
     uint32_t pn = 0, bn = 0, cn = 0;
-    if (a[AM_VN_ARG_PROPS] != AM_NIL && !am_val_get_vec(ctx, a[AM_VN_ARG_PROPS], &pv, &pn)) {
+    if (arg_props != AM_NIL && !am_val_get_vec(ctx, arg_props, &pv, &pn)) {
         return rt_err(ctx, err, AM_ERR_INVALID);
     }
-    if (a[AM_VN_ARG_BINDS] != AM_NIL && !am_val_get_vec(ctx, a[AM_VN_ARG_BINDS], &bv, &bn)) {
+    if (arg_binds != AM_NIL && !am_val_get_vec(ctx, arg_binds, &bv, &bn)) {
         return rt_err(ctx, err, AM_ERR_INVALID);
     }
-    if (a[AM_VN_ARG_CHILDREN] != AM_NIL) {
-        if (!am_val_get_vec(ctx, a[AM_VN_ARG_CHILDREN], &cv, &cn)) return rt_err(ctx, err, AM_ERR_INVALID);
+    if (arg_children != AM_NIL) {
+        if (!am_val_get_vec(ctx, arg_children, &cv, &cn)) return rt_err(ctx, err, AM_ERR_INVALID);
         if (cn != 0U && !vn_is_container(k)) return rt_err(ctx, err, AM_ERR_INVALID);
     }
     if (pn > 64U || bn > 16U || cn > AM_MAX_CHILDREN) return rt_err(ctx, err, AM_ERR_INVALID);
@@ -523,39 +527,66 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
         if (am_val_obj(ctx, cv[i], AM_TAG_VNODE) == NULL) return rt_err(ctx, err, AM_ERR_INVALID);
     }
 
-    AmPropEntry props[64];
+    size_t base = am_align8(sizeof(AmVNodeObj) - 8U);
+    size_t props_raw = (size_t)pn * sizeof(AmPropEntry);
+    size_t props_al = am_align8(props_raw);
+    size_t binds_raw = (size_t)bn * sizeof(AmBindEntry);
+    size_t binds_al = am_align8(binds_raw);
+    size_t payload = base + props_al + binds_al + 8U * (size_t)cn;
+    size_t saved_used = ctx->arena->used;
+    AmObjHdr *h = rt_alloc_uninit(ctx, AM_TAG_VNODE, payload, err);
+    /* Write props/binds/style directly into the arena VNode on the hot path
+     * (zero 1.1 KiB stack copy & store-forwarding stall). On OOM, fall back to
+     * compact stack scratch only to preserve exact INVALID > OOM precedence. */
+    AmPropEntry *props;
+    AmBindEntry *binds;
+    AmLayoutStyle *style_dst;
+    AmVNodeObj *vn = (AmVNodeObj *)h;
+    bool oom = (h == NULL);
+    AmPropEntry oom_props[64];
+    AmBindEntry oom_binds[16];
+    AmLayoutStyle oom_style;
+    if (!oom) {
+        props = (AmPropEntry *)(void *)((uint8_t *)h + 8U + base);
+        binds = (AmBindEntry *)(void *)((uint8_t *)h + 8U + base + props_al);
+        style_dst = &vn->style;
+    } else {
+        props = oom_props;
+        binds = oom_binds;
+        style_dst = &oom_style;
+    }
+#define VN_FAIL(code) do { if (!oom) { ctx->arena->used = saved_used; } else { ctx->trap = 0; } return rt_err(ctx, err, (code)); } while (0)
+
     uint32_t np = 0;
     uint32_t field_id = 0;
     bool has_native_kind = false;
     for (uint32_t i = 0; i < pn; ++i) {
         AmPairObj *pr = (AmPairObj *)am_val_obj(ctx, pv[i], AM_TAG_PAIR);
-        int64_t id;
-        if (pr == NULL || !am_val_get_i64(pr->car, &id)) return rt_err(ctx, err, AM_ERR_INVALID);
-        if (id < 0 || id > 0xFFFF) return rt_err(ctx, err, AM_ERR_INVALID);
-        uint16_t pid = (uint16_t)id;
+        if (pr == NULL) VN_FAIL(AM_ERR_INVALID);
+        AmVal car = pr->car;
+        /* Valid prop_id is an i59 in [0, 65535] => tag [2:0]==0 and upper bits [63:19]==0. */
+        if ((car & ~UINT64_C(0x7FFF8)) != 0U) VN_FAIL(AM_ERR_INVALID);
+        uint16_t pid = (uint16_t)(car >> 3);
         AmPropEntry e;
-        /* Explicit field inits (prop_id, _pad, then is_str/i32_val/str_val in
-         * each branch) avoid a per-prop am_memset whose 16B store feeds back
-         * into immediately overlapping scalar writes below. */
         e.prop_id = pid;
         e._pad = 0;
         if (am_profile_prop_i32_admitted(profile, pid)) {
-            if (pid == AM_PROP_TEXT_REV || pid == AM_PROP_SCROLL_CONTENT_H) return rt_err(ctx, err, AM_ERR_INVALID);
+            if (pid == AM_PROP_TEXT_REV || pid == AM_PROP_SCROLL_CONTENT_H) VN_FAIL(AM_ERR_INVALID);
             int64_t x;
             if (pr->cdr == AM_TRUE) x = 1;
             else if (pr->cdr == AM_FALSE) x = 0;
-            else if (!am_val_get_i64(pr->cdr, &x)) return rt_err(ctx, err, AM_ERR_INVALID);
+            else if (!am_val_get_i64(pr->cdr, &x)) VN_FAIL(AM_ERR_INVALID);
             int32_t v32;
             if (vn_prop_raw_u32(pid)) {
-                if (x < INT64_C(-2147483648) || x > INT64_C(4294967295)) return rt_err(ctx, err, AM_ERR_INVALID);
+                if (x < INT64_C(-2147483648) || x > INT64_C(4294967295)) VN_FAIL(AM_ERR_INVALID);
                 v32 = am_u32_to_i32(am_i64_to_u32_bits(x));
             } else {
-                if (x < INT64_C(-2147483648) || x > INT64_C(2147483647)) return rt_err(ctx, err, AM_ERR_INVALID);
+                if (x < INT64_C(-2147483648) || x > INT64_C(2147483647)) VN_FAIL(AM_ERR_INVALID);
                 v32 = (int32_t)x;
             }
-            if (!am_prop_i32_valid(pid, v32)) return rt_err(ctx, err, AM_ERR_INVALID);
+            if (!am_prop_i32_valid(pid, v32)) VN_FAIL(AM_ERR_INVALID);
             if (pid == AM_PROP_FIELD_ID) {
-                if (k != AM_VIEW_TEXT_FIELD || v32 == 0) return rt_err(ctx, err, AM_ERR_INVALID);
+                if (k != AM_VIEW_TEXT_FIELD || v32 == 0) VN_FAIL(AM_ERR_INVALID);
                 field_id = (uint32_t)am_i64_to_u32_bits(x);
             }
             e.is_str = 0;
@@ -564,71 +595,74 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
         } else if (am_profile_prop_str_admitted(profile, pid)) {
             const uint8_t *s;
             uint32_t l;
-            if (!am_val_get_str(ctx, pr->cdr, &s, &l) || l > AM_STR_MAX_BYTES) return rt_err(ctx, err, AM_ERR_INVALID);
+            if (!am_val_get_str(ctx, pr->cdr, &s, &l) || l > AM_STR_MAX_BYTES) VN_FAIL(AM_ERR_INVALID);
             if (pid == AM_PROP_NATIVE_KIND) {
                 if (k != AM_VIEW_NATIVE || !am_ascii_id_valid(s, l, AM_NATIVE_KIND_MAX_BYTES)) {
-                    return rt_err(ctx, err, AM_ERR_INVALID);
+                    VN_FAIL(AM_ERR_INVALID);
                 }
                 has_native_kind = true;
             } else if (pid == AM_PROP_NATIVE_CONFIG) {
                 if (k != AM_VIEW_NATIVE || l > AM_NATIVE_CONFIG_MAX_BYTES || am_bytes_have_nul(s, l)) {
-                    return rt_err(ctx, err, AM_ERR_INVALID);
+                    VN_FAIL(AM_ERR_INVALID);
                 }
-                if (!am_utf8_valid(s, l)) return rt_err(ctx, err, AM_ERR_UTF8);
+                if (!am_utf8_valid(s, l)) VN_FAIL(AM_ERR_UTF8);
             }
             e.is_str = 1;
             e.i32_val = 0;
             e.str_val = pr->cdr;
         } else {
-            return rt_err(ctx, err, AM_ERR_INVALID);
+            VN_FAIL(AM_ERR_INVALID);
         }
-        /* insertion sort by prop_id, rejecting duplicates */
-        uint32_t j = np;
-        while (j > 0U && props[j - 1U].prop_id > pid) {
-            props[j] = props[j - 1U];
-            j -= 1U;
+        /* insertion sort by prop_id, rejecting duplicates (O(1) append when sorted) */
+        if (np == 0U || props[np - 1U].prop_id < pid) {
+            props[np++] = e;
+        } else {
+            uint32_t j = np;
+            while (j > 0U && props[j - 1U].prop_id > pid) {
+                props[j] = props[j - 1U];
+                j -= 1U;
+            }
+            if (j > 0U && props[j - 1U].prop_id == pid) VN_FAIL(AM_ERR_INVALID);
+            props[j] = e;
+            np += 1U;
         }
-        if (j > 0U && props[j - 1U].prop_id == pid) return rt_err(ctx, err, AM_ERR_INVALID);
-        props[j] = e;
-        np += 1U;
     }
-    if (k == AM_VIEW_TEXT_FIELD && field_id == 0U) return rt_err(ctx, err, AM_ERR_INVALID);
-    if (k == AM_VIEW_NATIVE && !has_native_kind) return rt_err(ctx, err, AM_ERR_INVALID);
+    if (k == AM_VIEW_TEXT_FIELD && field_id == 0U) VN_FAIL(AM_ERR_INVALID);
+    if (k == AM_VIEW_NATIVE && !has_native_kind) VN_FAIL(AM_ERR_INVALID);
 
-    AmBindEntry binds[16];
     uint32_t nb = 0;
     for (uint32_t i = 0; i < bn; ++i) {
         AmPairObj *pr = (AmPairObj *)am_val_obj(ctx, bv[i], AM_TAG_PAIR);
         int64_t ek, hid;
         if (pr == NULL || !am_val_get_i64(pr->car, &ek) || !am_val_get_i64(pr->cdr, &hid)) {
-            return rt_err(ctx, err, AM_ERR_INVALID);
+            VN_FAIL(AM_ERR_INVALID);
         }
         if (ek < 0 || ek > 255 || !am_profile_event_bindable(profile, (uint32_t)k, (uint32_t)ek) ||
             hid < 0 || hid > INT64_C(0xFFFFFFFF)) {
-            return rt_err(ctx, err, AM_ERR_INVALID);
+            VN_FAIL(AM_ERR_INVALID);
         }
         if (hid == 0) continue;
         AmBindEntry b;
-        /* Explicit inits avoid a per-bind 8B am_memset immediately overwritten
-         * by two scalar stores. _pad is zeroed by hand to keep the bytes used
-         * by the sorted insertion compare below deterministic. */
         b.ev_kind = (uint8_t)ek;
         b._pad[0] = 0;
         b._pad[1] = 0;
         b._pad[2] = 0;
         b.handler_id = (uint32_t)hid;
-        uint32_t j = nb;
-        while (j > 0U && binds[j - 1U].ev_kind > b.ev_kind) {
-            binds[j] = binds[j - 1U];
-            j -= 1U;
+        if (nb == 0U || binds[nb - 1U].ev_kind < b.ev_kind) {
+            binds[nb++] = b;
+        } else {
+            uint32_t j = nb;
+            while (j > 0U && binds[j - 1U].ev_kind > b.ev_kind) {
+                binds[j] = binds[j - 1U];
+                j -= 1U;
+            }
+            if (j > 0U && binds[j - 1U].ev_kind == b.ev_kind) VN_FAIL(AM_ERR_INVALID);
+            binds[j] = b;
+            nb += 1U;
         }
-        if (j > 0U && binds[j - 1U].ev_kind == b.ev_kind) return rt_err(ctx, err, AM_ERR_INVALID);
-        binds[j] = b;
-        nb += 1U;
     }
 
-    AmLayoutStyle style;
-    if (vn_parse_style(ctx, a[AM_VN_ARG_STYLE], &style) != AM_OK) return rt_err(ctx, err, AM_ERR_INVALID);
+    if (vn_parse_style(ctx, arg_style, style_dst) != AM_OK) VN_FAIL(AM_ERR_INVALID);
 
     uint32_t list_id = 0, total = 0;
     int32_t item_h = 0;
@@ -639,16 +673,16 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
     if (k == AM_VIEW_LAZY_LIST) {
         AmVal *ev;
         uint32_t en;
-        if (!am_val_get_vec(ctx, a[AM_VN_ARG_EXTRA], &ev, &en) || en != 7U) return rt_err(ctx, err, AM_ERR_INVALID);
+        if (!am_val_get_vec(ctx, arg_extra, &ev, &en) || en != 7U) VN_FAIL(AM_ERR_INVALID);
         int64_t x[7];
         for (uint32_t i = 0; i < 7U; ++i) {
-            if (!am_val_get_i64(ev[i], &x[i])) return rt_err(ctx, err, AM_ERR_INVALID);
+            if (!am_val_get_i64(ev[i], &x[i])) VN_FAIL(AM_ERR_INVALID);
         }
-        if (x[0] <= 0 || x[0] > INT64_C(0xFFFFFFFF)) return rt_err(ctx, err, AM_ERR_INVALID);
-        if (x[1] < 0 || x[1] > (int64_t)AM_MAX_LAZY_TOTAL) return rt_err(ctx, err, AM_ERR_INVALID);
-        if (x[2] < AM_LAZY_ITEM_H_MIN || x[2] > AM_LAZY_ITEM_H_MAX) return rt_err(ctx, err, AM_ERR_INVALID);
-        if (x[3] < 0 || x[4] < 0 || x[3] + x[4] > (int64_t)AM_LAZY_OVERSCAN_MAX) return rt_err(ctx, err, AM_ERR_INVALID);
-        if (x[5] < 0 || x[6] < 0 || x[6] > INT64_C(0xFFFFFFFF)) return rt_err(ctx, err, AM_ERR_INVALID);
+        if (x[0] <= 0 || x[0] > INT64_C(0xFFFFFFFF)) VN_FAIL(AM_ERR_INVALID);
+        if (x[1] < 0 || x[1] > (int64_t)AM_MAX_LAZY_TOTAL) VN_FAIL(AM_ERR_INVALID);
+        if (x[2] < AM_LAZY_ITEM_H_MIN || x[2] > AM_LAZY_ITEM_H_MAX) VN_FAIL(AM_ERR_INVALID);
+        if (x[3] < 0 || x[4] < 0 || x[3] + x[4] > (int64_t)AM_LAZY_OVERSCAN_MAX) VN_FAIL(AM_ERR_INVALID);
+        if (x[5] < 0 || x[6] < 0 || x[6] > INT64_C(0xFFFFFFFF)) VN_FAIL(AM_ERR_INVALID);
         list_id = (uint32_t)x[0];
         total = (uint32_t)x[1];
         item_h = (int32_t)x[2];
@@ -656,30 +690,38 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
         mov = (uint16_t)x[4];
         jtarget = x[5];
         jseq = (uint32_t)x[6];
-    } else if (k == AM_VIEW_SCROLL_VIEW && a[AM_VN_ARG_EXTRA] != AM_NIL) {
+    } else if (k == AM_VIEW_SCROLL_VIEW && arg_extra != AM_NIL) {
         AmVal *ev;
         uint32_t en;
         int64_t t, sq;
-        if (!am_val_get_vec(ctx, a[AM_VN_ARG_EXTRA], &ev, &en) || en != 2U) return rt_err(ctx, err, AM_ERR_INVALID);
-        if (!am_val_get_i64(ev[0], &t) || !am_val_get_i64(ev[1], &sq)) return rt_err(ctx, err, AM_ERR_INVALID);
-        if (t < 0 || sq < 0 || sq > INT64_C(0xFFFFFFFF)) return rt_err(ctx, err, AM_ERR_INVALID);
+        if (!am_val_get_vec(ctx, arg_extra, &ev, &en) || en != 2U) VN_FAIL(AM_ERR_INVALID);
+        if (!am_val_get_i64(ev[0], &t) || !am_val_get_i64(ev[1], &sq)) VN_FAIL(AM_ERR_INVALID);
+        if (t < 0 || sq < 0 || sq > INT64_C(0xFFFFFFFF)) VN_FAIL(AM_ERR_INVALID);
         jtarget = t;
         jseq = (uint32_t)sq;
         vflags |= AM_VN_FLAG_HAS_JUMP;
-    } else if (a[AM_VN_ARG_EXTRA] != AM_NIL) {
-        return rt_err(ctx, err, AM_ERR_INVALID);
+    } else if (arg_extra != AM_NIL) {
+        VN_FAIL(AM_ERR_INVALID);
     }
+#undef VN_FAIL
 
-    size_t base = am_align8(sizeof(AmVNodeObj) - 8U);
-    size_t props_raw = np * sizeof(AmPropEntry);
-    size_t props_al = am_align8(props_raw);
-    size_t binds_raw = nb * sizeof(AmBindEntry);
-    size_t binds_al = am_align8(binds_raw);
-    size_t payload = base + props_al + binds_al + 8U * (size_t)cn;
-    AmObjHdr *h = rt_alloc_uninit(ctx, AM_TAG_VNODE, payload, err);
-    if (h == NULL) return AM_NIL;
-    AmVNodeObj *vn = (AmVNodeObj *)h;
-    am_memset((uint8_t *)h + 8U, 0, base);
+    size_t exact_binds = am_align8((size_t)nb * sizeof(AmBindEntry));
+    if (oom) {
+        if (nb >= bn) return AM_NIL;
+        ctx->trap = 0;
+        h = rt_alloc_uninit(ctx, AM_TAG_VNODE, base + props_al + exact_binds + 8U * (size_t)cn, err);
+        if (h == NULL) return AM_NIL;
+        vn = (AmVNodeObj *)h;
+        vn->style = oom_style;
+        props = (AmPropEntry *)(void *)((uint8_t *)h + 8U + base);
+        binds = (AmBindEntry *)(void *)((uint8_t *)h + 8U + base + props_al);
+        for (uint32_t i = 0; i < np; ++i) props[i] = oom_props[i];
+        for (uint32_t i = 0; i < nb; ++i) binds[i] = oom_binds[i];
+    } else if (exact_binds < binds_al) {
+        size_t shrink = binds_al - exact_binds;
+        h->payload_len = (uint32_t)(payload - shrink);
+        ctx->arena->used -= shrink;
+    }
     uint8_t *cursor = (uint8_t *)h + 8U + base;
     vn->kind = k;
     vn->prop_count = (uint8_t)np;
@@ -695,16 +737,12 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
     vn->lazy_max_overscan = mov;
     vn->scroll_target_y_q4 = jtarget;
     vn->scroll_jump_seq = jseq;
-    vn->style = style;
-    vn->props = (AmPropEntry *)(void *)cursor;
-    if (props_al > props_raw) am_memset(cursor + props_raw, 0, props_al - props_raw);
+    vn->_pad1 = 0;
+    vn->props = props;
     cursor += props_al;
-    vn->binds = (AmBindEntry *)(void *)cursor;
-    if (binds_al > binds_raw) am_memset(cursor + binds_raw, 0, binds_al - binds_raw);
-    cursor += binds_al;
+    vn->binds = binds;
+    cursor += exact_binds;
     vn->children = (AmVal *)(void *)cursor;
-    for (uint32_t i = 0; i < np; ++i) vn->props[i] = props[i];
-    for (uint32_t i = 0; i < nb; ++i) vn->binds[i] = binds[i];
     for (uint32_t i = 0; i < cn; ++i) vn->children[i] = cv[i];
     rt_ok(err);
     return am_val_make_ptr(h, AM_TAG_VNODE);
@@ -818,6 +856,15 @@ static int val_eq_rec(AmExecCtx *ctx, AmVal a, AmVal b, uint32_t depth, bool *ou
 }
 
 bool am_rt_val_eq(AmExecCtx *ctx, AmVal a, AmVal b, int *err) {
+    /* O(1) immediate fast path: preserve exact 1-unit work charge matching val_eq_rec. */
+    if (!am_val_is_ptr(a) && !am_val_is_ptr(b)) {
+        if (am_ctx_charge_work(ctx, 1) != AM_OK) {
+            rt_err(ctx, err, AM_ERR_FUEL);
+            return false;
+        }
+        rt_ok(err);
+        return a == b;
+    }
     bool r = false;
     int rc = val_eq_rec(ctx, a, b, 0, &r);
     if (rc != AM_OK) {

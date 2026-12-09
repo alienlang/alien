@@ -346,7 +346,7 @@
          (foot1 (cat "Host: " cpu " · 1m load " l0 " -> " l1))
          (foot3 "Conformance: 12 reqs / 28 checks per arm · Storage: AlienDB / Go / JS / SQLite"))
     (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 640 1944\" width=\"640\" height=\"1944\" role=\"img\" aria-labelledby=\"title desc\">\n"
-         "  <title id=\"title\">AlienMVC Phase 6 benchmark results and matched App LOC</title>\n"
+         "  <title id=\"title\">AlienMVC benchmark results and matched App LOC</title>\n"
          "  <desc id=\"desc\">Mobile-friendly Multi-User Board MVC benchmark comparing AlienMVC, Raw AlienWeb, Go, Bun, Node.js, and Python across M1-M4 workloads, matched App LOC, Peak RSS, and HTML microbenchmark.</desc>\n"
          "  <style>\n"
          "    text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #1f2328; }\n"
@@ -389,7 +389,7 @@
          "    }\n"
          "  </style>\n"
          "  <rect x=\"0.5\" y=\"0.5\" width=\"639\" height=\"1943\" rx=\"10\" class=\"frame\"/>\n"
-         "  <text x=\"20\" y=\"34\" class=\"title\">AlienMVC Phase 6 Benchmarks</text>\n"
+         "  <text x=\"20\" y=\"34\" class=\"title\">AlienMVC Benchmarks</text>\n"
          "  <rect x=\"492\" y=\"16\" width=\"128\" height=\"22\" rx=\"11\" class=\"pill-bg\"/>\n"
          "  <text x=\"556\" y=\"31\" class=\"pill\" text-anchor=\"middle\">" (xml-esc pill-top) "</text>\n"
          "  <text x=\"20\" y=\"56\" class=\"sub\">" (xml-esc sub1) "</text>\n"
