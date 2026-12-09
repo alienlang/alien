@@ -1871,7 +1871,7 @@ pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
                 if ((argc == 2) && (idx == 1) && (hn == "at")) {
                     1
                 } else {
-                    0
+                    xa_word_arg_type(hn, argc, idx)
                 }
             }
             _ => {
