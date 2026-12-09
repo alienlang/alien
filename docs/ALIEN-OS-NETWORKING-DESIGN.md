@@ -372,7 +372,7 @@ A deployment is one AlienFS profile plus one network profile.
 - **`lib/os_net_flow_exec.aln`:**
   - **Kind:** effectful
   - **Role:** the ONLY module that calls AlienFS's amended EXPORT entry points (the owner lookup, the `os-acc-check-flow` snapshot wrapper, whose AlienFS-owned snapshot it translates into `FlowPreflight`, `fs-export-open`, `fs-export-read`, `fs-export-close`, and the per-chunk export-stream check; the quarantine latch is the permanent CORE hook of `os_fs_core`, called by every broker loop, and `FsLatch` dispatches to that same election): it provides the `FsExportCmd` executor function that the flow-capable entry point of `os_net_host_loop` receives (`FsOwnerLookup` non-waiting before admission, holding no AlienNet lock, evaluated by AlienFS under its own slot-table guard, amendment item 8; `FsPreflight`, `FsOpen`, `FsChunkCheck`, and `FsLatch` non-waiting inside the joint section; `FsRead` and `FsClose` outside every network lock); the pure modules never call it
-  - **Imports (exact):** `os_net_abi`, `os_fs_core`, `os_access`, `os_net_flow`, `os_net_core`, `result`
+  - **Imports (exact):** `os_net_abi`, `os_fs_wire`, `os_fs_store`, `os_fs_core`, `os_access`, `os_net_flow`, `os_net_host_loop`, `result`
   - **Track:** `anet-6`
 - **`lib/os_net_virtio.aln`:**
   - **Kind:** effectful
