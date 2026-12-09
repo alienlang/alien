@@ -22,20 +22,20 @@ int a64_gicv3_bind_spi(uint32_t intid, int32_t owner_slot) {
   return 0;
 }
 
-/* Initializes the INTID owner table, wakes this CPU's GICR frame, enables GICD Group 1 NS via
- * staged RWP-polled transitions, and configures ICC_*. Fails closed (-1, g_gic_ready=0) on error. */
+/* Initializes the INTID owner table, enables GICD Group 1 NS via staged RWP-polled transitions,
+ * wakes this CPU's GICR frame, and configures ICC_*. Fails closed (-1, g_gic_ready=0) on error. */
 int a64_gicv3_init(void) {
   g_gic_ready = 0U;
   for (uint32_t i = 0; i < 96U; i++) {
     g_intid_owner_slot[i] = A64_OWNER_NONE;
   }
+  if (hal_a64_gic_dist_enable((uint8_t *)(uintptr_t)A64_GICD_BASE,
+                              A64_GICD_MMIO_LEN) != 0LL) {
+    return -1;
+  }
   int64_t aff32 = hal_a64_gic_mpidr_aff();
   if (hal_a64_gic_redist_wake((uint8_t *)(uintptr_t)A64_GICR_BASE,
                               A64_GICR_REGION_LEN, aff32) != 0LL) {
-    return -1;
-  }
-  if (hal_a64_gic_dist_enable((uint8_t *)(uintptr_t)A64_GICD_BASE,
-                              A64_GICD_MMIO_LEN) != 0LL) {
     return -1;
   }
   if (hal_a64_gic_cpu_init() != 0LL) {
