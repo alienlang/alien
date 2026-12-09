@@ -1079,12 +1079,14 @@
                 "--export=ampk_validate_plan_full" "--export=ampk_plan_work_bytes" "--export=ampk_per_thread_scratch"
                 "--export=ampk_compute_layout" "--export=ampk_init_roles" "--export=ampk_validate_tokenizer"
                 "--export=ampk_prefill" "--export=ampk_append" "--export=ampk_sample" "--export=ampk_decode"
-                "--export=ampk_reset" "--export=ampk_logits" "--export=ampk_token_bytes" "--export=ampk_verify_hash"
+                "--export=ampk_reset" "--export=ampk_logits" "--export=ampk_token_bytes" "--export=ampk_tokenize"
+                "--export=ampk_verify_hash"
                 "--export=ampk_ffi_open" "--export=ampk_ffi_close" "--export=ampk_ffi_prefill_hex"
                 "--export=ampk_ffi_append" "--export=ampk_ffi_sample" "--export=ampk_ffi_decode"
                 "--export=ampk_ffi_sample_bits" "--export=ampk_ffi_decode_bits" "--export=ampk_ffi_reset"
                 "--export=ampk_ffi_vocab" "--export=ampk_ffi_logit_bits" "--export=ampk_ffi_token_len"
-                "--export=ampk_ffi_token_byte" "--export=ampk_ffi_set_arg_err" "--export=ampk_ffi_last_err"
+                "--export=ampk_ffi_token_byte" "--export=ampk_ffi_tokenize_utf8" "--export=ampk_ffi_tok_out"
+                "--export=ampk_ffi_set_arg_err" "--export=ampk_ffi_last_err"
                 "--export=ampk_ffi_last_err_len" "--export=ampk_ffi_last_err_byte"
                 "--export=ampk_fenv_call" "--export=ampk_fenv_enter" "--export=ampk_fenv_leave" "--export=ampk_fenv_read")))
 
@@ -1265,15 +1267,14 @@
                           (fenv-report "dispatch test aarch64 max" dc (list qemu "-cpu" "max" dbin "i8mm" "1" "1"))))))))))
 
 ;; Unlanded / host-sysroot-stubbed component reservations (Section 7.11):
-;;   - W2 Apple/Android glue reserve (4,000 B: W2 text kernels Q4_K/Q6_K/A8_256/L2/L3/I8MM are now LANDED & measured!)
-;;   - hosted open+pool+ffi reserve (23,200 B: conservative 125% of hosted x86-64 -Os text+data ~18.5 KB, synced with size_report.aln)
-;;   - BPE encode reserve (8,000 B, Wave 2 Track 2)
+;;   - W2 Apple/Android glue reserve (4,000 B: W2 text kernels + BPE encode are landed & measured)
+;;   - hosted open+pool+ffi reserve (25,500 B: conservative 125% of hosted x86-64 -Os text+data ~20.3 KB, synced with size_report.aln)
 ;;   - speech (14,000 B, Wave 5) + vision (8,000 B, Wave 6) + Metal host & MSL (34,000 B, Wave 4) for full profile.
 (def- kernel-unlanded-reserve () -> i64 4000)
-(def- core-unlanded-reserve () -> i64 31200)
+(def- core-unlanded-reserve () -> i64 25500)
 
 (def- unlanded-components ((full bool)) -> (list (pair str i64))
-  (append (list (cons "hosted open/pool/ffi" 23200) (cons "BPE encode" 8000) (cons "Apple/Android glue" 4000))
+  (append (list (cons "hosted open/pool/ffi" 25500) (cons "Apple/Android glue" 4000))
           (if full (list (cons "speech front end" 14000) (cons "vision" 8000) (cons "Metal host+MSL" 34000)) nil)))
 
 ;; Combined budget of text kernels (64,000) + attention and norms (14,000) = 78,000 bytes (Section 7.11).
