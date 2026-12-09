@@ -1698,7 +1698,12 @@ function xaAirOptLvVtF32(a, cx, lds) {
         al_equal(wop, "l.fmax")))) {
       const vop = xaAirOptLvMapVop(wop, "f32");
       const lx = xaAirOptLvVtF32Leaf(nth(0n, wa), cx, lds);
-      const ly = xaAirOptLvVtF32Leaf(nth(1n, wa), cx, lds);
+      const ly0 = xaAirOptLvVtF32Leaf(nth(1n, wa), cx, lds);
+      const ly = (
+        (pairp(ly0) && al_eq(head(ly0), sym("l")) && (al_equal(vop, "v.min") || al_equal(vop, "v.max")))
+          ? [sym("o"), "v.add", ly0, [sym("if32-nz")]]
+          : ly0
+      );
       if ((al_truthy(vop) && al_truthy(lx) && al_truthy(ly))) {
         return [sym("o"), vop, lx, ly];
       } else {
