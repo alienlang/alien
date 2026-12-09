@@ -6,6 +6,7 @@
 
   (import json :as json)
   (import os_kernel :as k)
+  (import os_capstone_demo :as cap)
 
   ;; Read a bounded i64 field from `m`, returning `-1` when absent or out of range.
   (def- num-fld ((m (map str any)) (k str)) -> i64
@@ -175,7 +176,10 @@
 
   ;; Check the fixed envelope, then the referenced tables in dependency order.
   (def os-valid-snapshot-p ((st any)) -> bool
-    (and (mapp st) (fx= (map-len st) 12)
+    (and (mapp st)
+         (let ((has-cap (has st "capstone")))
+           (and (fx= (map-len st) (if has-cap 13 12))
+                (or (not has-cap) (cap/os-cap-valid-p (get st "capstone")))))
          (let* ((doms (get-or st "domains" nil)) (objs (get-or st "objects" nil))
                 (caps (get-or st "caps" nil)) (frames (get-or st "frames" nil))
                 (fs (get-or st "fs" nil)) (ipc (get-or st "ipc" nil)) (audit (get-or st "audit" nil))
