@@ -34,19 +34,24 @@ static volatile int blk_busy, rx_busy, tx_busy; /* 0 idle, BUSY_KERNEL, or ownin
 static volatile int blk_kdone, gpu_kdone, inp_kdone;
 static volatile unsigned blk_kcpu;
 static int blk_up, net_up, gpu_up, inp_up;
+static u64 rx_user_pa, rx_user_len;
+static volatile u64 blk_closed_gen, blk_owner_gen;
+static volatile int dma_quarantined;
+static int blk_saw_needs_reset;
+static int blk_saw_cfg_irq;
 
 static void pin_mask(unsigned which, int masked) {
-    spin_lock(&io_lock);
+    u64 rf = spin_lock_irqsave(&io_lock);
     lines[which].masked = masked;
     ioapic_mask(IOAPIC, 4096, lines[which].pin, masked);
-    spin_unlock(&io_lock);
+    spin_unlock_irqrestore(&io_lock, rf);
 }
 /* Kernel reads unmask GSI_BLK temporarily (kernel=1) and then reinstate the recorded owner state (kernel=0),
  * so a Ring-3 owner that is masked awaiting SYS_IRQ_ACK stays masked across a concurrent ELF load. */
 static void pin_kernel(unsigned which, int kernel) {
-    spin_lock(&io_lock);
+    u64 rf = spin_lock_irqsave(&io_lock);
     ioapic_mask(IOAPIC, 4096, lines[which].pin, kernel ? 0 : lines[which].masked);
-    spin_unlock(&io_lock);
+    spin_unlock_irqrestore(&io_lock, rf);
 }
 static int net_bringup(void) {
     vq_reset(RXQ, VQ_LEN);
@@ -89,6 +94,17 @@ void dev_irq(unsigned which) {
         if (isr != 0) __atomic_store_n(&inp_kdone, 1, __ATOMIC_RELEASE);
         lapic_eoi(LAPIC, LAPIC_LEN);
         return;
+    }
+    if (which == 0 && capstone_mode) {
+        u32 st_reg = *(volatile u32 *)(uintptr_t)(G_VBLK_MMIO + VM_STATUS);
+        if (isr & 2) __atomic_store_n(&blk_saw_cfg_irq, 1, __ATOMIC_RELEASE);
+        if (st_reg & VD_S_NEEDS_RESET) __atomic_store_n(&blk_saw_needs_reset, 1, __ATOMIC_RELEASE);
+        if ((isr & 2) || (st_reg & VD_S_NEEDS_RESET)) {
+            u64 rf = spin_lock_irqsave(&frame_lock);
+            dma_quarantined = 1;
+            blk_up = 0;
+            spin_unlock_irqrestore(&frame_lock, rf);
+        }
     }
     int kernel = which == 0 && blk_busy == BUSY_KERNEL;
     if (kernel) {
@@ -153,16 +169,32 @@ static i64 net_io(unsigned d, u64 op, u64 len, u64 phys) {
         if (rx_busy != (int)d + 1) return AOS_EINVAL;
         i64 r = net_done(RXQ, VQ_LEN);
         if (r == 0) return AOS_EAGAIN;
+        if (r > 0 && rx_user_pa) {
+            u64 got = (u64)(r & 0xffffffff);
+            if (got > rx_user_len) got = rx_user_len;
+            memcpy((void *)(uintptr_t)rx_user_pa, (const void *)(uintptr_t)(G_DMA_NET_POOL + PG), got);
+        }
         rx_busy = 0;
+        rx_user_pa = rx_user_len = 0;
         return r < 0 ? AOS_EIO : (r & 0xffffffff);
     }
     /* A posted receive buffer always fits a full frame and a transmit never exceeds one, so a domain can never
-     * make the device reject a descriptor (which would stop the device for every domain). */
+     * make the device reject a descriptor (which would stop the device for every domain). Stage through
+     * G_DMA_NET_POOL so VirtIO-Net only ever accesses its disjoint [G_DMA_NET_LO, G_DMA_NET_HI) aperture. */
     if (op == NET_OP_TX ? (len < 26 || len > VIRTIO_NET_HDR_SIZE + 1514) : (len < VIRTIO_NET_HDR_SIZE + 1514 || len > 4096))
         return AOS_EINVAL;
     volatile int *busy = op == NET_OP_TX ? &tx_busy : &rx_busy;
     if (*busy) return AOS_EBUSY;
-    if (net_post(op == NET_OP_TX ? TXQ : RXQ, VQ_LEN, (i64)phys, (i64)len, op == NET_OP_RX_POST) != 0) return AOS_EINVAL;
+    u64 pool_pa = op == NET_OP_TX ? G_DMA_NET_POOL : G_DMA_NET_POOL + PG;
+    if (op == NET_OP_TX) memcpy((void *)(uintptr_t)pool_pa, (const void *)(uintptr_t)phys, len);
+    else {
+        rx_user_pa = phys;
+        rx_user_len = len;
+    }
+    if (net_post(op == NET_OP_TX ? TXQ : RXQ, VQ_LEN, (i64)pool_pa, (i64)len, op == NET_OP_RX_POST) != 0) {
+        if (op == NET_OP_RX_POST) rx_user_pa = rx_user_len = 0;
+        return AOS_EINVAL;
+    }
     *busy = (int)d + 1;
     vdev_notify(VNET, VDEV_LEN, op == NET_OP_TX);
     return 0;
@@ -219,6 +251,7 @@ void dev_release(unsigned d) {
     if (rx_busy == (int)d + 1 || tx_busy == (int)d + 1) {
         spin_lock(&dev_lock);
         rx_busy = tx_busy = 0;
+        rx_user_pa = rx_user_len = 0;
         net_up = net_bringup();
         spin_unlock(&dev_lock);
     }
@@ -437,4 +470,262 @@ void cmd_gpuinput(void) {
     kv("gpu_irqs", irq_count[2]);
     kv("inp_irqs", irq_count[3]);
     print("\n");
+}
+
+/* ---- Capstone VirtIO-Blk extensions (all generation-qualified under FrameLock IRQ-save) ---- */
+static inline u32 vblk_rd32(u32 off) { return *(volatile u32 *)(uintptr_t)(G_VBLK_MMIO + off); }
+static inline void vblk_wr32(u32 off, u32 v) { *(volatile u32 *)(uintptr_t)(G_VBLK_MMIO + off) = v; }
+
+i64 blk_kernel_read_timeout(u64 sector, u64 bytes, u64 timeout_ms) {
+    if (bytes == 0 || bytes > G_DMA_STAGE_LEN || (bytes & 511)) return AOS_EINVAL;
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    if (!blk_up || blk_owner_gen != 0) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return blk_owner_gen != 0 ? AOS_EPERM : AOS_EINVAL;
+    }
+    if (blk_busy) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return AOS_EBUSY;
+    }
+    blk_busy = BUSY_KERNEL;
+    blk_kdone = 0;
+    blk_kcpu = cpu_id();
+    pin_kernel(0, 1);
+    i64 rc = blk_submit(BLKQ, VQ_LEN, (i64)G_DMA_BLKQ, (i64)sector, (i64)G_DMA_STAGE, (i64)bytes);
+    if (rc == 0) vdev_notify(VBLK, VDEV_LEN, 0);
+    spin_unlock_irqrestore(&frame_lock, rf);
+    u64 t0 = rdtsc(), lim = timeout_ms * tsc_khz;
+    int timed_out = 0;
+    while (rc == 0 && !__atomic_load_n(&blk_kdone, __ATOMIC_ACQUIRE)) {
+        if (rdtsc() - t0 > lim) {
+            timed_out = 1;
+            break;
+        }
+        __asm__ volatile("sti; pause; cli" ::: "memory");
+    }
+    rf = spin_lock_irqsave(&frame_lock);
+    i64 done = (rc == 0 && !timed_out) ? blk_done(BLKQ, VQ_LEN) : -2;
+    blk_busy = 0;
+    pin_kernel(0, 0);
+    spin_unlock_irqrestore(&frame_lock, rf);
+    return done == 1 ? 0 : AOS_EIO;
+}
+
+i64 capstone_blk_reset_sync(u64 timeout_ms) {
+    /* Caller must NOT hold frame_lock (vdev_reset may wait up to 500 ms for VMM worker drain). */
+    vdev_reset(VBLK, VDEV_LEN);
+    u64 t0 = rdtsc(), lim = timeout_ms * tsc_khz;
+    for (;;) {
+        u32 st = vblk_rd32(VM_STATUS);
+        if (st == 0) {
+            u64 rf = spin_lock_irqsave(&frame_lock);
+            blk_up = 0;
+            blk_busy = 0;
+            spin_unlock_irqrestore(&frame_lock, rf);
+            return 0;
+        }
+        if ((st & VD_S_NEEDS_RESET) || rdtsc() - t0 > lim) {
+            if (st & VD_S_NEEDS_RESET) __atomic_store_n(&blk_saw_needs_reset, 1, __ATOMIC_RELEASE);
+            if (vblk_rd32(VM_INT_STATUS) & 2u) __atomic_store_n(&blk_saw_cfg_irq, 1, __ATOMIC_RELEASE);
+            u64 rf = spin_lock_irqsave(&frame_lock);
+            capstone_blk_quarantine_latch_locked();
+            spin_unlock_irqrestore(&frame_lock, rf);
+            return AOS_EIO;
+        }
+        __asm__ volatile("pause" ::: "memory");
+    }
+}
+
+static i64 blk_submit_flush(void) {
+    u8 *q = BLKQ;
+    u16 avail_idx = (u16)(q[VQ_AVAIL + 2] | ((u16)q[VQ_AVAIL + 3] << 8));
+    memset(q + VQ_BLK_HDR, 0, 16);
+    p32(q, VQ_BLK_HDR, VIRTIO_BLK_T_FLUSH);
+    q[VQ_BLK_STATUS] = 0xff;
+    /* Desc 0: 16-byte flush header (NEXT -> 1). */
+    p64(q, VQ_DESC + 0, G_DMA_BLKQ + VQ_BLK_HDR);
+    p32(q, VQ_DESC + 8, 16);
+    p32(q, VQ_DESC + 12, 1u | (1u << 16));
+    /* Desc 1: 1-byte status (WRITE). */
+    p64(q, VQ_DESC + 16, G_DMA_BLKQ + VQ_BLK_STATUS);
+    p32(q, VQ_DESC + 24, 1);
+    p32(q, VQ_DESC + 28, 2u);
+    /* Publish head 0 in avail ring. */
+    u64 ring_off = VQ_AVAIL + 4 + (u64)(avail_idx & (VQ_N - 1)) * 2;
+    q[ring_off] = 0;
+    q[ring_off + 1] = 0;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    u16 next_idx = (u16)(avail_idx + 1);
+    q[VQ_AVAIL + 2] = (u8)(next_idx & 0xff);
+    q[VQ_AVAIL + 3] = (u8)(next_idx >> 8);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return 0;
+}
+
+i64 capstone_blk_init(u64 caller_dom_gen) {
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    if (dma_quarantined) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return AOS_EPERM;
+    }
+    if (caller_dom_gen <= blk_closed_gen) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return AOS_ESTALE;
+    }
+    if (vblk_rd32(VM_MAGIC) != 0x74726976u || vblk_rd32(VM_VERSION) != 2u || vblk_rd32(VM_DEVICE_ID) != 2u ||
+        vblk_rd32(VM_STATUS) != 0u) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return AOS_EIO;
+    }
+    vq_reset(BLKQ, VQ_LEN);
+    vblk_wr32(VM_STATUS, 1u);
+    vblk_wr32(VM_STATUS, 3u);
+    vblk_wr32(VM_DEV_FEAT_SEL, 0u);
+    u32 flo = vblk_rd32(VM_DEV_FEAT);
+    vblk_wr32(VM_DEV_FEAT_SEL, 1u);
+    u32 fhi = vblk_rd32(VM_DEV_FEAT);
+    if (!(flo & (1u << 9)) || !(fhi & 1u)) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        vdev_reset(VBLK, VDEV_LEN);
+        return AOS_EIO;
+    }
+    vblk_wr32(VM_DRV_FEAT_SEL, 0u);
+    vblk_wr32(VM_DRV_FEAT, 1u << 9);
+    vblk_wr32(VM_DRV_FEAT_SEL, 1u);
+    vblk_wr32(VM_DRV_FEAT, 1u);
+    vblk_wr32(VM_STATUS, 11u);
+    if (!(vblk_rd32(VM_STATUS) & 8u)) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        vdev_reset(VBLK, VDEV_LEN);
+        return AOS_EIO;
+    }
+    vblk_wr32(VM_QUEUE_SEL, 0u);
+    vblk_wr32(VM_QUEUE_NUM, VQ_N);
+    u64 qd = G_DMA_BLKQ + VQ_DESC, qa = G_DMA_BLKQ + VQ_AVAIL, qu = G_DMA_BLKQ + VQ_USED;
+    vblk_wr32(VM_QUEUE_DESC, (u32)qd);
+    vblk_wr32(VM_QUEUE_DESC + 4, (u32)(qd >> 32));
+    vblk_wr32(VM_QUEUE_DRIVER, (u32)qa);
+    vblk_wr32(VM_QUEUE_DRIVER + 4, (u32)(qa >> 32));
+    vblk_wr32(VM_QUEUE_DEVICE, (u32)qu);
+    vblk_wr32(VM_QUEUE_DEVICE + 4, (u32)(qu >> 32));
+    vblk_wr32(VM_QUEUE_READY, 1u);
+    vblk_wr32(VM_STATUS, 15u);
+    u32 st = vblk_rd32(VM_STATUS);
+    if (st != 15u || (st & VD_S_NEEDS_RESET)) {
+        capstone_blk_quarantine_latch_locked();
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return AOS_EIO;
+    }
+    blk_up = 1;
+    blk_busy = 0;
+    blk_owner_gen = caller_dom_gen;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    return 0;
+}
+
+i64 capstone_blk_io(unsigned d, u64 caller_dom_gen, u64 op, u64 sector, u64 phys) {
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    if (dma_quarantined) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return AOS_EPERM;
+    }
+    if (!blk_up || blk_owner_gen != caller_dom_gen || caller_dom_gen <= blk_closed_gen) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return AOS_ESTALE;
+    }
+    if (op == BLK_OP_STATUS) {
+        if (blk_busy != (int)d + 1) {
+            spin_unlock_irqrestore(&frame_lock, rf);
+            return AOS_EINVAL;
+        }
+        i64 r = blk_done(BLKQ, VQ_LEN);
+        if (r == 0) {
+            spin_unlock_irqrestore(&frame_lock, rf);
+            return AOS_EAGAIN;
+        }
+        blk_busy = 0;
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return r == 1 ? 1 : AOS_EIO;
+    }
+    if (blk_busy) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return AOS_EBUSY;
+    }
+    if ((op == BLK_OP_READ || op == BLK_OP_WRITE) &&
+        (sector < 8208ull || (sector & 7ull) != 0 || sector > 16384ull - 8ull)) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return AOS_EPERM;
+    }
+    i64 rc = AOS_EINVAL;
+    if (op == BLK_OP_FLUSH) rc = blk_submit_flush();
+    else if (op == BLK_OP_READ || op == BLK_OP_WRITE)
+        rc = blk_submit(BLKQ, VQ_LEN, (i64)G_DMA_BLKQ, (i64)sector, (i64)(phys | op), 4096) == 0 ? 0 : AOS_EINVAL;
+    if (rc == 0) {
+        blk_busy = (int)d + 1;
+        vdev_notify(VBLK, VDEV_LEN, 0);
+    }
+    spin_unlock_irqrestore(&frame_lock, rf);
+    return rc;
+}
+
+i64 capstone_blk_irq_gate(unsigned which, unsigned d, u64 caller_dom_gen, int is_ack) {
+    if (which != 0) return AOS_EPERM;
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    if (dma_quarantined) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return AOS_EPERM;
+    }
+    if (!blk_up || blk_owner_gen != caller_dom_gen || caller_dom_gen <= blk_closed_gen) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return AOS_ESTALE;
+    }
+    i64 r = 0;
+    if (!is_ack) {
+        if (lines[0].owner >= 0 && lines[0].owner != (int)d) r = AOS_EBUSY;
+        else {
+            lines[0].owner = (int)d;
+            lines[0].pending = 0;
+            pin_mask(0, 0);
+        }
+    } else {
+        if (lines[0].owner != (int)d) r = AOS_EPERM;
+        else pin_mask(0, 0);
+    }
+    spin_unlock_irqrestore(&frame_lock, rf);
+    return r;
+}
+
+void capstone_blk_close_locked(u64 dying_dom_gen) {
+    blk_up = 0;
+    if (dying_dom_gen > blk_closed_gen) blk_closed_gen = dying_dom_gen;
+    blk_busy = 0;
+    pin_mask(0, 1);
+}
+
+void capstone_blk_quarantine_latch_locked(void) {
+    dma_quarantined = 1;
+    blk_up = 0;
+    pin_mask(0, 1);
+}
+
+int capstone_dma_quarantined(void) {
+    return __atomic_load_n(&dma_quarantined, __ATOMIC_ACQUIRE);
+}
+
+int capstone_blk_saw_needs_reset(void) {
+    return __atomic_load_n(&blk_saw_needs_reset, __ATOMIC_ACQUIRE);
+}
+
+int capstone_blk_saw_cfg_irq(void) {
+    return __atomic_load_n(&blk_saw_cfg_irq, __ATOMIC_ACQUIRE);
+}
+
+void capstone_blk_clear_owner(unsigned d) {
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    if (lines[0].owner == (int)d) {
+        lines[0].owner = -1;
+        lines[0].pending = 0;
+        pin_mask(0, 1);
+    }
+    spin_unlock_irqrestore(&frame_lock, rf);
 }
