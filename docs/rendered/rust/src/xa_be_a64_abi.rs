@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 213 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -934,11 +934,11 @@ pub fn xa_be_a64_fpr_id(rname: Val) -> Val {
     }
 }
 
-/// Frame descriptor (27-element vector, indices 0..26):
+/// Frame descriptor (28-element vector, indices 0..27):
 /// (vec 'a64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
 ///      stage-start saved-roots saved-raw-offs saved-rawsave-offs saved-fpsave-offs
 ///      raw-off-map tmp0-off tmp1-off tmp2-off tmp3-off total-below vrep-m has-simd live-m
-///      prof-fid prof-off alloca-base alloca-map pos-after-prof xloc-map tier2-out-bytes)
+///      prof-fid prof-off alloca-base alloca-map pos-after-prof xloc-map tier2-out-bytes csp-call-sites)
 /// Frame accessor: whether the prologue writes a GC-scanned slot count at `[x29 - 8]`.
 pub fn xa_be_a64_fr_counted_p(fr: Val) -> Val {
     al_at(fr, 1)
@@ -1071,6 +1071,16 @@ pub fn xa_be_a64_fr_tier2_out_bytes(fr: Val) -> Val {
         al_at(fr, 26)
     } else {
         0
+    }
+}
+
+/// Frame accessor: the cold-safepoint call sites `((ins . saves) ...)` of xa-be-a64-csp-call-sites (nil for hand-built
+/// frames, which hold no cold-safepoint call).
+pub fn xa_be_a64_fr_csp_call_sites(fr: Val) -> Val {
+    if (fr.len() > 27) {
+        al_at(fr, 27)
+    } else {
+        None
     }
 }
 
@@ -1839,7 +1849,8 @@ pub fn xa_be_a64_build_frame_with_scan(air_fn: Val, mfn: Val, ra_res: Val, vrep_
         alloca_offs_map,
         pos_after_prof,
         None,
-        t2_out
+        t2_out,
+        xa_be_a64_csp_call_sites(air_fn, ra_res)
     ];
     map_put(fr, 25, xa_be_a64_build_xlocs(vregs, 0, nv, loc_map, fr, None))
 }
@@ -3430,7 +3441,8 @@ fn xa_be_a64_mir_scan_inst(ins: Val, op: Val, c0: Val, valtbl: Val, fn_lbl_map: 
 }
 
 /// Compact 7-arg fused MIR + frame/callee-mask instruction loop
-/// (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m fn-lay)`).
+/// (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m fn-lay csp-ok)`); bit 1024 of
+/// the seed `fmask` marks a cold block whose safepoint calls become cold safepoints (xa-be-a64-mir-cold-call).
 // local
 fn xa_be_a64_mir_insts_rev_scan(insts: Val, i: Val, n: Val, menv: Val, acc: Val, fmask: Val, cs_sc: Val) -> Val {
     if (i >= n) {
@@ -3440,13 +3452,14 @@ fn xa_be_a64_mir_insts_rev_scan(insts: Val, i: Val, n: Val, menv: Val, acc: Val,
         let op = xa_be_a64_op_str(xa_air_inst_op(ins));
         let c0 = (if (op.len() > 0) { al_at(op, 0) } else { 0 });
         let vmap = al_at(menv, 3);
-        let mi = xa_be_a64_nhr_demote_call(
+        let mi0 = xa_be_a64_nhr_demote_call(
             xa_be_a64_mir_inst_op(ins, op, c0, vmap, al_at(menv, 4), al_at(menv, 6), al_at(menv, 7)),
             ins,
             op,
             c0,
             al_at(menv, 10)
         );
+        let mi = (if ((fmask & 1024) == 0) { mi0 } else { xa_be_a64_mir_cold_call(op, mi0) });
         let cs0 = head(cs_sc);
         let sc0 = tail(cs_sc);
         let cs1 = if ((c0 == 108) && (op.len() > 2) && (al_at(op, 2) == 99) && (op == "l.clo.self")) {
@@ -3501,7 +3514,11 @@ fn xa_be_a64_mir_blocks_loop_scan(i: Val, n: Val, menv: Val, blk_acc: Val, bflag
         let params = al_vec_ref(bpvids, i);
         let insts = xa_air_blk_insts(blk);
         let ni = xa_air_v_ninsts(insts);
-        let mi_res = xa_be_a64_mir_insts_rev_scan(insts, 0, ni, menv, None, 0, cons(cs_acc, sc));
+        let mi_res = xa_be_a64_mir_insts_rev_scan(insts, 0, ni, menv, None, if (al_truthy(&(cold_p)) && (menv.len() > 12) && al_truthy(&(al_at(menv, 12)))) {
+            1024
+        } else {
+            0
+        }, cons(cs_acc, sc));
         let minsts_rev = nth(0, mi_res);
         let body_fmask = nth(1, mi_res);
         let cs_acc1 = nth(2, mi_res);
@@ -3664,6 +3681,12 @@ pub fn xa_be_a64_build_mir_with_scan(air_fn: Val, target: Val, fn_lbl_map: Val) 
 
 /// `xa-be-a64-build-mir-with-scan` with an NHR callee map `nhr-m`: direct calls to its members are not GC safepoints.
 pub fn xa_be_a64_build_mir_with_scan_nhr(air_fn: Val, target: Val, fn_lbl_map: Val, nhr_m: Val) -> Val {
+    xa_be_a64_build_mir_with_scan_nhr_csp(air_fn, target, fn_lbl_map, nhr_m, true)
+}
+
+/// `xa-be-a64-build-mir-with-scan-nhr` whose cold-block calls become cold safepoints only when the compile mode admits
+/// them (`csp-on`, xa-be-a64-csp-mode-ok-p) and the function passes xa-be-a64-cold-csp-ok-p.
+pub fn xa_be_a64_build_mir_with_scan_nhr_csp(air_fn: Val, target: Val, fn_lbl_map: Val, nhr_m: Val, csp_on: Val) -> Val {
     let blocks = xa_air_fn_blocks(air_fn);
     let nblks = xa_air_v_nblks(blocks);
     let valtbl = xa_air_fn_valtbl(air_fn);
@@ -3700,7 +3723,8 @@ pub fn xa_be_a64_build_mir_with_scan_nhr(air_fn: Val, target: Val, fn_lbl_map: V
         valtbl,
         fn_lbl_map,
         nhr_m,
-        xa_air_int_fn_layout(air_fn, target)
+        xa_air_int_fn_layout(air_fn, target),
+        (if al_truthy(&(csp_on)) { xa_be_a64_cold_csp_ok_p(air_fn) } else { None })
     ];
     let bres = xa_be_a64_mir_blocks_loop_scan(0, nblks, menv, None, 0, None, vec![0, None, None, HashMap::new()]);
     vec![
@@ -3764,9 +3788,25 @@ pub fn xa_be_a64_build_mir(air_fn: Val, target: Val) -> Val {
     ]
 }
 
-/// Lower one AIR `c` instruction (`call`, `call.u`, `call.rt`, `call.ext*`, `call.clo`); direct calls stage arguments and
-/// receive results only through the B-owned xa-be-a64-call-stage-args / xa-be-a64-call-recv protocol helpers.
+/// Lower one AIR `c` instruction (`call`, `call.u`, `call.rt`, `call.ext*`, `call.clo`). A cold-safepoint call (MIR flag
+/// 256, bound to its RA save plan by xa-be-a64-csp-call-sites) is wrapped inline on the main stream: saves before the
+/// argument staging, then the ordinary call and result capture, then reloads and the GC save-slot nil scrub.
 pub fn xa_be_a64_lower_inst_op_c(ins: Val, ctx: Val, st: Val, opstr: Val, args: Val, dsts: Val, valtbl: Val) -> Val {
+    let saves = xa_be_a64_csp_site_saves(xa_be_a64_fr_csp_call_sites(al_at(ctx, 4)), ins);
+    if saves.is_none() {
+        xa_be_a64_lower_call_core(ins, ctx, st, opstr, args, dsts, valtbl)
+    } else {
+        let fr = al_at(ctx, 4);
+        let st1 = vec![xa_be_a64_emit_csp_saves_cold_onto(saves, fr, nth(0, st)), nth(1, st), nth(2, st)];
+        let st2 = xa_be_a64_lower_call_core(ins, ctx, st1, opstr, args, dsts, valtbl);
+        let h1 = xa_be_a64_emit_csp_reloads_cold_onto(saves, fr, nth(0, st2));
+        vec![xa_be_a64_emit_csp_scrub_gc_cold_onto(saves, fr, None, h1), nth(1, st2), nth(2, st2)]
+    }
+}
+
+/// Ordinary lowering of one AIR `c` instruction; direct calls stage arguments and receive results only through the
+/// B-owned xa-be-a64-call-stage-args / xa-be-a64-call-recv protocol helpers.
+pub fn xa_be_a64_lower_call_core(ins: Val, ctx: Val, st: Val, opstr: Val, args: Val, dsts: Val, valtbl: Val) -> Val {
     let fn_lbl_map = al_at(ctx, 0);
     let data_map = al_at(ctx, 1);
     let loc_map = al_at(ctx, 2);
@@ -3812,9 +3852,217 @@ pub fn xa_be_a64_lower_inst_op_c(ins: Val, ctx: Val, st: Val, opstr: Val, args: 
     }
 }
 
-/// Root symbol of AArch64 MIR dumps: `xa-air-a64-mir-dump` until W13-A switches to `xa-air-a64-mir-dump-v2`.
-pub fn xa_be_a64_mir_dump_root() -> Val {
-    "xa-air-a64-mir-dump"
+/// True for an AIR opcode string A1 may turn into a cold safepoint call.
+pub fn xa_be_a64_csp_call_op_p(op: Val) -> Val {
+    ((op == "call") || ((op == "call.u") || (op == "call.rt")))
+}
+
+/// True when instructions [i, n) open no catch or arena region (`h.catch.enter`, `h.arena.enter`, `h.arena.exit`).
+pub fn xa_be_a64_csp_insts_ok_p(insts: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        true
+    } else if al_truthy(&({
+        let op = xa_be_a64_op_str(xa_air_inst_op(xa_air_v_inst_at(insts, i)));
+        ((op == "h.catch.enter") || ((op == "h.arena.enter") || (op == "h.arena.exit")))
+    })) {
+        None
+    } else {
+        xa_be_a64_csp_insts_ok_p(insts, al_wrap((i + 1)), n)
+    }
+}
+
+/// True when blocks [i, n) hold no `handler` block and no catch or arena region.
+pub fn xa_be_a64_csp_blks_ok_p(blocks: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        true
+    } else if al_truthy(&({
+        let ba = xa_air_blk_attrs(xa_air_v_blk_at(blocks, i));
+        (if pairp(ba) { xa_air_v_has_attr_p(ba, "handler") } else { None })
+    })) {
+        None
+    } else if (!(al_truthy(&({
+        let insts = xa_air_blk_insts(xa_air_v_blk_at(blocks, i));
+        xa_be_a64_csp_insts_ok_p(insts, 0, xa_air_v_ninsts(insts))
+    })))) {
+        None
+    } else {
+        xa_be_a64_csp_blks_ok_p(blocks, al_wrap((i + 1)), n)
+    }
+}
+
+/// Count the instructions of blocks [i, n) that are `eq` to `ins` (shared instruction objects bind ambiguously).
+pub fn xa_be_a64_csp_count_eq(blocks: Val, i: Val, n: Val, ins: Val, k: Val) -> Val {
+    if (i >= n) {
+        k
+    } else {
+        let insts = xa_air_blk_insts(xa_air_v_blk_at(blocks, i));
+        xa_be_a64_csp_count_eq(blocks, al_wrap((i + 1)), n, ins, xa_be_a64_csp_count_eq_insts(insts, 0, xa_air_v_ninsts(insts), ins, k))
+    }
+}
+
+/// Count the instructions of insts[i, n) that are `eq` to `ins`, added to `k`.
+pub fn xa_be_a64_csp_count_eq_insts(insts: Val, i: Val, n: Val, ins: Val, k: Val) -> Val {
+    if (i >= n) {
+        k
+    } else if al_eq(xa_air_v_inst_at(insts, i), ins) {
+        xa_be_a64_csp_count_eq_insts(insts, al_wrap((i + 1)), n, ins, al_wrap((k + 1)))
+    } else {
+        xa_be_a64_csp_count_eq_insts(insts, al_wrap((i + 1)), n, ins, k)
+    }
+}
+
+/// True when no candidate call in insts[i, n) (a cold block's instructions) is an instruction object shared with another
+/// position of `blocks`; the emitter binds a call to its save plan by object identity, so sharing turns conversion off.
+pub fn xa_be_a64_csp_cold_unshared_p(insts: Val, i: Val, n: Val, blocks: Val, nb: Val) -> Val {
+    if (i >= n) {
+        true
+    } else if al_truthy(&({
+        let ins = xa_air_v_inst_at(insts, i);
+        if al_truthy(&(xa_be_a64_csp_call_op_p(xa_be_a64_op_str(xa_air_inst_op(ins))))) {
+            (xa_be_a64_csp_count_eq(blocks, 0, nb, ins, 0) > 1)
+        } else {
+            None
+        }
+    })) {
+        None
+    } else {
+        xa_be_a64_csp_cold_unshared_p(insts, al_wrap((i + 1)), n, blocks, nb)
+    }
+}
+
+/// True when every cold block of [i, n) satisfies xa-be-a64-csp-cold-unshared-p.
+pub fn xa_be_a64_csp_blks_unshared_p(blocks: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        true
+    } else if al_truthy(&({
+        let blk = xa_air_v_blk_at(blocks, i);
+        if pairp(xa_air_blk_attrs(blk)) {
+            if al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold"))) {
+                (!(al_truthy(&(xa_be_a64_csp_cold_unshared_p(xa_air_blk_insts(blk), 0, xa_air_v_ninsts(xa_air_blk_insts(blk)), blocks, n)))))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    })) {
+        None
+    } else {
+        xa_be_a64_csp_blks_unshared_p(blocks, al_wrap((i + 1)), n)
+    }
+}
+
+/// Function-level gate of A1 cold-safepoint calls: no handler, catch or arena region, no ISR or preemptive-ACR attribute,
+/// and no cold candidate call sharing its instruction object with another position.
+pub fn xa_be_a64_cold_csp_ok_p(air_fn: Val) -> Val {
+    let attrs = xa_air_fn_attrs(air_fn);
+    let blocks = xa_air_fn_blocks(air_fn);
+    let nb = xa_air_v_nblks(blocks);
+    if (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "isr"))))) {
+        if (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "acr-preempt"))))) {
+            if al_truthy(&(xa_be_a64_csp_blks_ok_p(blocks, 0, nb))) {
+                xa_be_a64_csp_blks_unshared_p(blocks, 0, nb)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Compile-mode gate of A1 cold-safepoint calls: off for the O(N) fast allocator and sandboxed compiles (`fast-ra-p`,
+/// the sandbox flag) and for every ACR compile (preemptive by its cflags, cooperative by the ACR builtin closure labels
+/// xa-acr-rt-bclo-fn-lbls adds to its function label map), whose cold calls stay ordinary calls.
+pub fn xa_be_a64_csp_mode_ok_p(cmod: Val, fast_ra_p: Val, fn_lbl_map: Val) -> Val {
+    (!(al_truthy(&(fast_ra_p)) ||
+        al_truthy(&(xa_cmod_sandbox_p(cmod))) ||
+        al_truthy(&(xa_cmod_acr_preempt_p(cmod))) ||
+        ((!fn_lbl_map.is_none()) &&
+            (!numberp(fn_lbl_map)) &&
+            (!fn_lbl_map.get("__acr_b_self").is_none()))))
+}
+
+/// Turn the MIR of a `call`, `call.u` or `call.rt` in a cold block into a cold safepoint (flag 256, no clobbers) when its
+/// safepoint bit `1` survived NHR demotion and its call bit `2` is set; every other instruction is returned unchanged.
+pub fn xa_be_a64_mir_cold_call(op: Val, mi: Val) -> Val {
+    let fl = xa_air_ra_minst_flags(mi);
+    if (((fl & 259) == 3) && al_truthy(&(xa_be_a64_csp_call_op_p(op)))) {
+        xa_air_ra_mk_minst(mi[0], mi[1], mi[2], None, (fl | 256))
+    } else {
+        mi
+    }
+}
+
+/// Save entries bound to the AIR call object `ins` in the frame's cold-safepoint call sites, or nil.
+pub fn xa_be_a64_csp_site_saves(sites: Val, ins: Val) -> Val {
+    if sites.is_none() {
+        None
+    } else if al_eq(head(head(sites)), ins) {
+        tail(head(sites))
+    } else {
+        xa_be_a64_csp_site_saves(tail(sites), ins)
+    }
+}
+
+/// Walk insts[i, n) of one block starting at linear position `bstart`: `(sites . bound)` with each call whose position
+/// `bstart + 2*(i+1)` holds a plan entry in `pm` consed onto `sites`, and every bound position (call or `l.alloc`)
+/// counted in `bound`.
+pub fn xa_be_a64_csp_sites_insts(insts: Val, i: Val, n: Val, bstart: Val, pm: Val, sites: Val, bound: Val) -> Val {
+    if (i >= n) {
+        cons(sites, bound)
+    } else {
+        let ipos = al_wrap((bstart + al_wrap((2 * al_wrap((i + 1))))));
+        let saves = pm.get(ipos);
+        if saves.is_none() {
+            xa_be_a64_csp_sites_insts(insts, al_wrap((i + 1)), n, bstart, pm, sites, bound)
+        } else {
+            let ins = xa_air_v_inst_at(insts, i);
+            let op = xa_be_a64_op_str(xa_air_inst_op(ins));
+            if al_truthy(&(xa_be_a64_csp_call_op_p(op))) {
+                xa_be_a64_csp_sites_insts(insts, al_wrap((i + 1)), n, bstart, pm, cons(cons(ins, saves), sites), al_wrap((bound + 1)))
+            } else if (op == "l.alloc") {
+                xa_be_a64_csp_sites_insts(insts, al_wrap((i + 1)), n, bstart, pm, sites, al_wrap((bound + 1)))
+            } else {
+                xa_be_a64_csp_sites_insts(insts, al_wrap((i + 1)), n, bstart, pm, sites, bound)
+            }
+        }
+    }
+}
+
+/// Walk blocks [i, n) with xa-be-a64-csp-sites-insts using the RA block spans `spans`.
+pub fn xa_be_a64_csp_sites_blks(blocks: Val, i: Val, n: Val, spans: Val, pm: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let bs = spans.get(i);
+        let insts = xa_air_blk_insts(xa_air_v_blk_at(blocks, i));
+        xa_be_a64_csp_sites_blks(blocks, al_wrap((i + 1)), n, spans, pm, if bs.is_none() {
+            acc
+        } else {
+            xa_be_a64_csp_sites_insts(insts, 0, xa_air_v_ninsts(insts), head(bs), pm, head(acc), tail(acc))
+        })
+    }
+}
+
+/// Bind every cold-safepoint call of `air-fn` to its RA save entries: `((ins . saves) ...)`, nil without a save plan.
+/// Fails the compile when a plan position names no `l.alloc` and no A1 call, so a plan can never be silently dropped.
+pub fn xa_be_a64_csp_call_sites(air_fn: Val, ra_res: Val) -> Val {
+    let plan = xa_air_ra_res_save_plan(ra_res);
+    if plan.is_none() {
+        None
+    } else {
+        let pm = xa_be_a64_save_plan_map(plan, HashMap::new());
+        let blocks = xa_air_fn_blocks(air_fn);
+        let r = xa_be_a64_csp_sites_blks(blocks, 0, xa_air_v_nblks(blocks), xa_air_ra_ivinfo_blk_spans(xa_air_ra_res_ivinfo(ra_res)), pm, cons(None, 0));
+        if (tail(r) == pm.len()) {
+            head(r)
+        } else {
+            panic!("{}", concat("A64 cold safepoint: save plan position bound to no l.alloc or call in ", xa_air_fn_name(air_fn)));
+        }
+    }
 }
 
 /// Collect all rodata pool labels referenced by `adr-lbl`/`adrp`/`add-lo12` in AArch64 MIR `insts`.
@@ -3878,32 +4126,903 @@ pub fn xa_be_a64_t2_fmt_rodata(ir_list: Val, xcmdata: Val) -> Val {
     }
 }
 
-/// Text appended to one AArch64 dump entry for AIR function `afn`, MIR `ir-list` and `xcmdata`: includes `(rodata ...)`
-/// when `ir-list` loads rodata pool constants for Tier-2 out-slot calls.
-pub fn xa_be_a64_mir_dump_ev_data(afn: Val, ir_list: Val, xcmdata: Val) -> Val {
-    let t2 = xa_be_a64_tier2_dump_ev(afn, ir_list);
-    if (t2 == "") {
-        ""
-    } else {
-        let ro = if (xa_be_a64_tier2_out_bytes(afn) > 0) {
-            xa_be_a64_t2_fmt_rodata(ir_list, xcmdata)
-        } else {
-            ""
-        };
-        concat(" (ev 1 ", concat(t2, concat(ro, ")")))
-    }
+/// Root symbol of AArch64 MIR dumps: the versioned `xa-air-a64-mir-dump-v2` whose entries carry mandatory evidence.
+pub fn xa_be_a64_mir_dump_root() -> Val {
+    "xa-air-a64-mir-dump-v2"
 }
 
-/// Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: the evidence element
-/// ` (ev 1 (air-fn ...) (tier2-v1 ...))` of xa-be-a64-mir-dump-ev-data, carried under today's `-v1` root too (W13-A adds
-/// `csp-v1` with the `-v2` root).
+/// Text appended to one AArch64 dump entry for AIR function `afn`, MIR `ir-list` and `xcmdata`: combines the `csp-v1`
+/// section with xa-be-a64-tier2-dump-ev and optional `(rodata ...)` for Tier-2 out-slot pool constants.
+pub fn xa_be_a64_mir_dump_ev_data(afn: Val, ir_list: Val, xcmdata: Val) -> Val {
+    let t2 = (if afn.is_none() { "" } else { xa_be_a64_tier2_dump_ev(afn, ir_list) });
+    let csp = xa_be_a64_csp_ev_text(xa_air_list_to_vec(ir_list));
+    let ro = if ((!(t2 == "")) && (xa_be_a64_tier2_out_bytes(afn) > 0)) {
+        xa_be_a64_t2_fmt_rodata(ir_list, xcmdata)
+    } else {
+        ""
+    };
+    concat(" (ev 1 ", concat(csp, (if (t2 == "") { ")" } else { concat(" ", concat(t2, concat(ro, ")"))) })))
+}
+
+/// Text appended to one AArch64 dump entry for AIR function `afn` and its final MIR `ir-list` without rodata pool data.
 pub fn xa_be_a64_mir_dump_ev(afn: Val, ir_list: Val) -> Val {
     xa_be_a64_mir_dump_ev_data(afn, ir_list, None)
 }
 
-/// Header of a Typed Alien-S AArch64 MIR dump in `mode`: today's `-v1` root with no AIR-H and no AIR-L (W13-A prints
-/// the `-v2` root with the verified AIR-L module `air-l`).
+/// Header of a Typed Alien-S AArch64 MIR dump in `mode`: the versioned `-v2` root with no AIR-H and no AIR-L text (the
+/// verified module `air-l` is a privileged Layer-0 module, which alien-ir-verify refuses to check as user AIR-L), so its
+/// entries carry the AIR-free csp-v1 evidence (empty binding, no site).
 pub fn xa_be_a64_mir_dump_head(mode: Val, air_h: Val, air_l: Val) -> Val {
-    concat("(", concat(xa_be_a64_mir_dump_root(), concat(" \"", concat(mode, "\" nil nil\n"))))
+    concat("(xa-air-a64-mir-dump-v2 \"", concat(mode, "\" nil nil\n"))
+}
+
+/// True for a machine instruction that ends a straight-line run: a label, branch, call, return or trap.
+pub fn xa_be_a64_csp_ev_cut_p(ins: Val) -> Val {
+    let __xar_case_k = head(ins);
+    if __xar_case_k == sym("lbl") || __xar_case_k == sym("b") || __xar_case_k == sym("b-far") || __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("cbnz-far") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("tbnz-far") || __xar_case_k == sym("ret") || __xar_case_k == sym("br") || __xar_case_k == sym("bl") || __xar_case_k == sym("blr") || __xar_case_k == sym("brk") {
+        true
+    } else {
+        None
+    }
+}
+
+/// Noreturn routine set of the evidence (`bl` of one followed by `brk #0` is a `(rt trap)`): every `rt_err_*` and the
+/// bounds, divide, stack, fuel, capability, out-of-memory and fatal traps. alien-ir-verify keeps the same set.
+pub fn xa_be_a64_csp_ev_noreturn_p(lbl: Val) -> Val {
+    if stringp(lbl) {
+        al_or(
+            (if (lbl.len() >= 7) { string_eq_at(lbl, 0, "rt_err_") } else { None }),
+            || (
+                (lbl == "rt_prim_oob") ||
+                (
+                    (lbl == "rt_prim_oob_val") ||
+                    (
+                        (lbl == "rt_div_zero") ||
+                        (
+                            (lbl == "rt_sb_stack_err") ||
+                            (
+                                (lbl == "rt_sandbox_fuel_err") ||
+                                ((lbl == "rt_sb_cap_err") || ((lbl == "rt_gc_oom") || (lbl == "rt_fatal_str")))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    } else {
+        None
+    }
+}
+
+/// Constant held by GPR `r` at index `k` from a `movz`/`movk` chain in v[i, k) of a prologue region (xzr is 0), or -1
+/// when unknown; an `add`/`sub` into `r` forgets it.
+pub fn xa_be_a64_csp_ev_const(v: Val, i: Val, k: Val, r: Val, acc: Val) -> Val {
+    if (r == 31) {
+        0
+    } else if (i >= k) {
+        acc
+    } else {
+        let ins = al_at(v, i);
+        xa_be_a64_csp_ev_const(v, al_wrap((i + 1)), k, r, (if (al_eq(head(ins), sym("movz")) && (nth(1, ins) == r)) { al_wrap((nth(2, ins) << (al_wrap((16 * nth(3, ins))) & 63))) } else { (if (al_eq(head(ins), sym("movk")) && (nth(1, ins) == r) && (acc >= 0)) { (al_wrap((acc - (acc & al_wrap((65535 << (al_wrap((16 * nth(3, ins))) & 63)))))) | al_wrap((nth(2, ins) << (al_wrap((16 * nth(3, ins))) & 63)))) } else { (if ((al_eq(head(ins), sym("add-i")) ||
+                al_eq(head(ins), sym("sub-i")) ||
+                al_eq(head(ins), sym("sub-i12"))) &&
+            (nth(1, ins) == r)) { -1 } else { acc }) }) }))
+    }
+}
+
+/// Index of the first `(stp-pre 29 30 31 -2)` frame push in v[i, n), or -1.
+pub fn xa_be_a64_csp_ev_push(v: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        -1
+    } else if (al_at(v, i) == vec![sym("stp-pre"), 29, 30, 31, -2]) {
+        i
+    } else {
+        xa_be_a64_csp_ev_push(v, al_wrap((i + 1)), n)
+    }
+}
+
+/// `(base lo . hi)` byte span of a store (stur/str x/d/w/h/b/s/q, stp-off, stp-d-off, stp-q-off), else nil.
+pub fn xa_be_a64_csp_ev_st_span(ins: Val) -> Val {
+    let __xar_case_k = head(ins);
+    if __xar_case_k == sym("stur-x") || __xar_case_k == sym("str-x") || __xar_case_k == sym("stur-d") || __xar_case_k == sym("str-d") {
+        cons(nth(2, ins), cons(nth(3, ins), al_wrap((nth(3, ins) + 8))))
+    } else if __xar_case_k == sym("stur-w") || __xar_case_k == sym("str-w") || __xar_case_k == sym("stur-s") || __xar_case_k == sym("str-s") {
+        cons(nth(2, ins), cons(nth(3, ins), al_wrap((nth(3, ins) + 4))))
+    } else if __xar_case_k == sym("stur-h") || __xar_case_k == sym("str-h") {
+        cons(nth(2, ins), cons(nth(3, ins), al_wrap((nth(3, ins) + 2))))
+    } else if __xar_case_k == sym("stur-b") || __xar_case_k == sym("str-b") {
+        cons(nth(2, ins), cons(nth(3, ins), al_wrap((nth(3, ins) + 1))))
+    } else if __xar_case_k == sym("stur-q") || __xar_case_k == sym("str-q") {
+        cons(nth(2, ins), cons(nth(3, ins), al_wrap((nth(3, ins) + 16))))
+    } else if __xar_case_k == sym("stp-off") || __xar_case_k == sym("stp-d-off") {
+        cons(nth(3, ins), cons(al_wrap((8 * nth(4, ins))), al_wrap((al_wrap((8 * nth(4, ins))) + 16))))
+    } else if __xar_case_k == sym("stp-q-off") {
+        cons(nth(3, ins), cons(al_wrap((16 * nth(4, ins))), al_wrap((al_wrap((16 * nth(4, ins))) + 32))))
+    } else {
+        None
+    }
+}
+
+/// Association pair of key `k` in alist `xs`, or nil.
+pub fn xa_be_a64_csp_ev_assq(k: Val, xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (head(head(xs)) == k) {
+        head(xs)
+    } else {
+        xa_be_a64_csp_ev_assq(k, tail(xs))
+    }
+}
+
+/// `(lo . hi)` x29-relative span of store `ins` under the x29-derived address registers `xb`, or nil.
+pub fn xa_be_a64_csp_ev_fspan(ins: Val, xb: Val) -> Val {
+    let sp = xa_be_a64_csp_ev_st_span(ins);
+    let base = (if pairp(sp) { head(sp) } else { -1 });
+    let hit = xa_be_a64_csp_ev_assq(base, xb);
+    let adj = (if (base == 29) { 0 } else { (if pairp(hit) { tail(hit) } else { None }) });
+    if adj.is_none() {
+        None
+    } else {
+        cons(al_wrap((adj + head(tail(sp)))), al_wrap((adj + tail(tail(sp)))))
+    }
+}
+
+/// `xb` without the entries of register `r` (order kept).
+pub fn xa_be_a64_csp_ev_xb_drop(r: Val, xb: Val) -> Val {
+    xa_be_a64_csp_ev_xb_drop_acc(r, xb, None)
+}
+
+/// Tail loop of xa-be-a64-csp-ev-xb-drop accumulating the kept entries in reverse on `acc`.
+pub fn xa_be_a64_csp_ev_xb_drop_acc(r: Val, xb: Val, acc: Val) -> Val {
+    if xb.is_none() {
+        reverse(acc)
+    } else if (head(head(xb)) == r) {
+        xa_be_a64_csp_ev_xb_drop_acc(r, tail(xb), acc)
+    } else {
+        xa_be_a64_csp_ev_xb_drop_acc(r, tail(xb), cons(head(xb), acc))
+    }
+}
+
+/// `xb` after a prologue-region instruction: `add-i`/`sub-i`/`add-i12`/`sub-i12 x16|x17, base, #imm` from x29 or a
+/// recorded x16/x17 frame address record a frame address (`i12` forms shifted by 12); any other write of x16/x17
+/// forgets one. alien-ir-verify tracks the same addresses.
+pub fn xa_be_a64_csp_ev_xb_step(ins: Val, xb: Val) -> Val {
+    let op = head(ins);
+    let d = nth(1, ins);
+    let sc = (if (al_eq(op, sym("add-i12")) || al_eq(op, sym("sub-i12"))) { 4096 } else { 1 });
+    let b = (if (!(numberp(nth(2, ins)))) { None } else { (if (nth(2, ins) == 29) { 0 } else { {
+        let h = xa_be_a64_csp_ev_assq(nth(2, ins), xb);
+        if pairp(h) {
+            tail(h)
+        } else {
+            None
+        }
+    } }) });
+    if (!((d == 16) || (d == 17))) {
+        xb
+    } else if ((!b.is_none()) && (al_eq(op, sym("add-i")) || al_eq(op, sym("add-i12")))) {
+        cons(cons(d, al_wrap((b + al_wrap((sc * nth(3, ins)))))), xa_be_a64_csp_ev_xb_drop(d, xb))
+    } else if ((!b.is_none()) && (al_eq(op, sym("sub-i")) || al_eq(op, sym("sub-i12")))) {
+        cons(cons(d, al_wrap((b - al_wrap((sc * nth(3, ins)))))), xa_be_a64_csp_ev_xb_drop(d, xb))
+    } else if pairp(xa_be_a64_csp_ev_st_span(ins)) {
+        xb
+    } else {
+        xa_be_a64_csp_ev_xb_drop(d, xb)
+    }
+}
+
+/// True when vector register `r` holds a nil vector at `j`: its last `v-dup-gpr` in v(p, j] reads a GPR holding 7.
+pub fn xa_be_a64_csp_ev_vnil_p(v: Val, p: Val, j: Val, r: Val) -> Val {
+    if (j <= p) {
+        None
+    } else if al_truthy(&({
+        let ins = al_at(v, j);
+        (al_eq(head(ins), sym("v-dup-gpr")) && (nth(2, ins) == r))
+    })) {
+        (xa_be_a64_csp_ev_const(v, al_wrap((p + 1)), j, nth(3, al_at(v, j)), -1) == 7)
+    } else {
+        xa_be_a64_csp_ev_vnil_p(v, p, al_wrap((j - 1)), r)
+    }
+}
+
+/// True when GPR `r` may source the prologue word at x29 offset `woff` (nil when unknown) at index `i` (push at `p`):
+/// `xzr`, a callee-saved GPR `x19..x25`, or `x16`/`x17` holding nil (7), or any known constant for the header word.
+pub fn xa_be_a64_csp_ev_pro_src_ok(v: Val, p: Val, i: Val, r: Val, woff: Val) -> Val {
+    if (!numberp(r)) {
+        None
+    } else if ((r == 31) || ((r >= 19) && (r <= 25))) {
+        true
+    } else if ((r == 16) || (r == 17)) {
+        let c = xa_be_a64_csp_ev_const(v, al_wrap((p + 1)), i, r, -1);
+        if (woff == -8) {
+            (c >= 0)
+        } else {
+            (c == 7)
+        }
+    } else {
+        None
+    }
+}
+
+/// True for a callee-saved FP register `d8..d15`.
+pub fn xa_be_a64_csp_ev_fpsave_p(r: Val) -> Val {
+    (numberp(r) && ((r >= 8) && (r <= 15)))
+}
+
+/// True for a non-store instruction of the frame-setup sequence: frame pointer and stack adjustments, `x16`/`x17`
+/// constants and frame addresses, and the nil vector.
+pub fn xa_be_a64_csp_ev_pro_op_p(ins: Val) -> Val {
+    let __xar_case_k = head(ins);
+    if __xar_case_k == sym("mov-rr") {
+        (ins == vec![sym("mov-rr"), 29, 31])
+    } else if __xar_case_k == sym("sub-i") || __xar_case_k == sym("sub-i12") {
+        (
+            ((nth(1, ins) == 31) && (nth(2, ins) == 31)) ||
+            (((nth(1, ins) == 16) || (nth(1, ins) == 17)) && (nth(2, ins) == 29))
+        )
+    } else if __xar_case_k == sym("add-i") {
+        (((nth(1, ins) == 16) || (nth(1, ins) == 17)) && (nth(2, ins) == 29))
+    } else if __xar_case_k == sym("sub-ext") {
+        ((nth(1, ins) == 31) && (nth(2, ins) == 31))
+    } else if __xar_case_k == sym("movz") || __xar_case_k == sym("movk") {
+        ((nth(1, ins) == 16) || (nth(1, ins) == 17))
+    } else if __xar_case_k == sym("v-dup-gpr") {
+        ((nth(3, ins) == 16) || (nth(3, ins) == 17))
+    } else {
+        None
+    }
+}
+
+/// True for the instruction at `i` of the prologue region of the push at `p` (`xb`: x29-derived address registers): a
+/// frame-setup operation (xa-be-a64-csp-ev-pro-op-p), a frame store of prologue sources (xa-be-a64-csp-ev-pro-src-ok,
+/// `d8..d15`, nil vectors) or the uncounted `stp Rt, xzr, [x29, #-16]` raw save. alien-ir-verify recognizes the same
+/// region.
+pub fn xa_be_a64_csp_ev_pro_p(v: Val, p: Val, i: Val, xb: Val) -> Val {
+    let ins = al_at(v, i);
+    let fs = xa_be_a64_csp_ev_fspan(ins, xb);
+    let w0 = (if pairp(fs) { head(fs) } else { None });
+    let w1 = (if pairp(fs) { al_wrap((head(fs) + 8)) } else { None });
+    let __xar_case_k = head(ins);
+    if __xar_case_k == sym("stur-x") || __xar_case_k == sym("str-x") {
+        (if pairp(fs) { xa_be_a64_csp_ev_pro_src_ok(v, p, i, nth(1, ins), w0) } else { None })
+    } else if __xar_case_k == sym("stp-off") {
+        if pairp(fs) {
+            if ((nth(2, ins) == 31) && (nth(3, ins) == 29) && (nth(4, ins) == -2)) {
+                true
+            } else {
+                if al_truthy(&(xa_be_a64_csp_ev_pro_src_ok(v, p, i, nth(1, ins), w0))) {
+                    xa_be_a64_csp_ev_pro_src_ok(v, p, i, nth(2, ins), w1)
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else if __xar_case_k == sym("stur-d") || __xar_case_k == sym("str-d") {
+        (if pairp(fs) { xa_be_a64_csp_ev_fpsave_p(nth(1, ins)) } else { None })
+    } else if __xar_case_k == sym("stp-d-off") {
+        if pairp(fs) {
+            if al_truthy(&(xa_be_a64_csp_ev_fpsave_p(nth(1, ins)))) {
+                xa_be_a64_csp_ev_fpsave_p(nth(2, ins))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if __xar_case_k == sym("stur-q") || __xar_case_k == sym("str-q") {
+        (if pairp(fs) { xa_be_a64_csp_ev_vnil_p(v, p, al_wrap((i - 1)), nth(1, ins)) } else { None })
+    } else if __xar_case_k == sym("stp-q-off") {
+        if pairp(fs) {
+            if al_truthy(&(xa_be_a64_csp_ev_vnil_p(v, p, al_wrap((i - 1)), nth(1, ins)))) {
+                xa_be_a64_csp_ev_vnil_p(v, p, al_wrap((i - 1)), nth(2, ins))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        xa_be_a64_csp_ev_pro_op_p(ins)
+    }
+}
+
+/// First index at or after `i` outside the prologue region of the push at `p`, or n.
+pub fn xa_be_a64_csp_ev_pro_end(v: Val, p: Val, i: Val, n: Val, xb: Val) -> Val {
+    if (i >= n) {
+        n
+    } else if al_truthy(&(xa_be_a64_csp_ev_pro_p(v, p, i, xb))) {
+        xa_be_a64_csp_ev_pro_end(v, p, al_wrap((i + 1)), n, xa_be_a64_csp_ev_xb_step(al_at(v, i), xb))
+    } else {
+        i
+    }
+}
+
+/// Index of the count-header store (span covering `[x29 - 8, x29)`) in the region v[i, e), or -1.
+pub fn xa_be_a64_csp_ev_hdr(v: Val, i: Val, e: Val, xb: Val) -> Val {
+    if (i >= e) {
+        -1
+    } else {
+        let fs = xa_be_a64_csp_ev_fspan(al_at(v, i), xb);
+        if (pairp(fs) && (head(fs) < 0) && (tail(fs) > -8)) {
+            i
+        } else {
+            xa_be_a64_csp_ev_hdr(v, al_wrap((i + 1)), e, xa_be_a64_csp_ev_xb_step(al_at(v, i), xb))
+        }
+    }
+}
+
+/// Index of the last store into `[x29 - 8*(N+1), x29)` in the region v[i, e), at least `last`.
+pub fn xa_be_a64_csp_ev_pend(v: Val, i: Val, e: Val, nn: Val, last: Val, xb: Val) -> Val {
+    if (i >= e) {
+        last
+    } else {
+        let fs = xa_be_a64_csp_ev_fspan(al_at(v, i), xb);
+        xa_be_a64_csp_ev_pend(v, al_wrap((i + 1)), e, nn, if (pairp(fs) && (head(fs) < 0) && (tail(fs) > al_wrap((-8 * al_wrap((nn + 1)))))) {
+            i
+        } else {
+            last
+        }, xa_be_a64_csp_ev_xb_step(al_at(v, i), xb))
+    }
+}
+
+/// Slot count written by the header store at `h` (push at `p`): the constant of `Rt2` of `stp Rt1, Rt2, [x29, #-16]`
+/// or of `Rt` of `stur Rt, [x29, #-8]`, else 0.
+pub fn xa_be_a64_csp_ev_hdr_count(v: Val, p: Val, h: Val) -> Val {
+    let ins = al_at(v, h);
+    if (al_eq(head(ins), sym("stp-off")) && (nth(3, ins) == 29) && (nth(4, ins) == -2)) {
+        xa_be_a64_csp_ev_const(v, al_wrap((p + 1)), h, nth(2, ins), -1)
+    } else if (al_eq(head(ins), sym("stur-x")) && (nth(2, ins) == 29) && (nth(3, ins) == -8)) {
+        xa_be_a64_csp_ev_const(v, al_wrap((p + 1)), h, nth(1, ins), -1)
+    } else {
+        0
+    }
+}
+
+/// `(N . PEND)` of the first counted prologue region of v[i, n) (from a frame push): the slot count its header writes
+/// and the index of its last footprint store, or `(0 . -1)` when no region writes a count (frameless, uncounted, bare
+/// trap pads).
+pub fn xa_be_a64_csp_ev_frame_from(v: Val, i: Val, n: Val) -> Val {
+    let p = xa_be_a64_csp_ev_push(v, i, n);
+    let e = (if (p < 0) { -1 } else { xa_be_a64_csp_ev_pro_end(v, p, al_wrap((p + 1)), n, None) });
+    let h = (if (p < 0) { -1 } else { xa_be_a64_csp_ev_hdr(v, al_wrap((p + 1)), e, None) });
+    let nn = (if (h < 0) { 0 } else { xa_be_a64_csp_ev_hdr_count(v, p, h) });
+    if (p < 0) {
+        cons(0, -1)
+    } else if (nn > 0) {
+        cons(nn, xa_be_a64_csp_ev_pend(v, al_wrap((p + 1)), e, nn, h, None))
+    } else {
+        xa_be_a64_csp_ev_frame_from(v, al_wrap((p + 1)), n)
+    }
+}
+
+/// `(N . PEND)` of machine vector `v` (xa-be-a64-csp-ev-frame-from over the whole vector).
+pub fn xa_be_a64_csp_ev_frame(v: Val) -> Val {
+    xa_be_a64_csp_ev_frame_from(v, 0, v.len())
+}
+
+/// True when v[i, ...) reaches `ret` through straight-line code, with no label, call, trap or branch.
+pub fn xa_be_a64_csp_ev_ret_ahead_p(v: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else if al_eq(head(al_at(v, i)), sym("ret")) {
+        true
+    } else if al_truthy(&(xa_be_a64_csp_ev_cut_p(al_at(v, i)))) {
+        None
+    } else {
+        xa_be_a64_csp_ev_ret_ahead_p(v, al_wrap((i + 1)), n)
+    }
+}
+
+/// True when the instructions after the `bl rt_b_error` at `k - 1` are the stage-slot scrub (`movz x16, #7`, X stores
+/// of x16 to the frame, single, pair or through the far-offset `sub x17, x29, #k` address) followed by the exact
+/// forwarding epilogue of xa-be-a64-emit-mv-fwd-epilogue (`ldr x16, [x28, #224]`, `cmp x16, x29`, `b.ne L`, the marker
+/// forward, `L:`) and straight-line code to `ret`. alien-ir-verify applies the same rule.
+pub fn xa_be_a64_csp_ev_fwd_p(v: Val, k: Val, n: Val) -> Val {
+    let j = xa_be_a64_csp_ev_scrub_end(v, k, n);
+    if (al_wrap((j + 5)) < n) {
+        if (al_at(v, j) == vec![sym("ldr-x"), 16, 28, 224]) {
+            if (al_at(v, al_wrap((j + 1))) == vec![sym("cmp-r"), 16, 29]) {
+                if al_eq(head(al_at(v, al_wrap((j + 2)))), sym("bcond")) {
+                    if (nth(1, al_at(v, al_wrap((j + 2)))) == "ne") {
+                        if (al_at(v, al_wrap((j + 3))) == vec![sym("ldr-x"), 16, 29, 0]) {
+                            if (al_at(v, al_wrap((j + 4))) == vec![sym("str-x"), 16, 28, 224]) {
+                                if (al_at(v, al_wrap((j + 5))) == vec![sym("lbl"), nth(2, al_at(v, al_wrap((j + 2))))]) {
+                                    xa_be_a64_csp_ev_ret_ahead_p(v, al_wrap((j + 6)), n)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Index after the stage-slot scrub starting at `k` (xa-be-a64-csp-ev-fwd-p).
+pub fn xa_be_a64_csp_ev_scrub_end(v: Val, k: Val, n: Val) -> Val {
+    if (k >= n) {
+        k
+    } else {
+        let ins = al_at(v, k);
+        if (ins == vec![sym("movz"), 16, 7, 0]) {
+            xa_be_a64_csp_ev_scrub_end(v, al_wrap((k + 1)), n)
+        } else if ((al_eq(head(ins), sym("stur-x")) || al_eq(head(ins), sym("str-x"))) &&
+            (nth(1, ins) == 16) &&
+            (nth(2, ins) == 29)) {
+            xa_be_a64_csp_ev_scrub_end(v, al_wrap((k + 1)), n)
+        } else if (al_eq(head(ins), sym("stp-off")) &&
+            (nth(1, ins) == 16) &&
+            (nth(2, ins) == 16) &&
+            (nth(3, ins) == 29)) {
+            xa_be_a64_csp_ev_scrub_end(v, al_wrap((k + 1)), n)
+        } else if ((al_eq(head(ins), sym("sub-i")) || al_eq(head(ins), sym("sub-i12"))) &&
+            (nth(1, ins) == 17) &&
+            (nth(2, ins) == 29) &&
+            (al_wrap((k + 1)) < n) &&
+            al_truthy(&({
+                let nx = al_at(v, al_wrap((k + 1)));
+                (
+                    (al_eq(head(nx), sym("stur-x")) || al_eq(head(nx), sym("str-x"))) &&
+                    ((nth(1, nx) == 16) && (nth(2, nx) == 17))
+                )
+            }))) {
+            xa_be_a64_csp_ev_scrub_end(v, al_wrap((k + 2)), n)
+        } else {
+            k
+        }
+    }
+}
+
+/// Origin text of the call at index `k` of `v` (`n` instructions): `(rt trap)`, `(rt trap-user)`, `(rt alloc)`,
+/// `(call "sym")` or `(icall)`.
+pub fn xa_be_a64_csp_ev_origin(v: Val, k: Val, n: Val) -> Val {
+    let ins = al_at(v, k);
+    let tgt = nth(1, ins);
+    if al_eq(head(ins), sym("blr")) {
+        "(icall)"
+    } else if (al_truthy(&(xa_be_a64_csp_ev_noreturn_p(tgt))) &&
+        (al_wrap((k + 1)) < n) &&
+        al_eq(head(al_at(v, al_wrap((k + 1)))), sym("brk"))) {
+        "(rt trap)"
+    } else if ((tgt == "rt_b_error") && al_truthy(&(xa_be_a64_csp_ev_fwd_p(v, al_wrap((k + 1)), n)))) {
+        "(rt trap-user)"
+    } else if (tgt == "rt_alloc") {
+        "(rt alloc)"
+    } else if stringp(tgt) {
+        concat("(call ", concat(xa_ir_sexp_esc(tgt), ")"))
+    } else {
+        "(icall)"
+    }
+}
+
+/// Text of the `(calls ...)` records of every `bl` / `blr` in v[i, n), accumulated in reverse on `acc`.
+pub fn xa_be_a64_csp_ev_calls(v: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let op = head(al_at(v, i));
+        if (al_eq(op, sym("bl")) || al_eq(op, sym("blr"))) {
+            let o = xa_be_a64_csp_ev_origin(v, i, n);
+            xa_be_a64_csp_ev_calls(v, al_wrap((i + 1)), n, cons(
+                concat(" (", concat(i.to_string(), concat(" ", concat(o, (if al_truthy(&(string_eq_at(o, 0, "(rt trap"))) { " 0)" } else { " 1)" }))))),
+                acc
+            ))
+        } else {
+            xa_be_a64_csp_ev_calls(v, al_wrap((i + 1)), n, acc)
+        }
+    }
+}
+
+/// True for a caller-saved register `(kind . id)` a save plan may hold (`x0..x15`, `d0..d7`, `d16..d31`).
+pub fn xa_be_a64_csp_ev_cs_p(kind: Val, r: Val) -> Val {
+    if numberp(r) {
+        if (r >= 0) {
+            (if al_eq(kind, sym("x")) { (r <= 15) } else { ((r <= 31) && ((r <= 7) || (r >= 16))) })
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// `xb` (x29-relative address registers) after `ins`: moves and immediate adds and subtracts from x29 or a recorded
+/// register record an exact offset (`i12` forms shifted by 12), any other write of a register drops it, labels clear all.
+pub fn xa_be_a64_csp_ev_axb(ins: Val, xb: Val) -> Val {
+    let op = head(ins);
+    let d = nth(1, ins);
+    let b = if numberp(nth(2, ins)) {
+        if (nth(2, ins) == 29) {
+            0
+        } else {
+            {
+                let h = xa_be_a64_csp_ev_assq(nth(2, ins), xb);
+                if pairp(h) {
+                    tail(h)
+                } else {
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+    let k = (if (al_eq(op, sym("add-i12")) || al_eq(op, sym("sub-i12"))) { al_wrap((nth(3, ins) * 4096)) } else { (if (al_eq(op, sym("add-i")) || al_eq(op, sym("sub-i"))) { nth(3, ins) } else { 0 }) });
+    if al_eq(op, sym("lbl")) {
+        None
+    } else if (al_eq(op, sym("bl")) || al_eq(op, sym("blr"))) {
+        None
+    } else if (numberp(d) &&
+        (d < 29) &&
+        (!b.is_none()) &&
+        (al_eq(op, sym("mov-rr")) || al_eq(op, sym("add-i")) || al_eq(op, sym("add-i12")))) {
+        cons(cons(d, al_wrap((b + k))), xa_be_a64_csp_ev_xb_drop(d, xb))
+    } else if (numberp(d) &&
+        (d < 29) &&
+        (!b.is_none()) &&
+        (al_eq(op, sym("sub-i")) || al_eq(op, sym("sub-i12")))) {
+        cons(cons(d, al_wrap((b - k))), xa_be_a64_csp_ev_xb_drop(d, xb))
+    } else if (numberp(d) && pairp(xa_be_a64_csp_ev_assq(d, xb)) && (!pairp(xa_be_a64_csp_ev_st_span(ins)))) {
+        xa_be_a64_csp_ev_xb_drop(d, xb)
+    } else {
+        xb
+    }
+}
+
+/// Frame span vectors `(vec stores loads)` of v[j, n): `stores[j] = (lo . hi)` and `loads[j] = (off . width)` for the
+/// frame accesses through x29 or an adjacent x29-relative address register (alien-ir-verify recognizes the same spans).
+pub fn xa_be_a64_csp_ev_spans(v: Val, j: Val, n: Val, xb: Val, sa: Val, la: Val) -> Val {
+    if (j >= n) {
+        vec![xa_air_list_to_vec(reverse(sa)), xa_air_list_to_vec(reverse(la))]
+    } else {
+        let ins = al_at(v, j);
+        let ss = xa_be_a64_csp_ev_st_span(ins);
+        let sb = if pairp(ss) {
+            if (head(ss) == 29) {
+                0
+            } else {
+                {
+                    let h = xa_be_a64_csp_ev_assq(head(ss), xb);
+                    if pairp(h) {
+                        tail(h)
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        let ls = xa_be_a64_csp_ev_ld_span(ins);
+        let lb = if pairp(ls) {
+            if (head(ls) == 29) {
+                0
+            } else {
+                {
+                    let h = xa_be_a64_csp_ev_assq(head(ls), xb);
+                    if pairp(h) {
+                        tail(h)
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        xa_be_a64_csp_ev_spans(v, al_wrap((j + 1)), n, xa_be_a64_csp_ev_axb(ins, xb), cons(
+            if sb.is_none() {
+                None
+            } else {
+                cons(al_wrap((sb + head(tail(ss)))), al_wrap((sb + tail(tail(ss)))))
+            },
+            sa
+        ), cons((if lb.is_none() { None } else { cons(al_wrap((lb + head(tail(ls)))), tail(tail(ls))) }), la))
+    }
+}
+
+/// True for a multi-value receiver label or branch to one (`.Lmvsng_`, `.Lmvdon_`, `.Lmv8n_`), which a site scan walks
+/// across.
+pub fn xa_be_a64_csp_ev_mv_cut_p(ins: Val) -> Val {
+    let l = (if al_eq(head(ins), sym("lbl")) { nth(1, ins) } else { (if (al_eq(head(ins), sym("b")) || al_eq(head(ins), sym("b-far"))) { nth(1, ins) } else { (if (al_eq(head(ins), sym("bcond")) || al_eq(head(ins), sym("bcond-far"))) { nth(2, ins) } else { None }) }) });
+    if stringp(l) {
+        al_or(
+            string_eq_at(l, 0, ".Lmvsng_"),
+            || al_or(string_eq_at(l, 0, ".Lmvdon_"), || string_eq_at(l, 0, ".Lmv8n_"))
+        )
+    } else {
+        None
+    }
+}
+
+/// True for an instruction that ends a site scan (a cut other than a multi-value receiver label or branch).
+pub fn xa_be_a64_csp_ev_scut_p(ins: Val) -> Val {
+    if al_truthy(&(xa_be_a64_csp_ev_cut_p(ins))) {
+        (!al_truthy(&(xa_be_a64_csp_ev_mv_cut_p(ins))))
+    } else {
+        None
+    }
+}
+
+/// Entries `((kind id off) ...)` of the caller-saved registers that the 8-byte frame access at `j` stores (`ld-p` nil)
+/// or loads (`ld-p` t), from the span vectors `sp`: X and D singles and pairs.
+pub fn xa_be_a64_csp_ev_acc_ents(v: Val, sp: Val, j: Val, ld_p: Val) -> Val {
+    let ins = al_at(v, j);
+    let op = head(ins);
+    let s = al_vec_ref(al_vec_ref(sp, (if al_truthy(&(ld_p)) { 1 } else { 0 })), j);
+    let xs = if al_truthy(&(ld_p)) {
+        vec![sym("ldur-x"), sym("ldr-x")]
+    } else {
+        vec![sym("stur-x"), sym("str-x")]
+    };
+    let ds = if al_truthy(&(ld_p)) {
+        vec![sym("ldur-d"), sym("ldr-d")]
+    } else {
+        vec![sym("stur-d"), sym("str-d")]
+    };
+    let kind = (if al_truthy(&(member(op, xs))) { sym("x") } else { (if al_truthy(&(member(op, ds))) { sym("d") } else { (if al_eq(op, (if al_truthy(&(ld_p)) { sym("ldp-off") } else { sym("stp-off") })) { sym("xp") } else { (if al_eq(op, (if al_truthy(&(ld_p)) { sym("ldp-d-off") } else { sym("stp-d-off") })) { sym("dp") } else { None }) }) }) });
+    if (kind.is_none() || (!pairp(s))) {
+        None
+    } else if (al_eq(kind, sym("x")) || al_eq(kind, sym("d"))) {
+        if al_truthy(&(xa_be_a64_csp_ev_cs_p(kind, nth(1, ins)))) {
+            vec![vec![kind, nth(1, ins), head(s)]]
+        } else {
+            None
+        }
+    } else {
+        let k = (if al_eq(kind, sym("xp")) { sym("x") } else { sym("d") });
+        let e1 = if al_truthy(&(xa_be_a64_csp_ev_cs_p(k, nth(1, ins)))) {
+            vec![vec![k, nth(1, ins), head(s)]]
+        } else {
+            None
+        };
+        if al_truthy(&(xa_be_a64_csp_ev_cs_p(k, nth(2, ins)))) {
+            cons(vec![k, nth(2, ins), al_wrap((head(s) + 8))], e1)
+        } else {
+            e1
+        }
+    }
+}
+
+/// Saved entries of v[i, k), accumulated on `acc`.
+pub fn xa_be_a64_csp_ev_saves(v: Val, sp: Val, i: Val, k: Val, acc: Val) -> Val {
+    if (i >= k) {
+        acc
+    } else {
+        xa_be_a64_csp_ev_saves(v, sp, al_wrap((i + 1)), k, xa_append_fast(xa_be_a64_csp_ev_acc_ents(v, sp, i, None), acc))
+    }
+}
+
+/// First index of the site scan containing `k` (just after the previous site cut).
+pub fn xa_be_a64_csp_ev_run_start(v: Val, k: Val) -> Val {
+    if ((k < 0) || al_truthy(&(xa_be_a64_csp_ev_scut_p(al_at(v, k))))) {
+        al_wrap((k + 1))
+    } else {
+        xa_be_a64_csp_ev_run_start(v, al_wrap((k - 1)))
+    }
+}
+
+/// True when the span `s` (`(lo . hi)`, or `(off . width)` when `w-p`) overlaps the word `[off, off + 8)`.
+pub fn xa_be_a64_csp_ev_sp_hits_p(s: Val, off: Val, w_p: Val) -> Val {
+    (
+        pairp(s) &&
+        (
+            (head(s) < al_wrap((off + 8))) &&
+            ((if al_truthy(&(w_p)) { al_wrap((head(s) + tail(s))) } else { tail(s) }) > off)
+        )
+    )
+}
+
+/// `(base off . width)` of an immediate-offset load (single, pair, acquire), else nil.
+pub fn xa_be_a64_csp_ev_ld_span(ins: Val) -> Val {
+    let __xar_case_k = head(ins);
+    if __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldr-d") || __xar_case_k == sym("ldur-d") {
+        cons(nth(2, ins), cons(nth(3, ins), 8))
+    } else if __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("ldur-s") {
+        cons(nth(2, ins), cons(nth(3, ins), 4))
+    } else if __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldursh-x") {
+        cons(nth(2, ins), cons(nth(3, ins), 2))
+    } else if __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldursb-x") {
+        cons(nth(2, ins), cons(nth(3, ins), 1))
+    } else if __xar_case_k == sym("ldr-q") || __xar_case_k == sym("ldur-q") {
+        cons(nth(2, ins), cons(nth(3, ins), 16))
+    } else if __xar_case_k == sym("ldp-off") || __xar_case_k == sym("ldp-d-off") {
+        cons(nth(3, ins), cons(al_wrap((8 * nth(4, ins))), 16))
+    } else if __xar_case_k == sym("ldp-q-off") {
+        cons(nth(3, ins), cons(al_wrap((16 * nth(4, ins))), 32))
+    } else {
+        None
+    }
+}
+
+/// Register stored to the frame word `off` by the X store at `j` (single or either half of a pair), or -1.
+pub fn xa_be_a64_csp_ev_word_src(v: Val, sp: Val, j: Val, off: Val) -> Val {
+    let ins = al_at(v, j);
+    let s = al_vec_ref(sp[0], j);
+    if (!pairp(s)) {
+        -1
+    } else if ((al_eq(head(ins), sym("stur-x")) || al_eq(head(ins), sym("str-x"))) && (head(s) == off)) {
+        nth(1, ins)
+    } else if (al_eq(head(ins), sym("stp-off")) && (head(s) == off)) {
+        nth(1, ins)
+    } else if (al_eq(head(ins), sym("stp-off")) && (al_wrap((head(s) + 8)) == off)) {
+        nth(2, ins)
+    } else {
+        -1
+    }
+}
+
+/// Index of the last store to the word `off` in v[s, j], or -1.
+pub fn xa_be_a64_csp_ev_last_store(sp: Val, j: Val, s: Val, off: Val) -> Val {
+    if (j < s) {
+        -1
+    } else if al_truthy(&(xa_be_a64_csp_ev_sp_hits_p(al_vec_ref(sp[0], j), off, None))) {
+        j
+    } else {
+        xa_be_a64_csp_ev_last_store(sp, al_wrap((j - 1)), s, off)
+    }
+}
+
+/// True when no load in v[i, k) reads the word `off`.
+pub fn xa_be_a64_csp_ev_no_load_p(sp: Val, i: Val, k: Val, off: Val) -> Val {
+    if (i >= k) {
+        true
+    } else if al_truthy(&(xa_be_a64_csp_ev_sp_hits_p(al_vec_ref(sp[1], i), off, true))) {
+        None
+    } else {
+        xa_be_a64_csp_ev_no_load_p(sp, al_wrap((i + 1)), k, off)
+    }
+}
+
+/// Index of the first instruction from `j` in its site scan that loads (`any-p`) or stores the word `off`, or -1.
+pub fn xa_be_a64_csp_ev_first_touch(v: Val, sp: Val, j: Val, n: Val, off: Val, any_p: Val) -> Val {
+    if ((j >= n) || al_truthy(&(xa_be_a64_csp_ev_scut_p(al_at(v, j))))) {
+        -1
+    } else if ((al_truthy(&(any_p)) &&
+            al_truthy(&(xa_be_a64_csp_ev_sp_hits_p(al_vec_ref(sp[1], j), off, true)))) ||
+        al_truthy(&(xa_be_a64_csp_ev_sp_hits_p(al_vec_ref(sp[0], j), off, None)))) {
+        j
+    } else {
+        xa_be_a64_csp_ev_first_touch(v, sp, al_wrap((j + 1)), n, off, any_p)
+    }
+}
+
+/// True when entry `e` = `(kind id off)` is a cold-safepoint save of the `bl` at `k` (run start `s`): its word's last
+/// store before the call is the save and no load reads it before the call, the first access after the call is the
+/// reload, and (GC slot, `gc-p`) the first store after the reload is the nil scrub from `x16` / `x17`.
+pub fn xa_be_a64_csp_ev_site_p(v: Val, sp: Val, k: Val, s: Val, n: Val, e: Val, gc_p: Val) -> Val {
+    let off = nth(2, e);
+    let si = xa_be_a64_csp_ev_last_store(sp, al_wrap((k - 1)), s, off);
+    let ri = if ((si >= 0) &&
+            al_truthy(&(member(e, xa_be_a64_csp_ev_acc_ents(v, sp, si, None)))) &&
+            al_truthy(&(xa_be_a64_csp_ev_no_load_p(sp, al_wrap((si + 1)), k, off)))) {
+        xa_be_a64_csp_ev_first_touch(v, sp, al_wrap((k + 1)), n, off, true)
+    } else {
+        -1
+    };
+    let ok = (if (ri >= 0) { member(e, xa_be_a64_csp_ev_acc_ents(v, sp, ri, true)) } else { None });
+    let sc = if (al_truthy(&(ok)) && al_truthy(&(gc_p))) {
+        xa_be_a64_csp_ev_first_touch(v, sp, al_wrap((ri + 1)), n, off, None)
+    } else {
+        0
+    };
+    if (!al_truthy(&(ok))) {
+        None
+    } else if (!al_truthy(&(gc_p))) {
+        true
+    } else if (sc < 0) {
+        None
+    } else {
+        let r = xa_be_a64_csp_ev_word_src(v, sp, sc, off);
+        if ((r == 16) || (r == 17)) {
+            xa_be_a64_csp_ev_nil_src_p(v, al_wrap((sc - 1)), k, r)
+        } else {
+            None
+        }
+    }
+}
+
+/// True when GPR `r` holds nil at the scrub store after `lo` (the call): scanning back from `j`, a `(movz r 7 0)` comes before any
+/// instruction other than a store or an address computation into another register that names `r` (a syntactic rule
+/// alien-ir-verify applies identically).
+pub fn xa_be_a64_csp_ev_nil_src_p(v: Val, j: Val, lo: Val, r: Val) -> Val {
+    if (j <= lo) {
+        None
+    } else if (al_at(v, j) == vec![sym("movz"), r, 7, 0]) {
+        true
+    } else if pairp(xa_be_a64_csp_ev_st_span(al_at(v, j))) {
+        xa_be_a64_csp_ev_nil_src_p(v, al_wrap((j - 1)), lo, r)
+    } else if (nth(1, al_at(v, j)) == r) {
+        None
+    } else {
+        xa_be_a64_csp_ev_nil_src_p(v, al_wrap((j - 1)), lo, r)
+    }
+}
+
+/// Class of a plan entry `(kind id off)`: `fp` for a D register, `val` for a counted GC slot word, `raw` otherwise.
+pub fn xa_be_a64_csp_ev_class(e: Val, nn: Val) -> Val {
+    if al_eq(nth(0, e), sym("d")) {
+        "fp"
+    } else if ((nn > 0) && (nth(2, e) <= -16) && (nth(2, e) >= al_wrap((-8 * al_wrap((nn + 1)))))) {
+        "val"
+    } else {
+        "raw"
+    }
+}
+
+/// Plan entries of the saved entries `ss` of the `bl` at `k` (run start `s`) that are cold-safepoint saves, deduplicated.
+pub fn xa_be_a64_csp_ev_plan(ss: Val, v: Val, sp: Val, k: Val, s: Val, n: Val, nn: Val, acc: Val) -> Val {
+    if ss.is_none() {
+        acc
+    } else {
+        let e = head(ss);
+        xa_be_a64_csp_ev_plan(tail(ss), v, sp, k, s, n, nn, if ((!(al_truthy(&(member(e, acc))))) &&
+                al_truthy(&(xa_be_a64_csp_ev_site_p(v, sp, k, s, n, e, (xa_be_a64_csp_ev_class(e, nn) == "val"))))) {
+            cons(e, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Text of plan entries `es`, accumulated on `acc`.
+pub fn xa_be_a64_csp_ev_plan_text(es: Val, nn: Val, acc: Val) -> Val {
+    if es.is_none() {
+        acc
+    } else {
+        let e = head(es);
+        xa_be_a64_csp_ev_plan_text(tail(es), nn, cons(
+            concat(" (\"", concat((nth(0, e)).to_string(), concat((nth(1, e)).to_string(), concat("\" ", concat(xa_be_a64_csp_ev_class(e, nn), concat(" ", concat((nth(2, e)).to_string(), ")"))))))),
+            acc
+        ))
+    }
+}
+
+/// Text of the `(site ...)` records of every `bl` in v[i, n) outside `skip` (the ordinary AIR calls, whose frame
+/// stores and loads are spills) with a non-empty recognized save plan, on `acc`.
+pub fn xa_be_a64_csp_ev_sites(v: Val, sp: Val, i: Val, n: Val, nn: Val, acc: Val, skip: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else if (al_eq(head(al_at(v, i)), sym("bl")) && (!skip.contains_key(i))) {
+        let s = xa_be_a64_csp_ev_run_start(v, al_wrap((i - 1)));
+        let pl = xa_be_a64_csp_ev_plan(xa_be_a64_csp_ev_saves(v, sp, s, i, None), v, sp, i, s, n, nn, None);
+        xa_be_a64_csp_ev_sites(v, sp, al_wrap((i + 1)), n, nn, if pl.is_none() {
+            acc
+        } else {
+            cons(
+                concat(" (site ", concat(i.to_string(), concat(" (plan", concat(xa_join_rev(xa_be_a64_csp_ev_plan_text(pl, nn, None)), "))")))),
+                acc
+            )
+        }, skip)
+    } else {
+        xa_be_a64_csp_ev_sites(v, sp, al_wrap((i + 1)), n, nn, acc, skip)
+    }
+}
+
+/// Full `(csp-v1 ...)` section text of one machine vector `v`.
+pub fn xa_be_a64_csp_ev_text(v: Val) -> Val {
+    let n = v.len();
+    let fp = xa_be_a64_csp_ev_frame(v);
+    let calls = xa_be_a64_csp_ev_calls(v, 0, n, None);
+    let sites = xa_be_a64_csp_ev_sites(v, xa_be_a64_csp_ev_spans(v, 0, n, None, None, None), 0, n, head(fp), None, HashMap::new());
+    concat("(csp-v1 ", concat(head(fp).to_string(), concat(" ", concat(tail(fp).to_string(), concat(" (imap) (def) (use) (calls", concat(xa_join_rev(calls), concat(")", concat(xa_join_rev(sites), ")"))))))))
 }
 

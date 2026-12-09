@@ -2852,6 +2852,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             env,
             wd,
             180L
+        ),
+        xrtCmdJob(
+            "w13a-csp-targets",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/w13a_csp_targets_test.aln", null),
+            env,
+            wd,
+            300L
         )
     )
 }
@@ -3221,6 +3229,18 @@ private fun xrtWave1CoreJobs(repo: Any?, needCd: Any?, wd: Any?, selfExe: Any?, 
                 needCd,
                 "avx2wide",
                 xrtAlnScript(repo, "tests/compiler/avx2_wide_map_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
+            "w13a-a64-cold-call",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "w13acsp",
+                xrtAlnScript(repo, "tests/compiler/w13a_a64_cold_call_test.aln", null),
                 envS
             )
         ),

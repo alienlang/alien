@@ -5139,6 +5139,15 @@ fun xavA64VerifyFormRt(form: Any?, rtTbls: List<Any?>): List<Any?> /* (Boolean, 
         ((nth(2L, form)) == null && (nth(3L, form)) == null && (nth(4L, form)) == null) -> {
             return listOf(null, "empty xa-air-a64-mir-dump (no AIR or AArch64 MIR input)", 0L, 0L, 0L)
         }
+        (nth(1L, xavMirDumpRootOf(form, "a64")) == 1L && !(xavA64CspLegacyP(rtTbls) != null)) -> {
+            return listOf(
+                null,
+                "-v1 xa-air-a64-mir-dump root requires --legacy-dump (use the versioned -v2 dump)",
+                0L,
+                0L,
+                0L
+            )
+        }
         (xavMirDumpFormEvErr(form, "a64")) != null -> {
             return listOf(
                 null,
@@ -5201,7 +5210,7 @@ fun xavA64VerifyFormRt(form: Any?, rtTbls: List<Any?>): List<Any?> /* (Boolean, 
                                 ),
                                 0L,
                                 0L,
-                                lmod
+                                xavA64CspPrepForm(form, lmod, mirFns, rtTbls)
                             )
                             if (!(okM != null)) {
                                 return listOf(null, "[" + mode + " A64-MIR] " + msgM, nfH + nfL, mf, mi)
