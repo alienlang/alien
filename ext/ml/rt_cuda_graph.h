@@ -339,19 +339,32 @@ static bool rt_cgraph_discard(RtState *st, int gid) {
     return true;
 }
 
-static bool rt_streams_drain_all(RtState *st, bool teardown); /* rt_cuda_streams.h */
+static bool rt_streams_drain_all(RtState *st, bool teardown);     /* rt_cuda_streams.h */
+static int rt_streams_get_active_sid(const RtState *st);          /* rt_cuda_streams.h */
+static void rt_streams_cap_reset(RtState *st);                    /* rt_cuda_streams.h */
+static bool rt_streams_has_unjoined(const RtState *st);           /* rt_cuda_streams.h */
+static void rt_streams_rejoin_captured(RtState *st);              /* rt_cuda_streams.h */
+static bool rt_streams_cleanup_unjoined(RtState *st, CUstream s); /* rt_cuda_streams.h */
 
 /* Ends an in-progress capture without instantiating it (failed RPC mid-capture, client
- * disconnect), so the stream never stays wedged in capture mode. */
+ * disconnect), so the stream never stays wedged in capture mode. Joins any forked
+ * side streams back to cap_origin_stream first so cuStreamEndCapture never fails with
+ * CUDA_ERROR_STREAM_CAPTURE_UNJOINED (904) and poisons the session. */
 static bool rt_cgraph_abort_capture(RtState *st) {
     if (!st || !st->cu.is_capturing) return false;
     int gid = st->cu.capturing_gid;
+    rt_streams_rejoin_captured(st);
+    CUstream end_s = st->cu.cap_origin_stream ? st->cu.cap_origin_stream : st->cu.stream;
     CUgraph graph = NULL;
     CUresult er = CUDA_SUCCESS;
-    if (st->cu.cuStreamEndCapture) er = st->cu.cuStreamEndCapture(st->cu.stream, &graph);
+    if (st->cu.cuStreamEndCapture) er = st->cu.cuStreamEndCapture(end_s, &graph);
     if (graph && st->cu.cuGraphDestroy) (void)st->cu.cuGraphDestroy(graph);
     st->cu.is_capturing = false;
+    st->cu.cap_origin_stream = NULL;
+    st->cu.cap_origin_sid = 0;
+    st->cu.cap_origin_id = 0;
     st->cu.capturing_gid = 0;
+    st->cu.ts_cap = 0u;
     if (er != CUDA_SUCCESS && er != RT_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED) {
         st->poisoned = true;
     }
@@ -401,6 +414,13 @@ static bool rt_cgraph_begin_decl(RtState *st, int pg_id, char *errcode, char *er
         return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_SESSION_POISONED",
                               "CUDA synchronization failed while tuning cuBLASLt before graph capture");
     }
+    /* Pre-allocate the reusable rejoin event outside capture so abort/forced-restore can rejoin
+     * forked side streams without invoking cuEventCreate under thread-local capture mode. */
+    if (!st->cu.cap_rejoin_ev && st->cu.cuEventCreate) {
+        if (st->cu.cuEventCreate(&st->cu.cap_rejoin_ev, 2u /* CU_EVENT_DISABLE_TIMING */) != CUDA_SUCCESS) {
+            st->cu.cap_rejoin_ev = NULL;
+        }
+    }
     CUresult r = st->cu.cuStreamBeginCapture_v2(st->cu.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
     if (r != CUDA_SUCCESS) {
         if (pg_id >= 0) rt_dist_graph_note_begin_fail(pg_id);
@@ -414,6 +434,18 @@ static bool rt_cgraph_begin_decl(RtState *st, int pg_id, char *errcode, char *er
     st->cgraphs[slot].cap_seq = atomic_fetch_add_explicit(&g_rt_cgraph_seq, 1u, memory_order_relaxed) + 1u;
     st->cu.cgraph_serial = serial + 1;
     st->cu.is_capturing = true;
+    st->cu.cap_origin_stream = st->cu.stream;
+    st->cu.cap_origin_sid = rt_streams_get_active_sid(st);
+    st->cu.cap_origin_id = 0;
+    rt_streams_cap_reset(st);
+    if (st->cu.cuStreamGetCaptureInfo_v2) {
+        int cap_st = 0;
+        uint64_t cap_id = 0;
+        if (st->cu.cuStreamGetCaptureInfo_v2(st->cu.cap_origin_stream, &cap_st, &cap_id, NULL, NULL, NULL) == CUDA_SUCCESS &&
+            cap_st == 1) {
+            st->cu.cap_origin_id = cap_id;
+        }
+    }
     st->cu.capturing_gid = slot;
     if (pg_id >= 0) rt_dist_graph_declare(slot, pg_id);
     return true;
@@ -422,6 +454,10 @@ static bool rt_cgraph_begin_decl(RtState *st, int pg_id, char *errcode, char *er
 static inline bool rt_cgraph_begin(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     return rt_cgraph_begin_decl(st, -1, errcode, errbuf, errsz);
 }
+
+#ifndef RT_CUDA_ERROR_STREAM_CAPTURE_UNJOINED
+#define RT_CUDA_ERROR_STREAM_CAPTURE_UNJOINED 904
+#endif
 
 static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (!rt_cgraph_supported(st) || !st->cu.is_capturing) {
@@ -433,18 +469,34 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
     RtCudaGraph *cg = &st->cgraphs[slot];
     int id = cg->id;
     bool failed = cg->failed_capture;
+    if (st->cu.cap_origin_stream &&
+        (failed || st->cu.stream != st->cu.cap_origin_stream ||
+         rt_streams_get_active_sid(st) != st->cu.cap_origin_sid ||
+         rt_streams_has_unjoined(st))) {
+        rt_streams_rejoin_captured(st);
+        failed = true;
+    }
     char pre_c[64] = {0}, pre_b[256] = {0};
     const bool pre_ok = rt_dist_graph_pre_end(st, slot, pre_c, pre_b, sizeof(pre_b));
+    CUstream end_s = st->cu.cap_origin_stream ? st->cu.cap_origin_stream : st->cu.stream;
     CUgraph graph = NULL;
-    CUresult r = st->cu.cuStreamEndCapture(st->cu.stream, &graph);
+    CUresult r = st->cu.cuStreamEndCapture(end_s, &graph);
+    bool unjoined_clean = false;
+    if (r == RT_CUDA_ERROR_STREAM_CAPTURE_UNJOINED) {
+        unjoined_clean = !rt_streams_cleanup_unjoined(st, end_s);
+    }
     st->cu.is_capturing = false;
+    st->cu.cap_origin_stream = NULL;
+    st->cu.cap_origin_sid = 0;
+    st->cu.cap_origin_id = 0;
     st->cu.capturing_gid = 0;
+    st->cu.ts_cap = 0u;
     if (r != CUDA_SUCCESS || !graph) {
         if (graph) (void)st->cu.cuGraphDestroy(graph);
         (void)rt_dist_graph_end_verify(st, slot, false, errcode, errbuf, errsz);
         (void)rt_cgraph_discard(st, slot);
         rt_cgraph_drain_deferred_frees(st, 0);
-        if (r != RT_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED) st->poisoned = true;
+        if (r != RT_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED && !unjoined_clean) st->poisoned = true;
         if (errcode) strcpy(errcode, "ERR_CUDA");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuStreamEndCapture failed: %d", r);
         return -1;
