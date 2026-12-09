@@ -1021,8 +1021,7 @@ i64 capstone_gpu_commit_user(unsigned d, u32 band, u32 rx, u32 ry, u32 rw, u32 r
     return 0;
 }
 
-i64 capstone_gpu_emergency_takeover(u64 timeout_ms) {
-    /* Fail-closed: always blank client scanout memory and paint emergency overlay even if quarantined or contended. */
+static void gpu_paint_emergency_buffers(void) {
     u8 *fb = (u8 *)(uintptr_t)G_DMA_GPU_FB;
     for (u32 i = 0; i < VGPU_W * VGPU_CLIENT_H; ++i) p32(fb, (u64)i * 4ull, 0xff000000u);
     u8 *ovl = (u8 *)(uintptr_t)G_DMA_GPU_OVL;
@@ -1032,6 +1031,11 @@ i64 capstone_gpu_emergency_takeover(u64 timeout_ms) {
             p32(ovl, ((u64)y * VGPU_W + x) * 4ull, px);
         }
     }
+}
+
+i64 capstone_gpu_emergency_takeover(u64 timeout_ms) {
+    /* Fail-closed: blank buffers immediately even if quarantined/contended, then repeat after acquiring gpu_lock. */
+    gpu_paint_emergency_buffers();
     if (!gpu_up || __atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) return AOS_EIO;
     /* Wait > 2 * 500 ms max legitimate hold before latching permanent display quarantine on lock contention. */
     u64 lock_ms = timeout_ms > 1100ull ? timeout_ms : 1100ull;
@@ -1039,6 +1043,7 @@ i64 capstone_gpu_emergency_takeover(u64 timeout_ms) {
         __atomic_store_n(&display_quarantined, 1, __ATOMIC_RELEASE);
         return AOS_EIO;
     }
+    gpu_paint_emergency_buffers();
     u8 *cmd = (u8 *)(uintptr_t)G_DMA_GPU_CMD;
     memset(cmd, 0, 64);
     p32(cmd, 0, VGPU_CMD_TRANSFER_TO_HOST_2D);
@@ -1120,7 +1125,8 @@ int capstone_inp_arm_wait(unsigned d, void *out32, u64 *srf_out) {
         return 1;
     }
     inp_waiter_slot = (int)d;
-    (void)spin_lock_irqsave(&sched_lock);
+    /* IRQs are already masked by spin_lock_irqsave(&inp_lock); take sched_lock directly and hand off rf via *srf_out. */
+    spin_lock(&sched_lock);
     u32 stv = g32(st, ST_DOM(d) + D_STATE);
     if (stv == DS_RUNNING || stv == DS_RUNNABLE) {
         __atomic_store_n(&doms[d].inp_wait, 1, __ATOMIC_RELEASE);
