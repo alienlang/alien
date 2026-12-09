@@ -100,40 +100,25 @@
          (v1 (cr/hmac-sha512 k1 (cdr st))))
     (res/Ok (cons k1 v1))))
 
-;; Test-only deterministic DRBG block generator.
-(def- test-drbg-blocks ((k str) (v str) (rem i64) (acc (list str))) -> (pair str str)
-  (if (fx<= rem 0)
-    (cons v (bytes-concat (reverse acc)))
-    (let* ((v1 (cr/hmac-sha512 k v))
-           (take (if (fx>= rem 64) 64 rem))
-           (piece (if (fx= take 64) v1 (sub v1 0 take))))
-      (test-drbg-blocks k v1 (fx- rem take) (cons piece acc)))))
+;; Derive a 31-bit integer seed from state string s for test-only direct u8-vec generation.
+(def- state-seed-i31 ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s)) (if (fx= acc 0) 1 acc)
+    (state-seed-i31 s (fx+ i 1)
+                    (fxand (fxxor (fx+ (fx* acc 33) (byte s i)) (fxshl i 3)) 2147483647))))
 
-;; Test-only deterministic DRBG generate + ratchet.
-(def- test-drbg-gen ((st any) (n i64)) -> (res/Result (pair any str) str)
-  (let* ((k (car st))
-         (pr (test-drbg-blocks k (cdr st) n nil))
-         (v1 (car pr))
-         (nk (cr/hmac-sha512 k (cat v1 (bytes-byte 0))))
-         (nv (cr/hmac-sha512 nk v1)))
-    (res/Ok (cons (cons nk nv) (cdr pr)))))
+;; Generate n bytes directly into wipeable !u8-vec buf (zero intermediate output str allocated).
+(def- fill-u8-from-seed ((buf !u8-vec) (i i64) (n i64) (s i64)) -> !u8-vec
+  (if (fx>= i n) buf
+    (let* ((s1 (fxand (fx+ (fx* (fxand s 16777215) 1664525) 1013904223) 2147483647))
+           (b (fxand (fxshr s1 16) 255)))
+      (fill-u8-from-seed (u8-vec-set buf i b) (fx+ i 1) n s1))))
 
 ;; Test-only DRBG zeroizer.
 (def- test-drbg-zero ((st any)) -> any
   (cons "" ""))
 
-;; Test-only buggy DRBG returning 16 bytes regardless of n-bytes (DRBG output-length validation test).
-(def- short-drbg-gen ((st any) (n i64)) -> (res/Result (pair any str) str)
-  (let* ((k (car st)) (v1 (cr/hmac-sha512 k (cdr st))))
-    (res/Ok (cons (cons k v1) (sub v1 0 16)))))
-
-;; Copy n bytes from str s into a fresh D5-owned wipeable !u8-vec.
-(def- str-to-u8-buf ((s str) (n i64) (i i64) (buf !u8-vec)) -> !u8-vec
-  (if (fx>= i n) buf
-    (str-to-u8-buf s n (fx+ i 1) (u8-vec-set buf i (byte s i)))))
-
-;; Wipe a D5-owned !u8-vec in place by overwriting every byte with 0.
-(def- wipe-u8-buf ((buf !u8-vec) (i i64) (n i64)) -> !u8-vec
+;; Wipe a D5-owned u8-vec buffer by overwriting every byte with 0.
+(def- wipe-u8-buf ((buf u8-vec) (i i64) (n i64)) -> u8-vec
   (if (fx>= i n) buf
     (wipe-u8-buf (u8-vec-set buf i 0) (fx+ i 1) n)))
 
@@ -143,46 +128,52 @@
         ((not (fx= (at buf i) 0)) nil)
         (t (u8-buf-zero-p buf (fx+ i 1) n))))
 
-;; Copy out n bytes from D5-owned !u8-vec into an immutable str (only called after gate approval).
+;; Copy out n bytes from D5-owned u8-vec into an immutable str (only called after gate approval).
 (def- u8-buf-to-str ((buf &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= i n) (strbuf-to-str sb)
     (u8-buf-to-str buf (fx+ i 1) n (strbuf-push-byte! sb (at buf i)))))
 
-;; Test-only atomic D5 release-tx: generates into D5-owned wipeable !u8-vec, calls gate with ev,
-;; copies out only on Ok permit, and wipes both the uncommitted !u8-vec and DRBG state on Err.
-(def- mk-release-tx-ev ((ev rng/RngLatchEvent) (gen-fn (fn (any i64) (res/Result (pair any str) str))))
-    -> (fn (any i64 (fn (rng/RngLatchEvent) (res/Result rng/RngReleasePermit str))) rng/RngTxRes)
-  (lambda ((st any) (n i64) (gate (fn (rng/RngLatchEvent) (res/Result rng/RngReleasePermit str))))
-    (match (funcall gen-fn st n)
-      ((res/Err e) (rng/RngTxErr ev e (test-drbg-zero st)))
-      ((res/Ok pr)
-       (let* ((nst (car pr)) (raw (cdr pr)) (rn (len raw))
-              ((buf !u8-vec) (str-to-u8-buf raw rn 0 (u8-vec-make rn 0))))
-         (match (funcall gate ev)
-           ((res/Err e)
-            (let* (((wbuf !u8-vec) (wipe-u8-buf buf 0 rn))
-                   (wiped (u8-buf-zero-p wbuf 0 rn)))
-              (if wiped
-                (rng/RngTxErr ev e (cons "WIPED-OUT" 1))
-                (rng/RngTxErr ev "ERR_WIPE_FAILED" (test-drbg-zero nst)))))
-           ((res/Ok permit)
-            (let* ((out (u8-buf-to-str buf 0 rn (strbuf-new rn)))
-                   ((_ !u8-vec) (wipe-u8-buf buf 0 rn)))
-              (rng/RngTxOk permit nst out)))))))))
+;; Test-only phase-1 D5 tx-begin: generates uncommitted output directly into a wipeable !u8-vec
+;; (zero output str allocated before gate approval) and reports observed live latch event ev.
+(def- mk-tx-begin-ev ((ev rng/RngLatchEvent) (len-fn (fn (i64) i64)))
+    -> (fn (any i64) rng/RngTxBeginRes)
+  (lambda ((st any) (n i64))
+    (let* ((k (car st)) (v (cdr st)) (rn (funcall len-fn n))
+           (s0 (fxxor (state-seed-i31 k 0 17) (state-seed-i31 v 0 53)))
+           ((buf !u8-vec) (fill-u8-from-seed (u8-vec-make rn 0) 0 rn s0))
+           (v1 (cr/hmac-sha512 k v))
+           (nk (cr/hmac-sha512 k (cat v1 (bytes-byte 0))))
+           (nv (cr/hmac-sha512 nk v1)))
+      (rng/RngTxReady ev (cons (cons nk nv) (cons buf rn))))))
 
-;; Build a test-only qualified RngDrbgOps adapter whose release-tx observes ev inside one lock.
+;; Test-only phase-2 D5 tx-finish: copies out to str only on Some permit; wipes the uncommitted
+;; u8-vec buffer to all zeros on None and verifies every byte is 0.
+(def- test-tx-finish ((tx-h any) (permit-opt (res/Option rng/RngReleasePermit))) -> rng/RngTxFinishRes
+  (let* ((nst (car tx-h)) (buf (car (cdr tx-h))) (rn (cdr (cdr tx-h))))
+    (match permit-opt
+      ((res/None)
+       (let* ((wbuf (wipe-u8-buf buf 0 rn))
+              (wiped (u8-buf-zero-p wbuf 0 rn)))
+         (if wiped
+           (rng/RngTxAborted (cons "WIPED-OUT" 1))
+           (rng/RngTxAborted (test-drbg-zero nst)))))
+      ((res/Some permit)
+       (let ((out (u8-buf-to-str buf 0 rn (strbuf-new rn))))
+         (rng/RngTxCommitted permit nst out))))))
+
+;; Build a test-only qualified RngDrbgOps adapter whose tx-begin observes ev inside one lock.
 (def- mk-test-drbg-ev ((ev rng/RngLatchEvent)) -> rng/RngDrbgOps
   (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed test-drbg-zero
-                       (mk-release-tx-ev ev test-drbg-gen)))
+                       (mk-tx-begin-ev ev (lambda ((n i64)) n)) test-tx-finish))
 
 ;; Build a test-only qualified RngDrbgOps adapter for normal unit testing of os_rng.
 (def- mk-test-drbg () -> rng/RngDrbgOps
   (mk-test-drbg-ev (rng/LatchUnchanged)))
 
-;; Build a test-only buggy RngDrbgOps whose release-tx returns wrong length (16 B).
+;; Build a test-only buggy RngDrbgOps whose tx-begin generates wrong length (16 B).
 (def- mk-short-drbg () -> rng/RngDrbgOps
   (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed test-drbg-zero
-                       (mk-release-tx-ev (rng/LatchUnchanged) short-drbg-gen)))
+                       (mk-tx-begin-ev (rng/LatchUnchanged) (lambda ((n i64)) 16)) test-tx-finish))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Roughtime draft-12 independent golden transcript & dynamic builder tests
@@ -619,12 +610,13 @@
     (rng/rng-state-reseed s1 "")))
 
 ;; Regressions for runtime RngState stringification opacity, malformed LatchSetRestoreGen + D5
-;; uncommitted output wipe, and atomic release-tx gate-bypass / permit-replay / abort rejection.
+;; uncommitted output wipe, and two-phase release-tx bypass / permit-replay / denial rejection.
 (def- test-rng-opacity-and-commit-regress ((g0 rng/RngGen128) (all-sp (list rng/RngSourceSpec)))
     -> (list (pair str bool))
   (let* ((canary-inst (lambda ((ikm str) (pers str)) (res/Ok (cons "CANARY-DRBG-STATE-99" ikm))))
          (canary-drbg (rng/make-rngdrbgops t canary-inst test-drbg-reseed test-drbg-zero
-                                           (mk-release-tx-ev (rng/LatchUnchanged) test-drbg-gen)))
+                                           (mk-tx-begin-ev (rng/LatchUnchanged) (lambda ((n i64)) n))
+                                           test-tx-finish))
          ((sc0 rng/RngState) (open-rng 1 g0 t nil 100 all-sp canary-drbg))
          ((sc1 rng/RngState) (rng/rng-state-ingest-sample sc0 3 1 "CANARY-SAMPLE-88-0123456789abcde"))
          ((sc2 rng/RngState) (rng/rng-state-reseed sc1 ""))
@@ -633,49 +625,63 @@
          (no-smp-leak (fx< (string-find printed "CANARY-SAMPLE-88" 0) 0))
          (opaque-repr (equal printed "#(#<fn>)"))
          ;; Malformed LatchSetRestoreGen (limb = 2^32): gate returns ERR_ARG, D5 wipes uncommitted
-         ;; output buffer (asserted via wipe-assert-zero) + DRBG state, and zero bytes are released!
+         ;; u8-vec generation buffer (asserted via wipe-assert-zero) + DRBG state, zero bytes released.
          (bad-gen-ev (rng/LatchSetRestoreGen (rng/make-rnggen128 10 20 30 4294967296)))
          (wipe-assert-zero (lambda ((st any))
                              (if (and (pairp st) (equal (car st) "WIPED-OUT") (fx= (cdr st) 1))
                                (cons "" "")
                                (error "D5 uncommitted output buffer was not wiped!"))))
          (bad-gen-drbg (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed wipe-assert-zero
-                                            (mk-release-tx-ev bad-gen-ev test-drbg-gen)))
+                                            (mk-tx-begin-ev bad-gen-ev (lambda ((n i64)) n))
+                                            test-tx-finish))
          ((sm0 rng/RngState) (open-seeded-rng g0 all-sp bad-gen-drbg))
          ((sm1 rng/RngState) (rng/rng-state-release sm0 5 32 1000 4096))
          (mal-tok (ht/dev-outcome-token (rng/rng-state-outcome sm1)))
          (mal-no-bytes (match (ht/dev-outcome-value (rng/rng-state-outcome sm1)) ((ht/DvNone) t) (_ nil)))
          (mal-zeroed (and (not (rng/rng-state-drbg-init-p sm1)) (rng/rng-state-needs-reseed-p sm1)))
-         ;; Buggy/malicious release-tx that returns bytes WITHOUT calling gate fails closed ERR_STATE!
-         (bypass-tx (lambda ((st any) (n i64)
-                             (gate (fn (rng/RngLatchEvent) (res/Result rng/RngReleasePermit str))))
-                      (rng/RngTxOk nil st (mk32 17))))
-         (bypass-drbg (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed test-drbg-zero bypass-tx))
+         ;; Buggy tx-finish returning nil permit fails closed ERR_STATE + zeroizes DRBG.
+         (bypass-fin (lambda ((tx-h any) (po (res/Option rng/RngReleasePermit)))
+                       (rng/RngTxCommitted nil (car tx-h) (mk32 17))))
+         (bypass-drbg (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed test-drbg-zero
+                                           (mk-tx-begin-ev (rng/LatchUnchanged) (lambda ((n i64)) n))
+                                           bypass-fin))
          ((sb0 rng/RngState) (open-seeded-rng g0 all-sp bypass-drbg))
          ((sb1 rng/RngState) (rng/rng-state-release sb0 5 32 1000 4096))
          (byp-tok (ht/dev-outcome-token (rng/rng-state-outcome sb1)))
          (byp-zeroed (and (not (rng/rng-state-drbg-init-p sb1)) (rng/rng-state-needs-reseed-p sb1)))
-         ;; Malicious release-tx that caches call #1's genuine RngReleasePermit and replays it on
-         ;; call #2 without calling call #2's gate fails closed ERR_STATE + zeroizes DRBG!
-         (replay-tx (lambda ((st any) (n i64)
-                             (gate (fn (rng/RngLatchEvent) (res/Result rng/RngReleasePermit str))))
-                      (if (and (pairp st) (equal (car st) "STOLEN"))
-                        (rng/RngTxOk (cdr st) st (mk32 19))
-                        (match (funcall gate (rng/LatchUnchanged))
-                          ((res/Err e) (rng/RngTxErr (rng/LatchUnchanged) e (test-drbg-zero st)))
-                          ((res/Ok permit) (rng/RngTxOk permit (cons "STOLEN" permit) (mk32 18)))))))
-         (replay-drbg (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed test-drbg-zero replay-tx))
+         ;; Malicious adapter caching call #1's permit and replaying it on call #2 fails ERR_STATE.
+         (rep-beg (lambda ((st any) (n i64)) (rng/RngTxReady (rng/LatchUnchanged) st)))
+         (rep-fin (lambda ((tx-h any) (po (res/Option rng/RngReleasePermit)))
+                    (if (and (pairp tx-h) (equal (car tx-h) "STOLEN"))
+                      (rng/RngTxCommitted (cdr tx-h) tx-h (mk32 19))
+                      (match po
+                        ((res/None) (rng/RngTxAborted (test-drbg-zero tx-h)))
+                        ((res/Some p) (rng/RngTxCommitted p (cons "STOLEN" p) (mk32 18)))))))
+         (replay-drbg (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed test-drbg-zero rep-beg rep-fin))
          ((sp0 rng/RngState) (open-seeded-rng g0 all-sp replay-drbg))
          ((sp1 rng/RngState) (rng/rng-state-release sp0 5 32 1000 4096))
          (rep1-ok (fx= (ht/dev-outcome-tag (rng/rng-state-outcome sp1)) 0))
          ((sp2 rng/RngState) (rng/rng-state-release sp1 5 32 1000 4096))
          (rep2-tok (ht/dev-outcome-token (rng/rng-state-outcome sp2)))
          (rep2-zeroed (and (not (rng/rng-state-drbg-init-p sp2)) (rng/rng-state-needs-reseed-p sp2)))
-         ;; Failing release-tx (e.g. lock timeout/fault) fails closed and zeroizes DRBG!
-         (fail-tx (lambda ((st any) (n i64)
-                           (gate (fn (rng/RngLatchEvent) (res/Result rng/RngReleasePermit str))))
-                    (rng/RngTxErr (rng/LatchUnchanged) "ERR_DEV_TIMEOUT" (test-drbg-zero st))))
-         (fail-drbg (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed test-drbg-zero fail-tx))
+         ;; Denied quarantine tx: buggy tx-finish ignores None and tries to return cached permit1 ->
+         ;; broker MUST reject ERR_STALE, release zero bytes, and invalidate DRBG.
+         (den-beg (lambda ((st any) (n i64))
+                    (if (and (pairp st) (equal (car st) "STOLEN"))
+                      (rng/RngTxReady (rng/LatchSetQuarantined t) st)
+                      (rng/RngTxReady (rng/LatchUnchanged) st))))
+         (den-drbg (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed test-drbg-zero den-beg rep-fin))
+         ((sd0 rng/RngState) (open-seeded-rng g0 all-sp den-drbg))
+         ((sd1 rng/RngState) (rng/rng-state-release sd0 5 32 1000 4096))
+         (den1-ok (fx= (ht/dev-outcome-tag (rng/rng-state-outcome sd1)) 0))
+         ((sd2 rng/RngState) (rng/rng-state-release sd1 5 32 1000 4096))
+         (den2-tok (ht/dev-outcome-token (rng/rng-state-outcome sd2)))
+         (den2-no-bytes (match (ht/dev-outcome-value (rng/rng-state-outcome sd2)) ((ht/DvNone) t) (_ nil)))
+         (den2-zeroed (and (not (rng/rng-state-drbg-init-p sd2)) (rng/rng-state-needs-reseed-p sd2)))
+         ;; Failing tx-begin (e.g. lock timeout/fault) fails closed and zeroizes DRBG.
+         (fail-beg (lambda ((st any) (n i64))
+                     (rng/RngTxBeginErr (rng/LatchUnchanged) "ERR_DEV_TIMEOUT" (test-drbg-zero st))))
+         (fail-drbg (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed test-drbg-zero fail-beg test-tx-finish))
          ((sf0 rng/RngState) (open-seeded-rng g0 all-sp fail-drbg))
          ((sf1 rng/RngState) (rng/rng-state-release sf0 5 32 1000 4096))
          (fail-tok (ht/dev-outcome-token (rng/rng-state-outcome sf1)))
@@ -688,6 +694,8 @@
           (and (equal byp-tok "ERR_STATE") byp-zeroed))
       (ck "rng-replayed-permit-fails-closed-and-zeroizes"
           (and rep1-ok (equal rep2-tok "ERR_STATE") rep2-zeroed))
+      (ck "rng-denied-tx-ignores-committed-bytes-and-zeroizes"
+          (and den1-ok (equal den2-tok "ERR_STALE") den2-no-bytes den2-zeroed))
       (ck "rng-aborted-release-tx-fails-closed-and-zeroizes"
           (and (equal fail-tok "ERR_DEV_TIMEOUT") fail-zeroed)))))
 
@@ -1038,17 +1046,21 @@
        "  (let* ((k1 (cr/hmac-sha512 (car st) (cat (cdr st) ikm extra))) (v1 (cr/hmac-sha512 k1 (cdr st))))\n"
        "    (res/Ok (cons k1 v1))))\n"
        "(def- drbg-zero ((st any)) -> any (cons \"\" \"\"))\n"
-       "(def- drbg-release-tx ((st any) (n i64) (gate (fn (rng/RngLatchEvent) (res/Result rng/RngReleasePermit str))))\n"
-       "    -> rng/RngTxRes\n"
+       "(def- drbg-tx-begin ((st any) (n i64)) -> rng/RngTxBeginRes\n"
        "  (let* ((k (car st)) (v1 (cr/hmac-sha512 k (cdr st))) (nk (cr/hmac-sha512 k (cat v1 (bytes-byte 0))))\n"
-       "         (nv (cr/hmac-sha512 nk v1)) (out (if (fx<= n 64) (sub v1 0 n) v1)))\n"
-       "    (match (funcall gate (rng/LatchUnchanged))\n"
-       "      ((res/Err e) (rng/RngTxErr (rng/LatchUnchanged) e (drbg-zero st)))\n"
-       "      ((res/Ok permit) (rng/RngTxOk permit (cons nk nv) out)))))\n"
+       "         (nv (cr/hmac-sha512 nk v1)))\n"
+       "    (rng/RngTxReady (rng/LatchUnchanged) (cons (cons nk nv) (cons v1 n)))))\n"
+       "(def- drbg-tx-finish ((tx-h any) (po (res/Option rng/RngReleasePermit))) -> rng/RngTxFinishRes\n"
+       "  (match po\n"
+       "    ((res/None) (rng/RngTxAborted (drbg-zero tx-h)))\n"
+       "    ((res/Some permit)\n"
+       "     (let* ((nst (car tx-h)) (v1 (car (cdr tx-h))) (n (cdr (cdr tx-h)))\n"
+       "            (out (if (fx<= n 64) (sub v1 0 n) v1)))\n"
+       "       (rng/RngTxCommitted permit nst out)))))\n"
        "(def- open-st () -> rng/RngState\n"
        "  (let ((g0 (rng/make-rnggen128 1 2 3 4))\n"
        "        (sp (rng/make-rngsourcespec 7 (rng/RNG-SRC-HOST-CSPRNG) 7 256 2 0 0 t nil))\n"
-       "        (ops (rng/make-rngdrbgops t drbg-inst drbg-reseed drbg-zero drbg-release-tx)))\n"
+       "        (ops (rng/make-rngdrbgops t drbg-inst drbg-reseed drbg-zero drbg-tx-begin drbg-tx-finish)))\n"
        "    (rng/rng-state-open 1 g0 nil nil 100 (list sp) ops)))\n"
        "(def- replay ((st rng/RngState) (evs (list any))) -> rng/RngState\n"
        "  (if (null evs) st\n"
