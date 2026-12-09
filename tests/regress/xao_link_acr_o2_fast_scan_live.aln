@@ -205,12 +205,29 @@
          (r3 (xl-run-expect (list "./build/alien" "--acr" "--acr-coop" "--strict-types" "--lib-dir" "lib" "--xao-cache" c "--file" pm "--bin" (cat d "/a3.elf") "--run" "main") "50")))
     (and r1 r2 r3 (xl-has-one-rt-acr-p c))))
 
-;; Run all 4 XAO linker and --xao-cache live regression checks in an isolated temp directory.
+;; Exercise cross-unit private-macro pure helpers in stdlib crypto_p256 and crypto_field25519 under --acr -O2 --strict-types --xao-cache.
+(def- xl-check-crypto-xao ((root str)) -> bool (!io !fs !exec)
+  (let* ((d (cat root "/cryp"))
+         (c (cat root "/ccryp"))
+         (_m1 (xl-mkpriv d))
+         (_m2 (xl-mkpriv c))
+         (p1 (cat d "/p256_only.aln"))
+         (p2 (cat d "/both.aln"))
+         (_w1 (write-file p1 "(import crypto_p256 :as p256)\n(def main () -> i64 0)\n"))
+         (_w2 (write-file p2 "(import crypto_p256 :as p256)\n(import crypto_field25519 :as f)\n(def main () -> i64 42)\n"))
+         (r1 (xl-run-expect (list "./build/alien" "--strict-types" "--xao-cache" c "--lib-dir" "lib" "--file" p1 "--bin" (cat d "/c1.elf") "--run" "main") "0"))
+         (r2 (xl-run-expect (list "./build/alien" "--acr" "-O2" "--strict-types" "--xao-cache" c "--lib-dir" "lib" "--file" p2 "--bin" (cat d "/c2.elf") "--run" "main") "42"))
+         (_e2 (write-file p2 "(import crypto_p256 :as p256)\n(import crypto_field25519 :as f)\n(def main () -> i64 99)\n"))
+         (r3 (xl-run-expect (list "./build/alien" "--acr" "-O2" "--strict-types" "--xao-cache" c "--lib-dir" "lib" "--file" p2 "--bin" (cat d "/c2.elf") "--run" "main") "99")))
+    (and r1 r2 r3)))
+
+;; Run all XAO linker and --xao-cache live regression checks in an isolated temp directory.
 (def main () -> (list bool) (!io !fs !exec)
   (let* ((root (cat "/tmp/alien_xao_fast_acr_" (str (sys-time-ns))))
          (_mk (xl-mkpriv root))
          (b12 (xl-check-bug1-and-gap2 root))
          (p1 (xl-check-perf1 root))
          (g3 (xl-check-gap3 root))
+         (cr (xl-check-crypto-xao root))
          (_rm (sys-exec (list "/bin/rm" "-rf" root) "")))
-    (list b12 p1 g3)))
+    (list b12 p1 g3 cr)))
