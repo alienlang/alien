@@ -143,7 +143,8 @@ i64 user_main(u64 dom_id, u64 mode, u64 aosu1_svn) {
         struct dom_ident_out *id = (struct dom_ident_out *)(uintptr_t)U_HEAP;
         t0 = (u64)sys0(SYS_CLOCK_NS);
         while ((u64)sys0(SYS_CLOCK_NS) - t0 < 10000000000ull) {
-            if (sys1(SYS_DOM_IDENT, U_HEAP) == 0 && !ident_has_dom(id, DOM_ALIEN_PIC)) return 0;
+            if (sys1(SYS_DOM_IDENT, U_HEAP) == 0 && !ident_has_dom(id, DOM_ALIEN_PIC))
+                return (id->res == 1u) ? 0 : 22;
             (void)sys0(SYS_YIELD);
         }
         return 21;

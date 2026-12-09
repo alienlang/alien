@@ -156,12 +156,18 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
         l_end(&el);
         return 9;
     }
+    const struct cap_ipc_env *renv = (const struct cap_ipc_env *)(uintptr_t)pva;
+    u16 rep_plen = (u16)((rep >> 32) & 0xffffu);
     const u8 *rpl = (const u8 *)(uintptr_t)(pva + 72);
-    u16 rcpt_len = u_g16(rpl, 0);
-    int rcpt_ok = (rcpt_len == 48u) && u_memeq(rpl + 4, "AOSRCPT1", 8) && (u_g64(rpl + 4, 8) != 0ull);
+    u16 rcpt_len = (rep_plen >= 52u) ? u_g16(rpl, 0) : 0u;
+    u64 rcpt_wire_op_id = (rep_plen >= 52u) ? u_g64(rpl + 4, 8) : 0ull;
+    int rcpt_ok = (rep_plen >= 52u) && (rcpt_len == 48u) && u_memeq(rpl + 4, "AOSRCPT1", 8) &&
+                  (renv->arg1 != 0ull) && (rcpt_wire_op_id == renv->arg1) && (renv->arg3 == 204ull);
     u8 sha_or = 0;
-    for (u32 i = 0; i < 32; ++i) sha_or |= rpl[4 + 16 + i];
-    if (sha_or == 0) rcpt_ok = 0;
+    if (rcpt_ok) {
+        for (u32 i = 0; i < 32; ++i) sha_or |= rpl[4 + 16 + i];
+        if (sha_or == 0) rcpt_ok = 0;
+    }
     (void)sys2(SYS_MEM_UNMAP, pva, 1);
     if (!rcpt_ok) return 10;
 
