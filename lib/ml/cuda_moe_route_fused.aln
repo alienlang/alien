@@ -56,7 +56,11 @@
           moe-route-plan-build moe-route-plan-compile! moe-route-plan-run! moe-route-plan-free!
           ceil-div dt-vec-w check-dt! check-arch!
           ins map-ins cat-lines for-n rg decl-params head load-params
-          need-lines extra-lines addr ld-elem st-elem unpack2 pack2 silu-mul)
+          need-lines extra-lines elem-align-or elem-align-check
+          guard-dims guard-gu guard-1d guard-2d
+          addr ld-elem st-elem unpack2 pack2 silu-mul-with silu-mul
+          Mpe make-mpe mpe-rev mpe-n pe-emit pe-last-reg pe-rref pe-alloc pe-bmm
+          pe-klaunch pe-ref-of pe-first-missing pe-load-all-kernels!)
 
   ;; ---------------------------------------------------------------------------
   ;; Configuration, structs, and fail-closed validation
@@ -274,6 +278,43 @@
     (if (null xs) nil
       (append (map-ins (car xs)) (list (ins "or.pred %p28, %p28, %p29")) (extra-lines (cdr xs)))))
 
+  ;; Accumulates bitwise OR of pointer registers into %rd30.
+  (def elem-align-or ((ptrs (list str)) (first bool)) -> (list str)
+    (if (null ptrs) nil
+      (cons (if first (cat "mov.u64 %rd30, " (car ptrs))
+              (cat "or.b64 %rd30, %rd30, " (car ptrs)))
+            (elem-align-or (cdr ptrs) nil))))
+
+  ;; Emits pointer element-alignment predicate into %p29 (mask = esz - 1).
+  (def elem-align-check ((ptrs (list str)) (mask i64)) -> (list str)
+    (append (elem-align-or ptrs t)
+            (list (cat "and.b64 %rd30, %rd30, " (str mask))
+                  "setp.ne.u64 %p29, %rd30, 0")))
+
+  ;; Fail-closed CTA-uniform launch guard checking blockDim=(threads,1,1), optional grid.y==1/grid.z==1,
+  ;; slice lengths, u32 overflow, and extra scalar/grid bounds.
+  (def guard-dims ((threads i64) (chk-gy1 bool) (chk-gz1 bool) (needs (list any)) (extra (list (list str)))) -> (list str)
+    (append (map-ins (list "mov.u32 %r92, %ntid.x" (cat "setp.ne.u32 %p28, %r92, " (str threads))
+                           "mov.u32 %r92, %ntid.y" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
+                           "mov.u32 %r92, %ntid.z" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"))
+            (if chk-gz1 (map-ins '("mov.u32 %r92, %nctaid.z" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29")) nil)
+            (if chk-gy1 (map-ins '("mov.u32 %r92, %nctaid.y" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29")) nil)
+            (need-lines needs nil)
+            (extra-lines extra)
+            (list (ins "@%p28 trap"))))
+
+  ;; CTA-uniform launch guard checking blockDim=(threads,1,1), grid.z==1, optional grid.y==1 (grid1d).
+  (def guard-gu ((threads i64) (grid1d bool) (needs (list any)) (extra (list (list str)))) -> (list str)
+    (guard-dims threads grid1d t needs extra))
+
+  ;; CTA-uniform 1D launch guard checking blockDim=(threads,1,1), grid.y==1, grid.z==1.
+  (def guard-1d ((threads i64) (needs (list any)) (extra (list (list str)))) -> (list str)
+    (guard-dims threads t t needs extra))
+
+  ;; CTA-uniform 2D launch guard checking blockDim=(threads,1,1), grid.z==1.
+  (def guard-2d ((threads i64) (needs (list any)) (extra (list (list str)))) -> (list str)
+    (guard-dims threads nil t needs extra))
+
   ;; Fail-closed CTA-uniform launch guard: traps unless blockDim.x == 256, all slices meet element
   ;; counts, all products < 2^32, and all extra scalar/grid bounds hold.
   (def- guard ((needs (list any)) (extra (list (list str)))) -> (list str)
@@ -321,15 +362,19 @@
           (ins (cat "cvt.rn." (str dt) ".f32 %h3, " f1))
           (ins (cat "mov.b32 " dst ", {%h2, %h3}"))))
 
+  ;; Emits silu(g) * u into dst in f32 using caller-specified scratch registers s0, s1.
+  (def silu-mul-with ((dst str) (g str) (u str) (s0 str) (s1 str)) -> (list str)
+    (map-ins (list (cat "neg.f32 " s0 ", " g)
+                   (cat "mul.rn.f32 " s0 ", " s0 ", 0f3FB8AA3B")
+                   (cat "ex2.approx.f32 " s0 ", " s0)
+                   (cat "add.rn.f32 " s0 ", " s0 ", 0f3F800000")
+                   (cat "rcp.rn.f32 " s0 ", " s0)
+                   (cat "mul.rn.f32 " s1 ", " g ", " s0)
+                   (cat "mul.rn.f32 " dst ", " s1 ", " u))))
+
   ;; Emits silu(g) * u into dst using f32 (clobbers %f44, %f45).
   (def silu-mul ((dst str) (g str) (u str)) -> (list str)
-    (list (ins (cat "neg.f32 %f44, " g))
-          (ins "mul.rn.f32 %f44, %f44, 0f3FB8AA3B")
-          (ins "ex2.approx.f32 %f44, %f44")
-          (ins "add.rn.f32 %f44, %f44, 0f3F800000")
-          (ins "rcp.rn.f32 %f44, %f44")
-          (ins (cat "mul.rn.f32 %f45, " g ", %f44"))
-          (ins (cat "mul.rn.f32 " dst ", %f45, " u))))
+    (silu-mul-with dst g u "%f44" "%f45"))
 
   ;; Emits warp butterfly max-with-min-index reduction step at offset off.
   ;; Compares (avail=%r20, val=%f3, idx=%r12) so unavailable/taken entries never beat available ones.
@@ -1185,39 +1230,66 @@
   (struct Mpe (rev (list str)) (n i64))
 
   ;; Appends one PLAN_CREATE op line.
-  (def- emit ((p Mpe) (line str)) -> Mpe
+  (def pe-emit ((p Mpe) (line str)) -> Mpe
     (make-mpe (cons line (mpe-rev p)) (fx+ (mpe-n p) 1)))
 
   ;; Most recently emitted register index.
-  (def- last-reg ((p Mpe)) -> i64 (fx- (mpe-n p) 1))
+  (def pe-last-reg ((p Mpe)) -> i64 (fx- (mpe-n p) 1))
 
   ;; Register reference token "r:<i>".
-  (def- rref ((i i64)) -> str (cat "r:" (str i)))
+  (def pe-rref ((i i64)) -> str (cat "r:" (str i)))
 
   ;; Emits ALLOC dt n [UNINIT].
-  (def- alloc ((p Mpe) (dt sym) (n i64) (zero bool)) -> Mpe
-    (emit p (cat "ALLOC " (str dt) " " (str n) (if zero "" " UNINIT"))))
+  (def pe-alloc ((p Mpe) (dt sym) (n i64) (zero bool)) -> Mpe
+    (pe-emit p (cat "ALLOC " (str dt) " " (str n) (if zero "" " UNINIT"))))
 
   ;; Emits BMM a b batch m n k ta tb.
-  (def- bmm ((p Mpe) (a str) (b str) (batch i64) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> Mpe
-    (emit p (string-join (list "BMM" a b (str batch) (str m) (str n) (str k) (if ta "1" "0") (if tb "1" "0")) " ")))
+  (def pe-bmm ((p Mpe) (a str) (b str) (batch i64) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> Mpe
+    (pe-emit p (string-join (list "BMM" a b (str batch) (str m) (str n) (str k) (if ta "1" "0") (if tb "1" "0")) " ")))
 
-  ;; Emits KERNEL_LAUNCH for a named kernel in kids, failing closed if missing.
-  (def- klaunch ((p Mpe) (kids (map str i64)) (name str) (grid (list i64)) (bx i64) (args (list str))) -> Mpe
+  ;; Emits KERNEL_LAUNCH for a named kernel in kids, failing closed with who if missing.
+  (def pe-klaunch ((who str) (p Mpe) (kids (map str i64)) (name str) (grid (list i64)) (bx i64) (args (list str))) -> Mpe
     (let ((kid (map-get-or kids name -1)))
       (if (fx< kid 1)
-        (error (cat "moe-route-plan-build: missing kernel id for " name))
-        (emit p (string-join
-                  (append (list "KERNEL_LAUNCH" (str kid)
-                                (str (car grid)) (str (car (cdr grid))) (str (car (cdr (cdr grid))))
-                                (str bx) "1" "1" "0" (str (length args)))
-                          args)
-                  " ")))))
+        (error (cat who ": missing kernel id for " name))
+        (pe-emit p (string-join
+                     (append (list "KERNEL_LAUNCH" (str kid)
+                                   (str (car grid)) (str (car (cdr grid))) (str (car (cdr (cdr grid))))
+                                   (str bx) "1" "1" "0" (str (length args)))
+                             args)
+                     " ")))))
 
-  ;; Looks up a required input ref, failing closed if absent.
-  (def- ref-of ((refs (map str str)) (k str)) -> str
+  ;; Looks up a required input ref, failing closed with who if absent.
+  (def pe-ref-of ((who str) (refs (map str str)) (k str)) -> str
     (let ((v (map-get-or refs k "")))
-      (if (fx> (len v) 0) v (error (cat "moe-route-plan-build: missing input ref for " k)))))
+      (if (fx> (len v) 0) v (error (cat who ": missing input ref for " k)))))
+
+  ;; Returns the first missing input ref key in refs, or "" when all keys are present.
+  (def pe-first-missing ((ks (list str)) (refs (map str str))) -> str
+    (if (null ks) ""
+      (let ((v (map-get-or refs (car ks) "")))
+        (if (fx> (len v) 0) (pe-first-missing (cdr ks) refs) (car ks)))))
+
+  ;; Loads every kernel spec via load-fn (name ptx threads -> (ok . kid)) into a name -> kid map.
+  (def (pe-load-all-kernels! !e) ((who str) (load-fn (fn (str str i64) (pair sym any) !e))
+                                  (ks (list MoeRouteKSpec)) (acc (map str i64))) -> (pair sym any) !e
+    (if (null ks) (cons 'ok acc)
+      (let* ((k (car ks))
+             (nm (moeroutekspec-name k))
+             (r (funcall load-fn nm (moeroutekspec-ptx k) (moeroutekspec-threads k))))
+        (cond
+          ((eq (car r) 'err) r)
+          ((not (fx> (cdr r) 0))
+           (cons 'err (cat who ": non-positive kernel id for " nm)))
+          (t (pe-load-all-kernels! who load-fn (cdr ks) (put acc nm (cdr r))))))))
+
+  ;; Local wrapper for pe-klaunch in moe-route-plan-build.
+  (def- klaunch ((p Mpe) (kids (map str i64)) (name str) (grid (list i64)) (bx i64) (args (list str))) -> Mpe
+    (pe-klaunch "moe-route-plan-build" p kids name grid bx args))
+
+  ;; Local wrapper for pe-ref-of in moe-route-plan-build.
+  (def- ref-of ((refs (map str str)) (k str)) -> str
+    (pe-ref-of "moe-route-plan-build" refs k))
 
   ;; Ordered input keys expected by moe-route-plan-build / moe-route-plan-compile!.
   (def moe-route-input-keys () -> (list str)
@@ -1280,44 +1352,44 @@
            (rwu (ref-of refs "w_up")) (rwd (ref-of refs "w_down"))
            (p0 (make-mpe nil 0))
            ;; 1. Allocate routing outputs (counts zero-initialized for atomic histogram).
-           (p1 (alloc p0 'i32 tk nil)) (r-ids (last-reg p1))
-           (p2 (alloc p1 'f32 tk nil)) (r-w (last-reg p2))
-           (p3 (alloc p2 'i32 ee t)) (r-cnt (last-reg p3))
+           (p1 (pe-alloc p0 'i32 tk nil)) (r-ids (pe-last-reg p1))
+           (p2 (pe-alloc p1 'f32 tk nil)) (r-w (pe-last-reg p2))
+           (p3 (pe-alloc p2 'i32 ee t)) (r-cnt (pe-last-reg p3))
            (p4 (klaunch p3 kids (moe-topk-softmax-route-name) (moe-topk-softmax-route-grid tt) 256
-                        (list (cat "r:f32:" rlog) (cat "w:i32:" (rref r-ids))
-                              (cat "w:f32:" (rref r-w)) (cat "w:i32:" (rref r-cnt))
+                        (list (cat "r:f32:" rlog) (cat "w:i32:" (pe-rref r-ids))
+                              (cat "w:f32:" (pe-rref r-w)) (cat "w:i32:" (pe-rref r-cnt))
                               (cat "s:u32:" (str tt)) (cat "s:u32:" (str ee)) (cat "s:u32:" (str kk)))))
            ;; 2. Prefix scan + deterministic capacity-batched slot assignment.
-           (p5 (alloc p4 'i32 (fx+ ee 1) nil)) (r-off (last-reg p5))
-           (p6 (alloc p5 'i32 tk nil)) (r-sidx (last-reg p6))
+           (p5 (pe-alloc p4 'i32 (fx+ ee 1) nil)) (r-off (pe-last-reg p5))
+           (p6 (pe-alloc p5 'i32 tk nil)) (r-sidx (pe-last-reg p6))
            (p7 (klaunch p6 kids (moe-prefix-scan-slots-name) (moe-prefix-scan-slots-grid) 256
-                        (list (cat "r:i32:" (rref r-cnt)) (cat "r:i32:" (rref r-ids))
-                              (cat "w:i32:" (rref r-off)) (cat "w:i32:" (rref r-sidx))
+                        (list (cat "r:i32:" (pe-rref r-cnt)) (cat "r:i32:" (pe-rref r-ids))
+                              (cat "w:i32:" (pe-rref r-off)) (cat "w:i32:" (pe-rref r-sidx))
                               (cat "s:u32:" (str tk)) (cat "s:u32:" (str ee)) (cat "s:u32:" (str ec)))))
            ;; 3. Coalesced gather/scatter X[T,D] -> X_perm[E,C,D] (zero-init for initcheck cleanliness).
-           (p8 (alloc p7 dt (fx* erows dd) t)) (r-xp (last-reg p8))
+           (p8 (pe-alloc p7 dt (fx* erows dd) t)) (r-xp (pe-last-reg p8))
            (p9 (klaunch p8 kids (moe-permute-scatter-name dt) (moe-permute-scatter-grid dt tt dd kk) 256
-                        (list (cat "r:" dts ":" rx) (cat "r:i32:" (rref r-sidx)) (cat "w:" dts ":" (rref r-xp))
+                        (list (cat "r:" dts ":" rx) (cat "r:i32:" (pe-rref r-sidx)) (cat "w:" dts ":" (pe-rref r-xp))
                               (cat "s:u32:" (str tt)) (cat "s:u32:" (str dd))
                               (cat "s:u32:" (str kk)) (cat "s:u32:" (str erows)))))
            ;; 4. Batched expert up(+gate) GEMM: [E, C, D] x [E, up_n, D]^T -> [E, C, up_n].
-           (p10 (bmm p9 (rref r-xp) rwu ee ec up-n dd nil t)) (r-up (last-reg p10))
+           (p10 (pe-bmm p9 (pe-rref r-xp) rwu ee ec up-n dd nil t)) (r-up (pe-last-reg p10))
            ;; 5. Expert activation (SwiGLU or ReLU) -> [E, C, F].
-           (p11 (alloc p10 dt (fx* erows ff) nil)) (r-act (last-reg p11))
+           (p11 (pe-alloc p10 dt (fx* erows ff) nil)) (r-act (pe-last-reg p11))
            (p12 (if (eq act 'swiglu)
                   (klaunch p11 kids (moe-swiglu-elem-name dt) (moe-swiglu-elem-grid dt erows ff) 256
-                           (list (cat "r:" dts ":" (rref r-up)) (cat "w:" dts ":" (rref r-act))
+                           (list (cat "r:" dts ":" (pe-rref r-up)) (cat "w:" dts ":" (pe-rref r-act))
                                  (cat "s:u32:" (str erows)) (cat "s:u32:" (str ff))))
                   (klaunch p11 kids (moe-relu-elem-name dt) (moe-relu-elem-grid dt (fx* erows ff)) 256
-                           (list (cat "r:" dts ":" (rref r-up)) (cat "w:" dts ":" (rref r-act))
+                           (list (cat "r:" dts ":" (pe-rref r-up)) (cat "w:" dts ":" (pe-rref r-act))
                                  (cat "s:u32:" (str (fx* erows ff)))))))
            ;; 6. Batched expert down GEMM: [E, C, F] x [E, D, F]^T -> [E, C, D].
-           (p13 (bmm p12 (rref r-act) rwd ee ec dd ff nil t)) (r-yp (last-reg p13))
+           (p13 (pe-bmm p12 (pe-rref r-act) rwd ee ec dd ff nil t)) (r-yp (pe-last-reg p13))
            ;; 7. Zero-atomic weighted unpermute combine -> Y[T, D].
-           (p14 (alloc p13 dt (fx* tt dd) nil)) (r-y (last-reg p14))
+           (p14 (pe-alloc p13 dt (fx* tt dd) nil)) (r-y (pe-last-reg p14))
            (p15 (klaunch p14 kids (moe-unpermute-combine-name dt) (moe-unpermute-combine-grid dt tt dd) 256
-                         (list (cat "r:" dts ":" (rref r-yp)) (cat "r:i32:" (rref r-sidx))
-                               (cat "r:f32:" (rref r-w)) (cat "w:" dts ":" (rref r-y))
+                         (list (cat "r:" dts ":" (pe-rref r-yp)) (cat "r:i32:" (pe-rref r-sidx))
+                               (cat "r:f32:" (pe-rref r-w)) (cat "w:" dts ":" (pe-rref r-y))
                                (cat "s:u32:" (str tt)) (cat "s:u32:" (str dd))
                                (cat "s:u32:" (str kk)) (cat "s:u32:" (str erows)))))
            (rm (put (put (put (put (put (put (put (put (map) "y" r-y) "topk_ids" r-ids) "topk_w" r-w)
@@ -1326,25 +1398,6 @@
       (make-moerouteplan (reverse (mpe-rev p15))
                          (list r-y r-ids r-w r-cnt r-off r-sidx)
                          (moe-route-output-keys) rm ec)))
-
-  ;; Loads every kernel spec via load-fn (name ptx threads -> (ok . kid)) into a name -> kid map.
-  (def- (load-all-kernels! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
-                                (ks (list MoeRouteKSpec)) (acc (map str i64))) -> (pair sym any) !e
-    (if (null ks) (cons 'ok acc)
-      (let* ((k (car ks))
-             (nm (moeroutekspec-name k))
-             (r (funcall load-fn nm (moeroutekspec-ptx k) (moeroutekspec-threads k))))
-        (cond
-          ((eq (car r) 'err) r)
-          ((not (fx> (cdr r) 0))
-           (cons 'err (cat "moe-route-plan-compile!: non-positive kernel id for " nm)))
-          (t (load-all-kernels! load-fn (cdr ks) (put acc nm (cdr r))))))))
-
-  ;; Returns the first missing input ref key in refs, or "" when all keys are present.
-  (def- first-missing-ref ((ks (list str)) (refs (map str str))) -> str
-    (if (null ks) ""
-      (let ((v (map-get-or refs (car ks) "")))
-        (if (fx> (len v) 0) (first-missing-ref (cdr ks) refs) (car ks)))))
 
   ;; Compiles a live CUDA-Graph-capturable Sparse MoE plan via caller-supplied runtime callbacks:
   ;;   load-fn:   (name ptx threads) -> (ok . kid) | (err . msg)
@@ -1358,10 +1411,10 @@
     (cond
       ((not (moe-cfg-ok-p c)) (cons 'err "moe-route-plan-compile!: invalid MoeRouteCfg"))
       ((fx< n-in 0) (cons 'err "moe-route-plan-compile!: negative n-in"))
-      (t (let ((miss (first-missing-ref (moe-route-input-keys) refs)))
+      (t (let ((miss (pe-first-missing (moe-route-input-keys) refs)))
            (if (fx> (len miss) 0)
              (cons 'err (cat "moe-route-plan-compile!: missing input ref for " miss))
-             (let ((kr (load-all-kernels! load-fn (moe-route-kernels c) (map))))
+             (let ((kr (pe-load-all-kernels! "moe-route-plan-compile!" load-fn (moe-route-kernels c) (map))))
                (if (eq (car kr) 'err) kr
                  (let* ((kids (cdr kr))
                         (plan (moe-route-plan-build c kids refs))
