@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 200 fns, 0 structs | 15 effectful]
+// [Alien pure view (cpp) | 203 fns, 0 structs | 16 effectful]
 
 #include <any>
 #include <cstddef>
@@ -890,6 +890,42 @@ using XaCompPred = std::function<bool(A)>;
   } else {
     return int64_t{0};
   }
+}
+
+/// Return `mt-opts` with slot 7 (`strict-c-abi`) set when `strict-p` is non-nil, preserving slots 0..6; else `mo` unchanged.
+[[nodiscard]] AlVal xa_mt_opts_with_strict_c_abi(auto mo, auto strict_p) {
+  if (al_is_null(strict_p)) {
+    return mo;
+  } else {
+    return al_list(
+      al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{0}, mo); }, [&]() { return nullptr; }),
+      al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{1}, mo); }, [&]() { return nullptr; }),
+      al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{2}, mo); }, [&]() { return nullptr; }),
+      al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{3}, mo); }, [&]() { return ""; }),
+      al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{4}, mo); }, [&]() { return int64_t{0}; }),
+      al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{5}, mo); }, [&]() { return int64_t{0}; }),
+      al_if(al_is_pair(mo), [&]() { return xa_nth_safe(int64_t{6}, mo); }, [&]() { return nullptr; }),
+      true
+    );
+  }
+}
+
+/// Construct `mt-opts` with optional AArch64 LSE override and CLI `--strict-c-abi` flag attached.
+// effects: (!io !try)
+[[nodiscard]] AlVal xa_mt_opts_mk_cli(auto tgt_desc, auto out_obj_p, auto lib_mode_p, auto lib_prefix, auto minos, auto sdk_ver, auto lse_mode) {
+  return xa_mt_opts_with_strict_c_abi(
+    xa_be_a64_mt_opts_with_lse(
+      xa_mt_opts_mk(tgt_desc, out_obj_p, lib_mode_p, lib_prefix, minos, sdk_ver),
+      lse_mode
+    ),
+    xa_ffi_cli_strict_c_abi_p()
+  );
+}
+
+/// Return non-nil when `--strict-c-abi` is active on `mod` (`mt-opts` slot 7).
+[[nodiscard]] AlVal xa_cmod_strict_c_abi_p(auto mod) {
+  const auto mo = xa_cmod_mt_opts(mod);
+  return (al_is_pair(mo) && (!(al_is_null(xa_nth_safe(int64_t{7}, mo)))));
 }
 
 /// Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8, slot 10 (`acr-preempt`) and slot 11.

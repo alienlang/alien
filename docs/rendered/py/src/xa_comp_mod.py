@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 200 fns, 0 structs | 15 effectful]
+# [Alien pure view (python) | 203 fns, 0 structs | 16 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -357,6 +357,35 @@ def xa_cmod_sdk_ver(mod):
         return nth(5, mo)
     else:
         return 0
+
+# Return `mt-opts` with slot 7 (`strict-c-abi`) set when `strict-p` is non-nil, preserving slots 0..6; else `mo` unchanged.
+def xa_mt_opts_with_strict_c_abi(mo, strict_p):
+    if (strict_p is None):
+        return mo
+    else:
+        return [
+            (xa_nth_safe(0, mo) if pairp(mo) else None),
+            (xa_nth_safe(1, mo) if pairp(mo) else None),
+            (xa_nth_safe(2, mo) if pairp(mo) else None),
+            (xa_nth_safe(3, mo) if pairp(mo) else ""),
+            (xa_nth_safe(4, mo) if pairp(mo) else 0),
+            (xa_nth_safe(5, mo) if pairp(mo) else 0),
+            (xa_nth_safe(6, mo) if pairp(mo) else None),
+            True
+        ]
+
+# Construct `mt-opts` with optional AArch64 LSE override and CLI `--strict-c-abi` flag attached.
+# !caps: (!io !try)
+def xa_mt_opts_mk_cli(tgt_desc, out_obj_p, lib_mode_p, lib_prefix, minos, sdk_ver, lse_mode):
+    return xa_mt_opts_with_strict_c_abi(xa_be_a64_mt_opts_with_lse(
+        xa_mt_opts_mk(tgt_desc, out_obj_p, lib_mode_p, lib_prefix, minos, sdk_ver),
+        lse_mode
+    ), xa_ffi_cli_strict_c_abi_p())
+
+# Return non-nil when `--strict-c-abi` is active on `mod` (`mt-opts` slot 7).
+def xa_cmod_strict_c_abi_p(mod):
+    mo = xa_cmod_mt_opts(mod)
+    return (pairp(mo) and al_bool((not (xa_nth_safe(7, mo) is None))))
 
 # Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8, slot 10 (`acr-preempt`) and slot 11.
 def xa_cflags_with_mt(cflags, mt_opts):

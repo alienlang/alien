@@ -242,6 +242,30 @@
   (let ((mo (xa-cmod-mt-opts mod)))
     (if (and (pairp mo) (numberp (nth 5 mo))) (nth 5 mo) 0)))
 
+;; Return `mt-opts` with slot 7 (`strict-c-abi`) set when `strict-p` is non-nil, preserving slots 0..6; else `mo` unchanged.
+(def xa-mt-opts-with-strict-c-abi (mo strict-p)
+  (if (null strict-p)
+    mo
+    (list (if (pairp mo) (xa-nth-safe 0 mo) nil)
+          (if (pairp mo) (xa-nth-safe 1 mo) nil)
+          (if (pairp mo) (xa-nth-safe 2 mo) nil)
+          (if (pairp mo) (xa-nth-safe 3 mo) "")
+          (if (pairp mo) (xa-nth-safe 4 mo) 0)
+          (if (pairp mo) (xa-nth-safe 5 mo) 0)
+          (if (pairp mo) (xa-nth-safe 6 mo) nil)
+          t)))
+
+;; Construct `mt-opts` with optional AArch64 LSE override and CLI `--strict-c-abi` flag attached.
+(def xa-mt-opts-mk-cli (tgt-desc out-obj-p lib-mode-p lib-prefix minos sdk-ver lse-mode) (!io !try)
+  (xa-mt-opts-with-strict-c-abi
+    (xa-be-a64-mt-opts-with-lse (xa-mt-opts-mk tgt-desc out-obj-p lib-mode-p lib-prefix minos sdk-ver) lse-mode)
+    (xa-ffi-cli-strict-c-abi-p)))
+
+;; Return non-nil when `--strict-c-abi` is active on `mod` (`mt-opts` slot 7).
+(def xa-cmod-strict-c-abi-p (mod)
+  (let ((mo (xa-cmod-mt-opts mod)))
+    (and (pairp mo) (not (null (xa-nth-safe 7 mo))))))
+
 ;; Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8, slot 10 (`acr-preempt`) and slot 11.
 (def xa-cflags-with-mt (cflags mt-opts)
   (if (null mt-opts)

@@ -1405,7 +1405,7 @@ pub fn xa_compile_air_obj_opts(forms: Val, tgt_desc: Val, out_obj_path: Val, lib
 /// `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
 // !caps: (!io !try !jit)
 pub fn xa_obj_prep_lmod(forms: Val, td: Val, lib_p: Val, pfx: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, allow_stash: Val) -> Val {
-    let mt_opts = xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(td, true, lib_p, pfx, minos, sdk), xa_be_a64_cli_lse_p());
+    let mt_opts = xa_mt_opts_mk_cli(td, true, lib_p, pfx, minos, sdk, xa_be_a64_cli_lse_p());
     let cmod0 = xa_xao_cmod_fp_contract(xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, allow_stash));
     let ffi = xa_cmod_ffi(cmod0);
     let exts = (if pairp(ffi) { head(ffi) } else { None });
@@ -1689,6 +1689,8 @@ pub fn xa_obj_cli_parse(av: Val, opts: Val) -> Val {
             xa_obj_cli_parse(rest, map_put(opts, "tc", true))
         } else if (a == "--strict-types") {
             xa_obj_cli_parse(rest, map_put(opts, "tc", sym("strict")))
+        } else if (a == "--strict-c-abi") {
+            xa_obj_cli_parse(rest, map_put(opts, "strict-c-abi", true))
         } else if (a == "--shake") {
             xa_obj_cli_parse(rest, map_put(opts, "shake", true))
         } else if (a == "--no-shake") {

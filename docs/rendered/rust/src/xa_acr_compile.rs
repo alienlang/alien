@@ -2885,7 +2885,7 @@ pub fn xa_acr_compile_x64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
         true,
         true,
         o2_p,
-        xa_mt_opts_mk(td1, true, lib_p, pfx, None, None),
+        xa_mt_opts_mk_cli(td1, true, lib_p, pfx, None, None, None),
         preempt_p
     );
     let top_fn = nth(0, s1);
