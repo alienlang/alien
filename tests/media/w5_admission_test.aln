@@ -354,12 +354,15 @@
              (match (mf/frame-make-packed 4096 252 'rgba8 (u8-vec-make (fx* 4096 (fx* 252 4)) 10) fl)
                ((res/Err _) (chk nil "par-1m-ok-src" e2))
                ((res/Ok fok)
-                (let ((sp (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
-                                        (res/None) nil (mp/NoResize))))
-                  (chk (and (fx= (u8-vec-ref live-slab 0) 33)
-                            (err-eq? (mpar/par-run-bands fbig sp 4 fl pl-big)
-                                     "media: parallel band output exceeds 1 MiB transfer cap; use serial media_pipeline")
-                            (res/ok-p (mpar/par-run-bands fok sp 4 fl pl-big)))
+                (let* ((sp (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                         (res/None) nil (mp/NoResize)))
+                       (r-rej (mpar/par-run-bands fbig sp 4 fl pl-big))
+                       (r-ok (mpar/par-run-bands fok sp 4 fl pl-big)))
+                  ;; Read live-slab AFTER both pool calls so it remains live across both transfers!
+                  (chk (and (err-eq? r-rej "media: parallel band output exceeds 1 MiB transfer cap; use serial media_pipeline")
+                            (res/ok-p r-ok)
+                            (fx= (u8-vec-ref live-slab 0) 33)
+                            (fx= (u8-vec-ref live-slab 2097151) 33))
                        "par-b4-1mib-transfer-cap-with-live-slab" e2)))))))
          ;; 5) Shared rem_work cross-phase preflight: 3 stages (48 work) + 10 bands (80 work) = 128 preflight.
          ;;    With max-work = 80: stage walk spends 48 (leaves 32), band-span walk aborts at band 4!

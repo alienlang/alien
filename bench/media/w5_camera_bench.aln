@@ -102,6 +102,14 @@
         (hex64-go s (fx+ i 1))
         nil))))
 
+;; True iff s is a non-empty decimal integer (single CPU ID, never a range like "0-3").
+(def- single-cpu-id? ((s str)) -> bool
+  (and (fx> (len s) 0) (single-cpu-go s 0 (len s))))
+
+;; Decimal digit loop.
+(def- single-cpu-go ((s str) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (single-cpu-go s (fx+ i 1) n)) (t nil)))
+
 ;; Runs all W5 camera benchmarks and writes JSON summary to out-json.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((args (cdr (sys-argv))))
@@ -114,6 +122,7 @@
              (rounds (s/parse-uint (nth 4 args)))
              (cpu (nth 5 args))
              (out-json (nth 6 args))
+             (_ (if (single-cpu-id? cpu) nil (error (cat "w5_camera_bench: <cpu> must be a single numeric CPU ID, got " cpu))))
              (ts (or (sh/which "taskset") ""))
              (pin1? (affinity-ok? ts cpu))
              (pin4? (affinity-ok? ts "0-3"))
