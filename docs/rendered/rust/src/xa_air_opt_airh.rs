@@ -4345,10 +4345,13 @@ pub fn xa_air_opt_h_known_clo_local(funcs: Val) -> Val {
 pub fn xa_air_opt_h_inline_m4b_fns(funcs: Val, data_kinds: Val) -> Val {
     xa_air_w13b_promote_mod(
         xa_air_ipa_ret_sroa(
-            xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(
-                xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+            xa_air_opt_h_inline_leaf_loops_fns(
+                xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(
+                    xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+                    data_kinds
+                ), data_kinds),
                 data_kinds
-            ), data_kinds),
+            ),
             data_kinds
         ),
         data_kinds
@@ -4366,7 +4369,10 @@ pub fn xa_air_opt_h_inline_mod(hmod: Val) -> Val {
         let data_kinds = map_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), HashMap::new()), sym("keep-frames"), true);
         let nfuns = xa_air_w13b_promote_mod(
             xa_air_ipa_ret_sroa(
-                xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds),
+                xa_air_opt_h_inline_leaf_loops_fns(
+                    xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds),
+                    data_kinds
+                ),
                 data_kinds
             ),
             data_kinds

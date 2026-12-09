@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 232 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -555,6 +555,35 @@ func xaAirOptBwLrootAll(ns any, cx any, d int64, stk any, r any) any {
 	}
 }
 
+// True when the facts of SSA value `vn` prove an immutable string, whose byte length at +6 never changes.
+func xaAirOptBwStrP(vn any, cx any) any {
+	return xaAirOptLicmStrKindP(xaAirOptLicmFactsOf(vn, alVecRef(cx, 2)))
+}
+
+// Length root (xa-air-opt-bw-lroot) of S when operand `n` is `(l.load (type i64) S (i 6))` and that root is a string
+// proven by its facts (xa-air-opt-bw-str-p), so `n` is its byte length; else nil.
+func xaAirOptBwStrCount(n any, cx any) any {
+	as := xaAirOptLoopDefArgs(n, cx)
+	vr := func() any {
+		if (alEqual(xaAirOptLoopDefOp(n, cx), "l.load") &&
+			(xaListLen(as) == 3) &&
+			pairp(nth(0, as)) &&
+			alEq(alHead(nth(0, as)), alSym("imm-type")) &&
+			alEqual(alStr(nth(1, nth(0, as))), "i64") &&
+			alTruthy(xaAirOptLicmVarP(nth(1, as))) &&
+			alEqual(xaAirOptLoopImm(nth(2, as)), 6)) {
+			return xaAirOptBwLroot(nth(1, nth(1, as)), cx, 0, nil)
+		} else {
+			return nil
+		}
+	}()
+	if (stringp(vr) && alTruthy(xaAirOptBwStrP(vr, cx))) {
+		return vr
+	} else {
+		return nil
+	}
+}
+
 // Length root (xa-air-opt-bw-lroot) of V when operand `n` is `(l.load (type i64) V (i 3))` and that root is a vector
 // proven at block `b` (xa-air-opt-bw-vec-p), so `n` is its element count; else nil.
 func xaAirOptBwCount(n any, b int64, cx any) any {
@@ -579,36 +608,47 @@ func xaAirOptBwCount(n any, b int64, cx any) any {
 	}
 }
 
-// `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r for the element count of V, 't for that count
-// shifted left by 3 (the bound of an 8-byte lane's tagged index). Nil for any other bound.
+// `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r/'rs for the raw length of a vector/string, 't/'ts for
+// that count shifted left by 3 (the bound of a tagged index). Nil for any other bound.
 func xaAirOptBwBound(n any, b int64, cx any) any {
 	as := xaAirOptLoopDefArgs(n, cx)
 	if (alEqual(xaAirOptLoopDefOp(n, cx), "l.shl") &&
 		(xaListLen(as) == 2) &&
 		alEqual(xaAirOptLoopImm(nth(1, as)), 3)) {
 		v := xaAirOptBwCount(nth(0, as), b, cx)
-		if (v == nil) {
-			return nil
-		} else {
+		if (!(v == nil)) {
 			return alCons(v, true)
+		} else {
+			sv := xaAirOptBwStrCount(nth(0, as), cx)
+			if (sv == nil) {
+				return nil
+			} else {
+				return alCons(sv, alSym("ts"))
+			}
 		}
 	} else {
 		v := xaAirOptBwCount(n, b, cx)
-		if (v == nil) {
-			return nil
-		} else {
+		if (!(v == nil)) {
 			return alCons(v, alSym("r"))
+		} else {
+			sv := xaAirOptBwStrCount(n, cx)
+			if (sv == nil) {
+				return nil
+			} else {
+				return alCons(sv, alSym("rs"))
+			}
 		}
 	}
 }
 
-// `(form root k)` of the index `a` of a check against a bound of shape `lk`: 't a tagged root + k (for 't bounds), 's
-// an untagged `(l.sar root+k 3)`, 'p a raw root + k, 'c a constant k in [0, 2^31). Nil otherwise.
+// `(form root k)` of the index `a` of a check against a bound of shape `lk`: 't a tagged root + k (for 't/'ts bounds),
+// 's an untagged `(l.sar root+k 3)` (including `(l.add (l.sar W 3) d)` -> `root + (k + 8*d)` for |d| <= 131071),
+// 'p a raw root + k, 'c a constant k in [0, 2^31). Nil otherwise.
 func xaAirOptBwForm(a any, lk any, cx any) any {
 	l := xaAirOptBwLin(a, cx, 0, 0)
 	if (l == nil) {
 		return nil
-	} else if alEq(lk, true) {
+	} else if (alEq(lk, true) || alEq(lk, alSym("ts"))) {
 		if (alHead(l) == nil) {
 			return nil
 		} else {
@@ -622,18 +662,21 @@ func xaAirOptBwForm(a any, lk any, cx any) any {
 		}
 	} else {
 		r := []any{alSym("var"), alHead(l)}
+		d := alTail(l)
 		as := xaAirOptLoopDefArgs(r, cx)
 		w := func() any {
-			if (alEqual(alTail(l), 0) &&
+			if (numberp(d) &&
+				(d >= -131071) &&
+				(d <= 131071) &&
 				alEqual(xaAirOptLoopDefOp(r, cx), "l.sar") &&
 				(xaListLen(as) == 2) &&
 				alEqual(xaAirOptLoopImm(nth(1, as)), 3)) {
-				return xaAirOptBwLin(nth(0, as), cx, 0, 0)
+				return xaAirOptBwLin(nth(0, as), cx, alWrap((d * 8)), 0)
 			} else {
 				return nil
 			}
 		}()
-		if ((!(w == nil)) && (!(alHead(w) == nil))) {
+		if ((!(w == nil)) && (!(alHead(w) == nil)) && (alTail(w) >= -1048576) && (alTail(w) <= 1048576)) {
 			return []any{alSym("s"), alHead(w), alTail(w)}
 		} else {
 			return []any{alSym("p"), alHead(l), alTail(l)}
@@ -883,7 +926,7 @@ func xaAirOptBwRootAvailP(r any, h int64, cx any) any {
 }
 
 // True when a guard at the end of head block `h` can evaluate member site `s`: its root is available there (or it
-// has none), and so is its bound, or else its vector, proven a vector there too, whose count the guard then reads.
+// has none), and so is its bound, or else its vector/string, proven there too, whose count the guard then reads.
 func xaAirOptBwEligP(s any, h int64, cx any) any {
 	return alAnd(
 		alOr((nth(7, s) == nil), func() any { return xaAirOptBwRootAvailP(nth(7, s), h, cx) }),
@@ -894,7 +937,7 @@ func xaAirOptBwEligP(s any, h int64, cx any) any {
 					return alAnd(
 						xaAirOptBwAvailP(nth(4, s), h, cx),
 						func() any {
-							return xaAirOptBwVecP(nth(4, s), h, cx)
+							return func() any { if (alEq(nth(5, s), alSym("rs")) || alEq(nth(5, s), alSym("ts"))) { return xaAirOptBwStrP(nth(4, s), cx) }; return xaAirOptBwVecP(nth(4, s), h, cx) }()
 						},
 					)
 				},
@@ -2091,20 +2134,26 @@ func xaAirOptBwGAdd(root any, k any, gname any, acc any) any {
 }
 
 // `(insts . operand)` of site `s`'s bound at head `h`: its own bound when available there, else the count word of its
-// vector (shifted left by 3 for a 't bound) emitted as `gname` and `gname`s.
+// vector (+3) or string (+6) (shifted left by 3 for a 't/'ts bound) emitted as `gname` and `gname`s.
 func xaAirOptBwGBound(s any, h int64, cx any, gname any, acc any) any {
 	if alTruthy(xaAirOptBwAvailP(nth(9, s), h, cx)) {
 		return alCons(acc, []any{alSym("var"), nth(9, s)})
 	} else {
+		lk := nth(5, s)
+		off := func() any { if (alEq(lk, alSym("rs")) || alEq(lk, alSym("ts"))) { return 6 }; return 3 }()
 		ld := xaAirMkInst(
 			[]any{[]any{gname, "i64"}},
 			"l.load",
-			[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), nth(4, s)}, []any{alSym("imm-i"), 3}},
+			[]any{
+				[]any{alSym("imm-type"), "i64"},
+				[]any{alSym("var"), nth(4, s)},
+				[]any{alSym("imm-i"), off},
+			},
 			nil,
 			nil,
 			nil,
 		)
-		if alEq(nth(5, s), true) {
+		if (alEq(lk, true) || alEq(lk, alSym("ts"))) {
 			return alCons(alCons(xaAirMkInst(
 				[]any{[]any{alCat(gname, "s"), "i64"}},
 				"l.shl",
@@ -3851,11 +3900,36 @@ func xaAirOptSuNoAbnInstsP(insts []any, i int64, n int64) any {
 	}
 }
 
+// O(nb) zero-alloc precheck: true iff some non-entry block matches the minimal `xa-air-opt-su-match` header shape
+// (1 plain `i64` param, 1 instruction, `loop-header` attr, `br` terminator). Avoids `blks-pri` on 99% of functions.
+// local
+func xaAirOptSuHasCandP(blocks []any, b int64, nb int64) any {
+	if (b >= nb) {
+		return nil
+	} else {
+		blk := alVecRef(blocks, b)
+		ps := xaAirBlkParams(blk)
+		if (pairp(ps) &&
+			(alTail(ps) == nil) &&
+			(alLen(xaAirBlkInsts(blk)) == 1) &&
+			alTruthy(xaAirOptTagsHasP(xaAirBlkAttrs(blk), "loop-header")) &&
+			alTruthy(func() any {
+				ty := xaAirVParamType(alHead(ps))
+				return alEqual(func() any { if stringp(ty) { return ty }; return alStr(ty) }(), "i64")
+			}())) {
+			return true
+		} else {
+			return xaAirOptSuHasCandP(blocks, alWrap((b + 1)), nb)
+		}
+	}
+}
+
 // Unrolls small counted early-exit scan loops (2x or 4x with exact tail) in AIR-L function `fn`.
 func xaAirOptLUnrollScanFn(fn any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
 	if ((nb < 5) ||
+		(!(alTruthy(xaAirOptSuHasCandP(blocks, 1, nb)))) ||
 		alTruthy(xaAirOptHasHandlerP(blocks, 0, nb)) ||
 		(!(alTruthy(xaAirOptSuNoAbnBlksP(blocks, 0, nb))))) {
 		return fn

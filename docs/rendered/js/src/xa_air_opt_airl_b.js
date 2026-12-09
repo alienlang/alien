@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 208 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 205 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3313,145 +3313,6 @@ function xaAirOptLScCompactLoop(blocks, b, nb, rpoNum, blksM, mergedM, absorbed,
   }
 }
 
-/** Recognizes a plain scalar instruction whose only destination is the requested SSA name. */
-// local
-function xaAirOptLGuardDefP(ins, name, op, ty) {
-  const ds = xaAirInstDsts(ins);
-  return (
-    pairp(ds) &&
-    (
-      al_bool((tail(ds) === null)) &&
-      (
-        al_equal(xaAirVDstName(head(ds)), name) &&
-        (
-          al_equal(xaAirVDstType(head(ds)), ty) &&
-          (
-            al_equal(xaAirInstOp(ins), op) &&
-            (al_bool((xaAirInstFacts(ins) === null)) && al_bool((xaAirInstAttrs(ins) === null)))
-          )
-        )
-      )
-    )
-  );
-}
-
-/**
- * Visits a nil-first list loop as pair-first instead. Only the two pure tag-test instructions move;
- * an exact nil test still distinguishes the normal loop exit from the original improper-list error.
- */
-// local
-function xaAirOptLPairFirst(blocks, blkidx, inCnt, valtbl) {
-  const p = al_at(blocks, 0n);
-  const pi = xaAirBlkInsts(p);
-  const pn = al_len(pi);
-  const pt = xaAirBlkTerm(p);
-  if (((pn >= 2n) &&
-    al_equal(xaAirTermOp(pt), "br") &&
-    (xaAirTermAttrs(pt) === null) &&
-    al_truthy(xaAirOptTagsHasP(xaAirBlkAttrs(p), "loop-header")))) {
-    const pa = xaAirTermArgs(pt);
-    const nilTest = al_at(pi, al_wrap((pn - 1n)));
-    const n = (
-      (al_eq(xaAirVOpTag(head(pa)), sym("var")) &&
-        al_truthy(xaAirOptLGuardDefP(nilTest, xaAirVOpArg1(head(pa)), "l.eq", "b1")))
-        ? xaAirOptLKgfVarImm(xaAirInstArgs(nilTest))
-        : null
-    );
-    const second = nth(2n, pa);
-    const sid = (
-      (pairp(n) && al_equal(tail(n), 7n) && (xaAirVOpArg2(second) === null))
-        ? (blkidx.get(xaAirVOpArg1(second)) ?? null)
-        : null
-    );
-    if (((!(sid === null)) && (sid > 0n) && al_equal((inCnt.get(sid) ?? null), 1n))) {
-      const s = al_at(blocks, sid);
-      const si = xaAirBlkInsts(s);
-      const st = xaAirBlkTerm(s);
-      if ((((al_len(si) === 2n) || (al_len(si) === 3n)) &&
-        (xaAirBlkParams(s) === null) &&
-        (xaAirBlkAttrs(s) === null) &&
-        al_equal(xaAirTermOp(st), "br") &&
-        (xaAirTermAttrs(st) === null))) {
-        return xaAirOptLPairFirstRewrite(p, pi, pn, pa, n, s, si, st, blocks, blkidx, valtbl, nilTest);
-      } else {
-        return null;
-      }
-    } else {
-      return null;
-    }
-  } else {
-    return null;
-  }
-}
-
-/**
- * Hoist `word & 7 == 1` past `word == 7`, moving the original nil comparison
- * only when its old terminator is the sole user.
- */
-// local
-function xaAirOptLPairFirstRewrite(p, pi, pn, pa, n, s, si, st, blocks, blkidx, valtbl, nilTest) {
-  const sn = al_len(si);
-  const ma = al_at(si, al_wrap((sn - 2n)));
-  const te = al_at(si, al_wrap((sn - 1n)));
-  const sa = xaAirTermArgs(st);
-  const m = xaAirOptLKgfVarImm(xaAirInstArgs(ma));
-  const c = xaAirOptLKgfVarImm(xaAirInstArgs(te));
-  const err = nth(2n, sa);
-  const errId = (blkidx.get(xaAirVOpArg1(err)) ?? null);
-  if ((pairp(m) &&
-    al_equal(tail(m), 7n) &&
-    pairp(c) &&
-    al_equal(tail(c), 1n) &&
-    al_truthy((
-      (sn === 2n)
-        ? al_equal(head(m), head(n))
-        : (() => {
-          const v = al_at(si, 0n);
-          const pv = al_at(pi, al_wrap((pn - 2n)));
-          return (
-            al_truthy(xaAirOptLGuardDefP(v, head(m), "l.val.bits", "i64"))
-              ? (
-                al_truthy(xaAirOptLGuardDefP(pv, head(n), "l.val.bits", "i64"))
-                  ? al_equal(xaAirInstArgs(v), xaAirInstArgs(pv))
-                  : null
-              )
-              : null
-          );
-        })()
-    )) &&
-    al_equal(xaAirVValType(head(n), valtbl), "i64") &&
-    al_truthy(xaAirOptLGuardDefP(ma, head(c), "l.and", "i64")) &&
-    al_eq(xaAirVOpTag(head(sa)), sym("var")) &&
-    al_truthy(xaAirOptLGuardDefP(te, xaAirVOpArg1(head(sa)), "l.eq", "b1")) &&
-    (!(errId === null)) &&
-    (errId > 0n) &&
-    al_truthy((() => {
-      const b = al_at(blocks, errId);
-      return (
-        al_bool((al_len(xaAirBlkInsts(b)) === 0n)) &&
-        (
-          al_equal(xaAirTermOp(xaAirBlkTerm(b)), "trap") &&
-          al_equal(xaAirTermArgs(xaAirBlkTerm(b)), [[sym("imm-sym"), "pair"]])
-        )
-      );
-    })()) &&
-    al_truthy((() => {
-      const name = xaAirVOpArg1(head(pa));
-      return al_equal(((xaAirOptLFdCountWant(blocks, 0n, al_len(blocks), mapPut(new Map(), name, true), new Map())).get(name) ?? null), 1n);
-    })()))) {
-    const src = xaAirTermSrc(st);
-    const si1 = [nilTest];
-    const pi1 = xaAirListToVec(reverse(xaAirOptVecToRevList(si, 0n, sn, xaAirOptVecToRevList(pi, 0n, al_wrap((pn - 1n)), null))));
-    const pt1 = xaAirMkTerm("br", [head(sa), nth(1n, sa), nth(2n, pa)], src, null);
-    const st1 = xaAirMkTerm("br", [head(pa), nth(1n, pa), err], src, null);
-    const p1 = xaAirMkBlk(0n, xaAirBlkName(p), xaAirBlkParams(p), pi1, pt1, xaAirBlkAttrs(p));
-    const s1 = xaAirMkBlk(xaAirBlkId(s), xaAirBlkName(s), null, si1, st1, ["cold"]);
-    return mapPut(mapPut(new Map(), 0n, p1), xaAirBlkId(s), s1);
-  } else {
-    return null;
-  }
-}
-
 /**
  * Runs AIR-L trivial/loop-invariant block-parameter elimination, single-predecessor jump block merging,
  * and unreachable-block compaction; returns (blocks blkidx changed rpo-pair).
@@ -4430,7 +4291,7 @@ function xaAirOptLKindGuardFold(fn) {
  * and last revalidates (or demotes) `wproof` sites on the result.
  */
 function xaAirOptLFn(fn0) {
-  const f0 = xaAirOptLFminmaxFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0)))));
+  const f0 = xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0))))));
   const f1 = xaAirOptLicmFn(f0);
   const caps1 = xaAirFnCaps(f1);
   const f2 = (

@@ -4341,7 +4341,10 @@ function xaAirOptHKnownCloLocal(funcs) {
 function xaAirOptHInlineM4bFns(funcs, dataKinds) {
   return xaAirW13bPromoteMod(
     xaAirIpaRetSroa(
-      xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds), dataKinds),
+      xaAirOptHInlineLeafLoopsFns(
+        xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds), dataKinds),
+        dataKinds
+      ),
       dataKinds
     ),
     dataKinds
@@ -4361,7 +4364,10 @@ function xaAirOptHInlineMod(hmod) {
     const dataKinds = mapPut(xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), new Map()), sym("keep-frames"), true);
     const nfuns = xaAirW13bPromoteMod(
       xaAirIpaRetSroa(
-        xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds), dataKinds),
+        xaAirOptHInlineLeafLoopsFns(
+          xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds), dataKinds),
+          dataKinds
+        ),
         dataKinds
       ),
       dataKinds

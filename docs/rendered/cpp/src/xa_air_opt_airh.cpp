@@ -6072,9 +6072,12 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_air_opt_h_inline_m4b_fns(auto funcs, auto data_kinds) {
   return xa_air_w13b_promote_mod(
     xa_air_ipa_ret_sroa(
-      xa_air_opt_h_inline_local_fns(
-        xa_air_ipa_spec_hof(
-          xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+      xa_air_opt_h_inline_leaf_loops_fns(
+        xa_air_opt_h_inline_local_fns(
+          xa_air_ipa_spec_hof(
+            xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+            data_kinds
+          ),
           data_kinds
         ),
         data_kinds
@@ -6096,8 +6099,11 @@ inline std::string al_string_downcase(std::string s) {
     const auto data_kinds = al_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), AlMap{}), al_sym("keep-frames"), true);
     const auto nfuns = xa_air_w13b_promote_mod(
       xa_air_ipa_ret_sroa(
-        xa_air_opt_h_inline_local_fns(
-          xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds),
+        xa_air_opt_h_inline_leaf_loops_fns(
+          xa_air_opt_h_inline_local_fns(
+            xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds),
+            data_kinds
+          ),
           data_kinds
         ),
         data_kinds

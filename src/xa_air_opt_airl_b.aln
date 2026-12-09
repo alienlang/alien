@@ -2106,83 +2106,6 @@
      (xa-air-opt-l-sc-compact-loop blocks (fx+ b 1) nb rpo-num blks-m merged-m absorbed next-id
        acc blkidx id-map))))
 
-;; Recognizes a plain scalar instruction whose only destination is the requested SSA name.
-(def- xa-air-opt-l-guard-def-p (ins name op ty)
-  (let ((ds (xa-air-inst-dsts ins)))
-    (and (pairp ds) (null (cdr ds))
-         (equal (xa-air-v-dst-name (car ds)) name)
-         (equal (xa-air-v-dst-type (car ds)) ty)
-         (equal (xa-air-inst-op ins) op)
-         (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins)))))
-
-;; Visits a nil-first list loop as pair-first instead. Only the two pure tag-test instructions move;
-;; an exact nil test still distinguishes the normal loop exit from the original improper-list error.
-(def- xa-air-opt-l-pair-first (blocks blkidx in-cnt valtbl)
-  (let* ((p (at blocks 0))
-         (pi (xa-air-blk-insts p))
-         (pn (len pi))
-         (pt (xa-air-blk-term p)))
-    (if (and (fx>= pn 2) (equal (xa-air-term-op pt) "br") (null (xa-air-term-attrs pt))
-             (xa-air-opt-tags-has-p (xa-air-blk-attrs p) "loop-header"))
-      (let* ((pa (xa-air-term-args pt))
-             (nil-test (at pi (fx- pn 1)))
-             (n (if (and (eq (xa-air-v-op-tag (car pa)) 'var)
-                         (xa-air-opt-l-guard-def-p nil-test (xa-air-v-op-arg1 (car pa)) "l.eq" "b1"))
-                  (xa-air-opt-l-kgf-var-imm (xa-air-inst-args nil-test)) nil))
-             (second (nth 2 pa))
-             (sid (if (and (pairp n) (equal (cdr n) 7) (null (xa-air-v-op-arg2 second)))
-                    (get blkidx (xa-air-v-op-arg1 second)) nil)))
-        (if (and (not (null sid)) (fx> sid 0) (equal (get in-cnt sid) 1))
-          (let* ((s (at blocks sid))
-                 (si (xa-air-blk-insts s))
-                 (st (xa-air-blk-term s)))
-             (if (and (or (fx= (len si) 2) (fx= (len si) 3)) (null (xa-air-blk-params s)) (null (xa-air-blk-attrs s))
-                     (equal (xa-air-term-op st) "br") (null (xa-air-term-attrs st)))
-               (xa-air-opt-l-pair-first-rewrite p pi pn pa n s si st blocks blkidx valtbl nil-test)
-              nil))
-          nil))
-      nil)))
-
-;; Hoist `word & 7 == 1` past `word == 7`, moving the original nil comparison
-;; only when its old terminator is the sole user.
-(def- xa-air-opt-l-pair-first-rewrite (p pi pn pa n s si st blocks blkidx valtbl nil-test)
-  (let* ((sn (len si))
-         (ma (at si (fx- sn 2)))
-         (te (at si (fx- sn 1)))
-         (sa (xa-air-term-args st))
-         (m (xa-air-opt-l-kgf-var-imm (xa-air-inst-args ma)))
-         (c (xa-air-opt-l-kgf-var-imm (xa-air-inst-args te)))
-         (err (nth 2 sa))
-         (err-id (get blkidx (xa-air-v-op-arg1 err))))
-    (if (and (pairp m) (equal (cdr m) 7) (pairp c) (equal (cdr c) 1)
-             (if (fx= sn 2)
-               (equal (car m) (car n))
-               (let ((v (at si 0)) (pv (at pi (fx- pn 2))))
-                 (and (xa-air-opt-l-guard-def-p v (car m) "l.val.bits" "i64")
-                      (xa-air-opt-l-guard-def-p pv (car n) "l.val.bits" "i64")
-                      (equal (xa-air-inst-args v) (xa-air-inst-args pv)))))
-             (equal (xa-air-v-val-type (car n) valtbl) "i64")
-             (xa-air-opt-l-guard-def-p ma (car c) "l.and" "i64")
-             (eq (xa-air-v-op-tag (car sa)) 'var)
-             (xa-air-opt-l-guard-def-p te (xa-air-v-op-arg1 (car sa)) "l.eq" "b1")
-             (not (null err-id)) (fx> err-id 0)
-             (let ((b (at blocks err-id)))
-               (and (fx= (len (xa-air-blk-insts b)) 0)
-                    (equal (xa-air-term-op (xa-air-blk-term b)) "trap")
-                    (equal (xa-air-term-args (xa-air-blk-term b)) '((imm-sym "pair")))))
-             (let ((name (xa-air-v-op-arg1 (car pa))))
-               (equal (get (xa-air-opt-l-fd-count-want blocks 0 (len blocks) (put (map) name t) (map)) name) 1)))
-      (let* ((src (xa-air-term-src st))
-             (si1 (vec nil-test))
-             (pi1 (xa-air-list-to-vec (reverse (xa-air-opt-vec-to-rev-list si 0 sn
-                    (xa-air-opt-vec-to-rev-list pi 0 (fx- pn 1) nil)))))
-             (pt1 (xa-air-mk-term "br" (list (car sa) (nth 1 sa) (nth 2 pa)) src nil))
-             (st1 (xa-air-mk-term "br" (list (car pa) (nth 1 pa) err) src nil))
-             (p1 (xa-air-mk-blk 0 (xa-air-blk-name p) (xa-air-blk-params p) pi1 pt1 (xa-air-blk-attrs p)))
-             (s1 (xa-air-mk-blk (xa-air-blk-id s) (xa-air-blk-name s) nil si1 st1 (list "cold"))))
-        (put (put (map) 0 p1) (xa-air-blk-id s) s1))
-      nil)))
-
 ;; Runs AIR-L trivial/loop-invariant block-parameter elimination, single-predecessor jump block merging,
 ;; and unreachable-block compaction; returns (blocks blkidx changed rpo-pair).
 (def xa-air-opt-l-simp-cfg-core (blocks orig-blocks blkidx valtbl rr-opt has-hnd has-hcase)
@@ -2825,7 +2748,8 @@
 ;; and last revalidates (or demotes) `wproof` sites on the result.
 (def xa-air-opt-l-fn (fn0)
   (let* ((f0 (xa-air-opt-l-fminmax-fn
-               (xa-air-opt-l-unswitch-fn (xa-air-opt-licm-sink-fn (xa-air-opt-l-fn-core (xa-air-wproof-peer-drop fn0))))))
+               (xa-air-opt-l-str-bypass-fn
+                 (xa-air-opt-l-unswitch-fn (xa-air-opt-licm-sink-fn (xa-air-opt-l-fn-core (xa-air-wproof-peer-drop fn0)))))))
          (f1 (xa-air-opt-licm-fn f0))
          (caps1 (xa-air-fn-caps f1))
          (f2 (if (and (not (eq f1 f0)) (numberp caps1) (not (fx= (fxand caps1 512) 0))
