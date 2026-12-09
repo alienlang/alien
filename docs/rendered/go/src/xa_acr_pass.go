@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 131 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 137 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2352,6 +2352,106 @@ func xaAcrCfgKnownTrapP(lbl any) any {
 	)
 }
 
+// Scan forward from `i` while characters of `s` are lowercase hex digits (`0-9`, `a-f`).
+// local
+func xaAcrPSkipHex(s any, i any, n any) any {
+	if (i >= n) {
+		return i
+	} else {
+		c := alAt(s, i)
+		if (((c >= 48) && (c <= 57)) || ((c >= 97) && (c <= 102))) {
+			return xaAcrPSkipHex(s, (i + 1), n)
+		} else {
+			return i
+		}
+	}
+}
+
+// Scan forward from `i` while characters of `s` are ASCII digits (`0-9`).
+// local
+func xaAcrPSkipDigits(s any, i any, n any) any {
+	if (i >= n) {
+		return i
+	} else {
+		c := alAt(s, i)
+		if ((c >= 48) && (c <= 57)) {
+			return xaAcrPSkipDigits(s, (i + 1), n)
+		} else {
+			return i
+		}
+	}
+}
+
+// True iff `s` matches `tag` starting at byte offset `off`.
+// local
+func xaAcrPMatchAtP(s any, off any, tag any) any {
+	n := alLen(s)
+	m := alLen(tag)
+	return ((off >= 0) && (n >= (off + m)) && alEqual(alSub(s, off, (off + m)), tag))
+}
+
+// True iff label string `s` is `<objpfx><tag><rest>` where `<objpfx>` is empty, `std_`, `_p<digits>_`, or
+// `o<hex>[_<digits>]_`. Strictly anchored after the object prefix so user `xfn:`/`xclo:` labels never match.
+// local
+func xaAcrPObjLblP(s any, tag any) any {
+	if (!stringp(s)) {
+		return nil
+	} else {
+		n := alLen(s)
+		if alTruthy(xaAcrPStartsWithP(s, tag)) {
+			return true
+		} else if (alTruthy(xaAcrPStartsWithP(s, "std_")) && alTruthy(xaAcrPMatchAtP(s, 4, tag))) {
+			return true
+		} else if ((n > 3) && alTruthy(xaAcrPStartsWithP(s, "_p"))) {
+			e := xaAcrPSkipDigits(s, 2, n)
+			return alAnd(
+				(e > 2),
+				func() any {
+					return alAnd(
+						(e < n),
+						func() any {
+							return alAnd((alAt(s, e) == 95), func() any { return xaAcrPMatchAtP(s, (e + 1), tag) })
+						},
+					)
+				},
+			)
+		} else if ((n > 2) && (alAt(s, 0) == 111)) {
+			e1 := xaAcrPSkipHex(s, 1, n)
+			if ((e1 > 1) && (e1 < n) && (alAt(s, e1) == 95)) {
+				return alOr(
+					xaAcrPMatchAtP(s, (e1 + 1), tag),
+					func() any {
+						return func() any {
+							e2 := xaAcrPSkipDigits(s, (e1 + 1), n)
+							return alAnd(
+								(e2 > (e1 + 1)),
+								func() any {
+									return alAnd(
+										(e2 < n),
+										func() any {
+											return alAnd((alAt(s, e2) == 95), func() any { return xaAcrPMatchAtP(s, (e2 + 1), tag) })
+										},
+									)
+								},
+							)
+						}()
+					},
+				)
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// True iff label string `s` names a switch jump table (`xjtbl_*` or anchored XAO `<objpfx>xjtbl_*`).
+// local
+func xaAcrPJtblLblP(s any) any {
+	return xaAcrPObjLblP(s, "xjtbl_")
+}
+
 // Update jump-table register tracking state across one non-terminating instruction using a strict
 // whitelist matching xa-be-x64-emit-switch-jtbl so no clobber can spoof a jump-table dispatch.
 // local
@@ -2359,7 +2459,7 @@ func xaAcrCfgStepJtbl(op any, ins any, jst any) any {
 	if (op == 15) {
 		r := nth(1, ins)
 		lbl := nth(2, ins)
-		if (stringp(lbl) && alTruthy(xaAcrPStartsWithP(lbl, "xjtbl_"))) {
+		if alTruthy(xaAcrPJtblLblP(lbl)) {
 			return []any{alSym("lea"), r, lbl}
 		} else {
 			return nil
@@ -2694,6 +2794,18 @@ func xaAcrCfgLblsHasPfxP(lbls any, pfx any) any {
 	}
 }
 
+// True iff any label in lbls matches `<objpfx><tag>*` (for `xjta_`/`xjtd_` jump-table target labels).
+// local
+func xaAcrCfgLblsHasObjTagP(lbls any, tag any) any {
+	if (lbls == nil) {
+		return nil
+	} else if alTruthy(xaAcrPObjLblP(alHead(lbls), tag)) {
+		return true
+	} else {
+		return xaAcrCfgLblsHasObjTagP(alTail(lbls), tag)
+	}
+}
+
 // Collect local block IDs for one switch jump table starting immediately after its jmp-r block:
 // contiguous xjta_* trampoline blocks up through the switch's xjtd_* default block.
 // local
@@ -2702,9 +2814,9 @@ func xaAcrCfgScanLocalJtbl(rawVec any, i any, nb any, acc any) any {
 		return reverse(acc)
 	} else {
 		lbls := nth(6, alAt(rawVec, i))
-		if alTruthy(xaAcrCfgLblsHasPfxP(lbls, "xjta_")) {
+		if alTruthy(xaAcrCfgLblsHasObjTagP(lbls, "xjta_")) {
 			return xaAcrCfgScanLocalJtbl(rawVec, alWrap((i + 1)), nb, alCons(i, acc))
-		} else if alTruthy(xaAcrCfgLblsHasPfxP(lbls, "xjtd_")) {
+		} else if alTruthy(xaAcrCfgLblsHasObjTagP(lbls, "xjtd_")) {
 			return reverse(alCons(i, acc))
 		} else if alTruthy(xaAcrCfgLblsHasPfxP(lbls, ".Lswdr_")) {
 			return xaAcrCfgScanLocalJtbl(rawVec, alWrap((i + 1)), nb, acc)
@@ -2721,7 +2833,8 @@ func xaAcrCfgAllJtblTargets(rawVec any, i any, nb any, acc any) any {
 		return reverse(acc)
 	} else {
 		lbls := nth(6, alAt(rawVec, i))
-		if (alTruthy(xaAcrCfgLblsHasPfxP(lbls, "xjta_")) || alTruthy(xaAcrCfgLblsHasPfxP(lbls, "xjtd_"))) {
+		if (alTruthy(xaAcrCfgLblsHasObjTagP(lbls, "xjta_")) ||
+			alTruthy(xaAcrCfgLblsHasObjTagP(lbls, "xjtd_"))) {
 			return xaAcrCfgAllJtblTargets(rawVec, alWrap((i + 1)), nb, alCons(i, acc))
 		} else {
 			return xaAcrCfgAllJtblTargets(rawVec, alWrap((i + 1)), nb, acc)
@@ -2749,10 +2862,7 @@ func xaAcrExtractJtbls(cur any, stopTail any, tgts any, acc any) any {
 		op := func() any { if (pairp(it) && numberp(alHead(it))) { return alHead(it) }; return -1 }()
 		if ((op == 47) && pairp(alTail(it)) && stringp(nth(1, it))) {
 			return xaAcrExtractJtbls(alTail(cur), stopTail, alCons(nth(1, it), tgts), acc)
-		} else if ((op == 0) &&
-			pairp(alTail(it)) &&
-			stringp(nth(1, it)) &&
-			alTruthy(xaAcrPStartsWithP(nth(1, it), "xjtbl_"))) {
+		} else if ((op == 0) && pairp(alTail(it)) && alTruthy(xaAcrPJtblLblP(nth(1, it)))) {
 			return xaAcrExtractJtbls(alTail(cur), stopTail, nil, xaSbPut(nth(1, it), tgts, acc))
 		} else {
 			return xaAcrExtractJtbls(alTail(cur), stopTail, nil, acc)
@@ -2892,8 +3002,8 @@ func xaAcrCfgLblsGlobalP(lbls any) any {
 	if (lbls == nil) {
 		return nil
 	} else if ((!alTruthy(xaAcrCfgLocalLblP(alHead(lbls)))) &&
-		(!(alTruthy(xaAcrPStartsWithP(alHead(lbls), "xjta_")))) &&
-		(!(alTruthy(xaAcrPStartsWithP(alHead(lbls), "xjtd_"))))) {
+		(!(alTruthy(xaAcrPObjLblP(alHead(lbls), "xjta_")))) &&
+		(!(alTruthy(xaAcrPObjLblP(alHead(lbls), "xjtd_"))))) {
 		return true
 	} else {
 		return xaAcrCfgLblsGlobalP(alTail(lbls))
@@ -2973,7 +3083,8 @@ func xaAcrCfgCheckJtblCovered(rawVec any, i any, nb any, hasIn any, fnName any) 
 		return true
 	} else {
 		lbls := nth(6, alAt(rawVec, i))
-		if ((alTruthy(xaAcrCfgLblsHasPfxP(lbls, "xjta_")) || alTruthy(xaAcrCfgLblsHasPfxP(lbls, "xjtd_"))) &&
+		if ((alTruthy(xaAcrCfgLblsHasObjTagP(lbls, "xjta_")) ||
+				alTruthy(xaAcrCfgLblsHasObjTagP(lbls, "xjtd_"))) &&
 			(!(alTruthy(xaSbHasP(i, hasIn))))) {
 			panic(xaCat4("acr-cfg: unclaimed jump-table target in ", fnName, " at block ", alStr(i)))
 		} else {

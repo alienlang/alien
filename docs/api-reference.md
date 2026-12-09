@@ -1539,22 +1539,22 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - **Signature:** `(bytes-sha384 s)`
   - **Cap:** `pure`
   - **Description:** Return the 48-byte FIPS 180-4 SHA-384 digest of `s` (SHA-512 compression from the SHA-384 initial value, truncated), with the same hardware dispatch as `bytes-sha512`. Used by `crypto/sha384`, `x509_crypto/sha384` and the TLS 1.3 `TLS_AES_256_GCM_SHA384` transcript hash.
-- **[`bytes-blake2b`](../src/xa_air_rt_w1_data_blake2b.aln#L232):**
+- **[`bytes-blake2b`](../src/xa_air_rt_w1_data_blake2b.aln#L235):**
   - **Signature:** `(bytes-blake2b data out-len key)`
   - **Cap:** `pure`
-  - **Description:** Return the `out-len`-byte RFC 7693 BLAKE2b digest (`1 <= out-len <= 64`, `0 <= len(key) <= 64`, `""` for unkeyed) via a fully unrolled constant-time 64-bit compressor with the `h` state and padded block scratch buffers zeroized before return. Identical to `(bytes-blake2b-param data out-len key "" "")`. Out-of-range lengths are fatal.
-- **[`bytes-blake2b-param`](../src/xa_air_rt_w1_data_blake2b.aln#L204):**
+  - **Description:** Return the `out-len`-byte RFC 7693 BLAKE2b digest (`1 <= out-len <= 64`, `0 <= len(key) <= 64`, `""` for unkeyed) via a fully unrolled constant-time 64-bit compressor with the `h` state, padded block scratch buffers, and compressor stack spill slots/registers scrubbed before return. Identical to `(bytes-blake2b-param data out-len key "" "")`. Out-of-range lengths are fatal.
+- **[`bytes-blake2b-param`](../src/xa_air_rt_w1_data_blake2b.aln#L207):**
   - **Signature:** `(bytes-blake2b-param data out-len key salt personal)`
   - **Cap:** `pure`
-  - **Description:** Return the `out-len`-byte RFC 7693 BLAKE2b digest with optional key (`0..64` B), salt (`0..16` B) and personalization (`0..16` B) in the Section 2.5 parameter block. Constant-time 64-bit compression with the `h` state and padded block scratch buffers zeroized before return. Out-of-range lengths are fatal.
+  - **Description:** Return the `out-len`-byte RFC 7693 BLAKE2b digest with optional key (`0..64` B), salt (`0..16` B) and personalization (`0..16` B) in the Section 2.5 parameter block. Constant-time 64-bit compression with the `h` state, padded block scratch buffers, and compressor stack spill slots/registers scrubbed before return. Out-of-range lengths are fatal.
 - **[`bytes-sha1`](../src/xa_air_rt_w1_data_sha1.aln#L154):**
   - **Signature:** `(bytes-sha1 data)`
   - **Cap:** `pure`
-  - **Description:** Return the 20-byte FIPS 180-4 SHA-1 digest of byte string `data` via a fully unrolled constant-time 80-round 32-bit compressor with zero secret-dependent branches or loads and scratch buffers (state, message schedule, and padding blocks) zeroized before return.
+  - **Description:** Return the 20-byte FIPS 180-4 SHA-1 digest of byte string `data` via a fully unrolled constant-time 80-round 32-bit compressor with zero secret-dependent branches or loads and scratch buffers (state, message schedule, and padding blocks) zeroized before return. **Legacy/compatibility only (RFC 9155):** SHA-1 is collision-broken; use `sha256`, `bytes-sha512`, or `bytes-blake2b` for collision-resistant hashing.
 - **[`bytes-hmac-sha1`](../src/xa_air_rt_w1_data_sha1.aln#L227):**
   - **Signature:** `(bytes-hmac-sha1 key msg)`
   - **Cap:** `pure`
-  - **Description:** Return the 20-byte RFC 2104 / RFC 2202 HMAC-SHA1 tag over arbitrary-length `key` (hashing keys longer than 64 bytes per RFC 2104) and `msg`. Constant-time compression with ipad, opad, message-schedule, padding, and state scratch buffers zeroized before return.
+  - **Description:** Return the 20-byte RFC 2104 / RFC 2202 HMAC-SHA1 tag over arbitrary-length `key` (hashing keys longer than 64 bytes per RFC 2104) and `msg`. Constant-time compression with ipad, opad, message-schedule, padding, and state scratch buffers zeroized before return. Provided for legacy/compatibility protocols (e.g., RFC 6238 TOTP / PBKDF2-HMAC-SHA1); prefer `hmac-sha256` or `bytes-blake2b` for new designs.
 - **[`i64-vec-ntt`](../src/xa_air_rt_w1_data_aead.aln#L1540):**
   - **Signature:** `(i64-vec-ntt v mode o n)`
   - **Cap:** `pure`
