@@ -9,7 +9,7 @@
 ;;;
 ;;; Usage:
 ;;;   emit_kernel.aln --list
-;;;   emit_kernel.aln <kernel> <out-dir> [c11|wasm]
+;;;   emit_kernel.aln <kernel> <out-dir> [c11|wasm|a64]
 
 (import result :as res)
 (import sh :as sh)
@@ -112,6 +112,46 @@
          (print (cat "  manifest:    " m-path))
          0)))))
 
+;; Write audited direct AArch64 NEON ELF64/Mach-O objects, C header, cert, and finally manifest atomically.
+(def- write-a64-bundle ((out-dir str) (b man/A64Bundle)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((dir (strip-trailing-slashes out-dir))
+         (stem (man/abundle-stem b))
+         (e-path (sh/path-join dir (cat stem ".android.arm64.o")))
+         (m-path (sh/path-join dir (cat stem ".macos.arm64.o")))
+         (i-path (sh/path-join dir (cat stem ".ios.arm64.o")))
+         (s-path (sh/path-join dir (cat stem ".iossim.arm64.o")))
+         (h-path (sh/path-join dir (cat stem ".h")))
+         (c-path (sh/path-join dir (cat stem ".cert.lean")))
+         (j-path (sh/path-join dir (cat stem ".a64.manifest.json"))))
+    (cond
+      ((not (ensure-out-dir dir))
+       (progn (print-err (cat "emit_kernel: cannot prepare non-symlink output directory: " out-dir)) 1))
+      ((not (sh/write-atomic e-path (man/abundle-elf b) 420))
+       (progn (print-err (cat "emit_kernel: atomic write failed: " e-path)) 1))
+      ((not (sh/write-atomic m-path (man/abundle-macos b) 420))
+       (progn (print-err (cat "emit_kernel: atomic write failed: " m-path)) 1))
+      ((not (sh/write-atomic i-path (man/abundle-ios b) 420))
+       (progn (print-err (cat "emit_kernel: atomic write failed: " i-path)) 1))
+      ((not (sh/write-atomic s-path (man/abundle-iossim b) 420))
+       (progn (print-err (cat "emit_kernel: atomic write failed: " s-path)) 1))
+      ((not (sh/write-atomic h-path (man/abundle-header b) 420))
+       (progn (print-err (cat "emit_kernel: atomic write failed: " h-path)) 1))
+      ((not (sh/write-atomic c-path (man/abundle-cert b) 420))
+       (progn (print-err (cat "emit_kernel: atomic write failed: " c-path)) 1))
+      ((not (sh/write-atomic j-path (man/abundle-manifest b) 420))
+       (progn (print-err (cat "emit_kernel: atomic write failed: " j-path)) 1))
+      (t
+       (progn
+         (print (cat "[OK] emitted " stem " (fused, aarch64) into " out-dir))
+         (print (cat "  elf_android: " e-path " (sha256=" (man/abundle-elf-sha b) ")"))
+         (print (cat "  macho_macos: " m-path " (sha256=" (man/abundle-macos-sha b) ")"))
+         (print (cat "  macho_ios:   " i-path " (sha256=" (man/abundle-ios-sha b) ")"))
+         (print (cat "  macho_sim:   " s-path " (sha256=" (man/abundle-iossim-sha b) ")"))
+         (print (cat "  header:      " h-path " (sha256=" (man/abundle-header-sha b) ")"))
+         (print (cat "  certificate: " c-path " (sha256=" (man/abundle-cert-sha b) ")"))
+         (print (cat "  manifest:    " j-path))
+         0)))))
+
 ;; Validate arguments and shared Lean model, build the validated bundle in memory, and atomically write files.
 (def- emit-main ((args (list str))) -> i64 (!io !fs !fs-ro !try)
   (let* ((kname (car args))
@@ -119,8 +159,8 @@
          (tgt (if (fx= (len args) 3) (nth 2 args) "c11"))
          (root (find-root (sh/cwd))))
     (cond
-      ((and (not (equal tgt "c11")) (not (equal tgt "wasm")))
-       (progn (print-err (cat "emit_kernel: unsupported target (supported: c11, wasm): " tgt)) 2))
+      ((and (not (equal tgt "c11")) (not (equal tgt "wasm")) (not (equal tgt "a64")))
+       (progn (print-err (cat "emit_kernel: unsupported target (supported: c11, wasm, a64): " tgt)) 2))
       ((null root)
        (progn (print-err "emit_kernel: run from inside the Alien checkout so AdspModel.lean.in can be read") 1))
       (t
@@ -144,19 +184,28 @@
                  (match (man/kernel-program kname)
                    ((res/Err m) (progn (print-err (cat "emit_kernel: " m)) 2))
                    ((res/Ok prog)
-                    (if (equal tgt "wasm")
-                      (match (man/build-wasm-bundle prog model-text)
-                        ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
-                        ((res/Ok b)
-                         (if (not (man/verify-wasm-bundle b))
-                           (progn (print-err "emit_kernel: internal wasm bundle digest check failed") 1)
-                           (write-wasm-bundle out-dir b))))
-                      (match (man/build-c11-bundle prog model-text)
-                        ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
-                        ((res/Ok b)
-                         (if (not (man/verify-bundle b))
-                           (progn (print-err "emit_kernel: internal bundle digest check failed") 1)
-                           (write-bundle out-dir b)))))))))))))))))
+                    (cond
+                      ((equal tgt "wasm")
+                       (match (man/build-wasm-bundle prog model-text)
+                         ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
+                         ((res/Ok b)
+                          (if (not (man/verify-wasm-bundle b))
+                            (progn (print-err "emit_kernel: internal wasm bundle digest check failed") 1)
+                            (write-wasm-bundle out-dir b)))))
+                      ((equal tgt "a64")
+                       (match (man/build-a64-bundle prog model-text)
+                         ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
+                         ((res/Ok b)
+                          (if (not (man/verify-a64-bundle b))
+                            (progn (print-err "emit_kernel: internal a64 bundle digest check failed") 1)
+                            (write-a64-bundle out-dir b)))))
+                      (t
+                       (match (man/build-c11-bundle prog model-text)
+                         ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
+                         ((res/Ok b)
+                          (if (not (man/verify-bundle b))
+                            (progn (print-err "emit_kernel: internal bundle digest check failed") 1)
+                            (write-bundle out-dir b))))))))))))))))))
 
 ;; CLI entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
@@ -166,6 +215,6 @@
        (print-kernels (man/kernel-names)))
       ((or (fx< (len args) 2) (fx> (len args) 3))
        (progn
-         (print-err "usage: emit_kernel.aln (--list | <kernel> <out-dir> [c11|wasm])")
+         (print-err "usage: emit_kernel.aln (--list | <kernel> <out-dir> [c11|wasm|a64])")
          2))
       (t (emit-main args)))))

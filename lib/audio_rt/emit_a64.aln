@@ -21,6 +21,7 @@
   (import audio_rt.emit_a64_expr :as ex)
   (import audio_rt.emit_a64_rt :as rt)
   (import audio_rt.emit_a64_xf :as xf)
+  (import audio_rt.a64_audit :as au)
 
   ;; Assembled AArch64 section payloads, symbol table, and relocations prior to ELF64 or Mach-O wrapping.
   (struct A64Parts
@@ -667,19 +668,27 @@
                       (all-syms (append (buf/ro-syms rp) tsym)))
                  (res/Ok (make-A64Parts text (buf/ro-bytes rp) (buf/ro-align rp) all-syms rels)))))))))))
 
-  ;; Emit a freestanding AArch64 ELF64 relocatable object (`ET_REL`, `.o`) for `p`.
+  ;; Emit and fail-closed section 6.5/6.6 audit a freestanding AArch64 ELF64 relocatable object (`ET_REL`, `.o`).
   (def emit-a64-elf ((p sc/Program)) -> (res/Result str str)
     (match (emit-a64-parts p)
       ((res/Err m) (res/Err m))
       ((res/Ok pt)
-       (oe/emit-elf64-reloc (A64Parts-text pt) (A64Parts-rodata pt) (A64Parts-rodata-align pt)
-                            (A64Parts-syms pt) (A64Parts-rels pt)))))
+       (match (oe/emit-elf64-reloc (A64Parts-text pt) (A64Parts-rodata pt) (A64Parts-rodata-align pt)
+                                   (A64Parts-syms pt) (A64Parts-rels pt))
+         ((res/Err m) (res/Err m))
+         ((res/Ok bs)
+          (let ((errs (au/audit-a64-elf p bs)))
+            (if (null errs) (res/Ok bs) (res/Err (cat "emit_a64: elf audit failed: " (car errs))))))))))
 
-  ;; Emit a freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`, `.o`) for `platform`
-  ;; (`om/PLAT-MACOS`, `om/PLAT-IOS`, or `om/PLAT-IOSSIM`).
+  ;; Emit and fail-closed section 6.5/6.6 audit a freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`, `.o`)
+  ;; for `platform` (`om/PLAT-MACOS`, `om/PLAT-IOS`, or `om/PLAT-IOSSIM`).
   (def emit-a64-macho ((p sc/Program) (platform i64)) -> (res/Result str str)
     (match (emit-a64-parts p)
       ((res/Err m) (res/Err m))
       ((res/Ok pt)
-       (om/emit-macho64-reloc platform (A64Parts-text pt) (A64Parts-rodata pt) (A64Parts-rodata-align pt)
-                              (A64Parts-syms pt) (A64Parts-rels pt))))))
+       (match (om/emit-macho64-reloc platform (A64Parts-text pt) (A64Parts-rodata pt) (A64Parts-rodata-align pt)
+                                     (A64Parts-syms pt) (A64Parts-rels pt))
+         ((res/Err m) (res/Err m))
+         ((res/Ok bs)
+          (let ((errs (au/audit-a64-macho p platform bs)))
+            (if (null errs) (res/Ok bs) (res/Err (cat "emit_a64: macho audit failed: " (car errs)))))))))))
