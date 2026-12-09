@@ -40,7 +40,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#2-database-aliendb">2. Database (AlienDB)</a></strong> (<a href="docs/ALIEN-DB-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • An embedded-to-distributed AlienQL database scaling from mobile apps to Raft clusters.<br>
-      • <strong>14,323 TPS</strong> durable TPCB (1.6x-1.7x Postgres), <strong>3.72x</strong> RocksDB 10M WAL ingest, <strong>84.25 KiB</strong> Wasm (48x-66x faster lookups than sql.js), <strong>396</strong> public Lean proofs.
+      • <strong>14,323 TPS</strong> durable TPCB (1.6x-1.7x Postgres), <strong>3.72x</strong> RocksDB 10M WAL ingest, <strong>82.75 KiB</strong> Wasm (176x Node / 174x Bun PK lookups vs sql.js), <strong>429</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -60,7 +60,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#4-mobile-alientouch">4. Mobile (AlienTouch)</a></strong> (<a href="docs/TOUCH.md">Guide</a> · <a href="https://alienlang.github.io/alien/alienpic/">AlienPic Demo</a> · <a href="https://alienlang.github.io/alien/touch/">Wasm Demo</a> · <a href="docs/assets/touch-iteration-combined.gif">Live GIF</a>)<br>
       • A cross-platform native UI engine for 120 Hz iOS, Android, and Web apps.<br>
-      • <strong>0.15 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (56x/30x under 120 Hz), <strong>333x-4,613x</strong> faster live edits, <strong>202</strong> public Lean proofs.
+      • <strong>0.15 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (56x/30x under 120 Hz), <strong>333x-4,613x</strong> faster live edits, <strong>227</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -260,13 +260,13 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Database (AlienDB)
 
-**AlienDB (`lib/db/`, 63 modules, 38,843 LOC)** scales from a zero-runtime embedded library (**84.25 KiB** gzip lite `wasm32`, or **190.8 KiB** gzip arm64 C-ABI) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
+**AlienDB (`lib/db/`, 63 modules, 39,318 LOC: 27 core/lite + 36 opt-in)** scales from a zero-runtime embedded library (**82.75 KiB** gzip lite `wasm32`, `84,741 B` gz / `200,607 B` raw, `16`-page `1.0 MiB` startup, `3.97x` smaller than `sql.js`; or **200.2 KiB** gzip arm64 C-ABI) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
 It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW, BM25, and `JSONB`/GIN storage (SQL is render-only for export).
 
 - **Transactional, cluster & bulk-ingest throughput ([full tables](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):**
   - **14,323 TPS** durable TPCB with `fsync` (**1.6x-1.7x** PostgreSQL 17.2)
-  - **262.9k** async point ops/s on an 8-shard cluster
-  - **6,330** `fsync` 2PC transfers/s on an 8-shard cluster
+  - **262.9k** async point ops/s on an 8-shard cluster (quiet-window ALNR)
+  - **6,330** `fsync` 2PC transfers/s on an 8-shard cluster (**4,604** ops/s on 2x3 quorum)
   - **3.72x** faster 10M-row WAL-logged load than RocksDB (**2,897** vs `10,770 ms`)
   - **1.40x** faster 10M-row no-WAL bulk ingest than LMDB (**2,119** vs `2,964 ms`, durable at `fdatasync` checkpoints)
   - **8.3x-17.2x** faster embedded PK lookups than LMDB/SQLite/RocksDB
@@ -274,32 +274,32 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
   - **55x** faster BM25 full-text search than FTS5
   - **1.39x** faster vector search than `hnswlib`
   - **2.2x** faster `JSONB` queries than SQLite
-  - **48x-66x** faster Wasm PK lookups than `sql.js` across Node and Bun
+  - **176x** (Node) / **174x** (Bun) faster Wasm PK lookups than `sql.js`
+  - **4.46x** (Node) / **4.42x** (Bun) faster 100-row Wasm WAL commit persist than a `sql.js` export (`44.7x` fewer bytes)
   - **8.7x-13.2x** faster Wasm WAL cold reloads from `ADBW` v3 binary snapshots
-  - **44.7x** less Wasm WAL write amplification per commit than a `sql.js` export
 - **Machine-checked safety & crash resilience:**
-  - **396 public proofs**, **0 `sorry`**:
+  - **429 public proofs**, **0 `sorry`**:
     - **356** sealed Lean 4.36.0 model theorems ([`AlienDbSafety.lean`](bench/verify/db/AlienDbSafety.lean))
-    - **30** theorems over real `alien-lean`-extracted library code, with a zero-drift extraction gate ([`AlienDbExtractedProof.lean`](bench/verify/db/AlienDbExtractedProof.lean))
+    - **63** theorems over real `alien-lean`-extracted library code across 11 shipped modules, with a zero-drift extraction gate ([`AlienDbExtractedProof.lean`](bench/verify/db/AlienDbExtractedProof.lean))
     - **10** `--verify` contracts
   - Covers MVCC/SI, WAL, 2PC, Cahill SSI, PITR, shard splits, group commit, quorum, optimizer, branch merges, Wasm WAL, live HTAP deltas, online vacuum, distributed joins, change streams, and encrypted backups.
   - **12,100** chaos-swarm trials (zero lingering processes, real `strace` `EIO`/`ENOSPC`/`kill` faults, plus live `kill -9` Raft/2PC/Jepsen runs)
   - **4,000+** fuzz seeds
-  - **62** CI test suites (`make test-db`)
+  - **62/62** CI test suites (`make test-db`)
 - **Engine capabilities:**
   - Cost-based `aql_opt` query optimizer
-  - Live Zero-ETL HTAP into AlienDW (**53.4x** faster than full rebuild across 8 shards)
+  - Live Zero-ETL HTAP into AlienDW (**309 us** 100-mut apply, **5.04 ms** E2E / **47.4x** faster than full rebuild; **2.87 ms** 4-shard 50k E2E)
   - Online vacuum (**78.7%** smaller file after deleting 80% of rows)
   - Copy-on-write `branch` forks with time travel and 3-way merge
   - Encrypted backups via ChaCha20-Poly1305 or AES-256-GCM-SIV (**~150 MB/s**)
   - HNSW/SQ8 vector search, BM25 full-text, and `JSONB`/GIN indexing
-  - Exactly-once multi-shard change streams (**130 µs** p50)
+  - Exactly-once multi-shard change streams (**132 us** p50, **702 us** p99, **51,668 events/s**)
 - **Built for anything from mobile apps to web-scale services:**
   - **Mobile & browser core (27-module lite profile, crash-safe browser Wasm WAL):**
-    - **84.25 KiB** gzip `wasm32` via native `--wasm-strip` (zero JS glue)
-    - **190.8 KiB** gzip arm64 C-ABI
+    - **82.75 KiB** gzip `wasm32` (`84,741 B` gz / `200,607 B` raw, `16`-page `1.0 MiB` startup, `3.97x` smaller than `sql.js`) via native `--wasm-strip` (zero JS glue)
+    - **200.2 KiB** gzip arm64 C-ABI
   - **Opt-in extensions:** **36** modular extensions (`embed_wasm_wal`, `pager_vacuum`, `dw_htap_delta`, `dw_dist_htap`, `backup_enc`, `acr_dist_aql_join`, `acr_dist_stream`, `ai_memory`, `jsonb_gin`, `aql_multi`).
-  - **Web-scale clusters:** Sharded `ALNR` TCP/mTLS with 2PC, Raft, rolling membership, online split/merge, distributed AQL (**10.2x-15.2x** on 8 shards), distributed joins, and live change streams.
+  - **Web-scale clusters:** Sharded `ALNR` TCP/mTLS with 2PC, Raft, rolling membership, online split/merge, distributed AQL (**6,085 q/s** copart agg, **6,885 q/s** SIDX range, **430 q/s** BJOIN on 8 shards), and live change streams.
   - **Dogfooded apps:** [`examples/db/`](examples/db/README.md) ships an AlienWeb notes service (on-disk `pager_schema` rows, live reactive stats, encrypted backups) and an offline-first Wasm ledger for Node and Bun, both run in CI.
 
 <p align="center">
@@ -330,9 +330,9 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
   - **JSONB path-expression equality (10k docs):** AlienDB **317 ns** vs SQLite3 3.54.1 `705 ns`
 - **Distributed RPC & Edge `wasm32`**
   - **`ALNR` RPC TPCB (16 clients, `fdatasync`):** AlienDB **14,323 TPS** vs PostgreSQL 17.2 `8,992` (PL/pgSQL) / `8,358` (SQL)
-  - **`wasm32` 50k PK lookups (Node 24, 16 MiB nursery):** AlienDB **10.00 ms** vs `sql.js` `481.48 ms`
+  - **`wasm32` 50k PK lookups (Node 24, 16 MiB nursery):** AlienDB **2.83 ms** vs `sql.js` `499.23 ms` (`176x`)
 
-*Identical datasets, 3- to 9-run medians. Other honest tradeoffs: the no-WAL mode is durable only at checkpoints (like LMDB with `MDB_NOSYNC`), the inline mmap modes use `618-621 MiB` VmHWM vs `168 MiB` for the pool, and with the default Wasm nursery the Node packed build trails `sql.js` (`10.05` vs `8.76 ms`) (see the User Guide).*
+*Identical datasets, 3- to 9-run medians. Other honest tradeoffs: the no-WAL mode is durable only at checkpoints (like LMDB with `MDB_NOSYNC`), the inline mmap modes use `618-621 MiB` VmHWM vs `168 MiB` for the pool, and with the 4 MiB Wasm nursery the Node packed build trails `sql.js` (`16.39` vs `9.54 ms`) (see the User Guide).*
 
 </details>
 
@@ -544,8 +544,8 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 - **Scale, tooling & formal safety:**
   - **0.46 ms** incremental edits even at **25,000 LOC** (**186.5x** faster than cold) with automatic state migration
   - One pure `--strict-types --caps none` codebase across iOS UIKit, Android Views, and Web/PWA (`wasm32`) with zero JS bridge
-  - 120 Hz animations, flexbox wrap/RTL & variable-height 10K `LazyList`, swipe/sheet/pull primitives, embedded `AlienDB` + `ADML v1` persistence (`touch.bridge.db.v1`), CLI `--a11y-strict`, and live DevTools with deterministic gesture replay
-  - **202** public (**210** total) zero-sorry Lean 4 proofs ([Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
+  - 120 Hz animations, flexbox wrap/RTL & variable-height 10K `LazyList`, swipe/sheet/pull primitives, embedded `AlienDB Mobile` (`ADML v1` + HLC LWW sync + BM25 search via `touch.bridge.db.v1`), CLI `--a11y-strict`, and live DevTools with deterministic gesture replay
+  - **227** public (**235** total) zero-sorry Lean 4 proofs ([Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
 
 ![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
 
