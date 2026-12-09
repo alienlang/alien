@@ -14,6 +14,8 @@
 (import sh :as sh)
 (import ml.math_pure :as mp)
 (import ml.runtime :as rt)
+(import ml.simt_sim :as sim)
+(import ml.ptx_interp :as pi)
 (import ml.cuda_recsys_cross :as rc)
 
 (def- unwrap ((lbl str) (r any)) -> any
@@ -39,12 +41,514 @@
       (assert-true (cat "ptx-no-bra-uni " (rc/rckspec-name k)) (not (str-contains ptx "bra.uni")))
       (check-kspecs (cdr ks)))))
 
+;; Parses a decimal or 0x-hex u64 literal token (or returns 0).
+(def- ptx-parse-u64 ((tok str)) -> i64
+  (let ((t (s/trim tok)))
+    (if (s/starts-with t "0x")
+      (ptx-hex-loop t 2 (len t) 0)
+      (let ((v (s/parse-int-strict t))) (if (null v) 0 v)))))
+
+(def- ptx-hex-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((c (byte s i))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                    (t 0))))
+      (ptx-hex-loop s (fx+ i 1) n (fx+ (fxshl acc 4) d)))))
+
+;; Splits a PTX instruction line into (op . args-list).
+(def- ptx-split-args ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (reverse (cons (s/trim (sub s start n)) acc)))
+    ((fx= (byte s i) 44) (ptx-split-args s (fx+ i 1) n (fx+ i 1) (cons (s/trim (sub s start i)) acc)))
+    (t (ptx-split-args s (fx+ i 1) n start acc))))
+
+;; Reads a u64 register/immediate/special from the mini-interpreter state.
+(def- ptx-val ((regs (map str i64)) (spec (map str i64)) (tok str)) -> i64
+  (let ((t (s/trim tok)))
+    (cond
+      ((has spec t) (get spec t))
+      ((has regs t) (get regs t))
+      ((s/starts-with t "%") 0)
+      (t (ptx-parse-u64 t)))))
+
+;; Evaluates a PTX kernel prologue up to the first @%p28 trap (returns 'trap or 'ok).
+(def- eval-rc-guard-loop ((lines (list str)) (params (map str i64)) (spec (map str i64))
+                          (regs (map str i64)) (preds (map str bool))) -> sym
+  (if (null lines) 'ok
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((or (fx= (len ln) 0) (s/starts-with ln ".") (s/starts-with ln "{")
+             (s/starts-with ln "}") (s/starts-with ln "//"))
+         (eval-rc-guard-loop (cdr lines) params spec regs preds))
+        ((s/contains ln "trap;")
+         (let* ((sp (s/index-of ln " "))
+                (pt (sub ln 1 sp)))
+           (if (map-get-or preds pt nil) 'trap 'ok)))
+        (t
+         (let* ((clean (if (s/ends-with ln ";") (sub ln 0 (fx- (len ln) 1)) ln))
+                (sp (s/index-of clean " ")))
+           (if (fx< sp 0)
+             (eval-rc-guard-loop (cdr lines) params spec regs preds)
+             (let* ((op (sub clean 0 sp))
+                    (args (ptx-split-args (s/trim (sub clean (fx+ sp 1) (len clean))) 0
+                                          (len (s/trim (sub clean (fx+ sp 1) (len clean)))) 0 nil))
+                    (d (at args 0)))
+               (cond
+                 ((or (equal op "ld.param.u64") (equal op "ld.param.u32"))
+                  (let* ((a1 (at args 1))
+                         (pn (sub a1 1 (fx- (len a1) 1))))
+                    (eval-rc-guard-loop (cdr lines) params spec (put regs d (map-get-or params pn 0)) preds)))
+                 ((or (equal op "cvta.to.global.u64") (equal op "cvt.u64.u32")
+                      (equal op "mov.u64") (equal op "mov.u32") (equal op "mov.b16"))
+                  (eval-rc-guard-loop (cdr lines) params spec (put regs d (ptx-val regs spec (at args 1))) preds))
+                 ((or (equal op "mul.lo.u64") (equal op "mul.wide.u32"))
+                  (let ((v (fx* (ptx-val regs spec (at args 1)) (ptx-val regs spec (at args 2)))))
+                    (eval-rc-guard-loop (cdr lines) params spec (put regs d v) preds)))
+                 ((or (equal op "or.b64") (equal op "and.b64"))
+                  (let* ((a (ptx-val regs spec (at args 1))) (b (ptx-val regs spec (at args 2)))
+                         (v (if (equal op "or.b64") (fxor a b) (fxand a b))))
+                    (eval-rc-guard-loop (cdr lines) params spec (put regs d v) preds)))
+                 ((equal op "or.pred")
+                  (let ((p (or (map-get-or preds (at args 1) nil) (map-get-or preds (at args 2) nil))))
+                    (eval-rc-guard-loop (cdr lines) params spec regs (put preds d p))))
+                 ((s/starts-with op "setp.")
+                  (let* ((a (ptx-val regs spec (at args 1))) (b (ptx-val regs spec (at args 2)))
+                         (p (cond ((s/starts-with op "setp.eq.") (fx= a b))
+                                  ((s/starts-with op "setp.ne.") (not (fx= a b)))
+                                  ((s/starts-with op "setp.lt.") (fx< a b))
+                                  ((s/starts-with op "setp.gt.") (fx> a b))
+                                  (t nil))))
+                    (eval-rc-guard-loop (cdr lines) params spec regs (put preds d p))))
+                 (t (eval-rc-guard-loop (cdr lines) params spec regs preds)))))))))))
+
+;; Evaluates a kernel's prologue guard on synthetic launch params.
+(def- eval-rc-guard ((ptx str) (params (map str i64)) (gx i64) (gy i64)) -> sym
+  (let ((spec (put (put (put (put (put (put (map) "%ntid.x" 256) "%ntid.y" 1)
+                                  "%ntid.z" 1) "%nctaid.x" gx) "%nctaid.y" gy) "%nctaid.z" 1)))
+    (eval-rc-guard-loop (s/split-lines ptx) params spec (map) (map))))
+
+;; Builds valid baseline param map for gated cross-bwd guard tests with configurable db_part_len.
+(def- gated-bwd-params ((bb i64) (dd i64) (sp i64) (dbp-len i64)) -> (map str i64)
+  (let ((bd (fx* bb dd)))
+    (put (put (put (put (put (put (put (put (put (put (put (put (put
+      (put (put (put (put (put (put (put (put (put (map)
+        "p_dy" 65536) "p_dy_len" bd) "p_x0" 131072) "p_x0_len" bd)
+        "p_z" 196608) "p_z_len" bd) "p_b" 262144) "p_b_len" dd)
+        "p_g" 327680) "p_g_len" bd) "p_dz" 393216) "p_dz_len" bd)
+        "p_dx0" 458752) "p_dx0_len" bd) "p_dg" 524288) "p_dg_len" bd)
+        "p_db_part" 589824) "p_db_part_len" dbp-len)
+        "p_b_sz" bb) "p_d_dim" dd) "p_splits" sp) "p_accum_dx0" 0)))
+
+;; Verifies gated cross_bwd db_part_len guard & grid ceiling across all dtypes/gates.
+(def- check-gated-bwd-guards ((dts (list sym)) (gates (list sym))) -> bool
+  (cond
+    ((null dts) t)
+    ((null gates) (check-gated-bwd-guards (cdr dts) '(sigmoid silu)))
+    (t
+     (let* ((dt (car dts)) (g (car gates))
+            (ptx (rc/rc-cross-bwd-ptx dt g))
+            (lbl (cat (str dt) "_" (str g))))
+       (assert-true (cat "no-self-cmp-" lbl) (not (str-contains ptx "setp.lt.u64 %p29, %rd28, %rd28")))
+       (assert-true (cat "trap-short-dbp-" lbl)
+                    (eq (eval-rc-guard ptx (gated-bwd-params 4 16 2 31) 1 2) 'trap))
+       (assert-true (cat "trap-zero-dbp-" lbl)
+                    (eq (eval-rc-guard ptx (gated-bwd-params 4 16 2 0) 1 2) 'trap))
+       (assert-true (cat "ok-exact-dbp-" lbl)
+                    (eq (eval-rc-guard ptx (gated-bwd-params 4 16 2 32) 1 2) 'ok))
+       (assert-true (cat "trap-big-gx-" lbl)
+                    (eq (eval-rc-guard ptx (gated-bwd-params 4 16 2 32) 16777216 2) 'trap))
+       (check-gated-bwd-guards dts (cdr gates))))))
+
+;; Expands single-line .visible .entry header to multi-line .param format for ml.ptx_parse.
+(def- ptxi-norm-entry ((ln str)) -> str
+  (if (not (s/starts-with ln ".visible .entry "))
+    ln
+    (let* ((lp (string-find ln "(" 0)) (rp (string-find ln ")" lp)))
+      (if (or (fx< lp 0) (fx< rp 0))
+        ln
+        (cat (sub ln 0 (fx+ lp 1)) "\n  " (s/replace-all (sub ln (fx+ lp 1) rp) ", " ",\n  ") "\n)")))))
+
+;; Splits a PTX vector register list "{%f0, %f1, %f2, %f3}" and address "[%rd32]" for scalarization.
+(def- ptxi-rw-v4 ((tr str) (is-st bool)) -> (list str)
+  (let* ((lb (string-find tr "{" 0)) (rb (string-find tr "}" lb))
+         (rs (s/split-str (sub tr (fx+ lb 1) rb) ","))
+         (ab (string-find tr "[" 0)) (ae (string-find tr "]" ab))
+         (ad (s/trim (sub tr (fx+ ab 1) ae))))
+    (if is-st
+      (list (cat "  st.global.f32 [" ad "], " (s/trim (nth 0 rs)) ";")
+            (cat "  add.u64 %nzu3, " ad ", 4;") (cat "  st.global.f32 [%nzu3], " (s/trim (nth 1 rs)) ";")
+            (cat "  add.u64 %nzu3, " ad ", 8;") (cat "  st.global.f32 [%nzu3], " (s/trim (nth 2 rs)) ";")
+            (cat "  add.u64 %nzu3, " ad ", 12;") (cat "  st.global.f32 [%nzu3], " (s/trim (nth 3 rs)) ";"))
+      (list (cat "  ld.global.f32 " (s/trim (nth 0 rs)) ", [" ad "];")
+            (cat "  add.u64 %nzu3, " ad ", 4;") (cat "  ld.global.f32 " (s/trim (nth 1 rs)) ", [%nzu3];")
+            (cat "  add.u64 %nzu3, " ad ", 8;") (cat "  ld.global.f32 " (s/trim (nth 2 rs)) ", [%nzu3];")
+            (cat "  add.u64 %nzu3, " ad ", 12;") (cat "  ld.global.f32 " (s/trim (nth 3 rs)) ", [%nzu3];")))))
+
+;; Rewrites one PTX line into exact ml.ptx_interp subset instructions (with optional +4B shift on %rd1).
+(def- ptxi-rw-ins ((ln str) (shift-rd1 bool)) -> (list str)
+  (let ((tr (s/trim ln)))
+    (cond
+      ((equal tr "{") (list "{" "  .reg .u64 %nzu<4>;" "  .reg .u32 %nzr<2>;"))
+      ((equal tr "mov.b16 %h15, 0;") nil)
+      ((and shift-rd1 (equal tr "cvta.to.global.u64 %rd1, %rd1;"))
+       (list ln "  add.u64 %rd1, %rd1, 4;"))
+      ((s/starts-with tr "mul.wide.u32 ")
+       (let* ((ps (s/split-str (sub tr 13 (fx- (len tr) 1)) ","))
+              (dst (s/trim (car ps))) (a (s/trim (cadr ps))) (b (s/trim (nth 2 ps))))
+         (list (cat "  cvt.u64.u32 %nzu1, " a ";")
+               (if (s/starts-with b "%") (cat "  cvt.u64.u32 %nzu2, " b ";") (cat "  mov.u64 %nzu2, " b ";"))
+               (cat "  mul.lo.u64 " dst ", %nzu1, %nzu2;"))))
+      ((s/starts-with tr "mad.lo.u32 ")
+       (let* ((ps (s/split-str (sub tr 11 (fx- (len tr) 1)) ","))
+              (dst (s/trim (car ps))) (a (s/trim (cadr ps))) (b (s/trim (nth 2 ps))) (c (s/trim (nth 3 ps))))
+         (list (cat "  mul.lo.u32 %nzr0, " a ", " b ";") (cat "  add.u32 " dst ", %nzr0, " c ";"))))
+      ((or (s/starts-with tr "ld.global.nc.v4.f32 ") (s/starts-with tr "ld.global.v4.f32 "))
+       (ptxi-rw-v4 tr nil))
+      ((s/starts-with tr "st.global.v4.f32 ") (ptxi-rw-v4 tr t))
+      ((s/starts-with tr "ld.global.nc.f32 ") (list (s/replace-all ln "ld.global.nc.f32" "ld.global.f32")))
+      ((s/starts-with tr "rcp.rn.f32 ")
+       (let* ((ps (s/split-str (sub tr 11 (fx- (len tr) 1)) ","))
+              (dst (s/trim (car ps))) (src (s/trim (cadr ps))))
+         (list (cat "  div.rn.f32 " dst ", 0f3F800000, " src ";"))))
+      ((equal tr "@%p28 trap;") (list "  @%p28 mov.u64 %nzu0, 0;" "  @%p28 ld.global.u32 %nzr1, [%nzu0];"))
+      (t (list ln)))))
+
+;; Normalizes full PTX module string for ml.ptx_interp execution.
+(def- ptxi-norm-go ((ls (list str)) (shift-rd1 bool) (acc (list str))) -> (list str)
+  (if (null ls) (reverse acc)
+    (ptxi-norm-go (cdr ls) shift-rd1 (append (reverse (ptxi-rw-ins (ptxi-norm-entry (car ls)) shift-rd1)) acc))))
+
+(def- ptxi-norm ((src str) (shift-rd1 bool)) -> str
+  (string-join (ptxi-norm-go (s/split-lines src) shift-rd1 nil) "\n"))
+
+;; Converts f64-vec to a SimBuf of f32 with explicit buffer id (optional leading sentinel element).
+(def- f64v->f32-list ((v f64-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (f64v->f32-list v (fx+ i 1) n (cons (f64-vec-ref v i) acc))))
+
+(def- mk-f32-slice ((v f64-vec) (id i64) (pad-head bool)) -> any
+  (let* ((xs (f64v->f32-list v 0 (len v) nil))
+         (ys (if pad-head (cons -777.0 xs) xs)))
+    (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-from-list ys) id))))
+
+;; Compares a SimBuf of f32 against an f64-vec oracle within tol.
+(def- check-simbuf-vs-f64 ((lbl str) (sb any) (ref f64-vec) (tol f64) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((got (sim/buf-f32-ref sb i))
+           (exp (f64-vec-ref ref i))
+           (d0 (f64- got exp))
+           (d (if (f64< d0 0.0) (f64- 0.0 d0) d0)))
+      (assert-true (cat lbl " idx=" (str i) " got=" (str got) " exp=" (str exp)) (not (f64> d tol)))
+      (check-simbuf-vs-f64 lbl sb ref tol (fx+ i 1) n))))
+
+;; Checks every element in SimBuf[off..off+n) equals target within tol.
+(def- check-simbuf-const ((lbl str) (sb any) (want f64) (tol f64) (i i64) (end i64)) -> bool
+  (if (fx>= i end) t
+    (let* ((got (sim/buf-f32-ref sb i))
+           (d0 (f64- got want))
+           (d (if (f64< d0 0.0) (f64- 0.0 d0) d0)))
+      (assert-true (cat lbl " idx=" (str i) " got=" (str got) " want=" (str want)) (not (f64> d tol)))
+      (check-simbuf-const lbl sb want tol (fx+ i 1) end))))
+
+;; Executes cross_fwd in ml.ptx_interp: +4B-misaligned D%4==0 scalar fallback, aligned control, and in-place 2-CTA vec stride.
+(def- ptxi-check-cross-fwd! () -> bool
+  (let* ((bb 2) (dd 260) (tot (fx* bb dd))
+         (x0 (mk-det-f64 tot 101 0.5)) (z (mk-det-f64 tot 102 0.4))
+         (b (mk-det-f64 dd 103 0.2)) (x (mk-det-f64 tot 104 0.3))
+         (g (mk-det-f64 tot 105 0.6))
+         (ref-n (dcn1-fwd-ep-loop x0 z b x nil 'none 0 tot dd (f64-vec-make tot 0.0)))
+         (ref-s (dcn1-fwd-ep-loop x0 z b x g 'sigmoid 0 tot dd (f64-vec-make tot 0.0)))
+         ;; 1) +4B misaligned D=260 (D%4==0) with host grid (1,1,1) -> forces L_SCALAR column loop (kills X7, X14)
+         (args-sc (list (mk-f32-slice x0 1 t) (mk-f32-slice z 2 nil) (mk-f32-slice b 3 nil)
+                        (mk-f32-slice x 4 nil) (mk-f32-slice g 5 nil)
+                        (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make tot 999.0) 6))
+                        (sim/sim-arg-scalar 'u32 bb) (sim/sim-arg-scalar 'u32 dd)))
+         (r-sc (unwrap "ptxi-fwd-sc" (pi/ptx-launch (ptxi-norm (rc/rc-cross-fwd-ptx 'f32 'sigmoid) t)
+                                                    '(1 1 1) '(256 1 1) args-sc 4000000)))
+         ;; 2) Aligned D=260 control (vector path L_CF_V)
+         (args-v (list (mk-f32-slice x0 1 nil) (mk-f32-slice z 2 nil) (mk-f32-slice b 3 nil)
+                       (mk-f32-slice x 4 nil)
+                       (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make tot 999.0) 5))
+                       (sim/sim-arg-scalar 'u32 bb) (sim/sim-arg-scalar 'u32 dd)))
+         (r-v (unwrap "ptxi-fwd-vec" (pi/ptx-launch (ptxi-norm (rc/rc-cross-fwd-ptx 'f32 'none) nil)
+                                                    '(1 1 1) '(256 1 1) args-v 4000000)))
+         ;; 3) In-place multi-CTA vector stride check: B=4, D=520 -> B*d_vec=520, grid=(1,2,1) -> stride=512.
+         ;; x and out alias id 4 (x0=1, z=1, b=0, x=2 -> written once = 3.0; twice = 4.0; unwritten = 2.0; kills X13, X16).
+         (tot2 (fx* 4 520))
+         (x-alias (sim/sim-buf-with-id (sim/buf-f32-make tot2 2.0) 4))
+         (args-ip (list (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make tot2 1.0) 1))
+                        (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make tot2 1.0) 2))
+                        (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make 520 0.0) 3))
+                        (sim/sim-arg-slice 'f32 x-alias) (sim/sim-arg-slice 'f32 x-alias)
+                        (sim/sim-arg-scalar 'u32 4) (sim/sim-arg-scalar 'u32 520)))
+         (r-ip (unwrap "ptxi-fwd-ip" (pi/ptx-launch (ptxi-norm (rc/rc-cross-fwd-ptx 'f32 'none) nil)
+                                                    '(1 2 1) '(256 1 1) args-ip 8000000))))
+    (check-simbuf-vs-f64 "ptxi-fwd-sc" (get (nth 1 r-sc) "out") ref-s 1.0e-5 0 tot)
+    (check-simbuf-vs-f64 "ptxi-fwd-vec" (get (nth 1 r-v) "out") ref-n 1.0e-5 0 tot)
+    (check-simbuf-const "ptxi-fwd-vec-stride-once" (get (nth 1 r-ip) "out") 3.0 1.0e-6 0 tot2)
+    t))
+
+;; Executes cross_bwd in ml.ptx_interp: +4B-misaligned 2-CTA scalar (kills X9, X15) and 2-CTA vec (kills X8a, X8b).
+(def- ptxi-check-cross-bwd! () -> bool
+  (let* ((bb 2) (dd 520) (tot (fx* bb dd))
+         (dy (mk-det-f64 tot 201 0.4)) (x0 (mk-det-f64 tot 202 0.5))
+         (z (mk-det-f64 tot 203 0.3)) (b (mk-det-f64 dd 204 0.2)) (g (mk-det-f64 tot 205 0.6))
+         (ep (dcn1-bwd-ep-loop dy x0 z b g 'sigmoid 0 tot dd
+                               (f64-vec-make tot 0.0) (f64-vec-make tot 1.0)
+                               (f64-vec-make tot 0.0) (f64-vec-make dd 0.0)))
+         ;; +4B misaligned dy with grid=(2,1,1) -> L_SCALAR with stride=512 over D=520, accum_dx0=1 (catches unwritten & double-add!)
+         (args-sc (list (mk-f32-slice dy 1 t) (mk-f32-slice x0 2 nil) (mk-f32-slice z 3 nil)
+                        (mk-f32-slice b 4 nil) (mk-f32-slice g 5 nil)
+                        (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make tot 999.0) 6))
+                        (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make tot 1.0) 7))
+                        (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make tot 999.0) 8))
+                        (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make dd 999.0) 9))
+                        (sim/sim-arg-scalar 'u32 bb) (sim/sim-arg-scalar 'u32 dd)
+                        (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 1)))
+         (r-sc (unwrap "ptxi-bwd-sc" (pi/ptx-launch (ptxi-norm (rc/rc-cross-bwd-ptx 'f32 'sigmoid) t)
+                                                    '(2 1 1) '(256 1 1) args-sc 12000000)))
+         (bm (nth 1 r-sc))
+         ;; Aligned vector bwd with D=2064 (d_vec=516), grid=(2,1,1) -> stride=512, accum_dx0=1 (kills X8a, X8b!)
+         (dd2 2064) (tot2 (fx* 1 dd2))
+         (args-v (list (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make tot2 1.0) 1))
+                       (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make tot2 2.0) 2))
+                       (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make tot2 3.0) 3))
+                       (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make dd2 0.5) 4))
+                       (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make tot2 999.0) 5))
+                       (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make tot2 1.0) 6))
+                       (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make dd2 999.0) 7))
+                       (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 dd2)
+                       (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 1)))
+         (r-v (unwrap "ptxi-bwd-vec" (pi/ptx-launch (ptxi-norm (rc/rc-cross-bwd-ptx 'f32 'none) nil)
+                                                    '(2 1 1) '(256 1 1) args-v 12000000)))
+         (bm2 (nth 1 r-v)))
+    (check-simbuf-vs-f64 "ptxi-bwd-sc-dz" (get bm "dz") (at ep 0) 1.0e-5 0 tot)
+    (check-simbuf-vs-f64 "ptxi-bwd-sc-dx0" (get bm "dx0") (at ep 1) 1.0e-5 0 tot)
+    (check-simbuf-vs-f64 "ptxi-bwd-sc-dg" (get bm "dg") (at ep 2) 1.0e-5 0 tot)
+    (check-simbuf-vs-f64 "ptxi-bwd-sc-dbp" (get bm "db_part") (at ep 3) 1.0e-5 0 dd)
+    (check-simbuf-const "ptxi-bwd-vec-dz" (get bm2 "dz") 2.0 1.0e-6 0 tot2)
+    (check-simbuf-const "ptxi-bwd-vec-dx0" (get bm2 "dx0") 4.5 1.0e-6 0 tot2)
+    (check-simbuf-const "ptxi-bwd-vec-dbp" (get bm2 "db_part") 2.0 1.0e-6 0 dd2)
+    t))
+
+;; Executes colsum_s2 (kills X10) and in-place elem1d rc_sq_f32 vec & scalar (kills X11b, X12) in ml.ptx_interp.
+(def- ptxi-check-colsum-elem1d! () -> bool
+  (let* (;; 1) colsum_s2 D=260, splits=2, grid=(1,1,1) -> 2 col iterations (kills X10)
+         (args-cs (list (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make 520 1.5) 1))
+                        (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make 260 999.0) 2))
+                        (sim/sim-arg-scalar 'u32 2) (sim/sim-arg-scalar 'u32 260)))
+         (r-cs (unwrap "ptxi-colsum" (pi/ptx-launch (ptxi-norm (rc/rc-colsum-s2-ptx 'f32) nil)
+                                                    '(1 1 1) '(256 1 1) args-cs 4000000)))
+         ;; 2) In-place elem1d vec: N=2064 (n/4=516), grid=(2,1,1), in0==out0==2.0 -> 4.0 iff written ONCE (kills X12)
+         (bv (sim/sim-buf-with-id (sim/buf-f32-make 2064 2.0) 1))
+         (r-ev (unwrap "ptxi-sq-vec" (pi/ptx-launch (ptxi-norm (rc/rc-sq-ptx 'f32) nil)
+                                                    '(2 1 1) '(256 1 1)
+                                                    (list (sim/sim-arg-slice 'f32 bv) (sim/sim-arg-slice 'f32 bv)
+                                                          (sim/sim-arg-scalar 'u32 2064)) 8000000)))
+         ;; 3) In-place elem1d scalar: N=520, +4B misaligned in0/out0 (shift %rd1 + %rd2 via odd N=521!) -> kills X11b
+         (bs (sim/sim-buf-with-id (sim/buf-f32-make 521 2.0) 1))
+         (r-es (unwrap "ptxi-sq-sc" (pi/ptx-launch (ptxi-norm (rc/rc-sq-ptx 'f32) nil)
+                                                   '(2 1 1) '(256 1 1)
+                                                   (list (sim/sim-arg-slice 'f32 bs) (sim/sim-arg-slice 'f32 bs)
+                                                         (sim/sim-arg-scalar 'u32 521)) 8000000))))
+    (check-simbuf-const "ptxi-colsum-s2" (get (nth 1 r-cs) "out") 3.0 1.0e-6 0 260)
+    (check-simbuf-const "ptxi-sq-vec-once" (get (nth 1 r-ev) "out0") 4.0 1.0e-6 0 2064)
+    (check-simbuf-const "ptxi-sq-sc-once" (get (nth 1 r-es) "out0") 4.0 1.0e-6 0 521)
+    t))
+
+;; Verifies nctaid ceiling traps and carry-checked 32-bit wrap exit on elem1d / cross_fwd / colsum.
+(def- check-rc-grid-and-wrap! () -> bool
+  (let* ((pf (rc/rc-cross-fwd-ptx 'f32 'none))
+         (pc (rc/rc-colsum-s2-ptx 'f32))
+         (ps (rc/rc-sq-ptx 'f32))
+         (p-fwd (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                  "p_x0" 65536) "p_x0_len" 64) "p_z" 131072) "p_z_len" 64)
+                  "p_b" 196608) "p_b_len" 16) "p_x" 262144) "p_x_len" 64)
+                  "p_out" 327680) "p_out_len" 64) "p_b_sz" 4) "p_d_dim" 16))
+         (p-cs (put (put (put (put (put (put (map)
+                  "p_part" 65536) "p_part_len" 32) "p_out" 131072) "p_out_len" 16)
+                  "p_splits" 2) "p_d_dim" 16))
+         (p-sq (put (put (put (put (put (map)
+                  "p_in0" 65536) "p_in0_len" 64) "p_out0" 131072) "p_out0_len" 64) "p_n" 64)))
+    ;; Grid ceiling guards (nctaid.x*nctaid.y <= 2^24-1 on fwd; nctaid.x <= 2^24-1 on bwd/colsum/elem1d)
+    (assert-true "fwd-trap-gx-2p24" (eq (eval-rc-guard pf p-fwd 16777216 1) 'trap))
+    (assert-true "fwd-trap-gx-gy-ovf" (eq (eval-rc-guard pf p-fwd 65535 257) 'trap))
+    (assert-true "fwd-ok-gx-gy-max" (eq (eval-rc-guard pf p-fwd 65535 256) 'ok))
+    (assert-true "colsum-trap-gx-2p24" (eq (eval-rc-guard pc p-cs 16777216 1) 'trap))
+    (assert-true "elem1d-trap-gx-2p24" (eq (eval-rc-guard ps p-sq 16777216 1) 'trap))
+    ;; Carry-checked 32-bit wraparound pins (prevents infinite wrap at 2^32-1) and 16-bit bwd vec col loop
+    (assert-true "fwd-vec-carry-check" (str-contains pf "setp.lt.u32 %p3, %r7, %r6;"))
+    (assert-true "fwd-sc-carry-check" (str-contains pf "setp.lt.u32 %p3, %r3, %r91;"))
+    (let* ((i1 (s/index-of ps "setp.ge.u32 %p1, %r3, %r5;"))
+           (i2 (if (fx>= i1 0) (string-find ps "setp.ge.u32 %p1, %r3, %r5;" (fx+ i1 1)) -1)))
+      (assert-true "elem1d-both-loops-carry-check" (and (fx>= i1 0) (fx> i2 i1))))
+    (assert-true "bwd-bf16-vec-col-loop" (str-contains (rc/rc-cross-bwd-ptx 'bf16 'none) "bra L_CBV_C;"))
+    (assert-true "bwd-f16-vec-col-loop" (str-contains (rc/rc-cross-bwd-ptx 'f16 'none) "bra L_CBV_C;"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Selected-thread loop evaluator for the 32-bit carry exits (loads are no-ops, stores are counted)
+;; ---------------------------------------------------------------------------
+
+;; Maps each "LABEL:" line of a split PTX listing to its line index.
+(def- rc-thr-labels ((ls (list str)) (i i64) (acc (map str i64))) -> (map str i64)
+  (if (null ls)
+    acc
+    (let ((ln (s/trim (car ls))))
+      (rc-thr-labels (cdr ls) (fx+ i 1)
+                     (if (and (s/ends-with ln ":") (not (s/starts-with ln ".")))
+                       (put acc (sub ln 0 (fx- (len ln) 1)) i)
+                       acc)))))
+
+;; Truncates to u32.
+(def- rc-thr-u32 ((x i64)) -> i64
+  (fxand x 4294967295))
+
+;; Reads operand k of an instruction.
+(def- rc-thr-arg ((regs (map str i64)) (spec (map str i64)) (args (list str)) (k i64)) -> i64
+  (ptx-val regs spec (at args k)))
+
+;; Computes the integer result of op (or -1 when op does not write a value register).
+(def- rc-thr-alu ((op str) (regs (map str i64)) (spec (map str i64)) (args (list str))) -> i64
+  (cond
+    ((or (equal op "mov.u32") (equal op "mov.u64") (equal op "cvt.u64.u32") (equal op "cvta.to.global.u64"))
+     (rc-thr-arg regs spec args 1))
+    ((equal op "add.u32") (rc-thr-u32 (fx+ (rc-thr-arg regs spec args 1) (rc-thr-arg regs spec args 2))))
+    ((equal op "mul.lo.u32") (rc-thr-u32 (fx* (rc-thr-arg regs spec args 1) (rc-thr-arg regs spec args 2))))
+    ((equal op "mad.lo.u32")
+     (rc-thr-u32 (fx+ (fx* (rc-thr-arg regs spec args 1) (rc-thr-arg regs spec args 2)) (rc-thr-arg regs spec args 3))))
+    ((equal op "shl.b32") (rc-thr-u32 (fxshl (rc-thr-arg regs spec args 1) (rc-thr-arg regs spec args 2))))
+    ((equal op "shr.u32") (fxshr (rc-thr-arg regs spec args 1) (rc-thr-arg regs spec args 2)))
+    ((equal op "and.b32") (fxand (rc-thr-arg regs spec args 1) (rc-thr-arg regs spec args 2)))
+    ((equal op "add.u64") (fx+ (rc-thr-arg regs spec args 1) (rc-thr-arg regs spec args 2)))
+    ((or (equal op "mul.wide.u32") (equal op "mul.lo.u64"))
+     (fx* (rc-thr-arg regs spec args 1) (rc-thr-arg regs spec args 2)))
+    ((equal op "or.b64") (fxor (rc-thr-arg regs spec args 1) (rc-thr-arg regs spec args 2)))
+    ((equal op "and.b64") (fxand (rc-thr-arg regs spec args 1) (rc-thr-arg regs spec args 2)))
+    (t -1)))
+
+;; Evaluates a predicate-writing op (setp/or.pred/and.pred) on unsigned operands.
+(def- rc-thr-pred ((op str) (regs (map str i64)) (spec (map str i64)) (preds (map str bool)) (args (list str))) -> bool
+  (cond
+    ((equal op "or.pred") (or (map-get-or preds (at args 1) nil) (map-get-or preds (at args 2) nil)))
+    ((equal op "and.pred") (and (map-get-or preds (at args 1) nil) (map-get-or preds (at args 2) nil)))
+    (t
+     (let ((a (rc-thr-arg regs spec args 1))
+           (b (rc-thr-arg regs spec args 2)))
+       (cond
+         ((s/starts-with op "setp.eq.") (fx= a b))
+         ((s/starts-with op "setp.ne.") (not (fx= a b)))
+         ((s/starts-with op "setp.lt.") (fx< a b))
+         ((s/starts-with op "setp.le.") (fx<= a b))
+         ((s/starts-with op "setp.gt.") (fx> a b))
+         ((s/starts-with op "setp.ge.") (fx>= a b))
+         (t nil))))))
+
+;; Runs one thread from line pc until ret/trap/budget; returns (status . stores), status in 'exit 'trap 'hang.
+(def- rc-thr-run ((code (list str)) (labels (map str i64)) (pc i64) (n i64) (spec (map str i64))
+                  (params (map str i64)) (regs (map str i64)) (preds (map str bool)) (stores i64) (budget i64))
+  -> (pair sym i64)
+  (cond
+    ((fx<= budget 0) (cons 'hang stores))
+    ((fx>= pc n) (cons 'exit stores))
+    (t
+     (let* ((raw (s/trim (nth pc code)))
+            (ln (if (s/ends-with raw ";") (sub raw 0 (fx- (len raw) 1)) raw))
+            (nb (fx- budget 1))
+            (sp0 (s/index-of ln " "))
+            (guarded (s/starts-with ln "@"))
+            (g-tok (if (and guarded (fx> sp0 0)) (sub ln 1 sp0) ""))
+            (g-neg (s/starts-with g-tok "!"))
+            (g-val (map-get-or preds (if g-neg (sub g-tok 1 (len g-tok)) g-tok) nil))
+            (live (if guarded (if g-neg (not g-val) g-val) t))
+            (body (if (and guarded (fx> sp0 0)) (s/trim (sub ln (fx+ sp0 1) (len ln))) ln))
+            (sp (s/index-of body " "))
+            (op (if (fx> sp 0) (sub body 0 sp) body))
+            (rest (if (fx> sp 0) (s/trim (sub body (fx+ sp 1) (len body))) ""))
+            (args (if (fx> sp 0) (ptx-split-args rest 0 (len rest) 0 nil) nil))
+            (d (if (null args) "" (car args))))
+       (cond
+         ((or (fx= (len ln) 0) (s/starts-with ln ".") (s/starts-with ln "{") (s/starts-with ln "}")
+              (s/ends-with ln ":") (s/starts-with ln "//") (not live))
+          (rc-thr-run code labels (fx+ pc 1) n spec params regs preds stores nb))
+         ((equal op "ret") (cons 'exit stores))
+         ((equal op "trap") (cons 'trap stores))
+         ((equal op "bra") (rc-thr-run code labels (map-get-or labels d n) n spec params regs preds stores nb))
+         ((s/starts-with op "st.global")
+          (rc-thr-run code labels (fx+ pc 1) n spec params regs preds (fx+ stores 1) nb))
+         ((s/starts-with op "ld.param")
+          (let* ((a1 (at args 1))
+                 (pn (sub a1 1 (fx- (len a1) 1))))
+            (rc-thr-run code labels (fx+ pc 1) n spec params (put regs d (map-get-or params pn 0)) preds stores nb)))
+         ((or (s/starts-with op "setp.") (equal op "or.pred") (equal op "and.pred"))
+          (rc-thr-run code labels (fx+ pc 1) n spec params regs (put preds d (rc-thr-pred op regs spec preds args))
+                      stores nb))
+         (t
+          (let ((v (rc-thr-alu op regs spec args)))
+            (rc-thr-run code labels (fx+ pc 1) n spec params (if (fx< v 0) regs (put regs d v)) preds stores nb))))))))
+
+;; Runs thread tid.x = tx of CTA (cx, cy) under grid (gx, gy, 1) with a 200k-line budget.
+(def- rc-thr ((ptx str) (params (map str i64)) (gx i64) (gy i64) (cx i64) (cy i64) (tx i64)) -> (pair sym i64)
+  (let* ((code (s/split-lines ptx))
+         (spec (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                 "%ntid.x" 256) "%ntid.y" 1) "%ntid.z" 1) "%nctaid.x" gx) "%nctaid.y" gy) "%nctaid.z" 1)
+                 "%ctaid.x" cx) "%ctaid.y" cy) "%ctaid.z" 0) "%tid.x" tx) "%tid.y" 0) "%tid.z" 0)))
+    (rc-thr-run code (rc-thr-labels code 0 (map)) 0 (length code) spec params (map) (map) 0 200000)))
+
+;; Launch params for rc_sq (elem1d) with n elements.
+(def- rc-thr-sq-params ((n i64)) -> (map str i64)
+  (put (put (put (put (put (map) "p_in0" 65536) "p_in0_len" n) "p_out0" 131072) "p_out0_len" n) "p_n" n))
+
+;; Launch params for cross_fwd (gate none) with B x D.
+(def- rc-thr-fwd-params ((bb i64) (dd i64)) -> (map str i64)
+  (let ((bd (fx* bb dd)))
+    (put (put (put (put (put (put (put (put (put (put (put (put (map)
+      "p_x0" 65536) "p_x0_len" bd) "p_z" 131072) "p_z_len" bd) "p_b" 196608) "p_b_len" dd)
+      "p_x" 262144) "p_x_len" bd) "p_out" 327680) "p_out_len" bd) "p_b_sz" bb) "p_d_dim" dd)))
+
+;; Launch params for cross_bwd (gate none) with B x D and S splits.
+(def- rc-thr-bwd-params ((bb i64) (dd i64) (sp i64)) -> (map str i64)
+  (let ((bd (fx* bb dd)))
+    (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+      "p_dy" 65536) "p_dy_len" bd) "p_x0" 131072) "p_x0_len" bd) "p_z" 196608) "p_z_len" bd)
+      "p_b" 262144) "p_b_len" dd) "p_dz" 327680) "p_dz_len" bd) "p_dx0" 393216) "p_dx0_len" bd)
+      "p_db_part" 458752) "p_db_part_len" (fx* sp dd)) "p_b_sz" bb) "p_d_dim" dd) "p_splits" sp) "p_accum_dx0" 0)))
+
+;; Launch params for colsum_s2 with S splits x D.
+(def- rc-thr-cs-params ((sp i64) (dd i64)) -> (map str i64)
+  (put (put (put (put (put (put (map) "p_part" 65536) "p_part_len" (fx* sp dd)) "p_out" 131072) "p_out_len" dd)
+            "p_splits" sp) "p_d_dim" dd))
+
+;; Asserts a thread run exits with exactly want stores.
+(def- assert-thr ((lbl str) (r (pair sym i64)) (want i64)) -> bool
+  (assert-true (cat lbl " -> " (str (car r)) " stores=" (str (cdr r)))
+               (and (eq (car r) 'exit) (fx= (cdr r) want))))
+
+;; Pins every 32-bit carry exit: host-valid wrap launches (the 2^32-1 grid-stride hang class) and guard-legal
+;; forged grids (nctaid.x = 2^24-1). Row starts near 2^32 replay the last iterations of a real thread.
+(def- check-rc-carry-exits! () -> bool
+  (let ((sq (rc/rc-sq-ptx 'f32))
+        (fwd (rc/rc-cross-fwd-ptx 'f32 'none))
+        (bwd (rc/rc-cross-bwd-ptx 'f32 'none))
+        (cs (rc/rc-colsum-s2-ptx 'f32)))
+    (assert-thr "carry-elem1d-sc-n2p32m1-gx65535" (rc-thr sq (rc-thr-sq-params 4294967295) 65535 1 65534 0 255) 256)
+    (assert-thr "carry-fwd-sc-rows-b2p32m1" (rc-thr fwd (rc-thr-fwd-params 4294967295 1) 1 512 0 4294966996 0) 1)
+    (assert-thr "carry-bwd-sc-rows-b2p32m1" (rc-thr bwd (rc-thr-bwd-params 4294967295 1 128) 1 128 0 4294967196 0) 3)
+    (assert-thr "carry-elem1d-vec-gx2p24m1" (rc-thr sq (rc-thr-sq-params 4294967292) 16777215 1 1 0 0) 1)
+    (assert-thr "carry-fwd-vec-gx2p24m1" (rc-thr fwd (rc-thr-fwd-params 1073741823 4) 16777215 1 1 0 0) 1)
+    (assert-thr "carry-fwd-sc-cols-gx2p24m1" (rc-thr fwd (rc-thr-fwd-params 1 1001) 16777215 1 1 0 0) 1)
+    (assert-thr "carry-colsum-cols-gx2p24m1" (rc-thr cs (rc-thr-cs-params 2 1000) 16777215 1 1 0 0) 1)
+    ;; Exact per-thread column count under a 1-CTA grid (stride nctaid.x * 256): D=1001 -> columns 0, 256, 512, 768.
+    (assert-thr "stride-fwd-sc-cols-d1001" (rc-thr fwd (rc-thr-fwd-params 1 1001) 1 1 0 0 0) 4)
+    t))
+
 ;; ---------------------------------------------------------------------------
 ;; Pure CPU Tests (always run)
 ;; ---------------------------------------------------------------------------
 
 (def- test-cpu-pure () -> bool
-  ;; Config bounds & fail-closed checks
+  ;; Config bounds & fail-closed checks (including 61-bit fixnum overflow regressions)
   (assert-true "dcn-ok-f32" (rc/rc-dcn-lr-cfg-ok-p (rc/make-rcdcnlrcfg 'f32 'none 64 128 32 2)))
   (assert-true "dcn-ok-bf16-sig" (rc/rc-dcn-lr-cfg-ok-p (rc/make-rcdcnlrcfg 'bf16 'sigmoid 4096 2048 128 3)))
   (assert-true "dcn-ok-f16-silu" (rc/rc-dcn-lr-cfg-ok-p (rc/make-rcdcnlrcfg 'f16 'silu 32 13 7 1)))
@@ -52,10 +556,26 @@
   (assert-true "dcn-bad-gate" (not (rc/rc-dcn-lr-cfg-ok-p (rc/make-rcdcnlrcfg 'f32 'relu 16 16 4 1))))
   (assert-true "dcn-bad-zero" (not (rc/rc-dcn-lr-cfg-ok-p (rc/make-rcdcnlrcfg 'f32 'none 0 16 4 1))))
   (assert-true "dcn-bad-layers" (not (rc/rc-dcn-lr-cfg-ok-p (rc/make-rcdcnlrcfg 'f32 'none 16 16 4 0))))
+  (assert-true "dcn-bad-b-ovf" (not (rc/rc-dcn-lr-cfg-ok-p (rc/make-rcdcnlrcfg 'f32 'none 1152921504606846975 2 2 1))))
+  (assert-true "dcn-bad-br-2p31-ovf" (not (rc/rc-dcn-lr-cfg-ok-p (rc/make-rcdcnlrcfg 'f32 'none 2147483648 1 2147483648 1))))
+  (assert-true "dcn-bad-d-ovf" (not (rc/rc-dcn-lr-cfg-ok-p (rc/make-rcdcnlrcfg 'f32 'none 1 1152921504606846975 2 1))))
+  (assert-true "dcn-bad-d-gt-grid" (not (rc/rc-dcn-lr-cfg-ok-p (rc/make-rcdcnlrcfg 'f32 'none 1 16776961 1 1))))
+  (assert-true "dcn-ok-d-max-grid" (rc/rc-dcn-lr-cfg-ok-p (rc/make-rcdcnlrcfg 'f32 'none 1 16776960 1 1)))
   (assert-true "bfm-ok" (rc/rc-bfm-cfg-ok-p (rc/make-rcbfmcfg 'bf16 4096 1024 128)))
+  (assert-true "bfm-ok-wide" (rc/rc-bfm-cfg-ok-p (rc/make-rcbfmcfg 'f32 1073741824 3 1)))
+  (assert-true "bfm-bad-wide" (not (rc/rc-bfm-cfg-ok-p (rc/make-rcbfmcfg 'f32 1073741824 4 1))))
   (assert-true "bfm-bad-r" (not (rc/rc-bfm-cfg-ok-p (rc/make-rcbfmcfg 'f32 16 16 0))))
+  (assert-true "bfm-bad-61b-ovf" (not (rc/rc-bfm-cfg-ok-p (rc/make-rcbfmcfg 'f32 2147483648 1073741824 1))))
   (assert-true "splits-1" (fx= (rc/rc-num-splits 32) 1))
   (assert-true "splits-128" (fx= (rc/rc-num-splits 4096) 128))
+  (assert-true "splits-huge-clamps" (fx= (rc/rc-num-splits 1152921504606846975) 128))
+  ;; Semantic PTX guard, grid ceiling, & executable ml.ptx_interp behavioral verification
+  (check-gated-bwd-guards '(f32 bf16 f16) '(sigmoid silu))
+  (check-rc-grid-and-wrap!)
+  (check-rc-carry-exits!)
+  (ptxi-check-cross-fwd!)
+  (ptxi-check-cross-bwd!)
+  (ptxi-check-colsum-elem1d!)
   ;; All 36 kernels on sm_80 and sm_90
   (let ((k80 (rc/rc-all-kernels-for "sm_80"))
         (k90 (rc/rc-all-kernels-for "sm_90")))

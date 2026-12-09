@@ -76,30 +76,48 @@
   (def- check-gate! ((who str) (g sym)) -> bool
     (if (rc-gate-ok-p g) t (error (cat who ": unsupported gate " (str g)))))
 
+  ;; True when a * b is non-negative and fits in u32 element index math (< 2^32) without 61-bit overflow.
+  (def- rc-index-ok-p ((a i64) (b i64)) -> bool
+    (and (fx>= a 0) (fx>= b 0)
+         (if (fx< (fxor a b) 1073741824)
+           (fx< (fx* a b) 4294967296)
+           (or (fx= a 0) (fx= b 0)
+               (and (fx< a 4294967296) (fx< b 4294967296) (fx<= a (fx/ 4294967295 b)))))))
+
   ;; Deterministic split-row count S in [1, 128] targeting >= 128 CTAs for SM saturation.
   (def rc-num-splits ((b i64)) -> i64
-    (let ((s (mr/ceil-div b 32)))
-      (cond ((fx< s 1) 1) ((fx> s 128) 128) (t s))))
+    (cond
+      ((fx<= b 32) 1)
+      ((fx>= b 4096) 128)
+      (t (mr/ceil-div b 32))))
 
   ;; True when c satisfies all Low-Rank DCN-V2 bounds and 32-bit element index ceilings.
   (def rc-dcn-lr-cfg-ok-p ((c RcDcnLrCfg)) -> bool
     (let* ((dt (rcdcnlrcfg-dt c)) (g (rcdcnlrcfg-gate c))
            (bb (rcdcnlrcfg-b-size c)) (dd (rcdcnlrcfg-d-dim c))
-           (rr (rcdcnlrcfg-rank c)) (ll (rcdcnlrcfg-layers c))
-           (gx (mr/ceil-div dd 256)) (sp (rc-num-splits bb)))
+           (rr (rcdcnlrcfg-rank c)) (ll (rcdcnlrcfg-layers c)))
       (and (mr/moe-dt-ok-p dt) (rc-gate-ok-p g)
-           (fx>= bb 1) (fx>= dd 1) (fx>= rr 1) (fx>= ll 1) (fx<= ll 32)
-           (fx<= gx 65535)
-           (mr/moe-index-ok-p bb dd) (mr/moe-index-ok-p bb rr)
-           (mr/moe-index-ok-p dd rr) (mr/moe-index-ok-p sp dd))))
+           (fx>= bb 1) (fx>= dd 1) (fx<= dd 16776960)
+           (fx>= rr 1) (fx>= ll 1) (fx<= ll 32)
+           ;; sp in [1, 128] and dd <= 16776960 imply sp * dd <= 2^31 - 32768 < 2^32.
+           (if (fx< (fxor bb rr) 1073741824)
+             (and (fx< (fx* bb dd) 4294967296)
+                  (fx< (fx* bb rr) 4294967296)
+                  (fx< (fx* dd rr) 4294967296))
+             (and (rc-index-ok-p bb dd) (rc-index-ok-p bb rr)
+                  (rc-index-ok-p dd rr))))))
 
   ;; True when c satisfies all Bilinear-FM bounds and 32-bit element index ceilings.
   (def rc-bfm-cfg-ok-p ((c RcBfmCfg)) -> bool
     (let* ((dt (rcbfmcfg-dt c)) (bb (rcbfmcfg-b-size c))
            (dd (rcbfmcfg-d-dim c)) (rr (rcbfmcfg-rank c)))
       (and (mr/moe-dt-ok-p dt) (fx>= bb 1) (fx>= dd 1) (fx>= rr 1)
-           (mr/moe-index-ok-p bb dd) (mr/moe-index-ok-p bb rr)
-           (mr/moe-index-ok-p dd rr))))
+           (if (fx< (fxor (fxor bb dd) rr) 1073741824)
+             (and (fx< (fx* bb dd) 4294967296)
+                  (fx< (fx* bb rr) 4294967296)
+                  (fx< (fx* dd rr) 4294967296))
+             (and (rc-index-ok-p bb dd) (rc-index-ok-p bb rr)
+                  (rc-index-ok-p dd rr))))))
 
   (def- check-dcn-cfg! ((who str) (c RcDcnLrCfg)) -> bool
     (if (rc-dcn-lr-cfg-ok-p c) t
@@ -131,14 +149,13 @@
   (def- rc-guard ((needs (list any)) (extra (list (list str)))) -> (list str)
     (mr/cat-lines
       (list
-        (mr/map-ins
-          (list "mov.u32 %r92, %ntid.x" "setp.ne.u32 %p28, %r92, 256"
-                "mov.u32 %r92, %ntid.y" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
-                "mov.u32 %r92, %ntid.z" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
-                "mov.u32 %r92, %nctaid.z" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"))
+        '("  mov.u32 %r92, %ntid.x;" "  setp.ne.u32 %p28, %r92, 256;"
+          "  mov.u32 %r92, %ntid.y;" "  setp.ne.u32 %p29, %r92, 1;" "  or.pred %p28, %p28, %p29;"
+          "  mov.u32 %r92, %ntid.z;" "  setp.ne.u32 %p29, %r92, 1;" "  or.pred %p28, %p28, %p29;"
+          "  mov.u32 %r92, %nctaid.z;" "  setp.ne.u32 %p29, %r92, 1;" "  or.pred %p28, %p28, %p29;")
         (mr/need-lines needs nil)
         (mr/extra-lines extra)
-        (list (mr/ins "@%p28 trap")))))
+        '("  @%p28 trap;"))))
 
   ;; Sigmoid(g) in f32 into dst using scratch s0 (clamped-free IEEE exact via ex2.approx).
   (def- sigmoid-f32 ((dst str) (g str)) -> (list str)
@@ -186,16 +203,24 @@
                                  (cat "mul.rn.f32 %f40, " x0 ", %f40")
                                  (cat "fma.rn.f32 " out ", %f41, %f40, " x)))))))
 
+  ;; Emits 32-bit 1D thread index init: %r3 = ctaid.x * 256 + tid.x (wrap-free under nctaid.x <= 2^24 - 1).
+  (def- emit-col-idx-init () -> (list str)
+    '("  mov.u32 %r1, %ctaid.x;" "  mov.u32 %r2, %tid.x;" "  mad.lo.u32 %r3, %r1, 256, %r2;"))
+
+  ;; Emits carry-checked 32-bit column stride increment: %r3 += nctaid.x * 256; exits to done-lbl on wrap.
+  (def- emit-col-stride-step ((loop-lbl str) (done-lbl str)) -> (list str)
+    (list "  mov.u32 %r91, %nctaid.x;" "  shl.b32 %r91, %r91, 8;"
+          "  add.u32 %r3, %r3, %r91;" "  setp.lt.u32 %p3, %r3, %r91;"
+          (cat "  @%p3 bra " done-lbl ";") (cat "  bra " loop-lbl ";")))
+
   (def- emit-row-vec-check ((dt sym) (ptrs (list str))) -> (list str)
-    (let ((mask (if (eq dt 'f32) "3" "7")))
-      (mr/cat-lines
-        (list (mr/map-ins (list (cat "and.b32 %r90, %r81, " mask)
-                                "setp.ne.u32 %p10, %r90, 0"))
-              (mr/map-ins (mr/elem-align-or ptrs t))
-              (mr/map-ins (list "and.b64 %rd30, %rd30, 15"
-                                "setp.ne.u64 %p11, %rd30, 0"
-                                "or.pred %p10, %p10, %p11"
-                                "@%p10 bra L_SCALAR"))))))
+    (mr/cat-lines
+      (list (if (eq dt 'f32)
+              '("  and.b32 %r90, %r81, 3;" "  setp.ne.u32 %p10, %r90, 0;")
+              '("  and.b32 %r90, %r81, 7;" "  setp.ne.u32 %p10, %r90, 0;"))
+            (mr/map-ins (mr/elem-align-or ptrs t))
+            '("  and.b64 %rd30, %rd30, 15;" "  setp.ne.u64 %p11, %rd30, 0;"
+              "  or.pred %p10, %p10, %p11;" "  @%p10 bra L_SCALAR;"))))
 
   (def- cross-fwd-vec-body ((dt sym) (gate sym) (out-rd str)) -> (list str)
     (let ((gated (not (eq gate 'none))))
@@ -263,7 +288,9 @@
            (ptrs (if gated (list "%rd1" "%rd2" "%rd3" "%rd4" "%rd5" "%rd6")
                    (list "%rd1" "%rd2" "%rd3" "%rd4" "%rd5")))
            (extra (list (list "setp.eq.u32 %p29, %r80, 0") (list "setp.eq.u32 %p29, %r81, 0")
-                        (mr/elem-align-check ptrs (dt-align-mask dt))))
+                        (mr/elem-align-check ptrs (dt-align-mask dt))
+                        (list "mov.u32 %r92, %nctaid.x" "mov.u32 %r93, %nctaid.y"
+                              "mul.wide.u32 %rd28, %r92, %r93" "setp.gt.u64 %p29, %rd28, 16777215")))
            (out-rd (if gated "%rd6" "%rd5"))
            (sh (if (eq dt 'f32) "2" "3")))
       (mr/cat-lines
@@ -271,43 +298,49 @@
               (mr/load-params ps 1 80)
               (rc-guard needs extra)
               (emit-row-vec-check dt ptrs)
-              ;; 128-bit fast path: linear grid-stride over B * d_vec chunks!
-              ;; All 256 threads/CTA stay 100% active even when d_vec < 256!
-              (mr/map-ins (list (cat "shr.u32 %r8, %r81, " sh)
-                                "mul.lo.u32 %r9, %r80, %r8"
-                                "mov.u32 %r1, %ctaid.y" "mov.u32 %r2, %nctaid.x"
-                                "mov.u32 %r3, %ctaid.x" "mad.lo.u32 %r4, %r1, %r2, %r3"
-                                "mov.u32 %r5, %tid.x" "mad.lo.u32 %r7, %r4, 256, %r5"
-                                "mov.u32 %r6, %nctaid.y" "mul.lo.u32 %r6, %r6, %r2"
-                                "mul.lo.u32 %r6, %r6, 256"))
-              (list "L_CF_V:")
-              (mr/map-ins (list "setp.ge.u32 %p2, %r7, %r9" "@%p2 bra L_CF_DONE"
-                                "rem.u32 %r40, %r7, %r8"))
+              ;; 128-bit fast path: carry-checked 32-bit grid-stride over B * d_vec chunks (nctaid.x*nctaid.y < 2^24).
+              (cons (if (eq dt 'f32) "  shr.u32 %r8, %r81, 2;" "  shr.u32 %r8, %r81, 3;")
+                    '("  mul.lo.u32 %r9, %r80, %r8;"
+                      "  mov.u32 %r1, %ctaid.y;" "  mov.u32 %r2, %nctaid.x;"
+                      "  mov.u32 %r3, %ctaid.x;" "  mad.lo.u32 %r4, %r1, %r2, %r3;"
+                      "  mov.u32 %r5, %tid.x;" "  mad.lo.u32 %r7, %r4, 256, %r5;"
+                      "  mov.u32 %r6, %nctaid.y;" "  mul.lo.u32 %r6, %r6, %r2;"
+                      "  mul.lo.u32 %r6, %r6, 256;"
+                      "L_CF_V:"
+                      "  setp.ge.u32 %p2, %r7, %r9;" "  @%p2 bra L_CF_DONE;"
+                      "  rem.u32 %r40, %r7, %r8;"))
               ;; Load L1-resident 128-bit bias chunk b[col_v]
               (mr/addr "%rd32" "%rd3" "%r40" 16)
               (if (eq dt 'f32)
-                (list (mr/ins "ld.global.nc.v4.f32 {%f12, %f13, %f14, %f15}, [%rd32]"))
-                (list (mr/ins "ld.global.nc.v4.b32 {%r10, %r11, %r12, %r13}, [%rd32]")))
+                '("  ld.global.nc.v4.f32 {%f12, %f13, %f14, %f15}, [%rd32];")
+                '("  ld.global.nc.v4.b32 {%r10, %r11, %r12, %r13}, [%rd32];"))
               (cross-fwd-vec-body dt gate out-rd)
-              (mr/map-ins (list "add.u32 %r7, %r7, %r6" "bra L_CF_V"))
-              ;; Scalar fallback (odd D or element-aligned buffer)
-              (list "L_SCALAR:")
-              (mr/map-ins (list "mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
-                                "mad.lo.u32 %r3, %r1, 256, %r2"
-                                "setp.ge.u32 %p1, %r3, %r81" "@%p1 bra L_CF_DONE"))
+              '("  add.u32 %r7, %r7, %r6;" "  setp.lt.u32 %p3, %r7, %r6;"
+                "  @%p3 bra L_CF_DONE;" "  bra L_CF_V;"
+                "L_SCALAR:"
+                "  mov.u32 %r1, %ctaid.x;" "  mov.u32 %r2, %tid.x;"
+                "  mad.lo.u32 %r3, %r1, 256, %r2;"
+                "  mov.u32 %r91, %nctaid.x;" "  shl.b32 %r91, %r91, 8;"
+                "  mov.u32 %r6, %nctaid.y;"
+                "L_CF_C:"
+                "  setp.ge.u32 %p1, %r3, %r81;" "  @%p1 bra L_CF_DONE;")
               (mr/ld-elem dt "%f2" "%rd3" "%r3")
-              (mr/map-ins (list "mov.u32 %r5, %ctaid.y" "mov.u32 %r6, %nctaid.y"))
-              (list "L_CF_B:")
-              (mr/map-ins (list "setp.ge.u32 %p2, %r5, %r80" "@%p2 bra L_CF_DONE"
-                                "mad.lo.u32 %r7, %r5, %r81, %r3"))
+              '("  mov.u32 %r5, %ctaid.y;"
+                "L_CF_B:"
+                "  setp.ge.u32 %p2, %r5, %r80;" "  @%p2 bra L_CF_CNEXT;"
+                "  mad.lo.u32 %r7, %r5, %r81, %r3;")
               (mr/ld-elem dt "%f0" "%rd1" "%r7")
               (mr/ld-elem dt "%f1" "%rd2" "%r7")
               (mr/ld-elem dt "%f3" "%rd4" "%r7")
               (if gated (mr/ld-elem dt "%f4" "%rd5" "%r7") nil)
               (cross-fwd-lane gate "%f0" "%f1" "%f2" "%f3" "%f4" "%f7")
               (mr/st-elem dt out-rd "%r7" "%f7")
-              (mr/map-ins (list "add.u32 %r5, %r5, %r6" "bra L_CF_B"))
-              (list "L_CF_DONE:" (mr/ins "ret") "}")))))
+              '("  add.u32 %r5, %r5, %r6;" "  setp.lt.u32 %p3, %r5, %r6;"
+                "  @%p3 bra L_CF_CNEXT;" "  bra L_CF_B;"
+                "L_CF_CNEXT:"
+                "  add.u32 %r3, %r3, %r91;" "  setp.lt.u32 %p3, %r3, %r91;"
+                "  @%p3 bra L_CF_DONE;" "  bra L_CF_C;"
+                "L_CF_DONE:" "  ret;" "}")))))
 
   (def rc-cross-fwd-ptx-for ((arch str) (dt sym) (gate sym)) -> str
     (let ((_a (mr/check-arch! "rc-cross-fwd-ptx-for" arch))
@@ -469,7 +502,7 @@
                           (cons "%rd22" (list "%r80" "%r81")) (cons "%rd23" (list "%r81"))
                           (cons "%rd24" (list "%r80" "%r81")) (cons "%rd25" (list "%r80" "%r81"))
                           (cons "%rd26" (list "%r80" "%r81")) (cons "%rd27" (list "%r80" "%r81"))
-                          (cons "%rd28" (list "%r82" "%r81")))
+                          (cons "%rd31" (list "%r82" "%r81")))
                     (list (cons "%rd20" (list "%r80" "%r81")) (cons "%rd21" (list "%r80" "%r81"))
                           (cons "%rd22" (list "%r80" "%r81")) (cons "%rd23" (list "%r81"))
                           (cons "%rd24" (list "%r80" "%r81")) (cons "%rd25" (list "%r80" "%r81"))
@@ -482,6 +515,7 @@
            (all-ptrs (append dt-ptrs (list dbp-rd)))
            (extra (list (list "setp.eq.u32 %p29, %r80, 0") (list "setp.eq.u32 %p29, %r81, 0")
                         (list "setp.eq.u32 %p29, %r82, 0")
+                        (list "mov.u32 %r92, %nctaid.x" "setp.gt.u32 %p29, %r92, 16777215")
                         (list "mov.u32 %r92, %nctaid.y" "setp.ne.u32 %p29, %r92, %r82")
                         (list "setp.gt.u32 %p29, %r83, 1")
                         (mr/elem-align-check dt-ptrs (dt-align-mask dt))
@@ -490,58 +524,62 @@
       (mr/cat-lines
         (list (mr/head (rc-cross-bwd-name dt gate) (mr/decl-params ps) 256 0)
               (mr/load-params ps 1 80)
+              ;; Save 9th slice len (%rd28 = p_db_part_len) to %rd31 before mr/need-lines clobbers %rd28.
+              (if gated (list (mr/ins "mov.u64 %rd31, %rd28")) nil)
               (rc-guard needs extra)
               (emit-row-vec-check dt all-ptrs)
-              ;; 128-bit vectorized path: col_v = ctaid.x * 256 + tid.x < d_vec
-              (mr/map-ins (list (cat "shr.u32 %r8, %r81, " sh)
-                                "mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
-                                "mad.lo.u32 %r3, %r1, 256, %r2"
-                                "setp.ge.u32 %p1, %r3, %r8" "@%p1 bra L_CB_DONE"))
+              ;; 128-bit vectorized path: carry-checked 32-bit grid-stride over col_v < d_vec and rows < B.
+              (cons (if (eq dt 'f32) "  shr.u32 %r8, %r81, 2;" "  shr.u32 %r8, %r81, 3;")
+                    '("  mov.u32 %r1, %ctaid.x;" "  mov.u32 %r2, %tid.x;"
+                      "  mad.lo.u32 %r3, %r1, 256, %r2;"
+                      "  mov.u32 %r6, %r82;" "  setp.ne.u32 %p5, %r83, 0;"
+                      "L_CBV_C:"
+                      "  setp.ge.u32 %p1, %r3, %r8;" "  @%p1 bra L_CB_DONE;"))
               ;; Load bias b[col_v] ONCE into registers
               (mr/addr "%rd32" "%rd4" "%r3" 16)
               (if (eq dt 'f32)
-                (list (mr/ins "ld.global.nc.v4.f32 {%f16, %f17, %f18, %f19}, [%rd32]"))
-                (list (mr/ins "ld.global.nc.v4.b32 {%r10, %r11, %r12, %r13}, [%rd32]")))
-              (mr/map-ins (list "mov.f32 %f20, 0f00000000" "mov.f32 %f21, 0f00000000"
-                                "mov.f32 %f22, 0f00000000" "mov.f32 %f23, 0f00000000"
-                                "mov.f32 %f24, 0f00000000" "mov.f32 %f25, 0f00000000"
-                                "mov.f32 %f26, 0f00000000" "mov.f32 %f27, 0f00000000"
-                                "mov.u32 %r5, %ctaid.y" "mov.u32 %r6, %r82"
-                                "setp.ne.u32 %p5, %r83, 0"))
-              (list "L_CBV_B:")
-              (mr/map-ins (list "setp.ge.u32 %p2, %r5, %r80" "@%p2 bra L_CBV_ST"
-                                "mad.lo.u32 %r7, %r5, %r8, %r3"))
+                '("  ld.global.nc.v4.f32 {%f16, %f17, %f18, %f19}, [%rd32];")
+                '("  ld.global.nc.v4.b32 {%r10, %r11, %r12, %r13}, [%rd32];"))
+              '("  mov.f32 %f20, 0f00000000;" "  mov.f32 %f21, 0f00000000;"
+                "  mov.f32 %f22, 0f00000000;" "  mov.f32 %f23, 0f00000000;"
+                "  mov.f32 %f24, 0f00000000;" "  mov.f32 %f25, 0f00000000;"
+                "  mov.f32 %f26, 0f00000000;" "  mov.f32 %f27, 0f00000000;"
+                "  mov.u32 %r5, %ctaid.y;"
+                "L_CBV_B:"
+                "  setp.ge.u32 %p2, %r5, %r80;" "  @%p2 bra L_CBV_ST;"
+                "  mad.lo.u32 %r7, %r5, %r8, %r3;")
               (cross-bwd-vec-body dt gate dz-rd dx0-rd)
-              (mr/map-ins (list "add.u32 %r5, %r5, %r6" "bra L_CBV_B"))
-              (list "L_CBV_ST:")
+              '("  add.u32 %r5, %r5, %r6;" "  setp.lt.u32 %p3, %r5, %r6;"
+                "  @%p3 bra L_CBV_ST;" "  bra L_CBV_B;"
+                "L_CBV_ST:")
               ;; Store f32 partial bias sums db_part[ctaid.y, col_v * vw .. +vw-1]
               (if (eq dt 'f32)
                 (mr/cat-lines
-                  (list (mr/map-ins (list "mov.u32 %r9, %ctaid.y" "mad.lo.u32 %r9, %r9, %r8, %r3"))
+                  (list '("  mov.u32 %r9, %ctaid.y;" "  mad.lo.u32 %r9, %r9, %r8, %r3;")
                         (mr/addr "%rd33" dbp-rd "%r9" 16)
-                        (list (mr/ins "st.global.v4.f32 [%rd33], {%f20, %f21, %f22, %f23}")
-                              (mr/ins "bra L_CB_DONE"))))
+                        '("  st.global.v4.f32 [%rd33], {%f20, %f21, %f22, %f23};")
+                        (emit-col-stride-step "L_CBV_C" "L_CB_DONE")))
                 (mr/cat-lines
-                  (list (mr/map-ins (list "mov.u32 %r9, %ctaid.y" "mad.lo.u32 %r9, %r9, %r8, %r3"
-                                          "shl.b32 %r9, %r9, 1"))
+                  (list '("  mov.u32 %r9, %ctaid.y;" "  mad.lo.u32 %r9, %r9, %r8, %r3;"
+                          "  shl.b32 %r9, %r9, 1;")
                         (mr/addr "%rd33" dbp-rd "%r9" 16)
-                        (list (mr/ins "st.global.v4.f32 [%rd33], {%f20, %f21, %f22, %f23}"))
-                        (mr/map-ins (list "add.u32 %r9, %r9, 1"))
+                        '("  st.global.v4.f32 [%rd33], {%f20, %f21, %f22, %f23};"
+                          "  add.u32 %r9, %r9, 1;")
                         (mr/addr "%rd33" dbp-rd "%r9" 16)
-                        (list (mr/ins "st.global.v4.f32 [%rd33], {%f24, %f25, %f26, %f27}")
-                              (mr/ins "bra L_CB_DONE")))))
-              ;; Scalar fallback (odd D or sub-16B-aligned buffer)
-              (list "L_SCALAR:")
-              (mr/map-ins (list "mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
-                                "mad.lo.u32 %r3, %r1, 256, %r2"
-                                "setp.ge.u32 %p1, %r3, %r81" "@%p1 bra L_CB_DONE"))
+                        '("  st.global.v4.f32 [%rd33], {%f24, %f25, %f26, %f27};")
+                        (emit-col-stride-step "L_CBV_C" "L_CB_DONE"))))
+              ;; Scalar fallback: carry-checked 32-bit grid-stride over columns and rows (covers all cols under any grid.x >= 1).
+              '("L_SCALAR:"
+                "  mov.u32 %r1, %ctaid.x;" "  mov.u32 %r2, %tid.x;"
+                "  mad.lo.u32 %r3, %r1, 256, %r2;"
+                "  mov.u32 %r6, %r82;" "  setp.ne.u32 %p5, %r83, 0;"
+                "L_CB_C:"
+                "  setp.ge.u32 %p1, %r3, %r81;" "  @%p1 bra L_CB_DONE;")
               (mr/ld-elem dt "%f3" "%rd4" "%r3")
-              (mr/map-ins (list "mov.f32 %f10, 0f00000000"
-                                "mov.u32 %r5, %ctaid.y" "mov.u32 %r6, %r82"
-                                "setp.ne.u32 %p5, %r83, 0"))
-              (list "L_CB_B:")
-              (mr/map-ins (list "setp.ge.u32 %p2, %r5, %r80" "@%p2 bra L_CB_ST"
-                                "mad.lo.u32 %r7, %r5, %r81, %r3"))
+              '("  mov.f32 %f10, 0f00000000;" "  mov.u32 %r5, %ctaid.y;"
+                "L_CB_B:"
+                "  setp.ge.u32 %p2, %r5, %r80;" "  @%p2 bra L_CB_ST;"
+                "  mad.lo.u32 %r7, %r5, %r81, %r3;")
               (mr/ld-elem dt "%f0" "%rd1" "%r7")
               (mr/ld-elem dt "%f1" "%rd2" "%r7")
               (mr/ld-elem dt "%f2" "%rd3" "%r7")
@@ -549,16 +587,17 @@
               (cross-bwd-lane gate "%f0" "%f1" "%f2" "%f3" "%f4" "%f6" "%f7" "%f8" "%f10")
               (mr/st-elem dt dz-rd "%r7" "%f6")
               (if gated (mr/st-elem dt "%rd8" "%r7" "%f8") nil)
-              (mr/map-ins (list "@!%p5 bra L_CB_NOACC"))
+              '("  @!%p5 bra L_CB_NOACC;")
               (mr/ld-elem dt "%f14" dx0-rd "%r7")
-              (mr/map-ins (list "add.rn.f32 %f7, %f7, %f14"))
-              (list "L_CB_NOACC:")
+              '("  add.rn.f32 %f7, %f7, %f14;" "L_CB_NOACC:")
               (mr/st-elem dt dx0-rd "%r7" "%f7")
-              (mr/map-ins (list "add.u32 %r5, %r5, %r6" "bra L_CB_B"))
-              (list "L_CB_ST:")
-              (mr/map-ins (list "mov.u32 %r8, %ctaid.y" "mad.lo.u32 %r9, %r8, %r81, %r3"))
+              '("  add.u32 %r5, %r5, %r6;" "  setp.lt.u32 %p3, %r5, %r6;"
+                "  @%p3 bra L_CB_ST;" "  bra L_CB_B;"
+                "L_CB_ST:"
+                "  mov.u32 %r8, %ctaid.y;" "  mad.lo.u32 %r9, %r8, %r81, %r3;")
               (mr/st-elem 'f32 dbp-rd "%r9" "%f10")
-              (list "L_CB_DONE:" (mr/ins "ret") "}")))))
+              (emit-col-stride-step "L_CB_C" "L_CB_DONE")
+              '("L_CB_DONE:" "  ret;" "}")))))
 
   (def rc-cross-bwd-ptx-for ((arch str) (dt sym) (gate sym)) -> str
     (let ((_a (mr/check-arch! "rc-cross-bwd-ptx-for" arch))
@@ -584,6 +623,7 @@
     (let* ((ps (list (cons 'ptr "part") (cons 'ptr "out") (cons 'u32 "splits") (cons 'u32 "d_dim")))
            (needs (list (cons "%rd20" (list "%r80" "%r81")) (cons "%rd21" (list "%r81"))))
            (extra (list (list "setp.eq.u32 %p29, %r80, 0") (list "setp.eq.u32 %p29, %r81, 0")
+                        (list "mov.u32 %r92, %nctaid.x" "setp.gt.u32 %p29, %r92, 16777215")
                         (list "mov.u32 %r92, %nctaid.y" "setp.ne.u32 %p29, %r92, 1")))
            (align (list (mr/elem-align-check (list "%rd1") 3)
                         (mr/elem-align-check (list "%rd2") (dt-align-mask dt)))))
@@ -591,18 +631,20 @@
         (list (mr/head (rc-colsum-s2-name dt) (mr/decl-params ps) 256 0)
               (mr/load-params ps 1 80)
               (rc-guard needs (append extra align))
-              (mr/map-ins (list "mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
-                                "mad.lo.u32 %r3, %r1, 256, %r2"
-                                "setp.ge.u32 %p1, %r3, %r81" "@%p1 bra L_CS_DONE"
-                                "mov.f32 %f0, 0f00000000" "mov.u32 %r4, 0"))
-              (list "L_CS_LOOP:")
-              (mr/map-ins (list "setp.ge.u32 %p2, %r4, %r80" "@%p2 bra L_CS_ST"
-                                "mad.lo.u32 %r5, %r4, %r81, %r3"))
+              (emit-col-idx-init)
+              '("L_CS_C:"
+                "  setp.ge.u32 %p1, %r3, %r81;" "  @%p1 bra L_CS_DONE;"
+                "  mov.f32 %f0, 0f00000000;" "  mov.u32 %r4, 0;"
+                "L_CS_LOOP:"
+                "  setp.ge.u32 %p2, %r4, %r80;" "  @%p2 bra L_CS_ST;"
+                "  mad.lo.u32 %r5, %r4, %r81, %r3;")
               (mr/ld-elem 'f32 "%f1" "%rd1" "%r5")
-              (mr/map-ins (list "add.rn.f32 %f0, %f0, %f1" "add.u32 %r4, %r4, 1" "bra L_CS_LOOP"))
-              (list "L_CS_ST:")
+              '("  add.rn.f32 %f0, %f0, %f1;" "  add.u32 %r4, %r4, 1;"
+                "  setp.eq.u32 %p2, %r4, 0;" "  @%p2 bra L_CS_ST;" "  bra L_CS_LOOP;"
+                "L_CS_ST:")
               (mr/st-elem dt "%rd2" "%r3" "%f0")
-              (list "L_CS_DONE:" (mr/ins "ret") "}")))))
+              (emit-col-stride-step "L_CS_C" "L_CS_DONE")
+              '("L_CS_DONE:" "  ret;" "}")))))
 
   (def rc-colsum-s2-ptx-for ((arch str) (dt sym)) -> str
     (let ((_a (mr/check-arch! "rc-colsum-s2-ptx-for" arch))
@@ -617,15 +659,13 @@
   ;; ---------------------------------------------------------------------------
 
   (def- emit-1d-vec-check ((dt sym) (ptrs (list str))) -> (list str)
-    (let ((mask (if (eq dt 'f32) "3" "7")))
-      (mr/cat-lines
-        (list (mr/map-ins (list (cat "and.b32 %r90, %r80, " mask)
-                                "setp.ne.u32 %p10, %r90, 0"))
-              (mr/map-ins (mr/elem-align-or ptrs t))
-              (mr/map-ins (list "and.b64 %rd30, %rd30, 15"
-                                "setp.ne.u64 %p11, %rd30, 0"
-                                "or.pred %p10, %p10, %p11"
-                                "@%p10 bra L_SCALAR"))))))
+    (mr/cat-lines
+      (list (if (eq dt 'f32)
+              '("  and.b32 %r90, %r80, 3;" "  setp.ne.u32 %p10, %r90, 0;")
+              '("  and.b32 %r90, %r80, 7;" "  setp.ne.u32 %p10, %r90, 0;"))
+            (mr/map-ins (mr/elem-align-or ptrs t))
+            '("  and.b64 %rd30, %rd30, 15;" "  setp.ne.u64 %p11, %rd30, 0;"
+              "  or.pred %p10, %p10, %p11;" "  @%p10 bra L_SCALAR;"))))
 
   ;; Loads 4 f32s (from base at v-idx*16) into %f0..3, or 8 halves into %r10..13.
   (def- ld-v4 ((dt sym) (base str) (vidx str) (fregs (list str)) (rregs (list str))) -> (list str)
@@ -658,6 +698,7 @@
            (needs (mk-1d-needs 0 ntot))
            (ptrs (mr/for-n ntot (lambda ((i i64)) (list (cat "%rd" (str (fx+ 1 i)))))))
            (extra (list (list "setp.eq.u32 %p29, %r80, 0")
+                        (list "mov.u32 %r92, %nctaid.x" "setp.gt.u32 %p29, %r92, 16777215")
                         (list "mov.u32 %r92, %nctaid.y" "setp.ne.u32 %p29, %r92, 1")))
            (out0-rd (cat "%rd" (str (fx+ n-in 1))))
            (out1-rd (cat "%rd" (str (fx+ n-in 2))))
@@ -698,30 +739,33 @@
               (mr/load-params ps 1 80)
               (rc-guard needs (append extra (list (mr/elem-align-check ptrs (dt-align-mask dt)))))
               (emit-1d-vec-check dt ptrs)
-              ;; Vectorized grid-stride loop (v-idx in 0 .. n/vw)
-              (mr/map-ins (list (cat "shr.u32 %r4, %r80, " (if (eq dt 'f32) "2" "3"))
-                                "mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
-                                "mad.lo.u32 %r3, %r1, 256, %r2"
-                                "mov.u32 %r5, %nctaid.x" "mul.lo.u32 %r5, %r5, 256"))
-              (list "L_VL:")
-              (mr/map-ins (list "setp.ge.u32 %p1, %r3, %r4" "@%p1 bra L_DONE"))
+              ;; Vectorized carry-checked 32-bit grid-stride loop (v-idx in 0 .. n/vw, zero 32-bit wrap).
+              (cons (if (eq dt 'f32) "  shr.u32 %r4, %r80, 2;" "  shr.u32 %r4, %r80, 3;")
+                    '("  mov.u32 %r1, %ctaid.x;" "  mov.u32 %r2, %tid.x;"
+                      "  mad.lo.u32 %r3, %r1, 256, %r2;"
+                      "  mov.u32 %r5, %nctaid.x;" "  shl.b32 %r5, %r5, 8;"
+                      "  setp.ge.u32 %p1, %r3, %r4;" "  @%p1 bra L_DONE;"
+                      "L_VL:"))
               (if (eq dt 'f32) f32-vec-body h16-vec-body)
-              (mr/map-ins (list "add.u32 %r3, %r3, %r5" "bra L_VL"))
-              ;; Scalar fallback grid-stride loop
-              (list "L_SCALAR:")
-              (mr/map-ins (list "mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
-                                "mad.lo.u32 %r3, %r1, 256, %r2"
-                                "mov.u32 %r5, %nctaid.x" "mul.lo.u32 %r5, %r5, 256"))
-              (list "L_SL:")
-              (mr/map-ins (list "setp.ge.u32 %p1, %r3, %r80" "@%p1 bra L_DONE"))
+              '("  add.u32 %r3, %r3, %r5;" "  setp.ge.u32 %p1, %r3, %r5;"
+                "  setp.lt.u32 %p2, %r3, %r4;" "  and.pred %p1, %p1, %p2;"
+                "  @%p1 bra L_VL;" "  bra L_DONE;"
+                "L_SCALAR:"
+                "  mov.u32 %r1, %ctaid.x;" "  mov.u32 %r2, %tid.x;"
+                "  mad.lo.u32 %r3, %r1, 256, %r2;"
+                "  mov.u32 %r5, %nctaid.x;" "  shl.b32 %r5, %r5, 8;"
+                "  setp.ge.u32 %p1, %r3, %r80;" "  @%p1 bra L_DONE;"
+                "L_SL:")
               (mr/ld-elem dt "%f0" "%rd1" "%r3")
               (if (fx>= n-in 2) (mr/ld-elem dt "%f2" "%rd2" "%r3") nil)
               (if (fx>= n-in 3) (mr/ld-elem dt "%f4" "%rd3" "%r3") nil)
               (funcall op-lane "%f0" "%f2" "%f4" "%f6" "%f8")
               (mr/st-elem dt out0-rd "%r3" "%f6")
               (if (fx>= n-out 2) (mr/st-elem dt out1-rd "%r3" "%f8") nil)
-              (mr/map-ins (list "add.u32 %r3, %r3, %r5" "bra L_SL"))
-              (list "L_DONE:" (mr/ins "ret") "}")))))
+              '("  add.u32 %r3, %r3, %r5;" "  setp.ge.u32 %p1, %r3, %r5;"
+                "  setp.lt.u32 %p2, %r3, %r80;" "  and.pred %p1, %p1, %p2;"
+                "  @%p1 bra L_SL;"
+                "L_DONE:" "  ret;" "}")))))
 
   ;; ---------------------------------------------------------------------------
   ;; Kernels 4-8: rc_add2, rc_sq, rc_bfm_combine, rc_bfm_bwd_prep, rc_bfm_bwd_merge
