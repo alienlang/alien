@@ -256,7 +256,7 @@
             (10 (cons (sm s (vec-set m 10 (- 1 (vec-get m 10))) xf (State-dr s) "") hap))
             (20 (cons (pop-nav s) nil))
             ((21 22)
-             (let ((u "https://yariv.github.io/alien/alienpic/"))
+             (let ((u "https://alienlang.github.io/alien/alienpic/"))
                (cons s
                      (vec (make-effect 6
                             (if (= hid 21)

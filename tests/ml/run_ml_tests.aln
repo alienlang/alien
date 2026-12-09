@@ -1861,6 +1861,8 @@
         nil "main" "[PASS] m13_bp_bug25_recsys_test" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr11_jagged_splitcat_test" "tests/ml/m13_cr11_jagged_splitcat_test.aln"
         nil "main" "M13_CR11_JAGGED_SPLITCAT_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr16_jagged_plan_test" "tests/ml/m13_cr16_jagged_plan_test.aln"
+        nil "main" "M13_CR16_JAGGED_PLAN_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr11_rope_lnv2_test" "tests/ml/m13_cr11_rope_lnv2_test.aln"
         nil "main" "M13_CR11_ROPE_LNV2_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr11_cg_zerocopy_test" "tests/ml/m13_cr11_cg_zerocopy_test.aln"

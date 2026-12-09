@@ -1498,11 +1498,12 @@ xct_rt_kind(Name) ->
                                             (Name =:= "rt_b_bytes_keccak_sponge") orelse
                                             (Name =:= "rt_b_bytes_sha512") orelse
                                             (Name =:= "rt_b_bytes_sha384") orelse
+                                            (Name =:= "rt_b_bytes_sha1") orelse
                                             (Name =:= "rt_b_sha256") orelse
                                             (Name =:= "rt_b_bytes_keccak_f1600_4x") orelse
                                             (Name =:= "rt_b_bytes_keccak_xof4x")) of
                                             true -> "keccak";
-                                            false -> case (Name =:= "rt_b_hmac_sha256") of
+                                            false -> case ((Name =:= "rt_b_hmac_sha256") orelse (Name =:= "rt_b_bytes_hmac_sha1")) of
                                                 true -> "hmac";
                                                 false -> case ((Name =:= "rt_b_bytes_blake2b") orelse (Name =:= "rt_b_bytes_blake2b_param")) of
                                                     true -> "blake2b";
@@ -1940,6 +1941,7 @@ xct_rt_keccak(C, Name, Args, Site, Where) ->
         (Name =:= "rt_b_bytes_sha512") orelse
         (Name =:= "rt_b_sha256") orelse
         (Name =:= "rt_b_bytes_sha384") orelse
+        (Name =:= "rt_b_bytes_sha1") orelse
         (Name =:= "rt_b_bytes_keccak_f1600_4x")) of
         true -> 1;
         false -> case (Name =:= "rt_b_bytes_keccak_absorb") of
@@ -1976,9 +1978,9 @@ xct_rt_keccak(C, Name, Args, Site, Where) ->
     "str"
 ), xct_with_ln(xct_ptr_av(Site, "str"), xct_hash_ln(Name, xct_arg(Args, 3)))}.
 
-%% CT summary of `hmac-sha256` (`rt_b_hmac_sha256`): both string pointers and lengths must be public (they select the
-%% key-preparation path and fix the block count and padding); the SHA-256 compression (scalar rounds or the
-%% `--ct-leaf`-audited SHA-NI / ARMv8 leaf) is data-independent, so key and message content join into the 32-byte digest.
+%% CT summary of `hmac-sha256` (`rt_b_hmac_sha256`) and `bytes-hmac-sha1` (`rt_b_bytes_hmac_sha1`): both string
+%% pointers and lengths must be public (they select the key-preparation path and fix the block count and padding); the
+%% hash compression is data-independent, so key and message content join into the fixed-size digest (32 or 20 bytes).
 % -spec xct_rt_hmac(xai_cfg_map(), string(), list(), string(), string()) -> any().
 xct_rt_hmac(C, Name, Args, Site, Where) ->
     K = xct_base_ids(xct_arg(Args, 0)),
@@ -2001,6 +2003,10 @@ xct_rt_hmac(C, Name, Args, Site, Where) ->
         true -> xct_viol(C2, (Where ++ ": secret message length passed to " ++ Name));
         false -> C2
     end,
+    Dlen = case (Name =:= "rt_b_bytes_hmac_sha1") of
+        true -> 20;
+        false -> 32
+    end,
     {values, xct_rg_put(
     C3,
     Site,
@@ -2008,7 +2014,7 @@ xct_rt_hmac(C, Name, Args, Site, Where) ->
     case Kc of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Mc end,
     nil,
     "str"
-), xct_with_ln(xct_ptr_av(Site, "str"), al_put(#{}, 32, true))}.
+), xct_with_ln(xct_ptr_av(Site, "str"), al_put(#{}, Dlen, true))}.
 
 %% CT summary of `bytes-blake2b` and `bytes-blake2b-param`: all string pointers/lengths and `out-len` must be public
 %% (they fix the block count, padding and allocation); the 12-round compression is data-independent, so content taints
@@ -2075,21 +2081,24 @@ xct_rt_blake2b(C, Name, Args, Site, Where) ->
     "str"
 ), xct_with_ln(xct_ptr_av(Site, "str"), Ln)}.
 
-%% Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil).
+%% Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).
 % -spec xct_hash_ln(string(), any()) -> any().
 xct_hash_ln(Name, A3) ->
-    case (Name =:= "rt_b_sha256") of
-        true -> al_put(#{}, 32, true);
-        false -> case (Name =:= "rt_b_bytes_sha512") of
-            true -> al_put(#{}, 64, true);
-            false -> case (Name =:= "rt_b_bytes_sha384") of
-                true -> al_put(#{}, 48, true);
-                false -> case ((Name =:= "rt_b_bytes_keccak_sponge") andalso
-                    al_truthy(xct_known_p(A3)) andalso
-                    ((xct_ko(A3) band 7) =:= 0) andalso
-                    (xct_ko(A3) > 0)) of
-                    true -> al_put(#{}, (xct_ko(A3) bsr 3), true);
-                    false -> nil
+    case (Name =:= "rt_b_bytes_sha1") of
+        true -> al_put(#{}, 20, true);
+        false -> case (Name =:= "rt_b_sha256") of
+            true -> al_put(#{}, 32, true);
+            false -> case (Name =:= "rt_b_bytes_sha512") of
+                true -> al_put(#{}, 64, true);
+                false -> case (Name =:= "rt_b_bytes_sha384") of
+                    true -> al_put(#{}, 48, true);
+                    false -> case ((Name =:= "rt_b_bytes_keccak_sponge") andalso
+                        al_truthy(xct_known_p(A3)) andalso
+                        ((xct_ko(A3) band 7) =:= 0) andalso
+                        (xct_ko(A3) > 0)) of
+                        true -> al_put(#{}, (xct_ko(A3) bsr 3), true);
+                        false -> nil
+                    end
                 end
             end
         end
