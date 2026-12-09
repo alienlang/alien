@@ -117,7 +117,8 @@ def xav_a64_tc_plain_load_p(ins: list[Any], toff: int) -> bool:
 # `xav-tier2-verify-mod` validates `M-IN` against the bound AIR-L signature and every caller's out-slot stores),
 # or 0 otherwise.
 def xav_t2_fn_in_bytes(fent, lmod) -> int:
-    if ((lmod is None) or (not (pairp(fent) and al_num_eq(xav_list_len(fent), 7)))):
+    raw_lmod = xav_a64_csp_raw_lmod(lmod)
+    if ((raw_lmod is None) or (not (pairp(fent) and al_num_eq(xav_list_len(fent), 7)))):
         return 0
     else:
         t2 = xav_t2_find_section(nth(6, fent))

@@ -7644,7 +7644,10 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
                                                                                                                             xav_a64_neg_r159b_cases(),
                                                                                                                             append(
                                                                                                                                 xav_a64_neg_r159b_cases_b(),
-                                                                                                                                append(xav_a64_neg_r159c_cases(), append(xav_a64_neg_r159c_cases_b(), xav_a64_neg_r181b_cases()))
+                                                                                                                                append(
+                                                                                                                                    xav_a64_neg_r159c_cases(),
+                                                                                                                                    append(xav_a64_neg_r159c_cases_b(), append(xav_a64_neg_r181b_cases(), xav_a64_neg_csp_cases()))
+                                                                                                                                )
                                                                                                                             )
                                                                                                                         )
                                                                                                                     )
@@ -7700,7 +7703,10 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
                                                 xav_a64_r141c_pos_cases(),
                                                 append(
                                                     xav_a64_r159_pos_cases(),
-                                                    append(xav_a64_r159b_pos_cases(), append(xav_a64_r159c_pos_cases(), xav_a64_r181b_pos_cases()))
+                                                    append(
+                                                        xav_a64_r159b_pos_cases(),
+                                                        append(xav_a64_r159c_pos_cases(), append(xav_a64_r181b_pos_cases(), xav_a64_csp_pos_cases()))
+                                                    )
                                                 )
                                             )
                                         )
@@ -7713,21 +7719,31 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
             )
         )
     ))
-    okp, np, errp = xav_a64_run_pos_loop(poss, rt_a, rt_b, 0)
+    okp, np, errp = xav_a64_run_pos_loop(poss, xav_a64_csp_legacy_tbls(rt_a), xav_a64_csp_legacy_tbls(rt_b), 0)
     if (okp is None):
         return [None, 0, np, None, errp]
     else:
-        okn, nn, errn = xav_a64_run_neg_loop(negs, rt_a, rt_b, 0)
+        okn, nn, errn = xav_a64_run_neg_loop(negs, xav_a64_csp_legacy_tbls(rt_a), xav_a64_csp_legacy_tbls(rt_b), 0)
         if (okn is None):
             return [None, nn, np, None, errn]
         else:
-            okct, nct, errct = xav_a64_run_ct_simd_loop(xav_a64_ct_simd_cases(), rt_a, 0)
-            if (okct is None):
-                return [None, nn, np, None, errct]
+            rc = xav_a64_csp_run_real(comp, td, rt_a)
+            if stringp(rc):
+                return [None, nn, np, None, rc]
             else:
-                okr, rf, ri, logs, errr = xav_a64_run_real_dumps(comp, td, rt_a, rt_b, verbose)
-                if (okr is None):
-                    return [None, nn, np, logs, errr]
+                okct, nct, errct = xav_a64_run_ct_simd_loop(xav_a64_ct_simd_cases(), rt_a, 0)
+                if (okct is None):
+                    return [None, nn, np, None, errct]
                 else:
-                    return [True, al_wrap((nn + nct)), np, logs, ("a64_fns=" + str(rf) + " a64_insts=" + str(ri))]
+                    okr, rf, ri, logs, errr = xav_a64_run_real_dumps(comp, td, rt_a, rt_b, verbose)
+                    if (okr is None):
+                        return [None, nn, np, logs, errr]
+                    else:
+                        return [
+                            True,
+                            al_wrap((al_wrap((nn + nct)) + rc)),
+                            np,
+                            logs,
+                            ("a64_fns=" + str(rf) + " a64_insts=" + str(ri))
+                        ]
 

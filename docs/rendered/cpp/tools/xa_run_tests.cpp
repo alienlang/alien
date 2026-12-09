@@ -3622,6 +3622,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       env,
       wd,
       int64_t{180}
+    ),
+    xrt_cmd_job(
+      "w13a-csp-targets",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/w13a_csp_targets_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{300}
     )
   );
 }
@@ -4034,6 +4042,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
         need_cd,
         "avx2wide",
         xrt_aln_script(repo, "tests/compiler/avx2_wide_map_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "w13a-a64-cold-call",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "w13acsp",
+        xrt_aln_script(repo, "tests/compiler/w13a_a64_cold_call_test.aln", nullptr),
         env_s,
       }
     ),
