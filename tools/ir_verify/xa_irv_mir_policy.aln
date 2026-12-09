@@ -264,7 +264,7 @@
 ;; Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
 ;; Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
 ;; raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
-;; rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
+;; rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_sha1_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
 (def- xav-amir-rt-core-allow-p ((lbl str)) -> bool
   (if (fx< (len lbl) 6)
     nil
@@ -947,7 +947,7 @@
          (equal tgt "rt_fbip_f64_beam_pop"))
      2)
     ((or (equal tgt "rt_slice_chk") (equal tgt "rt_str_range_to_str") (equal tgt "rt_str_range_to_sym")
-         (equal tgt "rt_crc32c_hw") (equal tgt "rt_sha256_blocks_shani"))
+         (equal tgt "rt_crc32c_hw") (equal tgt "rt_sha256_blocks_shani") (equal tgt "rt_sha1_blocks_shani"))
      3)
     ((or (equal tgt "rt_map_get_str_range") (equal tgt "rt_str_range_eq") (equal tgt "rt_clone_thread")) 4)
     (t 6)))

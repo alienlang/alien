@@ -1288,3 +1288,70 @@
     ((equal fname "rt_pqmul_avx2") (cons '(lbl "rt_pqmul_a64") (xa-a64pq-mul-ir lbl)))
     ((equal fname "rt_sha512_blocks_hw") (xa-a64ae-sha512-ir lbl))
     (t (error (cat "xa-a64-aead-leaf-ir: unknown AEAD leaf " fname)))))
+
+;;; ----------------------------------------------------------------------------
+;;; 10. ARMv8.0-Crypto SHA-1 multi-block compressor (`rt_sha1_blocks_shani`)
+;;; ----------------------------------------------------------------------------
+;;; Frameless AAPCS64 leaf: x0=st (5 host-order u32), x1=msg, x2=nblks. Uses only caller-saved registers
+;;; (x0..x3, v0..v7, v16..v21); zeroes all touched vector registers before return.
+
+;; Materialize a 32-bit SHA-1 round constant (`lo` | `hi << 16`) broadcast across all 4S lanes of `vreg`.
+(def- xa-a64-sha1-k (acc vreg lo hi)
+  (->> acc
+    (cons (list 'movz 3 lo 0))
+    (cons (list 'movk 3 hi 1))
+    (cons (list 'v-dup-gpr 's4 vreg 3))))
+
+;; Emit one 4-round ARMv8 SHA-1 group g (0..19) with inline SHA1SU0/SHA1SU1 schedule update onto reversed acc.
+(def- xa-a64-sha1-group (acc g)
+  (let* ((m0 (+ 4 (fxand g 3)))
+         (m1 (+ 4 (fxand (+ g 1) 3)))
+         (m2 (+ 4 (fxand (+ g 2) 3)))
+         (m3 (+ 4 (fxand (+ g 3) 3)))
+         (kreg (+ 16 (/ g 5)))
+         (e-cur (if (= (fxand g 1) 0) 1 2))
+         (e-nxt (if (= (fxand g 1) 0) 2 1))
+         (op (cond ((< g 5) 'v-sha1c) ((< g 10) 'v-sha1p) ((< g 15) 'v-sha1m) (t 'v-sha1p)))
+         (a1 (->> acc
+               (cons (list 'v-add 's4 3 m0 kreg))
+               (cons (list 'v-sha1h e-nxt 0))
+               (cons (list op 0 e-cur 3)))))
+    (if (< g 16)
+      (->> a1
+        (cons (list 'v-sha1su0 m0 m1 m2))
+        (cons (list 'v-sha1su1 m0 m3)))
+      a1)))
+
+;; Tail-recursively emit all 20 4-round ARMv8 SHA-1 groups (rounds 0..79).
+(def- xa-a64-sha1-groups (acc g)
+  (if (>= g 20) acc (xa-a64-sha1-groups (xa-a64-sha1-group acc g) (+ g 1))))
+
+;; Emit the frameless ARMv8.0-Crypto multi-block SHA-1 leaf at label `lbl`; zeroes scratch vector regs before ret.
+(def xa-a64-sha1-hw-ir (lbl)
+  (let* ((a0 (->> (list (list 'lbl lbl))
+               (cons (list 'cmp-i 2 0))
+               (cons (list 'bcond "le" ".La_sha1_done"))))
+         (a1 (xa-a64-sha1-k (xa-a64-sha1-k (xa-a64-sha1-k (xa-a64-sha1-k a0 16 31129 23170) 17 60321 28377) 18 48348 36635) 19 49622 51810))
+         (a2 (->> a1
+               (cons (list 'movz 3 0 0))
+               (cons (list 'ldr-q 0 0 0))
+               (cons (list 'ldr-s 1 0 16))
+               (cons (list 'lbl ".La_sha1_blk"))
+               (cons (list 'v-mov 20 0))
+               (cons (list 'v-mov 21 1))
+               (cons (list 'ldr-q 4 1 0)) (cons (list 'v-rev32 4 4))
+               (cons (list 'ldr-q 5 1 16)) (cons (list 'v-rev32 5 5))
+               (cons (list 'ldr-q 6 1 32)) (cons (list 'v-rev32 6 6))
+               (cons (list 'ldr-q 7 1 48)) (cons (list 'v-rev32 7 7))
+               (cons (list 'add-i 1 1 64))))
+         (a3 (->> (xa-a64-sha1-groups a2 0)
+               (cons (list 'v-add 's4 0 0 20))
+               (cons (list 'v-add 's4 1 1 21))
+               (cons (list 'subs-i 2 2 1))
+               (cons (list 'bcond "ne" ".La_sha1_blk"))
+               (cons (list 'str-q 0 0 0))
+               (cons (list 'str-s 1 0 16)))))
+    (reverse
+      (->> (xa-a64ae-zero-vregs a3 '(0 1 2 3 4 5 6 7 16 17 18 19 20 21))
+        (cons (list 'lbl ".La_sha1_done"))
+        (cons (list 'ret))))))

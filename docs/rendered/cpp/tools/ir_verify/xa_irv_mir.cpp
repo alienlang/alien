@@ -1230,12 +1230,12 @@ template <typename V = AlVal>
     const auto alen = xav_list_len(ins);
     if ((!al_is_int(op)) ||
       (op < int64_t{0}) ||
-      (op > int64_t{238}) ||
+      (op > int64_t{242}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||
       (op == int64_t{182})) {
-      return al_cat(fn_name, "@", al_str(idx), ": MIR opcode out of range 0..238: ", al_str(op));
+      return al_cat(fn_name, "@", al_str(idx), ": MIR opcode out of range 0..242: ", al_str(op));
     } else {
       const auto xar_case_k = op;
       if (al_is_int(xar_case_k)) {
@@ -1546,6 +1546,9 @@ template <typename V = AlVal>
           case int64_t{206}:
           case int64_t{208}:
           case int64_t{209}:
+          case int64_t{240}:
+          case int64_t{241}:
+          case int64_t{242}:
           {
             if ((alen == int64_t{3}) &&
               al_truthy(xav_reg_ok_p(xav_i1(ins))) &&
@@ -1557,6 +1560,7 @@ template <typename V = AlVal>
           }
           case int64_t{155}:
           case int64_t{157}:
+          case int64_t{239}:
           {
             if ((alen == int64_t{4}) &&
               al_truthy(xav_reg_ok_p(xav_i1(ins))) &&
@@ -2775,7 +2779,7 @@ template <typename V = AlVal>
     }();
     if ((!al_is_int(op)) ||
       (op < int64_t{0}) ||
-      (op > int64_t{238}) ||
+      (op > int64_t{242}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||

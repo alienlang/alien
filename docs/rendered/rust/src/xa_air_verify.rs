@@ -5588,7 +5588,20 @@ pub fn xa_air_v_verify_fn_opts(fn_: Val, mod_attrs: Val, fn_map: Val, data_map: 
     } else {
         e0a
     };
-    let e1a = xa_air_v_check_fn_rets(frets, 0, fn_name, e0b);
+    let e0c = if (priv_p.is_none() &&
+            (al_truthy(&(xa_air_v_has_attr_p(fattrs, "hw-sha1"))) ||
+                al_truthy(&(xa_air_v_has_attr_p(fattrs, "a64-aead-hw"))))) {
+        xa_air_v_push_err(
+            e0b,
+            fn_name,
+            None,
+            None,
+            "Function attr hw-sha1/a64-aead-hw requires privileged module"
+        )
+    } else {
+        e0b
+    };
+    let e1a = xa_air_v_check_fn_rets(frets, 0, fn_name, e0c);
     let rmvc = xa_air_v_count_mv_types(frets, 0, 0);
     let e1b = if (al_truthy(&(xa_air_v_has_attr_p(fattrs, "var-results"))) &&
             (!(frets == vec!["val", "val", "val", "val", "val", "val", "val", "val"]))) {

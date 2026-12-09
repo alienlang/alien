@@ -363,7 +363,8 @@ func xaBeA64RtNogcP(rtName string) bool {
 				alEqual(rtName, "rt_b_map_has_sym_raw") ||
 				alEqual(rtName, "rt_b_bytes_find_byte") ||
 				alEqual(rtName, "rt_b_recv_stash_take") ||
-				alEqual(rtName, "rt_b_shm_ring_attach"))
+				alEqual(rtName, "rt_b_shm_ring_attach") ||
+				alEqual(rtName, "rt_sha1_blocks_shani"))
 		case 22:
 			return alEqual(rtName, "rt_sha256_blocks_shani")
 		case 24:
@@ -764,7 +765,8 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			return 2
 		} else if (alEqual(rtName, "rt_b_bytes_find_byte") ||
 			alEqual(rtName, "rt_b_bytes_patch_u32") ||
-			alEqual(rtName, "rt_ffi_f64_dot_ptr_u")) {
+			alEqual(rtName, "rt_ffi_f64_dot_ptr_u") ||
+			alEqual(rtName, "rt_sha1_blocks_shani")) {
 			return 3
 		} else if alEqual(rtName, "rt_map_get_str_range") {
 			return 4

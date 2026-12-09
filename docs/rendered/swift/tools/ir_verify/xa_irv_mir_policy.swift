@@ -391,7 +391,7 @@ func xavAmirJtblBoundsErr(_ ins: [Any], _ st: XaiAmirSt, _ tlbl: String, _ span:
 /// Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
 /// Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
 /// raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
-/// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
+/// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_sha1_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
 private func xavAmirRtCoreAllowP(_ lbl: String) -> Bool {
     if Int64(lbl.count) < 6 {
         return nil
@@ -1834,7 +1834,8 @@ private func xavAmirRtArity(_ tgt: String) -> Int64 {
         tgt == "rt_str_range_to_str" ||
         tgt == "rt_str_range_to_sym" ||
         tgt == "rt_crc32c_hw" ||
-        tgt == "rt_sha256_blocks_shani") {
+        tgt == "rt_sha256_blocks_shani" ||
+        tgt == "rt_sha1_blocks_shani") {
         return 3
     } else if (tgt == "rt_map_get_str_range" || tgt == "rt_str_range_eq" || tgt == "rt_clone_thread") {
         return 4
