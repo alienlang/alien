@@ -1,6 +1,6 @@
 # Alien Mobile Media: Wave 4A Addendum (Shared `deflate` Flat-Path Inflate & Checksum Speedup)
 
-- **Status:** Draft v7.0 (for AlienBrowser maintainer co-sign and 3-way adversarial design review)
+- **Status:** Approved v1 (unanimous 3/3 adversarial design review; AlienBrowser 5-profile Wasm32 size/soak & 17-gate V12 suite enforced before landing implementation)
 - **Parent design:** [`docs/ALIEN-MOBILE-MEDIA-DESIGN.md`](ALIEN-MOBILE-MEDIA-DESIGN.md) (Sections 4.3, 6.4, 7.2, 9.3, 9.5, 10.2 W4, 11, 13)
 - **Target module:** [`lib/deflate.aln`](../lib/deflate.aln) (`--caps none --strict-types`)
 - **Direct downstream importers (`lib/`):** `lib/png_zlib.aln`, `lib/png_enc.aln`, `lib/inflate_stream.aln`, `lib/archive.aln`, `lib/binfmt.aln`, `lib/browser/{aml_bin,aml_bin_enc,decode,net,net_live,storage}.aln`, `lib/dw/format.aln`, `lib/git_{obj,pack}.aln`, `lib/http2_frame.aln`, `lib/parquet_pages.aln`, `lib/pdf_filter.aln`, `lib/web/{aln_rpc,compress_core,compress_req,compress_static,compress_stream,compress_stream_io,mw}.aln`, `lib/xz_wire.aln`
