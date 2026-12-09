@@ -6,9 +6,9 @@
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#f0f6fc">AlienDW: Top-20 Group-By (Q3)</text>
   <text x="16.0" y="48.0" font-size="13.5" fill="#94a3b8">T=8 pinned cores · Lower is better</text>
   <text x="16.0" y="72.0" font-size="14.5" font-weight="700" fill="#f0f6fc">AlienDW</text>
-  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.21 ms</text>
+  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">0.87 ms</text>
   <rect x="16.0" y="79.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="79.0" width="53.2" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="16.0" y="79.0" width="38.3" height="11.0" rx="4" fill="#2dd4bf"/>
   <text x="16.0" y="110.0" font-size="14.5" font-weight="600" fill="#94a3b8">DuckDB</text>
   <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">5.10 ms</text>
   <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
@@ -22,6 +22,6 @@
   <rect x="16.0" y="193.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
   <rect x="16.0" y="193.0" width="273.5" height="11.0" rx="4" fill="#818cf8"/>
   <rect x="16.0" y="256.0" width="354.0" height="48.0" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.9"/>
-  <text x="193.0" y="275.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">4.21x faster vs DuckDB</text>
-  <text x="193.0" y="293.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">5.14x vs DataFusion · 6.65x vs Polars</text>
+  <text x="193.0" y="275.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">5.86x faster vs DuckDB</text>
+  <text x="193.0" y="293.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">7.15x vs DataFusion · 9.25x vs Polars</text>
 </svg>

@@ -106,6 +106,22 @@ structure Kuopenres where
 def bytes_u16_be (__xal_var_v : AVal) : AVal :=
   (aGuard (aIn61 __xal_var_v) (let __xal_ret := (aStrAppend (aBytesByte (aFxAnd (aFxShr __xal_var_v (AVal.int 8)) (AVal.int 255))) (aBytesByte (aFxAnd __xal_var_v (AVal.int 255)))); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret)))
 
+/-- Alien type: (v : Int) -> List UInt8 -/
+def bytes_u24_be (__xal_var_v : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_v) (let __xal_ret := (aStrAppend (aStrAppend (aBytesByte (aFxAnd (aFxShr __xal_var_v (AVal.int 16)) (AVal.int 255))) (aBytesByte (aFxAnd (aFxShr __xal_var_v (AVal.int 8)) (AVal.int 255)))) (aBytesByte (aFxAnd __xal_var_v (AVal.int 255)))); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret)))
+
+/-- Alien type: (v : Int) -> List UInt8 -/
+def bytes_u32_be (__xal_var_v : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_v) (let __xal_ret := (aStrAppend (aStrAppend (aStrAppend (aBytesByte (aFxShr __xal_var_v (AVal.int 24))) (aBytesByte (aFxShr __xal_var_v (AVal.int 16)))) (aBytesByte (aFxShr __xal_var_v (AVal.int 8)))) (aBytesByte __xal_var_v)); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret)))
+
+/-- Alien type: (s : List UInt8) -> (i : Int) -> Int -/
+def u16_be_at (__xal_var_s : AVal) (__xal_var_i : AVal) : AVal :=
+  (aGuardTy (aIsStr __xal_var_s) __xal_var_s (aGuard (aIn61 __xal_var_i) (aRet61 (aBytesU16BeAt __xal_var_s __xal_var_i))))
+
+/-- Alien type: (s : List UInt8) -> (i : Int) -> Int -/
+def u24_be_at (__xal_var_s : AVal) (__xal_var_i : AVal) : AVal :=
+  (aGuardTy (aIsStr __xal_var_s) __xal_var_s (aGuard (aIn61 __xal_var_i) (aRet61 (aFxOr (aFxShl (aCharCodeAt __xal_var_s __xal_var_i) (AVal.int 16)) (aFxOr (aFxShl (aCharCodeAt __xal_var_s (aFxAdd __xal_var_i (AVal.int 1))) (AVal.int 8)) (aCharCodeAt __xal_var_s (aFxAdd __xal_var_i (AVal.int 2))))))))
+
 /-- Alien type: (x : Int) -> Int -/
 def u32 (__xal_var_x : AVal) : AVal :=
   (aGuard (aIn61 __xal_var_x) (aRet61 (aFxAnd __xal_var_x (AVal.int 4294967295))))
@@ -215,6 +231,37 @@ def cipher_chacha20_poly1305_int : Int :=
 @[simp] def cipher_chacha20_poly1305_typed : Int :=
   4867
 
+/-- Alien type: (pref : Int) -> Int -/
+def pref_cipher (__xal_var_pref : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_pref) (aRet61 (aFxAnd __xal_var_pref (AVal.int 65535))))
+
+def pref_cipher_int (__xal_var_pref : Int) : Int :=
+  (aFxAndInt __xal_var_pref 65535)
+
+@[simp] def pref_cipher_typed (__xal_var_pref : Int) : Int :=
+  (aFxAndInt __xal_var_pref 65535)
+
+/-- Alien type: (pref : Int) -> Bool -/
+def pref_classic (__xal_var_pref : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_pref) (aFxEq (aFxAnd __xal_var_pref (AVal.int 131072)) (AVal.int 131072)))
+
+@[simp] def pref_classic_typed (__xal_var_pref : Int) : Bool :=
+  (decide ((aFxWrap (aFxAndInt __xal_var_pref 131072)) = (aFxWrap 131072)))
+
+/-- Alien type: (pref : Int) -> Bool -/
+def pref_pq_only (__xal_var_pref : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_pref) (if aTruth (aNot (pref_classic __xal_var_pref)) then (aFxEq (aFxAnd __xal_var_pref (AVal.int 262144)) (AVal.int 262144)) else AVal.nil))
+
+@[simp] def pref_pq_only_typed (__xal_var_pref : Int) : Bool :=
+  ((!(pref_classic_typed __xal_var_pref)) && (decide ((aFxWrap (aFxAndInt __xal_var_pref 262144)) = (aFxWrap 262144))))
+
+/-- Alien type: (pref : Int) -> Bool -/
+def pref_offer_pq (__xal_var_pref : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_pref) (if aTruth (aNot (pref_classic __xal_var_pref)) then (let __xal_or := (pref_pq_only __xal_var_pref); if aTruth __xal_or then __xal_or else (aFxEq (aFxAnd __xal_var_pref (AVal.int 65536)) (AVal.int 65536))) else AVal.nil))
+
+@[simp] def pref_offer_pq_typed (__xal_var_pref : Int) : Bool :=
+  (if _h : (!(pref_classic_typed __xal_var_pref)) then ((pref_pq_only_typed __xal_var_pref) || (decide ((aFxWrap (aFxAndInt __xal_var_pref 65536)) = (aFxWrap 65536)))) else false)
+
 /-- Alien type: (cipher : Int) -> Int -/
 def quic_key_len (__xal_var_cipher : AVal) : AVal :=
   (aGuard (aIn61 __xal_var_cipher) (aRet61 (if aTruth (aFxEq __xal_var_cipher cipher_aes_128_gcm) then (AVal.int 16) else (AVal.int 32))))
@@ -280,6 +327,10 @@ def ku_empty : AVal :=
   (Qkeyup.mk ([] : List UInt8) ([] : List UInt8) 0 0 0 (-1) 0 ([] : List UInt8) ([] : List UInt8) 0 0 4503599627370496 8388608)
 
 /-- Alien type: (ku : Qkeyup) -> Qkeyup -/
+def ku_clear_prev (__xal_var_ku : AVal) : AVal :=
+  (aGuardTy ((aIsBoxedStruct "__struct_qkeyup" 13) __xal_var_ku) __xal_var_ku (let __xal_ret := (if aTruth (aFxEq (aLen (qkeyup_prev_rx_key __xal_var_ku)) (AVal.int 0)) then __xal_var_ku else (qkeyup_with_prev_rx_iv (qkeyup_with_prev_rx_key __xal_var_ku (AVal.str ([] : List UInt8))) (AVal.str ([] : List UInt8)))); (aGuardTy ((aIsBoxedStruct "__struct_qkeyup" 13) __xal_ret) __xal_ret __xal_ret)))
+
+/-- Alien type: (ku : Qkeyup) -> Qkeyup -/
 def ku_inc_tx_pkts (__xal_var_ku : AVal) : AVal :=
   (aGuardTy ((aIsBoxedStruct "__struct_qkeyup" 13) __xal_var_ku) __xal_var_ku (let __xal_ret := (qkeyup_with_tx_pkts __xal_var_ku (aFxAdd (qkeyup_tx_pkts __xal_var_ku) (AVal.int 1))); (aGuardTy ((aIsBoxedStruct "__struct_qkeyup" 13) __xal_ret) __xal_ret __xal_ret)))
 
@@ -294,12 +345,26 @@ def close_space_idx (__xal_var_k0 : AVal) (__xal_var_k1 : AVal) (__xal_var_k2 : 
 @[simp] def close_space_idx_typed (__xal_var_k0 : Bool) (__xal_var_k1 : Bool) (__xal_var_k2 : Bool) (__xal_var_state : Int) : Int :=
   (if _h : __xal_var_k2 then (if _h : (aFxWrap __xal_var_state) = (aFxWrap 1) then 2 else (if _h : __xal_var_k1 then 1 else 2)) else (if _h : __xal_var_k1 then 1 else (if _h : __xal_var_k0 then 0 else (-1))))
 
+mutual
+/-- Alien type: (a : List UInt8) -> (b : List UInt8) -> (i : Int) -> (n : Int) -> (diff : Int) -> Bool -/
+def bytes_ct_eq_loop (fuel : Nat) (__xal_var_a : AVal) (__xal_var_b : AVal) (__xal_var_i : AVal) (__xal_var_n : AVal) (__xal_var_diff : AVal) : AVal :=
+  match fuel with
+  | 0 => AVal.nil
+  | fuel + 1 =>
+    (aGuardTy (aIsStr __xal_var_a) __xal_var_a (aGuardTy (aIsStr __xal_var_b) __xal_var_b (aGuard (aIn61 __xal_var_i) (aGuard (aIn61 __xal_var_n) (aGuard (aIn61 __xal_var_diff) (if aTruth (aFxGe __xal_var_i __xal_var_n) then (aFxEq __xal_var_diff (AVal.int 0)) else (if aTruth (aFxLe (aFxAdd __xal_var_i (AVal.int 4)) __xal_var_n) then (bytes_ct_eq_loop fuel __xal_var_a __xal_var_b (aFxAdd __xal_var_i (AVal.int 4)) __xal_var_n (aFxOr __xal_var_diff (aFxXor (aBytesU32At __xal_var_a __xal_var_i) (aBytesU32At __xal_var_b __xal_var_i)))) else (bytes_ct_eq_loop fuel __xal_var_a __xal_var_b (aFxAdd __xal_var_i (AVal.int 1)) __xal_var_n (aFxOr __xal_var_diff (aFxXor (aCharCodeAt __xal_var_a __xal_var_i) (aCharCodeAt __xal_var_b __xal_var_i)))))))))))
+
 /-- Alien type: (rs : List AVal) -> (pn : Int) -> Bool -/
 def ranges_has (fuel : Nat) (__xal_var_rs : AVal) (__xal_var_pn : AVal) : AVal :=
   match fuel with
   | 0 => AVal.nil
   | fuel + 1 =>
     (aGuardTy (aIsList __xal_var_rs) __xal_var_rs (aGuard (aIn61 __xal_var_pn) (if aTruth (aNull __xal_var_rs) then AVal.nil else (if aTruth (if aTruth (aFxLe __xal_var_pn (aCar (aCar __xal_var_rs))) then (aFxGe __xal_var_pn (aCdr (aCar __xal_var_rs))) else AVal.nil) then aTrue else (ranges_has fuel (aCdr __xal_var_rs) __xal_var_pn)))))
+
+end
+
+/-- Alien type: (a : List UInt8) -> (b : List UInt8) -> Bool -/
+def bytes_ct_eq (fuel : Nat) (__xal_var_a : AVal) (__xal_var_b : AVal) : AVal :=
+  (aGuardTy (aIsStr __xal_var_a) __xal_var_a (aGuardTy (aIsStr __xal_var_b) __xal_var_b ((fun __xal_var_na __xal_var_nb => (if aTruth (aNot (aFxEq __xal_var_na __xal_var_nb)) then AVal.nil else (bytes_ct_eq_loop fuel __xal_var_a __xal_var_b (AVal.int 0) __xal_var_na (AVal.int 0)))) (aLen __xal_var_a) (aLen __xal_var_b))))
 
 /-- Alien type: (rs : List AVal) -> (floor : Int) -> (pn : Int) -> Bool -/
 def pn_window_dup (fuel : Nat) (__xal_var_rs : AVal) (__xal_var_floor : AVal) (__xal_var_pn : AVal) : AVal :=

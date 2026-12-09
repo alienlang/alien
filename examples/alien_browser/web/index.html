@@ -6,12 +6,12 @@
   <meta name="color-scheme" content="light dark" />
   <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#16181d" media="(prefers-color-scheme: dark)" />
-  <title>AlienBrowser (WebAssembly)</title>
-  <link rel="preload" href="./alien_browser.wasm?v=10.0" as="fetch" type="application/wasm" crossorigin />
-  <link rel="preload" href="./fonts/sans.ttf?v=10.0" as="fetch" crossorigin />
-  <link rel="preload" href="./fonts/bold.ttf?v=10.0" as="fetch" crossorigin />
-  <link rel="preload" href="./fonts/mono.ttf?v=10.0" as="fetch" crossorigin />
-  <link rel="stylesheet" href="browser_demo.css?v=10.0" />
+  <title>AlienBrowser V11 (Lean Split WebAssembly)</title>
+  <link rel="preload" href="./alien_browser_web.wasm?v=11.0" as="fetch" type="application/wasm" crossorigin />
+  <link rel="preload" href="./fonts/sans.ttf?v=11.0" as="fetch" crossorigin />
+  <link rel="preload" href="./fonts/bold.ttf?v=11.0" as="fetch" crossorigin />
+  <link rel="preload" href="./fonts/mono.ttf?v=11.0" as="fetch" crossorigin />
+  <link rel="stylesheet" href="browser_demo.css?v=11.0" />
 </head>
 <body>
   <nav id="tabbar" class="tabbar" aria-label="Tabs">
@@ -56,10 +56,22 @@
       <span id="url-spinner" class="spinner" aria-hidden="true"></span>
     </form>
 
-    <button id="shield-badge" class="shield" type="button" title="AlienOS V10 Shield: AOSN1 + AOSD1 + 386 Lean 4 Proofs">AOSN1 &middot; AOSD1</button>
-    <span id="speed-badge" class="speed" title="Last frame time inside alien_browser.wasm">Wasm32</span>
+    <button id="shield-badge" class="shield" type="button" title="AlienOS V11 Shield: 408 Lean 4 Proofs, 655 Security Assertions, ADML v1 WAL, Lean Split Wasm32">V11 &middot; 408 Proofs</button>
+    <span id="speed-badge" class="speed" title="Last frame time inside Lean Split Wasm32">Lean Wasm32</span>
 
     <div class="tools">
+      <button id="btn-reader" class="icon-btn toggle" type="button" title="Toggle Reader Mode"
+              aria-label="Toggle Reader Mode" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h14M5 10h14M5 14h10M5 18h12" /></svg>
+      </button>
+      <button id="btn-star" class="icon-btn toggle" type="button" title="Bookmark this page (ADML v1 WAL)"
+              aria-label="Bookmark this page" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l2.7 5.5 6.1.9-4.4 4.3 1 6.1L12 17.4 6.6 20.3l1-6.1-4.4-4.3 6.1-.9z" /></svg>
+      </button>
+      <button id="btn-library" class="icon-btn toggle" type="button" title="Bookmarks &amp; History (ADML v1 WAL)"
+              aria-label="Toggle bookmarks and history" aria-pressed="false" aria-controls="library-drawer">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h11a2 2 0 0 1 2 2v14l-7-3.5L5 20V6a2 2 0 0 1 1-2z" /></svg>
+      </button>
       <button id="btn-find" class="icon-btn toggle" type="button" title="Find in page (Ctrl+F)"
               aria-label="Find in page" aria-pressed="false" aria-controls="findbar">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6" /><path d="M15 15l5 5" /></svg>
@@ -119,8 +131,20 @@
       </div>
       <div id="sub-pill" class="sub-pill" aria-live="off"></div>
       <div id="hover-pill" class="hover-pill" aria-live="off"></div>
-      <div id="boot-msg" class="boot-msg">Loading alien_browser.wasm&hellip;</div>
+      <div id="boot-msg" class="boot-msg">Loading alien_browser_web.wasm (Lean Split Wasm32)&hellip;</div>
     </section>
+
+    <aside id="library-drawer" class="drawer" aria-label="Bookmarks and History" hidden>
+      <div class="drawer-head">
+        <span>Bookmarks &amp; History</span>
+        <span id="lib-wal-pill" class="pill ok">ADML v1 WAL</span>
+      </div>
+      <div class="lib-section">Bookmarks</div>
+      <div id="lib-bookmarks" class="lib-list" role="list"></div>
+      <div class="lib-section">History</div>
+      <div id="lib-history" class="lib-list" role="list"></div>
+      <div class="drawer-foot">CRC32C-checksummed, salt-bound pure-Alien <code>ADML v1 WAL</code> in localStorage (corruption/truncation-checked).</div>
+    </aside>
 
     <aside id="drawer-markup" class="drawer" aria-label="Live markup" hidden>
       <div class="drawer-head">
@@ -146,6 +170,6 @@
     </aside>
   </main>
 
-  <script type="module" src="browser_demo.mjs?v=10.0"></script>
+  <script type="module" src="browser_demo.mjs?v=11.0"></script>
 </body>
 </html>

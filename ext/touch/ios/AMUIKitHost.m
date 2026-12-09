@@ -86,6 +86,7 @@ static UIFontWeight weight(int32_t w) {
   if (vc && vc.alienHost) {
     (void)am_ios_host_send_dismiss_modal(vc.alienHost, self.viewEpoch,
                                          self.resultingDepth, 0);
+    [vc dispatchCommittedEffects];
   }
 }
 @end
@@ -1764,9 +1765,11 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   AMUIKitNode *n = nodeForView(self, s);
   if (!n)
     return;
-  if (n->_handlers[AM_EV_TOGGLE])
+  if (n->_handlers[AM_EV_TOGGLE]) {
     (void)am_ios_host_send_toggle(_alienHost, n.nodeId, n->_handlers[AM_EV_TOGGLE],
                                   am_ios_host_view_epoch(_alienHost), s.on, 0);
+    [self dispatchCommittedEffects];
+  }
   /* The model may decline the toggle without emitting a property patch. */
   if (N(self, n.nodeId) == n && s.on != n.committedChecked) {
     _suppressCallbacks = YES;
@@ -1806,6 +1809,7 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   if (rc == AM_OK) {
     /* An accepted edit need not echo TEXT/TEXT_REV in the patch. */
     n.committedText = f.text ?: @"";
+    [self dispatchCommittedEffects];
   } else {
     n.localEditRev = oldRev;
     _suppressCallbacks = YES;

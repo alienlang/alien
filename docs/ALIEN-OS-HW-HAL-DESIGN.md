@@ -138,8 +138,8 @@ POSIX-era hardware access (`/dev` nodes, `ioctl`, `mmap` of device files, in-ker
 - **`lib/os_hal_leaf.aln` (freestanding native leaves: `BusOp` executor, MMIO/PIO and watchdog register leaves):**
   - **Allowed Imports:** `result`, `os_hal_types`
   - **Cap:** `700`
-- **`lib/os_hal_stage1.aln` (`BOOT-STAGE1` only: `stage1-scrub-and-enter`, `tpm-retire-buffers`):**
-  - **Allowed Imports:** `result`, `os_hal_leaf`, `os_hal_tpm`
+- **`lib/os_hal_stage1.aln` (`BOOT-STAGE1` only: `stage1-scrub-and-enter`, `tpm-retire-buffers`, `otp-uds-read-once`):**
+  - **Allowed Imports:** `result`, `os_hal_leaf`, `os_hal_tpm`, `os_hal_otp`, `os_hal_types`
   - **Cap:** `500`
 - **`lib/os_hal_core.aln` (registry, interface records, quarantine, installed-authority registry):**
   - **Allowed Imports:** `result`, `os_sys`, `os_dev_access`, `os_hal_types`
@@ -169,10 +169,10 @@ POSIX-era hardware access (`/dev` nodes, `ioctl`, `mmap` of device files, in-ker
   - **Allowed Imports:** `result`, `os_dev_access`, `os_hal_core`
   - **Cap:** `1,700` / `1,900` / `700` / `500` / `800`
 - **`lib/os_hal_{tpm,otp}.aln` (freestanding transport and fuse leaves):**
-  - **Allowed Imports:** `result`, `os_hal_leaf`
+  - **Allowed Imports:** `result`, `os_hal_types`
   - **Cap:** `900` / `600`
 - **`lib/os_hal_rot_drv.aln` (runtime TPM/OTP adapters for `tpm_drv` and the kernel):**
-  - **Allowed Imports:** `result`, `os_dev_access`, `os_hal_core`, `os_hal_tpm`, `os_hal_otp`
+  - **Allowed Imports:** `result`, `os_dev_access`, `os_hal_core`, `os_hal_tpm`, `os_hal_otp`, `os_hal_types`
   - **Cap:** `600`
 - **`lib/os_hal_sim_{flash,bus,plat,dev}.aln` (test-only models):**
   - **Allowed Imports:** `result`, `os_hal_core`

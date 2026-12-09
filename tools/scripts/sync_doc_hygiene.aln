@@ -16,7 +16,7 @@
           sdh-parse-extra-tokens sdh-ci-contains sdh-has-local-home-leak-p
           sdh-has-local-users-leak-p sdh-step-bench-line sdh-check-verify-targets
           sdh-check-test-targets sdh-check-layout-dirs sdh-check-rendered-langs
-          sdh-check-compiler-mod-counts)
+          sdh-check-compiler-mod-counts sdh-check-subsys-mod-counts)
   (import str :as s)
   (import sh :as sh)
   (import fs_safe :as fs)
@@ -2584,7 +2584,8 @@
       errs-rev
       (let* ((r1 (sdh-cmc-check-before-loop doc-rel ln norm " core +" 0 core "core compiler module" tot core acr nil errs-rev))
              (r2 (sdh-cmc-check-before-loop doc-rel ln norm " core modules plus" 0 core "core compiler module" tot core acr nil (cdr r1)))
-             (r3 (sdh-cmc-check-before-loop doc-rel ln norm " core plus" 0 core "core compiler module" tot core acr nil (cdr r2)))
+             (r2b (sdh-cmc-check-before-loop doc-rel ln norm " core modules and" 0 core "core compiler module" tot core acr nil (cdr r2)))
+             (r3 (sdh-cmc-check-before-loop doc-rel ln norm " core plus" 0 core "core compiler module" tot core acr nil (cdr r2b)))
              (r4 (sdh-cmc-check-before-loop doc-rel ln norm " ACR)" 0 acr "ACR compiler module" tot core acr nil (cdr r3)))
              (r5 (sdh-cmc-check-before-loop doc-rel ln norm " opt-in ACR)" 0 acr "ACR compiler module" tot core acr nil (cdr r4)))
              (r6 (sdh-cmc-check-before-loop doc-rel ln norm " ACR modules" 0 acr "ACR compiler module" tot core acr nil (cdr r5)))
@@ -2601,9 +2602,10 @@
            (r2 (sdh-cmc-check-before-loop doc-rel ln norm " Stage-0 compiler" 0 tot "compiler module" tot core acr (car r1) (cdr r1)))
            (r3 (sdh-cmc-check-before-loop doc-rel ln norm " Stage-0 Alien modules" 0 tot "compiler module" tot core acr (car r2) (cdr r2)))
            (r4 (sdh-cmc-check-before-loop doc-rel ln norm " modular .aln files" 0 tot "compiler module" tot core acr (car r3) (cdr r3)))
+           (r4b (sdh-cmc-check-before-loop doc-rel ln norm " compiler modules" 0 tot "compiler module" tot core acr (car r4) (cdr r4)))
            (r5 (if has-cm
-                 (sdh-cmc-check-before-loop doc-rel ln norm " modules in COMPILER_MODULES" 0 tot "compiler module" tot core acr (car r4) (cdr r4))
-                 r4))
+                 (sdh-cmc-check-before-loop doc-rel ln norm " modules in COMPILER_MODULES" 0 tot "compiler module" tot core acr (car r4b) (cdr r4b))
+                 r4b))
            (r6 (if has-cm
                  (sdh-cmc-check-before-loop doc-rel ln norm " modules; COMPILER_MODULES" 0 tot "compiler module" tot core acr (car r5) (cdr r5))
                  r5))
@@ -2714,6 +2716,252 @@
                         (if (fx<= tot 0)
                           (list "[COMPILER-MOD-COUNT] Makefile: failed to parse COMPILER_MODULES")
                           (sdh-cmc-check-docs-loop root
-                            (list "README.md" "docs/README.md" "docs/ACR.md"
+                            (list "README.md" "AGENTS.md" "docs/README.md" "docs/ACR.md"
                                   "docs/cli-and-tooling.md" "docs/internals.md" "docs/language-intro.md")
-                            tot core acr nil)))))))))))))))
+                            tot core acr nil))))))))))))))
+
+  ;; ===========================================================================
+  ;; Subsystem Module Count Documentation Guard ([SUBSYS-MOD-COUNT])
+  ;; ===========================================================================
+
+  ;; Tests whether c is an ASCII letter (A-Z or a-z).
+  (def- sdh-smc-alpha-p ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+
+  ;; Returns t when hay[pos..pos+len(lit)) equals lit exactly.
+  (def- sdh-smc-match-at ((hay str) (pos i64) (lit str)) -> bool
+    (let ((n (len lit)))
+      (and (fx>= pos 0) (fx<= (fx+ pos n) (len hay))
+           (equal (sub hay pos (fx+ pos n)) lit))))
+
+  ;; Parses a non-negative integer starting at s[pos..), saturating at 1e9 to prevent fixnum wraparound.
+  (def- sdh-smc-parse-int-loop ((s str) (i i64) (n i64) (acc i64) (got bool)) -> (? (pair i64 i64))
+    (cond
+      ((and (fx< i n) (sdh-cmc-digit-p (byte s i)))
+       (let ((nxt (if (fx>= acc 100000000) 1000000000 (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+         (sdh-smc-parse-int-loop s (fx+ i 1) n nxt t)))
+      (got (cons acc i))
+      (t nil)))
+
+  ;; Skips spaces, commas, and opening parens in s[i..n) for post-path count syntax.
+  (def- sdh-smc-skip-after-sep ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n)
+             (let ((c (byte s i)))
+               (or (fx= c 32) (fx= c 9) (fx= c 44) (fx= c 40) (fx= c 42))))
+      (sdh-smc-skip-after-sep s (fx+ i 1) n)
+      i))
+
+  ;; Skips spaces and emphasis '*' bytes in s[i..n).
+  (def- sdh-smc-skip-hws-star ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((c (byte s i))) (or (fx= c 32) (fx= c 9) (fx= c 42))))
+      (sdh-smc-skip-hws-star s (fx+ i 1) n)
+      i))
+
+  ;; Tests whether s[pos..) starts with optional `.aln` marker then the word "modules".
+  (def- sdh-smc-after-modules-p ((s str) (pos i64)) -> bool
+    (let* ((n (len s))
+           (i0 (sdh-smc-skip-hws-star s pos n))
+           (i1 (cond
+                 ((sdh-smc-match-at s i0 "`.aln`") (sdh-cmc-skip-hws s (fx+ i0 6) n))
+                 ((sdh-smc-match-at s i0 ".aln") (sdh-cmc-skip-hws s (fx+ i0 4) n))
+                 (t i0))))
+      (and (sdh-smc-match-at s i1 "modules")
+           (let ((after (fx+ i1 7)))
+             (or (fx>= after n) (not (sdh-smc-alpha-p (byte s after))))))))
+
+  ;; Checks for an explicit module count immediately after `lib/<key>` (e.g. `, 232 modules` or `(49 modules`).
+  (def- sdh-smc-after-count ((s str) (end-bt i64)) -> i64
+    (let* ((n (len s))
+           (p (sdh-smc-skip-after-sep s end-bt n))
+           (pr (sdh-smc-parse-int-loop s p n 0 nil)))
+      (if (and (not (null pr)) (sdh-smc-after-modules-p s (cdr pr)))
+        (car pr)
+        -1)))
+
+  ;; Backs up over trailing '*' emphasis bytes before end in s.
+  (def- sdh-smc-trim-star-before ((s str) (pos i64)) -> i64
+    (if (and (fx> pos 0) (fx= (byte s (fx- pos 1)) 42))
+      (sdh-smc-trim-star-before s (fx- pos 1))
+      pos))
+
+  ;; Checks for an explicit module count immediately before `lib/<key>` (e.g. `16 modules in `).
+  (def- sdh-smc-before-count ((s str) (start-bt i64)) -> i64
+    (let ((p-in (fx- start-bt 12)))
+      (if (and (fx>= p-in 0) (sdh-smc-match-at s p-in " modules in "))
+        (let* ((e0 (if (and (fx>= p-in 7) (sdh-smc-match-at s (fx- p-in 7) " `.aln`"))
+                     (fx- p-in 7)
+                     p-in))
+               (end-num (sdh-smc-trim-star-before s e0))
+               (st (sdh-cmc-digits-before s end-num)))
+          (if (fx< st 0)
+            -1
+            (let ((pr (sdh-smc-parse-int-loop s st end-num 0 nil)))
+              (if (null pr) -1 (car pr)))))
+        -1)))
+
+  ;; Counts regular .aln files recursively under abs-dir, returning (cons count errs-rev).
+  (def- sdh-smc-count-dir-loop ((root str) (rel-dir str) (abs-dir str) (ents (list str))
+                                (cnt i64) (errs-rev (list str))) -> (pair i64 (list str)) (!fs-ro !try)
+    (if (null ents)
+      (cons cnt errs-rev)
+      (let ((e (car ents)))
+        (if (or (equal e ".") (equal e "..") (s/starts-with e "."))
+          (sdh-smc-count-dir-loop root rel-dir abs-dir (cdr ents) cnt errs-rev)
+          (let* ((c-rel (sh/path-join rel-dir e))
+                 (c-abs (sh/path-join abs-dir e))
+                 (st (sdh-try-lstat c-abs)))
+            (cond
+              ((null st) (sdh-smc-count-dir-loop root rel-dir abs-dir (cdr ents) cnt errs-rev))
+              ((fx= (fxand (nth 2 st) 61440) 40960)
+               (sdh-smc-count-dir-loop root rel-dir abs-dir (cdr ents) cnt
+                 (cons (cat "[SYMLINK] " c-rel ": refusing symlinked entry under lib/") errs-rev)))
+              ((fx= (fxand (nth 2 st) 61440) 16384)
+               (let ((sub-ents (sys-readdir c-abs)))
+                 (if (null sub-ents)
+                   (let ((derr (sdh-empty-dir-error c-abs)))
+                     (sdh-smc-count-dir-loop root rel-dir abs-dir (cdr ents) cnt
+                       (if (null derr) errs-rev (cons derr errs-rev))))
+                   (let ((sub (sdh-smc-count-dir-loop root c-rel c-abs sub-ents 0 nil)))
+                     (sdh-smc-count-dir-loop root rel-dir abs-dir (cdr ents)
+                       (fx+ cnt (car sub)) (append (cdr sub) errs-rev))))))
+              ((and (fx= (fxand (nth 2 st) 61440) 32768) (s/ends-with e ".aln"))
+               (sdh-smc-count-dir-loop root rel-dir abs-dir (cdr ents) (fx+ cnt 1) errs-rev))
+              (t (sdh-smc-count-dir-loop root rel-dir abs-dir (cdr ents) cnt errs-rev))))))))
+
+  ;; Scans root/lib/ entries to build (cons counts-map errs-rev) for lib/<subsys>/ and lib/os*.aln.
+  (def- sdh-smc-scan-lib-loop ((root str) (lib-abs str) (ents (list str)) (os-cnt i64)
+                               (cmap (map str i64)) (errs-rev (list str))) -> (pair (map str i64) (list str)) (!fs-ro !try)
+    (if (null ents)
+      (cons (if (fx> os-cnt 0) (put cmap "os*.aln" os-cnt) cmap) errs-rev)
+      (let ((e (car ents)))
+        (if (or (equal e ".") (equal e "..") (s/starts-with e "."))
+          (sdh-smc-scan-lib-loop root lib-abs (cdr ents) os-cnt cmap errs-rev)
+          (let* ((rel (cat "lib/" e))
+                 (abs (sh/path-join lib-abs e))
+                 (st (sdh-try-lstat abs)))
+            (cond
+              ((null st) (sdh-smc-scan-lib-loop root lib-abs (cdr ents) os-cnt cmap errs-rev))
+              ((fx= (fxand (nth 2 st) 61440) 40960)
+               (sdh-smc-scan-lib-loop root lib-abs (cdr ents) os-cnt cmap
+                 (cons (cat "[SYMLINK] " rel ": refusing symlinked entry under lib/") errs-rev)))
+              ((fx= (fxand (nth 2 st) 61440) 16384)
+               (let ((sub-ents (sys-readdir abs)))
+                 (if (null sub-ents)
+                   (let ((derr (sdh-empty-dir-error abs)))
+                     (sdh-smc-scan-lib-loop root lib-abs (cdr ents) os-cnt
+                       (put cmap (cat e "/") 0)
+                       (if (null derr) errs-rev (cons derr errs-rev))))
+                   (let ((sub (sdh-smc-count-dir-loop root rel abs sub-ents 0 nil)))
+                     (sdh-smc-scan-lib-loop root lib-abs (cdr ents) os-cnt
+                       (put cmap (cat e "/") (car sub)) (append (cdr sub) errs-rev))))))
+              ((and (fx= (fxand (nth 2 st) 61440) 32768) (s/starts-with e "os") (s/ends-with e ".aln"))
+               (sdh-smc-scan-lib-loop root lib-abs (cdr ents) (fx+ os-cnt 1) cmap errs-rev))
+              (t (sdh-smc-scan-lib-loop root lib-abs (cdr ents) os-cnt cmap errs-rev))))))))
+
+  ;; Scans visible prose line vis from pos for backticked `lib/<key>` subsystem module count claims.
+  (def- sdh-smc-check-line-loop ((doc-rel str) (ln i64) (vis str) (pos i64)
+                                 (cmap (map str i64)) (errs-rev (list str))) -> (list str)
+    (let ((hit (string-find vis "`lib/" pos)))
+      (if (fx< hit 0)
+        errs-rev
+        (let ((close (bytes-find-byte vis (fx+ hit 5) 96)))
+          (if (fx< close 0)
+            errs-rev
+            (let* ((multi-bt (or (and (fx> hit 0) (fx= (byte vis (fx- hit 1)) 96))
+                                 (and (fx< (fx+ close 1) (len vis)) (fx= (byte vis (fx+ close 1)) 96))))
+                   (key (if multi-bt "" (sub vis (fx+ hit 5) close)))
+                   (actual (get-or cmap key -1))
+                   (e1 (if (fx>= actual 0)
+                         (let* ((c-after (sdh-smc-after-count vis (fx+ close 1)))
+                                (c-before (sdh-smc-before-count vis hit))
+                                (ea (if (and (fx>= c-after 0) (not (fx= c-after actual)))
+                                      (cons (cat "[SUBSYS-MOD-COUNT] " doc-rel ":" (str ln)
+                                                 ": stale `lib/" key "` module count '" (str c-after)
+                                                 "' (live lib/ has " (str actual) ")") errs-rev)
+                                      errs-rev)))
+                           (if (and (fx>= c-before 0) (not (fx= c-before actual)))
+                             (cons (cat "[SUBSYS-MOD-COUNT] " doc-rel ":" (str ln)
+                                        ": stale `lib/" key "` module count '" (str c-before)
+                                        "' (live lib/ has " (str actual) ")") ea)
+                             ea))
+                         errs-rev)))
+              (sdh-smc-check-line-loop doc-rel ln vis (fx+ close 1) cmap e1)))))))
+
+  ;; Walks lines of one doc skipping fences, indented code, and HTML comments for [SUBSYS-MOD-COUNT].
+  (def- sdh-smc-doc-lines-loop ((doc-rel str) (lines (list str)) (ln i64) fence-state (in-comm bool)
+                                (prev-blank bool) (in-indent bool) (cmap (map str i64))
+                                (errs-rev (list str))) -> (list str)
+    (if (null lines)
+      (reverse errs-rev)
+      (let* ((raw-line (car lines))
+             (is-blank (s/blank-p raw-line))
+             (ind-now (and (null fence-state) (not in-comm) (or prev-blank in-indent)
+                           (sdh-cmc-indented-code-p raw-line)))
+             (line (if ind-now "" (sdh-cmc-strip-bq raw-line 0 (len raw-line))))
+             (fr (if (or in-comm ind-now) (vec nil fence-state nil) (sdh-step-fence line fence-state)))
+             (in-fence (at fr 0))
+             (next-fence (at fr 1))
+             (cr (if (or in-fence ind-now) (vec "" in-comm) (sdh-strip-html-comments line in-comm)))
+             (vis (at cr 0))
+             (next-comm (at cr 1))
+             (e1 (if (or in-fence ind-now (fx= (len vis) 0))
+                   errs-rev
+                   (sdh-smc-check-line-loop doc-rel ln vis 0 cmap errs-rev))))
+        (sdh-smc-doc-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fence next-comm is-blank
+          (or ind-now (and in-indent is-blank)) cmap e1))))
+
+  ;; Checks one doc under root for stale subsystem module counts, skipping absent docs and rejecting symlinks.
+  (def- sdh-smc-check-one-doc ((root str) (doc-rel str) (cmap (map str i64))) -> (list str) (!fs-ro !try)
+    (let* ((raw-p (path/normalize-lexical (sh/path-join root doc-rel)))
+           (st (sdh-try-lstat raw-p)))
+      (cond
+        ((null st) nil)
+        ((fx= (fxand (nth 2 st) 61440) 40960)
+         (list (cat "[SYMLINK] " doc-rel ": refusing symlinked doc file")))
+        ((not (fx= (fxand (nth 2 st) 61440) 32768))
+         (list (cat "[ERROR] " doc-rel ": expected a regular doc file")))
+        (t
+         (let ((vr (sdh-verify-direct-file root doc-rel)))
+           (if (not (eq (car vr) 'ok))
+             (list (cat "[SYMLINK] " doc-rel ": " (cdr vr)))
+             (let ((txt (sdh-read-file-fast raw-p)))
+               (if (null txt)
+                 (list (cat "[ERROR] " doc-rel ": failed to read doc file"))
+                 (sdh-smc-doc-lines-loop doc-rel (s/split-lines txt) 1 nil nil t nil cmap nil)))))))))
+
+  ;; Iterates over docs accumulating [SUBSYS-MOD-COUNT] diagnostics.
+  (def- sdh-smc-check-docs-loop ((root str) (docs (list str)) (cmap (map str i64))
+                                 (acc (list str))) -> (list str) (!fs-ro !try)
+    (if (null docs)
+      acc
+      (sdh-smc-check-docs-loop root (cdr docs) cmap
+        (append acc (sdh-smc-check-one-doc root (car docs) cmap)))))
+
+  ;; Verifies explicit `lib/<subsys>/` and `lib/os*.aln` module counts in core user docs match the live `lib/` tree.
+  (def sdh-check-subsys-mod-counts ((root str)) -> (list str) (!fs-ro !try)
+    (let* ((lib-p (path/normalize-lexical (sh/path-join root "lib")))
+           (st (sdh-try-lstat lib-p)))
+      (cond
+        ((null st) nil)
+        ((fx= (fxand (nth 2 st) 61440) 40960)
+         (list "[SYMLINK] lib/: refusing symlinked lib/ directory"))
+        ((not (fx= (fxand (nth 2 st) 61440) 16384))
+         (list "[ERROR] lib/: expected a directory"))
+        (t
+         (let ((cr (fs/resolve-canonical root "lib")))
+           (if (or (null (car cr)) (not (equal (cdr cr) lib-p)))
+             (list "[SYMLINK] lib/: refusing directory traversing symlink")
+             (let ((ents (sys-readdir lib-p)))
+           (if (null ents)
+             (let ((derr (sdh-empty-dir-error lib-p)))
+               (if (null derr) nil (list derr)))
+             (let* ((scanned (sdh-smc-scan-lib-loop root lib-p ents 0 (map) nil))
+                (cmap (car scanned))
+                (scan-errs (reverse (cdr scanned)))
+                (doc-errs (sdh-smc-check-docs-loop root
+                            (list "README.md" "docs/README.md" "docs/ML-GUIDE.md"
+                                  "docs/ALIEN-DB-GUIDE.md" "docs/ALIEN-DW-GUIDE.md"
+                                  "docs/ALIEN-WEB-GUIDE.md" "docs/ALIEN-MVC-GUIDE.md"
+                                  "docs/ALIEN-BROWSER-GUIDE.md" "docs/TOUCH.md")
+                            cmap nil)))
+               (append scan-errs doc-errs)))))))))))

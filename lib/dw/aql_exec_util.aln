@@ -18,7 +18,8 @@
     dw-concat-row-lists dw-list->pvec-d1h
     dw-build-stripes-range dw-concat-stripe-pvs
     dw-extract-col-proj-lp dw-rename-proj-schema dw-project-schema-cols dw-rkeep-from-proj
-    dw-col-int-zone-st dw-make-join-zone-tbl dw-plan-uses-table-p)
+    dw-col-int-zone-st dw-make-join-zone-tbl dw-plan-uses-table-p
+    dw-plan-col-count dw-extract-side-pred dw-push-pred-plan)
 
   (import result :as res)
   (import dw.schema :as s)
@@ -519,4 +520,128 @@
       ((p/PlanSetOp _ l r) (or (dw-plan-uses-table-p l nm) (dw-plan-uses-table-p r nm)))
       ((p/PlanWith wnm _ cte body)
        (or (dw-plan-uses-table-p cte nm) (and (not (equal wnm nm)) (dw-plan-uses-table-p body nm))))
-      (_ nil))))
+      (_ nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Sound Disjunctive/Conjunctive Side-Predicate Extraction for Inner Joins
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff every ExprCol in expr list args[i..) lies in [lo, hi).
+  (def- exprs-in-range-p ((args (pvec p/DwExpr)) (i i64) (lo i64) (hi i64)) -> bool
+    (or (fx>= i (pvec-len args))
+        (and (expr-in-range-p (pvec-ref args i) lo hi) (exprs-in-range-p args (fx+ i 1) lo hi))))
+
+  ;; True iff every ExprCol in e lies in [lo, hi).
+  (def- expr-in-range-p ((e p/DwExpr) (lo i64) (hi i64)) -> bool
+    (match e
+      ((p/ExprCol ci) (and (fx>= ci lo) (fx< ci hi)))
+      ((p/ExprLit _) t)
+      ((p/ExprBin _ l r) (and (expr-in-range-p l lo hi) (expr-in-range-p r lo hi)))
+      ((p/ExprNeg x) (expr-in-range-p x lo hi))
+      ((p/ExprCastF64 x) (expr-in-range-p x lo hi))
+      ((p/ExprCase cp te ee)
+       (and (pred-in-range-p cp lo hi) (expr-in-range-p te lo hi) (expr-in-range-p ee lo hi)))
+      ((p/ExprFunc _ args) (exprs-in-range-p args 0 lo hi))))
+
+  ;; True iff every column referenced in pred lies in [lo, hi).
+  (def- pred-in-range-p ((pr p/DwPred) (lo i64) (hi i64)) -> bool
+    (match pr
+      ((p/PredTrue) t)
+      ((p/PredFalse) t)
+      ((p/PredCmp _ l r) (and (expr-in-range-p l lo hi) (expr-in-range-p r lo hi)))
+      ((p/PredBetween e a b) (and (expr-in-range-p e lo hi) (expr-in-range-p a lo hi) (expr-in-range-p b lo hi)))
+      ((p/PredIsNull e) (expr-in-range-p e lo hi))
+      ((p/PredIsNotNull e) (expr-in-range-p e lo hi))
+      ((p/PredPrefix ci _) (and (fx>= ci lo) (fx< ci hi)))
+      ((p/PredLike ci _ _) (and (fx>= ci lo) (fx< ci hi)))
+      ((p/PredIn e _ _) (expr-in-range-p e lo hi))
+      ((p/PredAnd l r) (and (pred-in-range-p l lo hi) (pred-in-range-p r lo hi)))
+      ((p/PredOr l r) (and (pred-in-range-p l lo hi) (pred-in-range-p r lo hi)))
+      ((p/PredNot x) (pred-in-range-p x lo hi))))
+
+  ;; Shift every ExprCol in args[i..) by -shift.
+  (def- shift-exprs ((args (pvec p/DwExpr)) (i i64) (shift i64) (acc (pvec p/DwExpr))) -> (pvec p/DwExpr)
+    (if (fx>= i (pvec-len args)) acc
+      (shift-exprs args (fx+ i 1) shift (pvec-push acc (shift-expr (pvec-ref args i) shift)))))
+
+  ;; Shift every ExprCol in e by -shift.
+  (def- shift-expr ((e p/DwExpr) (shift i64)) -> p/DwExpr
+    (if (fx= shift 0) e
+      (match e
+        ((p/ExprCol ci) (p/ExprCol (fx- ci shift)))
+        ((p/ExprLit _) e)
+        ((p/ExprBin op l r) (p/ExprBin op (shift-expr l shift) (shift-expr r shift)))
+        ((p/ExprNeg x) (p/ExprNeg (shift-expr x shift)))
+        ((p/ExprCastF64 x) (p/ExprCastF64 (shift-expr x shift)))
+        ((p/ExprCase cp te ee) (p/ExprCase (shift-pred cp shift) (shift-expr te shift) (shift-expr ee shift)))
+        ((p/ExprFunc nm args) (p/ExprFunc nm (shift-exprs args 0 shift (pvec-empty)))))))
+
+  ;; Shift every column index in pr by -shift.
+  (def- shift-pred ((pr p/DwPred) (shift i64)) -> p/DwPred
+    (if (fx= shift 0) pr
+      (match pr
+        ((p/PredTrue) pr)
+        ((p/PredFalse) pr)
+        ((p/PredCmp op l r) (p/PredCmp op (shift-expr l shift) (shift-expr r shift)))
+        ((p/PredBetween e a b) (p/PredBetween (shift-expr e shift) (shift-expr a shift) (shift-expr b shift)))
+        ((p/PredIsNull e) (p/PredIsNull (shift-expr e shift)))
+        ((p/PredIsNotNull e) (p/PredIsNotNull (shift-expr e shift)))
+        ((p/PredPrefix ci pfx) (p/PredPrefix (fx- ci shift) pfx))
+        ((p/PredLike ci pat esc) (p/PredLike (fx- ci shift) pat esc))
+        ((p/PredIn e vs neg) (p/PredIn (shift-expr e shift) vs neg))
+        ((p/PredAnd l r) (p/PredAnd (shift-pred l shift) (shift-pred r shift)))
+        ((p/PredOr l r) (p/PredOr (shift-pred l shift) (shift-pred r shift)))
+        ((p/PredNot x) (p/PredNot (shift-pred x shift))))))
+
+  ;; Extract a sound total semi-filter over columns [lo, hi) (shifted by -shift) implied by pred.
+  ;; Sound for inner joins: pred == TriTrue => result == TriTrue, and total so skipped/unmatched rows never error.
+  (def dw-extract-side-pred ((pred p/DwPred) (lo i64) (hi i64) (shift i64)) -> (? p/DwPred)
+    (match pred
+      ((p/PredTrue) nil)
+      ((p/PredFalse) (p/PredFalse))
+      ((p/PredAnd l r)
+       (let ((lp (dw-extract-side-pred l lo hi shift)) (rp (dw-extract-side-pred r lo hi shift)))
+         (cond ((and (not (null lp)) (not (null rp))) (p/PredAnd lp rp))
+               ((not (null lp)) lp)
+               (t rp))))
+      ((p/PredOr l r)
+       (let ((lp (dw-extract-side-pred l lo hi shift)) (rp (dw-extract-side-pred r lo hi shift)))
+         (if (and (not (null lp)) (not (null rp))) (p/PredOr lp rp) nil)))
+      (_ (if (and (p/dw-pred-total-p pred) (pred-in-range-p pred lo hi)) (shift-pred pred shift) nil))))
+
+  ;; Output column count of pl if statically known from tables, else -1.
+  (def dw-plan-col-count ((tables (map str c/DwTable)) (pl p/DwPlan)) -> i64
+    (match pl
+      ((p/PlanScan tn proj _)
+       (if (not (map-has tables tn)) -1
+         (let* ((empty-sc (s/make-dwschema "" (pvec-empty) (pvec-empty) 0))
+                (nc (s/dw-schema-col-count (c/dwtable-schema (map-get-or tables tn (c/dw-table-from-stripes empty-sc (pvec-empty)))))))
+           (if (fx= (pvec-len proj) 0) nc (pvec-len proj)))))
+      ((p/PlanFilter inp _) (dw-plan-col-count tables inp))
+      ((p/PlanProject _ es _) (pvec-len es))
+      ((p/PlanHashAgg _ gcs aggs) (fx+ (pvec-len gcs) (pvec-len aggs)))
+      ((p/PlanHashJoin kind l r _ _ _ _)
+       (let ((ln (dw-plan-col-count tables l)))
+         (if (fx< ln 0) -1
+           (match kind
+             (p/JoinSemi ln) (p/JoinAnti ln) (p/JoinNullAwareAnti ln)
+             (_ (let ((rn (dw-plan-col-count tables r))) (if (fx< rn 0) -1 (fx+ ln rn))))))))
+      (_ -1)))
+
+  ;; Push a sound total filter pred into pl (merging into PlanScan when identity-projected, else wrapping PlanFilter).
+  (def dw-push-pred-plan ((tables (map str c/DwTable)) (pl p/DwPlan) (pred (? p/DwPred))) -> p/DwPlan
+    (if (null pred) pl
+      (match pl
+        ((p/PlanScan tn proj spred)
+         (if (not (map-has tables tn)) (p/PlanFilter pl pred)
+           (let* ((empty-sc (s/make-dwschema "" (pvec-empty) (pvec-empty) 0))
+                  (nc (s/dw-schema-col-count (c/dwtable-schema (map-get-or tables tn (c/dw-table-from-stripes empty-sc (pvec-empty)))))))
+             (if (or (fx= (pvec-len proj) 0)
+                     (and (fx= (pvec-len proj) nc) (id-proj-p proj 0 nc)))
+               (p/PlanScan tn proj (if (null spred) pred (p/PredAnd spred pred)))
+               (p/PlanFilter pl pred)))))
+        (_ (p/PlanFilter pl pred)))))
+
+  ;; True iff proj[i..n) is [i, i+1, ..., n-1].
+  (def- id-proj-p ((proj (pvec i64)) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (fx= (pvec-ref proj i) i) (id-proj-p proj (fx+ i 1) n)))))

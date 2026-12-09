@@ -807,6 +807,7 @@
       "rt_b_bytes_u16_at" "rt_b_bytes_u56_at" "rt_b_bytes_u16be_at" "rt_b_bytes_u32be_at" "rt_b_fxmulhi"
       "rt_b_i64_bit_raw" "rt_b_i64_popcnt" "rt_b_i64_ctz" "rt_b_i64_clz"
       "rt_b_bytes_byte" "rt_b_bytes_find_non_ascii" "rt_b_bytes_find_byte_in"
+      "rt_b_crc32_ieee_str" "rt_b_crc32_ieee_u8_vec" "rt_b_adler32_update" "rt_b_adler32_combine"
       "rt_b_bytes_find_json_special" "rt_b_bytes_skip_json_ws" "rt_b_bytes_find_html_special"
       "rt_w1d_strbuf_writable" "rt_w1d_in_nursery" "rt_w1d_vec_writable"
       "rt_b_i32_vec_ref" "rt_b_u8_vec_ref"
