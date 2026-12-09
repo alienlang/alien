@@ -1343,8 +1343,52 @@
                    (xa-air-ra-chk-arena-cfg-blks order (xa-air-ra-mfn-blks mfn) (vec-len (xa-air-ra-mfn-blks mfn))
                      acfg-id-map acfg-arena-in acfg-cstk-in errs16a)))
          (errs18 (xa-air-ra-chk-save-plan plan -1 csp-m gc-floor n-gc-slots owned-m target errs16))
-         (final-errs (reverse errs18)))
+         (errs19 (if (equal (xa-air-ra-tgt-name target) "aarch64")
+                   (xa-air-ra-chk-a64-csp-blks (vec-ref mfn 3) 0 (vec-len (vec-ref mfn 3)) counted-p plan errs18)
+                   errs18))
+         (final-errs (reverse errs19)))
     (list (null final-errs) final-errs)))
+
+;; AArch64 cold-safepoint kinds (W13-A): every MIR flag-256 instruction of blocks [i, n) is a flag-257 `l.alloc` or a
+;; clobber-free `call` / `call.u` / `call.rt` that kept its safepoint and call bits (never `call.clo`, `call.ext*`, a
+;; `nogc` or NHR-demoted call), and a plan holding a GC save slot needs a counted frame.
+(def xa-air-ra-chk-a64-csp-blks (blks i n counted-p plan errs)
+  (if (fx>= i n)
+    (if (and (not counted-p) (xa-air-ra-chk-plan-has-gc-p plan))
+      (cons "A64 cold-safepoint save plan holds a GC save slot in an uncounted frame" errs)
+      errs)
+    (let ((ms (vec-ref (vec-ref blks i) 4)))
+      (xa-air-ra-chk-a64-csp-blks blks (fx+ i 1) n counted-p plan
+        (xa-air-ra-chk-a64-csp-insts ms 0 (vec-len ms) errs)))))
+
+;; Per-instruction body of xa-air-ra-chk-a64-csp-blks over minsts[i, n).
+(def xa-air-ra-chk-a64-csp-insts (ms i n errs)
+  (if (fx>= i n)
+    errs
+    (let* ((mi (vec-ref ms i))
+           (op (vec-ref mi 0))
+           (fl (vec-ref mi 4))
+           (bad (and (not (fx= (fxand fl 256) 0))
+                     (not (if (equal op "l.alloc")
+                            (fx= (fxand fl 259) 257)
+                            (and (or (equal op "call") (equal op "call.u") (equal op "call.rt"))
+                                 (fx= (fxand fl 3) 3) (null (vec-ref mi 3))))))))
+      (xa-air-ra-chk-a64-csp-insts ms (fx+ i 1) n
+        (if bad (cons (cat "A64 cold safepoint on an ineligible instruction: " (str op)) errs) errs)))))
+
+;; True when a save plan `((pos (reg save-loc rk) ...) ...)` uses a GC save slot.
+(def xa-air-ra-chk-plan-has-gc-p (plan)
+  (cond
+    ((null plan) nil)
+    ((xa-air-ra-chk-ents-have-gc-p (cdr (car plan))) t)
+    (t (xa-air-ra-chk-plan-has-gc-p (cdr plan)))))
+
+;; True when one position's save entries use a GC save slot.
+(def xa-air-ra-chk-ents-have-gc-p (ents)
+  (cond
+    ((null ents) nil)
+    ((xa-air-ra-gc-slot-p (nth 1 (car ents))) t)
+    (t (xa-air-ra-chk-ents-have-gc-p (cdr ents)))))
 
 ;;; ============================================================================
 ;;; 10. Synthetic Stress Generator & M1 Benchmark Prototype
@@ -2473,6 +2517,48 @@
                            (null (nth 0 neg-raw-root)))))
     raw-root-ok))
 
+;; AArch64 cold-safepoint call fixture (W13-A): a `val`, an `i64` and an `f64` live across one MIR instruction `op`
+;; with flags `fl` and clobbers `clobs`, all three consumed after it.
+(def- xa-air-ra-bs-csp-a64-mfn (op fl clobs)
+  (xa-air-ra-mk-mfn "csp_a64"
+    (xa-air-list-to-vec
+      (list (xa-air-ra-mk-vreg 0 "v" "val") (xa-air-ra-mk-vreg 1 "n" "i64") (xa-air-ra-mk-vreg 2 "d" "f64")
+            (xa-air-ra-mk-vreg 3 "r" "val") (xa-air-ra-mk-vreg 4 "s" "i64")))
+    (xa-air-list-to-vec
+      (list (xa-air-ra-mk-mblk 0 "entry" t (list 0 1 2)
+              (xa-air-list-to-vec
+                (list (xa-air-ra-mk-minst op nil (list (xa-air-ra-mk-def 3 (list 'fixed "x0"))) clobs fl)
+                      (xa-air-ra-mk-minst "l.add"
+                        (list (xa-air-ra-mk-use 0 'any) (xa-air-ra-mk-use 1 'any) (xa-air-ra-mk-use 2 'any)
+                              (xa-air-ra-mk-use 3 'any))
+                        (list (xa-air-ra-mk-def 4 'any)) nil 0)
+                      (xa-air-ra-mk-minst "ret" (list (xa-air-ra-mk-use 4 (list 'fixed "x0"))) nil nil 0)))
+              nil nil)))
+    t nil nil))
+
+;; True when the post-RA checker rejects the allocation of the fixture with MIR instruction `op` / `fl` / `clobs`.
+(def- xa-air-ra-bs-csp-a64-rej-p (op fl clobs ta64)
+  (let ((m (xa-air-ra-bs-csp-a64-mfn op fl clobs)))
+    (null (nth 0 (xa-air-ra-check-result m ta64 (xa-air-ra-allocate m ta64))))))
+
+;; Bench-suite group (W13-A): an AArch64 cold-safepoint `call` (flags 259, no clobbers) keeps its three crossing values
+;; in caller-saved registers with GC (`val`) and raw (`i64`, `f64`) save slots in a counted frame and passes the
+;; post-RA checker, which rejects the flag on `call.clo`, on a call without its safepoint bit, on a call with clobbers
+;; and a GC save slot in a forged uncounted result.
+(def- xa-air-ra-bs-csp-a64 (ta64)
+  (let* ((mfn (xa-air-ra-bs-csp-a64-mfn "call" 259 nil))
+         (res (xa-air-ra-allocate mfn ta64))
+         (plan (xa-air-ra-res-save-plan res))
+         (ents (if (pairp plan) (cdr (car plan)) nil)))
+    (and (nth 0 (xa-air-ra-check-result mfn ta64 res))
+         (xa-air-ra-res-counted-p res)
+         (fx= (xa-list-len ents) 3)
+         (xa-air-ra-chk-ents-have-gc-p ents)
+         (xa-air-ra-bs-csp-a64-rej-p "call.clo" 259 nil ta64)
+         (xa-air-ra-bs-csp-a64-rej-p "call" 258 nil ta64)
+         (xa-air-ra-bs-csp-a64-rej-p "call" 259 '("x0") ta64)
+         (null (nth 0 (xa-air-ra-check-result mfn ta64 (xa-air-ra-t-res-with res 5 nil)))))))
+
 ;; Bench-suite group 13: cold-safepoint plan checker accepts real plans and rejects forged raw-save plans; a nogc cold
 ;; safepoint (flag 256 alone) keeps its frame uncounted, and a GC-capable one (flag 257) needs a counted frame.
 (def- xa-air-ra-bs-csp (tx64)
@@ -2765,6 +2851,7 @@
          (liv-eq-ok (nth 1 tcl))
          (raw-root-ok (xa-air-ra-bs-raw-root tx64))
          (csp-ok (xa-air-ra-bs-csp tx64))
+         (csp-a64-ok (xa-air-ra-bs-csp-a64 ta64))
          ;; 64- and 65-deep pure-copy chains: allocator and checker agree on the 64-hop copy-class limit.
          (cc-chain-ok (and (xa-air-ra-ccd-test-p)
                            (xa-air-ra-cc-chain-ok-p 64 tx64) (xa-air-ra-cc-chain-ok-p 65 tx64)
@@ -2782,7 +2869,8 @@
            (nth 0 b-air-x64) (nth 1 b-air-x64)
            (nth 0 b-air-a64) (nth 1 b-air-a64)
            arena-nested-ok arena-handler-ok arena-edge-ok catch-ok raw-sp-ok rpo-ok
-           alloca-ok tc-ok raw-root-ok liv-eq-ok csp-ok cc-chain-ok fast-ae-ok ce-ar-ok remat-ok remat-f64-ok loop-co-ok
+           alloca-ok tc-ok raw-root-ok liv-eq-ok csp-ok csp-a64-ok cc-chain-ok fast-ae-ok ce-ar-ok remat-ok remat-f64-ok
+           loop-co-ok
            (xa-air-ra-spill-homes-test)
            (xa-air-ra-compact-crossing-test tx64) (xa-air-ra-compact-crossing-test ta64)
            (null (nth 0 neg-chk))
@@ -2807,6 +2895,7 @@
       (list 'remat remat-ok)
       (list 'remat-f64 remat-f64-ok)
       (list 'loop-coalesce loop-co-ok)
+      (list 'csp-a64 csp-a64-ok)
       (list 'neg-caught (null (nth 0 neg-chk)))
       (list 'stress-x64 b-stress-x64)
       (list 'stress-a64 b-stress-a64))))

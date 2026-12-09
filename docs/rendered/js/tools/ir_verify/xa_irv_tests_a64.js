@@ -8039,7 +8039,10 @@ function xavRunA64Selftest(comp, td, rtA, verbose) {
                                                               xavA64NegR159bCases(),
                                                               append(
                                                                 xavA64NegR159bCasesB(),
-                                                                append(xavA64NegR159cCases(), append(xavA64NegR159cCasesB(), xavA64NegR181bCases()))
+                                                                append(
+                                                                  xavA64NegR159cCases(),
+                                                                  append(xavA64NegR159cCasesB(), append(xavA64NegR181bCases(), xavA64NegCspCases()))
+                                                                )
                                                               )
                                                             )
                                                           )
@@ -8095,7 +8098,10 @@ function xavRunA64Selftest(comp, td, rtA, verbose) {
                         xavA64R141cPosCases(),
                         append(
                           xavA64R159PosCases(),
-                          append(xavA64R159bPosCases(), append(xavA64R159cPosCases(), xavA64R181bPosCases()))
+                          append(
+                            xavA64R159bPosCases(),
+                            append(xavA64R159cPosCases(), append(xavA64R181bPosCases(), xavA64CspPosCases()))
+                          )
                         )
                       )
                     )
@@ -8108,23 +8114,34 @@ function xavRunA64Selftest(comp, td, rtA, verbose) {
       )
     )
   ));
-  const [okp, np, errp] = xavA64RunPosLoop(poss, rtA, rtB, 0n);
+  const [okp, np, errp] = xavA64RunPosLoop(poss, xavA64CspLegacyTbls(rtA), xavA64CspLegacyTbls(rtB), 0n);
   if ((okp === null)) {
     return [null, 0n, np, null, errp];
   } else {
-    const [okn, nn, errn] = xavA64RunNegLoop(negs, rtA, rtB, 0n);
+    const [okn, nn, errn] = xavA64RunNegLoop(negs, xavA64CspLegacyTbls(rtA), xavA64CspLegacyTbls(rtB), 0n);
     if ((okn === null)) {
       return [null, nn, np, null, errn];
     } else {
-      const [okct, nct, errct] = xavA64RunCtSimdLoop(xavA64CtSimdCases(), rtA, 0n);
-      if ((okct === null)) {
-        return [null, nn, np, null, errct];
+      const rc = xavA64CspRunReal(comp, td, rtA);
+      if (stringp(rc)) {
+        return [null, nn, np, null, rc];
       } else {
-        const [okr, rf, ri, logs, errr] = xavA64RunRealDumps(comp, td, rtA, rtB, verbose);
-        if ((okr === null)) {
-          return [null, nn, np, logs, errr];
+        const [okct, nct, errct] = xavA64RunCtSimdLoop(xavA64CtSimdCases(), rtA, 0n);
+        if ((okct === null)) {
+          return [null, nn, np, null, errct];
         } else {
-          return [true, al_wrap((nn + nct)), np, logs, ("a64_fns=" + al_str(rf) + " a64_insts=" + al_str(ri))];
+          const [okr, rf, ri, logs, errr] = xavA64RunRealDumps(comp, td, rtA, rtB, verbose);
+          if ((okr === null)) {
+            return [null, nn, np, logs, errr];
+          } else {
+            return [
+              true,
+              al_wrap((al_wrap((nn + nct)) + rc)),
+              np,
+              logs,
+              ("a64_fns=" + al_str(rf) + " a64_insts=" + al_str(ri))
+            ];
+          }
         }
       }
     }

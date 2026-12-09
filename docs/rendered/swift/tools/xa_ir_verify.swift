@@ -46,6 +46,7 @@ func xavPrintHelp() -> Any? {
     print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)")
     print("  --compiler <path>   Compiler binary (default: next to this executable)")
     print("  --legacy-dump       Accept historical -v1 MIR dump roots (reserved; no gate passes it)")
+    print("  --strict-binding    Reject an AArch64 csp-v1 AIR binding the post-emission passes left inconsistent")
     print("  --image <exe>       Verify linked x86-64 ELF against --air-file <dump> (rt-air-v1) or inspect layout with --x64-edge-table")
     print("  --x64-edge-table    Print the x86-64 lowering edge table and check that every row is well formed")
     print("  --verbose, -v       Print per-target verification details")
@@ -270,6 +271,8 @@ func xavParseArgsLoop(_ args: XaiStrList, _ cfg: XaiCfgMap) -> (Bool, Any) {
             }
         } else if a == "--legacy-dump" {
             return xavParseArgsLoop(rem, cfg.merging(["legacy-dump": true]) { _, new in new })
+        } else if a == "--strict-binding" {
+            return xavParseArgsLoop(rem, cfg.merging(["strict-binding": true]) { _, new in new })
         } else if a == "--image" {
             if (rem == nil || cfg["image"] != nil) {
                 return (nil, "expected one --image <exe>")
@@ -823,7 +826,9 @@ func xaCliMain() -> Any? {
             return xavRunCtMode(cfg, t0)
         } else if cfg["air-file"] != nil {
             let ap = cfg["air-file"]
-            let rtTbls = xavMakeRtTablesOpts(cfg["strict-unpriv"])
+            let rt0 = xavMakeRtTablesOpts(cfg["strict-unpriv"])
+            let rt1 = (cfg["legacy-dump"] != nil ? xavA64CspLegacyTbls(rt0) : rt0)
+            let rtTbls = (cfg["strict-binding"] != nil ? xavA64CspStrictTbls(rt1) : rt1)
             let (ok, msg, af, mf, mi) = xavA64VerifyAirFileRt(ap, rtTbls)
             if ok != nil {
                 return xavFinish(

@@ -47,6 +47,7 @@ xav_print_help() ->
     print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)"),
     print("  --compiler <path>   Compiler binary (default: next to this executable)"),
     print("  --legacy-dump       Accept historical -v1 MIR dump roots (reserved; no gate passes it)"),
+    print("  --strict-binding    Reject an AArch64 csp-v1 AIR binding the post-emission passes left inconsistent"),
     print("  --image <exe>       Verify linked x86-64 ELF against --air-file <dump> (rt-air-v1) or inspect layout with --x64-edge-table"),
     print("  --x64-edge-table    Print the x86-64 lowering edge table and check that every row is well formed"),
     print("  --verbose, -v       Print per-target verification details"),
@@ -265,14 +266,17 @@ xav_parse_args_loop(Args, Cfg) ->
                                                                                                 end;
                                                                                                 false -> case (A =:= "--legacy-dump") of
                                                                                                     true -> xav_parse_args_loop(Rem, al_put(Cfg, "legacy-dump", true));
-                                                                                                    false -> case (A =:= "--image") of
-                                                                                                        true -> case ((Rem =:= nil orelse Rem =:= []) orelse al_truthy(maps:get("image", Cfg, nil))) of
-                                                                                                            true -> al_cons(nil, "expected one --image <exe>");
-                                                                                                            false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "image", al_car(Rem)))
-                                                                                                        end;
-                                                                                                        false -> case (A =:= "--x64-edge-table") of
-                                                                                                            true -> xav_parse_args_loop(Rem, al_put(Cfg, "x64-edge-table", true));
-                                                                                                            false -> al_cons(nil, ("unknown argument: " ++ A))
+                                                                                                    false -> case (A =:= "--strict-binding") of
+                                                                                                        true -> xav_parse_args_loop(Rem, al_put(Cfg, "strict-binding", true));
+                                                                                                        false -> case (A =:= "--image") of
+                                                                                                            true -> case ((Rem =:= nil orelse Rem =:= []) orelse al_truthy(maps:get("image", Cfg, nil))) of
+                                                                                                                true -> al_cons(nil, "expected one --image <exe>");
+                                                                                                                false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "image", al_car(Rem)))
+                                                                                                            end;
+                                                                                                            false -> case (A =:= "--x64-edge-table") of
+                                                                                                                true -> xav_parse_args_loop(Rem, al_put(Cfg, "x64-edge-table", true));
+                                                                                                                false -> al_cons(nil, ("unknown argument: " ++ A))
+                                                                                                            end
                                                                                                         end
                                                                                                     end
                                                                                                 end
@@ -949,7 +953,15 @@ xa_cli_main() ->
                                             true -> xav_run_ct_mode(Cfg, T0);
                                             false -> case (not al_null(maps:get("air-file", Cfg, nil))) of
                                                 true -> Ap = maps:get("air-file", Cfg, nil),
-                                                RtTbls = xav_make_rt_tables_opts(maps:get("strict-unpriv", Cfg, nil)),
+                                                Rt0 = xav_make_rt_tables_opts(maps:get("strict-unpriv", Cfg, nil)),
+                                                Rt1 = case al_truthy(maps:get("legacy-dump", Cfg, nil)) of
+                                                    true -> xav_a64_csp_legacy_tbls(Rt0);
+                                                    false -> Rt0
+                                                end,
+                                                RtTbls = case al_truthy(maps:get("strict-binding", Cfg, nil)) of
+                                                    true -> xav_a64_csp_strict_tbls(Rt1);
+                                                    false -> Rt1
+                                                end,
                                                 {values, Ok, Msg, Af, Mf, Mi} = xav_a64_verify_air_file_rt(Ap, RtTbls),
                                                 case al_truthy(Ok) of
                                                     true ->

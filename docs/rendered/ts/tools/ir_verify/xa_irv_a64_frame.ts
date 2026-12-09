@@ -137,7 +137,8 @@ function xavA64TcPlainLoadP(ins: readonly unknown[], toff: bigint): boolean {
  * or 0 otherwise.
  */
 export function xavT2FnInBytes(fent: unknown, lmod: unknown): bigint {
-  if (((lmod === null) || (!(pairp(fent) && (xavListLen(fent) === 7n))))) {
+  const rawLmod = xavA64CspRawLmod(lmod);
+  if (((rawLmod === null) || (!(pairp(fent) && (xavListLen(fent) === 7n))))) {
     return 0n;
   } else {
     const t2 = xavT2FindSection(nth(6n, fent));
