@@ -2854,6 +2854,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             300L
         ),
         xrtCmdJob(
+            "native-elf-diet",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/native_elf_diet_test.aln", null),
+            env,
+            wd,
+            180L
+        ),
+        xrtCmdJob(
             "wasm32-serial-par-r6",
             "",
             xrtAlnScript(repo, "tests/multi_target/wasm32_serial_par_r6_test.aln", null),

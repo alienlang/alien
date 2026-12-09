@@ -998,13 +998,13 @@ private fun xaBeA64RtDataShaken(bcloRefs: Any?, jitSyms: Any?, liveLbls: Any?): 
     }
 }
 
-// Route the original ABI entries to any standalone alternatives retained by the runtime walk.
+// Route the original ABI entries to retained standalone alternatives when the original entry is absent from `fns`.
 private fun xaBeA64StandaloneJitStubs(alts: Any?, fns: Any?, acc: Any?): Any? {
     if (alts == null) {
         return acc
     } else {
         val edge = alts.first
-        val next = if (xaAirRtFindFn(fns, edge.second) != null) Pair(listOf("lbl", edge.first), Pair(listOf("b", edge.second), acc)) else acc
+        val next = if (xaAirRtFindFn(fns, edge.second) != null && !(xaAirRtFindFn(fns, edge.first) != null)) Pair(listOf("lbl", edge.first), Pair(listOf("b", edge.second), acc)) else acc
         return xaBeA64StandaloneJitStubs(alts.second, fns, next)
     }
 }
