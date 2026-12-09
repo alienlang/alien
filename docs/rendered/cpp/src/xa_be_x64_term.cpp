@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 115 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -761,6 +761,29 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Split `ret` operands into GPR return items and FP/SIMD return items while preserving vector types.
+/// Count GPR return lanes of `rets` (FP/SIMD reps return in XMM regs), matching `xa-be-x64-partition-ret-args`.
+[[nodiscard]] AlVal xa_be_x64_ret_gpr_count(auto rets, auto n) {
+  if (al_is_null(rets)) {
+    return n;
+  } else {
+    const auto r0 = al_head(rets);
+    const auto rty = [&]() -> AlVal {
+      if (al_is_null(r0)) {
+        return "val";
+      } else if (al_is_pair(r0)) {
+        return r0;
+      } else {
+        return al_str(r0);
+      }
+    }();
+    const auto rk = xa_air_ra_rep_kind(xa_air_ra_norm_rep(rty));
+    return xa_be_x64_ret_gpr_count(
+      al_tail(rets),
+      al_if((al_eq(rk, al_sym("fp")) || al_eq(rk, al_sym("simd"))), [&]() { return n; }, [&]() { return al_fx_add(n, int64_t{1}); })
+    );
+  }
+}
+
 [[nodiscard]] AlVal xa_be_x64_partition_ret_args(auto args, auto rets, auto valtbl, auto gacc, auto facc) {
   if (al_is_null(args)) {
     return al_cons(al_reverse(gacc), al_reverse(facc));
@@ -1011,10 +1034,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto st3 = xa_be_x64_load_imm_typed_args(imm_items, loc_map, vmap, fr, data_map, st2);
     const auto frameless_p = xa_be_x64_fr_frameless_p(fr);
     const auto st4 = [&]() -> AlVal {
-      if (al_truthy(no_tc_p)) {
+      if (al_truthy(no_tc_p) || al_truthy(raw_mv_p)) {
         return st3;
-      } else if (al_truthy(raw_mv_p)) {
-        return xa_be_x64_emit(al_list(int64_t{70}, int64_t{11}, int64_t{224}), st3);
       } else {
         [[maybe_unused]] const auto _x_th_1 = st3;
         [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{4}, int64_t{11}, ng), _x_th_1);

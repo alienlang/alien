@@ -278,7 +278,7 @@
   (def- compute-base-score ((y f64-vec) (w f64-vec) (n i64) (loss i64) (max-y f64) (max-w f64)) -> f64
     (let* ((_ (if (not (f64> max-w 0.0)) (error "gbdt-fit: total weight must be positive") 0))
            (mean-y
-             (if (and (f64> max-w 1e-100) (f64< max-w 1e100) (f64< max-y 1e100))
+             (if (and (f64> max-w 1e-100) (f64< max-w 1e100) (f64> max-y 1e-100) (f64< max-y 1e100))
                (let* ((s (weighted-y-sum y w 0 n 0.0 0.0))
                       (wy (at s 0))
                       (ws (at s 1)))
@@ -517,11 +517,15 @@
   (def- pow2-ceil ((x f64) (s f64)) -> f64
     (if (or (not (f64< s x)) (not (f64< s 8.98846567431158e307))) s (pow2-ceil x (f64* s 2.0))))
 
-  ;; Scale weights so max-w <= 2 (exact power-of-two divide when max-w > 1, keeping in-range Newton steps
-  ;; bit-identical) or max-w = 1 (max-w < 1e-100), and floor min-h at the smallest positive f64.
+  ;; Largest power of two s <= x (0 < x < 1), floored at 2^-1074 so s stays positive.
+  (def- pow2-floor ((x f64) (s f64)) -> f64
+    (if (or (not (f64> s x)) (not (f64> s 5e-324))) s (pow2-floor x (f64* s 0.5))))
+
+  ;; Scale weights by exact power-of-two (max-w > 1 via pow2-ceil, 0 < max-w < 0.5 via pow2-floor)
+  ;; so max-w stays in [0.5, 2], keeping in-range Newton steps bit-identical, and floor min-h at 5e-324.
   (def- normalize-weights ((w f64-vec) (n i64) (max-w f64) (l2 f64) (min-h f64)) -> vec
     (let* ((s (cond ((f64> max-w 1.0) (pow2-ceil max-w 1.0))
-                    ((and (f64> max-w 0.0) (f64< max-w 1e-100)) max-w)
+                    ((and (f64> max-w 0.0) (f64< max-w 0.5)) (pow2-floor max-w 1.0))
                     (t 1.0)))
            (sc (not (f64= s 1.0)))
            (ws (if sc (scale-f64-div w (f64-vec-make n 0.0) s 0 n) w))
