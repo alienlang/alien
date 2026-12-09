@@ -147,6 +147,27 @@
 (def- pack-disk-w2 ((work str) (out-img str) (svn i64) (variant str)) -> (vec any) (!fs-ro !exec)
   (pack-disk-w2-kern work (cat work "/unified.elf") out-img svn variant))
 
+;; Pack a Capstone Wave-3 disk image using the specified kernel ELF, display, alien-pic, nic_drv, optional alien-ai.
+(def- pack-disk-w3-kern ((work str) (kern str) (out-img str) (svn i64) (variant str) (with-ai bool)) -> (vec any) (!fs-ro !exec)
+  (let ((base (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                    "--pack-disk" out-img
+                    "--kernel" kern
+                    "--init" (cat work "/cap_init.elf")
+                    "--blk" (cat work "/cap_blk.elf")
+                    "--files" (cat work "/cap_files.elf")
+                    "--display" (cat work "/cap_display.elf")
+                    "--alienpic" (cat work "/cap_alienpic.elf")
+                    "--nic" (cat work "/cap_nic.elf")
+                    "--svn" (str svn)
+                    "--variant" variant)))
+    (sh/exec-timeout 60 nil
+      (if with-ai (append base (list "--alienai" (cat work "/cap_alienai.elf"))) base)
+      "")))
+
+;; Pack a Capstone Wave-3 primary disk image with the clean release unified.elf.
+(def- pack-disk-w3 ((work str) (out-img str) (svn i64) (variant str)) -> (vec any) (!fs-ro !exec)
+  (pack-disk-w3-kern work (cat work "/unified.elf") out-img svn variant nil))
+
 ;; True when P6 320x200 RGB PPM byte string b has exact pixel (r,g,b) at (x,y).
 (def- ppm-px-eq ((b str) (x i64) (y i64) (r i64) (g i64) (bl i64)) -> bool
   (let ((off (fx+ 15 (fx* (fx+ (fx* y 320) x) 3))))
@@ -247,16 +268,20 @@
                 (let ((clean-ok (and (fx= (at rnm 0) 0)
                                      (not (has-sub syms "capstone_run_w"))
                                      (not (has-sub syms "w2_"))
+                                     (not (has-sub syms "w3_"))
+                                     (not (has-sub syms "nb_test_"))
                                      (not (has-sub syms "g_test_")))))
-                  (report clean-ok "build: release unified.elf has zero Wave-1/Wave-2 test symbols"
-                          (if clean-ok "0 capstone_run_w / w2_ / g_test_ symbols" (why rnm))))))
+                  (report clean-ok "build: release unified.elf has zero Wave-1/2/3 test symbols"
+                          (if clean-ok "0 capstone_run_w / w2_ / w3_ / nb_test_ / g_test_ symbols" (why rnm))))))
          (raw-elf (read-file elf-path))
          (bytes-ok (and (fx> (len raw-elf) 0)
                         (not (has-sub raw-elf "CAPSTONE_NEG"))
                         (not (has-sub raw-elf "neg5d_"))
-                        (not (has-sub raw-elf "unknown_w2_mode"))))
+                        (not (has-sub raw-elf "unknown_w2_mode"))
+                        (not (has-sub raw-elf "unknown_w3_mode"))))
          (st1b (report bytes-ok "build: release unified.elf raw binary has zero test marker strings"
-                       (if bytes-ok "0 CAPSTONE_NEG / neg5d_ / unknown_w2_mode strings" "found test marker in unified.elf")))
+                       (if bytes-ok "0 CAPSTONE_NEG / neg5d_ / unknown_w2_mode / unknown_w3_mode strings"
+                         "found test marker in unified.elf")))
          (rmir (sh/exec-timeout 60 nil
                  (list "build/alien-run" "--lib-dir" "lib"
                        "examples/alien_os/unified_x64/build_unified.aln" "--check-mir" work) ""))
@@ -817,6 +842,206 @@
               (append (check-wave2-neg5e work w2-img)
                       (check-wave2-kern work w2-test-img))))))
 
+;; ---- Phase 7: Wave-3 Full Vertical Slice, NEG-5C/0x0302, NEG-6, NEG-7/7D, NEG-8/K18, NEG-9 & CLI ----
+
+;; Verify Wave-3 VMM CLI strictness guards (exit 2 on invalid --net-udp-peer / --net-peer-silent / --inject-net-tx-hold).
+(def- check-wave3-cli ((work str)) -> (list sym) (!io !fs-ro !exec)
+  (let* ((bin (cat work "/kvm_unified"))
+         (kern (cat work "/unified.elf"))
+         (r1 (sh/exec-timeout 10 nil (list bin "--kernel" kern "--net-udp-peer" "10.42.0.1:4242") ""))
+         (r2 (sh/exec-timeout 10 nil (list bin "--kernel" kern "--capstone" "--net-udp-peer" "999.0.0.1:4242") ""))
+         (r3 (sh/exec-timeout 10 nil (list bin "--kernel" kern "--capstone" "--net-udp-peer" "10.42.0.1:0") ""))
+         (r4 (sh/exec-timeout 10 nil (list bin "--kernel" kern "--capstone" "--net-udp-peer" "10.42.0.1:99999") ""))
+         (r5 (sh/exec-timeout 10 nil (list bin "--kernel" kern "--capstone" "--net-udp-peer" "bad") ""))
+         (r6 (sh/exec-timeout 10 nil (list bin "--kernel" kern "--capstone" "--net-udp-peer" "10.42.0.1:4242" "--net-echo") ""))
+         (r7 (sh/exec-timeout 10 nil (list bin "--kernel" kern "--capstone" "--net-udp-peer" "10.42.0.1:4242" "--net-udp-peer" "10.42.0.1:4242") ""))
+         (r8 (sh/exec-timeout 10 nil (list bin "--kernel" kern "--net-peer-silent") ""))
+         (r9 (sh/exec-timeout 10 nil (list bin "--kernel" kern "--inject-net-tx-hold") "")))
+    (list
+      (report (and (fx= (at r1 0) 2) (fx= (at r8 0) 2) (fx= (at r9 0) 2))
+              "cli: Wave-3 --net-udp-peer / --net-peer-silent / --inject-net-tx-hold without --capstone -> exit 2" "")
+      (report (and (fx= (at r2 0) 2) (fx= (at r3 0) 2) (fx= (at r4 0) 2) (fx= (at r5 0) 2))
+              "cli: Wave-3 malformed --net-udp-peer IP/port -> exit 2" "")
+      (report (and (fx= (at r6 0) 2) (fx= (at r7 0) 2))
+              "cli: Wave-3 --net-udp-peer mutually exclusive with --net-echo & duplicate rejected -> exit 2" ""))))
+
+;; Verify Wave-3 full 4-vCPU release vertical slice, VirtIO-Net 6-GPA check, Region-3 export.log & w3_pos.ppm oracle.
+(def- check-wave3-pos ((work str) (w3-img str)) -> (list sym) (!io !fs !fs-ro !exec)
+  (let* ((flp (cat work "/floor_w3_pos.bin"))
+         (ppm (cat work "/w3_pos.ppm"))
+         (_ (progn (rm-floor flp) (write-floor flp 1)))
+         (r1 (run-vmm work w3-img flp
+                      (list "--scanout-ppm" ppm
+                            "--net-udp-peer" "10.42.0.1:4242"
+                            "--input-event" "1:18:1" "--input-event" "1:18:0"
+                            "--input-event" "1:15:1" "--input-event" "1:15:0"
+                            "--input-event" "1:28:1" "--input-event" "1:28:0"
+                            "--input-delay-ms" "450")))
+         (out1 (at r1 1))
+         (err1 (at r1 2))
+         (fl1 (read-floor-svn flp))
+         (ok1 (and (fx= (at r1 0) 0)
+                   (has-sub out1 "CAPSTONE_STAGE1_OK svn=2")
+                   (has-sub out1 "CAPSTONE_W3_OK handle=")
+                   (has-sub out1 "receipt_len=48")
+                   (has-sub out1 "space3_oid=1")
+                   (has-sub err1 "net_tx=1")
+                   (has-sub err1 "net_rx=1")
+                   (has-sub err1 "echoed=1")
+                   (has-sub err1 "udp_rx=1")
+                   (fx= fl1 2)))
+         (st1 (report ok1 "w3-pos: 4-vCPU Wave-3 vertical slice (release unified.elf, floor 1->2, receipt_len=48, udp_rx=1)"
+                      (if ok1 (cat "floor=" (str fl1)) (cat (s/trim out1) " / " (why r1)))))
+         (gpa-ok (and (fx= (at r1 0) 0) (has-sub err1 "vnet_gpa_ok=1")))
+         (st-gpa (report gpa-ok "w3-pos: VirtIO-Net 6-GPA bring-up check (RXQ+0x000/0x080/0x100 & TXQ+0x400/0x480/0x500)"
+                         (if gpa-ok "vnet_gpa_ok=1" (why r1))))
+         (rv (sh/exec-timeout 60 nil
+               (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                     "--verify-fs-region" w3-img) ""))
+         (vout (at rv 1))
+         (sp3 (lines-matching (s/split-lines vout) "space=3 " nil))
+         (okv (and (fx= (at rv 0) 0)
+                   (has-sub vout "etc/os-release")
+                   (has-sub vout "sunset.ppm")
+                   (fx= (length sp3) 1)
+                   (has-sub (car sp3) "label=export.log")
+                   (has-sub (car sp3) "cls=1")
+                   (has-sub (car sp3) "sinks=23")))
+         (st2 (report okv "w3-pos: host --verify-fs-region (Space 1 os-release, Space 2 sunset.ppm, Space 3 export.log cls=1 sinks=23)"
+                      (if okv "" (why rv))))
+         (raw (if (sh/file-p ppm) (read-file ppm) ""))
+         (ppm-ok (and (fx= (len raw) 192015)
+                      (equal (sub raw 0 15) "P6\n320 200\n255\n")
+                      (ppm-px-eq raw 10 10 16 96 128)
+                      (ppm-px-eq raw 100 50 255 179 0)
+                      (ppm-px-eq raw 10 140 0 230 118)
+                      (ppm-px-eq raw 10 167 0 230 118)
+                      (ppm-px-eq raw 0 168 255 255 255)
+                      (ppm-px-eq raw 8 172 255 255 255)
+                      (ppm-px-eq raw 150 184 0 137 123)
+                      (ppm-px-eq raw 260 184 105 240 174)
+                      (ppm-px-eq raw 251 186 0 37 26)
+                      (ppm-px-eq raw 0 199 255 255 255)))
+         (st3 (report ppm-ok "w3-pos: w3_pos.ppm scanout oracle (192,015 B P6 320x200 + green success bar + trusted overlay)"
+                      (if ppm-ok "192015 B verified" (cat "len=" (str (len raw)))))))
+    (list st1 st-gpa st2 st3)))
+
+;; Run Wave-3 NEG-5C/0x0302 and NEG-6A/B/C kernel adversarial suites on unified_test.elf.
+(def- check-wave3-neg56 ((work str) (neg-probe-img str) (cls2-img str)) -> (list sym) (!io !fs !fs-ro !exec)
+  (let* ((flp1 (cat work "/floor_w3_n5c.bin"))
+         (flp2 (cat work "/floor_w3_n6ab.bin"))
+         (flp3 (cat work "/floor_w3_n6c.bin"))
+         (_ (progn (rm-floor flp1) (write-floor flp1 1)))
+         (_ (progn (rm-floor flp2) (write-floor flp2 1)))
+         (_ (progn (rm-floor flp3) (write-floor flp3 1)))
+         (r1 (run-vmm-test work neg-probe-img flp1 (list "--capstone-test" "neg5c_net" "--net-udp-peer" "10.42.0.1:4242")))
+         (ok1 (and (fx= (at r1 0) 0)
+                   (has-sub (at r1 1) "CAPSTONE_NEG5C_NET_OK theft_live=1 theft_badgen=1 h1_ok=1 replay_revoked=1 remint_aba=1 op0302_nosys=1")
+                   (has-sub (at r1 2) "udp_rx=2")))
+         (r2 (run-vmm-test work neg-probe-img flp2 (list "--capstone-test" "neg6_ssrf" "--net-udp-peer" "10.42.0.1:4242")))
+         (ok2 (and (fx= (at r2 0) 0)
+                   (has-sub (at r2 1) "CAPSTONE_NEG6_SSRF_OK meta=1 loopback=1 lan_ungranted=1 alien_ai_zone=1 witness=1")
+                   (has-sub (at r2 2) "udp_rx=0")))
+         (r3 (run-vmm-test work cls2-img flp3 (list "--capstone-test" "neg6_cls2" "--net-udp-peer" "10.42.0.1:4242")))
+         (ok3 (and (fx= (at r3 0) 0)
+                   (has-sub (at r3 1) "CAPSTONE_NEG6_CLS2_OK cls2_denied=1 dom_hwm=2 h_live=1 meta_epoch_stale=1")
+                   (has-sub (at r3 2) "udp_rx=0"))))
+    (list
+      (report ok1 "NEG-5C/0x0302: alien-ai live+wrong-gen anti-oracle, replay/remint ABA, 0x0302 ERR_NOSYS (udp_rx=2)"
+              (if ok1 "" (cat (s/trim (at r1 1)) " / " (why r1))))
+      (report ok2 "NEG-6(A/B): SSRF 169.254/127/192.168 + alien-ai untrusted=1 stage=zone + witness (udp_rx=0)"
+              (if ok2 "" (cat (s/trim (at r2 1)) " / " (why r2))))
+      (report ok3 "NEG-6(C): secret.ppm conf_cls=2 pre-burn prov merge (dom_hwm=2) + h live + epoch stale (udp_rx=0)"
+              (if ok3 "" (cat (s/trim (at r3 1)) " / " (why r3)))))))
+
+;; Run Wave-3 NEG-7/7D (net, silent, txhold), NEG-8 (nic_drv + pool contention), & NEG-9 (4-vCPU SMP + cold reboot).
+(def- check-wave3-neg789 ((work str) (w3-test-img str) (w3-neg9-img str)) -> (list sym) (!io !fs !fs-ro !exec)
+  (let* ((flp1 (cat work "/floor_w3_n7.bin"))
+         (flp2 (cat work "/floor_w3_n7s.bin"))
+         (flp3 (cat work "/floor_w3_n7h.bin"))
+         (flp4 (cat work "/floor_w3_n8.bin"))
+         (flp5 (cat work "/floor_w3_n9.bin"))
+         (_ (progn (rm-floor flp1) (write-floor flp1 1)))
+         (_ (progn (rm-floor flp2) (write-floor flp2 1)))
+         (_ (progn (rm-floor flp3) (write-floor flp3 1)))
+         (_ (progn (rm-floor flp4) (write-floor flp4 1)))
+         (_ (progn (rm-floor flp5) (write-floor flp5 1)))
+         (r1 (run-vmm-test work w3-test-img flp1 (list "--capstone-test" "neg7_net" "--net-udp-peer" "10.42.0.1:4242")))
+         (ok1 (and (fx= (at r1 0) 0)
+                   (has-sub (at r1 1) "CAPSTONE_NEG7_NET_OK neg7abc=1 indep=1 dial0300=1 sat=1 stale_rel=1 mconn=1 preburn=1 races=1 r14a=1 respawn=1 kt_drain=1")))
+         (r2 (run-vmm-test work w3-test-img flp2
+                           (list "--capstone-test" "neg7_silent" "--net-udp-peer" "10.42.0.1:4242" "--net-peer-silent")))
+         (ok2 (and (fx= (at r2 0) 0)
+                   (has-sub (at r2 1) "CAPSTONE_NEG7_SILENT_OK timeout1=1 r14b_peer_prov=1 refund=1 retry_admitted=1")
+                   (has-sub (at r2 2) "udp_rx=2")))
+         (r3 (run-vmm-test work w3-test-img flp3
+                           (list "--capstone-test" "neg7_txhold" "--net-udp-peer" "10.42.0.1:4242" "--inject-net-tx-hold")))
+         (ok3 (and (fx= (at r3 0) 0)
+                   (has-sub (at r3 1) "CAPSTONE_NEG7_TXHOLD_OK draining_retained=1 second_refused=1 post_retire_ok=1")))
+         (r4 (run-vmm-test work w3-test-img flp4 (list "--capstone-test" "neg8_nic" "--net-udp-peer" "10.42.0.1:4242")))
+         (ok4 (and (fx= (at r4 0) 0)
+                   (has-sub (at r4 1) "CAPSTONE_NEG8_NIC_OK burst8=1 pool64=1 v3_zero_dma=1 k18=1 slot_sm=1 cut2_close=1 egress_bump=1")
+                   (has-sub (at r4 2) "udp_rx=8")
+                   (has-sub (at r4 2) "vnet_gpa_ok=1")))
+         (r5 (run-vmm-test work w3-neg9-img flp5 (list "--capstone-test" "neg9_smp" "--net-udp-peer" "10.42.0.1:4242")))
+         (ok5 (and (fx= (at r5 0) 0)
+                   (has-sub (at r5 1) "CAPSTONE_NEG9_SMP_OK crash_g1=1 stale_g1=1 kill_g2=1 lazy_move_conserved=1 blk_respawn_rebind=1 readback=1")))
+         (rv9 (sh/exec-timeout 60 nil
+                (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                      "--verify-fs-region" w3-neg9-img) ""))
+         (ok9-fs (and ok5 (fx= (at rv9 0) 0) (has-sub (at rv9 1) "label=neg9.log")))
+         (r5b (if ok9-fs
+                (run-vmm-test work w3-neg9-img flp5
+                              (list "--net-udp-peer" "10.42.0.1:4242"
+                                    "--input-event" "1:18:1" "--input-event" "1:18:0"
+                                    "--input-event" "1:15:1" "--input-event" "1:15:0"
+                                    "--input-event" "1:28:1" "--input-event" "1:28:0"
+                                    "--input-delay-ms" "450"))
+                (vec -1 "" "")))
+         (rv9b (if (fx= (at r5b 0) 0)
+                 (sh/exec-timeout 60 nil
+                   (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                         "--verify-fs-region" w3-neg9-img) "")
+                 (vec -1 "" "")))
+         (ok9-reb (and ok9-fs (fx= (at r5b 0) 0) (has-sub (at r5b 1) "CAPSTONE_W3_OK")
+                       (fx= (at rv9b 0) 0) (has-sub (at rv9b 1) "label=neg9.log")
+                       (has-sub (at rv9b 1) "label=export.log"))))
+    (list
+      (report ok1 "NEG-7/7D(net): moved-page A/B/C, OBJ_SPAWN vs NETBROKER, 0x0300, sat, stale_rel, mconn, preburn, races, R14a, respawn, kt_drain"
+              (if ok1 "" (cat (s/trim (at r1 1)) " / " (why r1))))
+      (report ok2 "NEG-7D(silent): --net-peer-silent R14-03(b) PEER prov merge + vdev_reset refund + fresh retry (udp_rx=2)"
+              (if ok2 "" (cat (s/trim (at r2 1)) " / " (why r2))))
+      (report ok3 "NEG-7D(txhold): --inject-net-tx-hold NB_DRAINING credit retention + 2nd refused + post-retire ok"
+              (if ok3 "" (cat (s/trim (at r3 1)) " / " (why r3))))
+      (report ok4 "NEG-8(nic) + wave3_net_pool_contention_test: 8x round-trips (pool=64), V3 zero-DMA, K18, slot SM, Cut-2 close"
+              (if ok4 "" (cat (s/trim (at r4 1)) " / " (why r4))))
+      (report ok5 "NEG-9(smp): 4-vCPU crash/kill/reclaim/respawn + lazy-move conservation + blk_drv respawn/rebind + readback"
+              (if ok5 "" (cat (s/trim (at r5 1)) " / " (why r5))))
+      (report ok9-reb "NEG-9(reboot): cold KVM reboot preserves neg9.log + appends export.log in Space 3 (--verify-fs-region)"
+              (if ok9-reb "" (cat (s/trim (at r5b 1)) " / rv9b=" (s/trim (at rv9b 1)) " / " (why rv9b)))))))
+
+;; Pack all Wave-3 disk images and execute the complete Wave-3 positive, adversarial, and CLI test suites.
+(def- check-wave3 ((work str)) -> (list sym) (!io !fs !fs-ro !exec)
+  (let* ((w3-img (cat work "/capstone_w3_pos.img"))
+         (w3-test-img (cat work "/capstone_w3_test.img"))
+         (w3-neg9-img (cat work "/capstone_w3_neg9.img"))
+         (neg-probe-img (cat work "/capstone_neg_probe.img"))
+         (cls2-img (cat work "/capstone_w3_cls2.img"))
+         (tkern (cat work "/unified_test.elf"))
+         (rp1 (pack-disk-w3 work w3-img 2 "normal"))
+         (rp2 (pack-disk-w3-kern work tkern w3-test-img 2 "normal" nil))
+         (rp3 (pack-disk-w3-kern work tkern w3-neg9-img 2 "normal" nil))
+         (rp4 (pack-disk-w3-kern work tkern neg-probe-img 2 "normal" t))
+         (rp5 (pack-disk-w3-kern work tkern cls2-img 2 "neg6c_cls2" nil)))
+    (if (or (not (fx= (at rp1 0) 0)) (not (fx= (at rp2 0) 0)) (not (fx= (at rp3 0) 0))
+            (not (fx= (at rp4 0) 0)) (not (fx= (at rp5 0) 0)))
+      (list (report nil "w3: pack Wave-3 release, test, neg-probe & neg6c_cls2 disk images"
+                    (cat (why rp1) " / " (why rp4) " / " (why rp5))))
+      (append (check-wave3-pos work w3-img)
+              (append (check-wave3-neg56 work neg-probe-img cls2-img)
+                      (append (check-wave3-neg789 work w3-test-img w3-neg9-img)
+                              (check-wave3-cli work)))))))
+
 ;; Parse optional positional WORKDIR from argv (ignoring --require-kvm).
 (def- parse-workdir ((args (list str))) -> str
   (cond
@@ -856,7 +1081,8 @@
                                                   (append (check-neg7d work test-img)
                                                           (append (check-neg8 work test-img)
                                                                   (append (check-cli work)
-                                                                          (check-wave2 work))))))))))))))
+                                                                          (append (check-wave2 work)
+                                                                                  (check-wave3 work)))))))))))))))
 
 ;; CLI entrypoint for Wave-1 Capstone adversarial test suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)

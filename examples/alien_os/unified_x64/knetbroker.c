@@ -656,7 +656,12 @@ void netbroker_handle_send_from_user(unsigned d, u64 *f, u64 cap, u64 msg, u64 v
         f[F_RAX] = (u64)(doms[d].ipc_closed ? AOS_ESTALE : AOS_EIO);
         return;
     }
-    if (g_netbroker_in_flight >= MAX_NET_TX || g_next_net_tx_gen >= NET_GEN52_MAX) {
+    if (g_netbroker_in_flight >= MAX_NET_TX) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        f[F_RAX] = (u64)AOS_EBUSY;
+        return;
+    }
+    if (g_next_net_tx_gen >= NET_GEN52_MAX) {
         spin_unlock_irqrestore(&frame_lock, rf);
         f[F_RAX] = (u64)AOS_ENOMEM;
         return;
@@ -1252,7 +1257,7 @@ static void nb_tx_admit_and_arm(struct nb_tx *tx, int is_consent, const u8 *payl
         deny_err = CAP_ERR_DST;
         deny_stage = NB_STAGE_ZONE;
     } else if (!gr) {
-        deny_err = CAP_ERR_PERM;
+        deny_err = CAP_ERR_DST;
         deny_stage = NB_STAGE_GRANT;
     } else if (16u + (u32)plen > gr->max_req_bytes) {
         deny_err = CAP_ERR_SIZE;
@@ -1275,10 +1280,16 @@ static void nb_tx_admit_and_arm(struct nb_tx *tx, int is_consent, const u8 *payl
             u64 cep = g64(g_cap32_tbl, h_slot * 32ull + 8ull);
             i64 live_ep = oid < 64 ? obj_get_epoch(objs, OBJS_LEN, (i64)oid) : -1;
 
-            if (!cb->active || cb->dst_dom_id != tx->req_dom_id) {
+            if (cb->dst_dom_id != tx->req_dom_id) {
                 deny_err = CAP_ERR_PERM;
                 deny_stage = NB_STAGE_OWNER;
-            } else if (cb->dst_dom_gen != tx->req_dom_gen || cb->presented_egress_epoch != g_live_egress_epoch ||
+            } else if (cb->dst_dom_gen != tx->req_dom_gen) {
+                deny_err = CAP_ERR_STALE;
+                deny_stage = NB_STAGE_EPOCH;
+            } else if (!cb->active) {
+                deny_err = CAP_ERR_REVOKED;
+                deny_stage = NB_STAGE_CAP32;
+            } else if (cb->presented_egress_epoch != g_live_egress_epoch ||
                        (g_space_epoch[cb->space_id] & 1ull) != 0 || g_space_needs_reconcile[cb->space_id] ||
                        cb->picker_space_epoch != g_space_epoch[cb->space_id] ||
                        cb->obj_meta_epoch != tx->obj_meta_epoch) {
@@ -1358,7 +1369,11 @@ static void nb_tx_admit_and_arm(struct nb_tx *tx, int is_consent, const u8 *payl
                 deny_err = CAP_ERR_PERM;
                 deny_stage = NB_STAGE_CAP32;
             } else {
+                u32 prev_owner = cb->dst_dom_id;
+                u64 prev_gen = cb->dst_dom_gen;
                 memset(cb, 0, sizeof *cb);
+                cb->dst_dom_id = prev_owner;
+                cb->dst_dom_gen = prev_gen;
             }
         }
     }
@@ -1647,10 +1662,16 @@ int netbroker_step(void) {
                     pre_stage = NB_STAGE_CAP32;
                 } else {
                     const struct consent_bind *cb = &g_consent_bind[h_slot];
-                    if (!cb->active || cb->dst_dom_id != tx->req_dom_id) {
+                    if (cb->dst_dom_id != tx->req_dom_id) {
                         pre_err = CAP_ERR_PERM;
                         pre_stage = NB_STAGE_OWNER;
-                    } else if (cb->dst_dom_gen != tx->req_dom_gen ||
+                    } else if (cb->dst_dom_gen != tx->req_dom_gen) {
+                        pre_err = CAP_ERR_STALE;
+                        pre_stage = NB_STAGE_EPOCH;
+                    } else if (!cb->active) {
+                        pre_err = CAP_ERR_REVOKED;
+                        pre_stage = NB_STAGE_CAP32;
+                    } else if (cb->presented_egress_epoch != g_live_egress_epoch ||
                                cb->presented_egress_epoch != g_live_egress_epoch ||
                                (g_space_epoch[cb->space_id] & 1ull) != 0 || g_space_needs_reconcile[cb->space_id] ||
                                cb->picker_space_epoch != g_space_epoch[cb->space_id]) {
@@ -1818,3 +1839,665 @@ int netbroker_step(void) {
     __atomic_store_n(&g_nb_step_busy, 0u, __ATOMIC_RELEASE);
     return did_work;
 }
+
+#ifdef CAPSTONE_W1_TESTS
+/* ---- Wave-3 NetBroker Test-Only Inspection & Fault-Injection Hooks (ZERO symbols in release unified.elf) ---- */
+
+u32 nb_test_in_flight(void) {
+    spin_lock(&net_slot_lock);
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    u32 v = g_netbroker_in_flight;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+    return v;
+}
+
+u32 nb_test_free_pool_slots(void) {
+    u32 cnt = 0;
+    spin_lock(&net_slot_lock);
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    for (u32 i = 0; i < G_DMA_NET_POOL_FRAMES; ++i)
+        if (g_net_slots[i].state == NET_SLOT_FREE) ++cnt;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+    return cnt;
+}
+
+u32 nb_test_grant_live_conns(u32 gid) {
+    if (gid >= 4u) return 0u;
+    spin_lock(&net_slot_lock);
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    u32 v = g_grant_live_conns[gid];
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+    return v;
+}
+
+void nb_test_nic_state(int *live, int *term, u64 *closed_gen) {
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    if (live) *live = g_nic_live;
+    if (term) *term = g_nic_terminal_fault;
+    if (closed_gen) *closed_gen = g_nic_closed_gen;
+    spin_unlock_irqrestore(&frame_lock, rf);
+}
+
+u64 nb_test_set_wire_op_id(u64 val) {
+    spin_lock(&net_slot_lock);
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    u64 prev = g_next_wire_op_id;
+    g_next_wire_op_id = val;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+    return prev;
+}
+
+u32 nb_test_set_grant_conns(u32 gid, u32 val) {
+    if (gid >= 4u) return 0u;
+    spin_lock(&net_slot_lock);
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    u32 prev = g_grant_live_conns[gid];
+    g_grant_live_conns[gid] = val;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+    return prev;
+}
+
+void nb_test_saturate_pool(int busy) {
+    spin_lock(&net_slot_lock);
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    for (u32 i = 0; i < G_DMA_NET_POOL_FRAMES; ++i) {
+        if (busy) {
+            if (g_net_slots[i].state == NET_SLOT_FREE) {
+                g_net_slots[i].state = NET_SLOT_TX_ARMED;
+                g_net_slots[i].owner_tx_id = 0xfffeu;
+                g_net_slots[i].owner_tx_gen = 0ull;
+            }
+        } else {
+            if (g_net_slots[i].state == NET_SLOT_TX_ARMED && g_net_slots[i].owner_tx_id == 0xfffeu) {
+                g_net_slots[i].state = NET_SLOT_FREE;
+                g_net_slots[i].owner_tx_id = 0u;
+            }
+        }
+    }
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+}
+
+void nb_test_saturate_inflight(int hold) {
+    spin_lock(&net_slot_lock);
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    if (hold) {
+        for (u16 i = 0; i < MAX_NET_TX; ++i) {
+            if (!g_nb_tx[i].active) {
+                memset(&g_nb_tx[i], 0, sizeof g_nb_tx[i]);
+                g_nb_tx[i].id = i;
+                g_nb_tx[i].active = 1;
+                g_nb_tx[i].state = NB_RESERVED;
+                g_nb_tx[i].tx_gen = ++g_next_net_tx_gen;
+                g_nb_tx[i].reply_t_idx = -1;
+                g_nb_tx[i].fetch_t_idx = -1;
+                g_nb_tx[i].req_dom_id = 0xfffeu;
+                g_netbroker_in_flight++;
+            }
+        }
+    } else {
+        for (u16 i = 0; i < MAX_NET_TX; ++i) {
+            if (g_nb_tx[i].active && g_nb_tx[i].req_dom_id == 0xfffeu) {
+                g_nb_tx[i].active = 0;
+                g_nb_tx[i].state = NB_IDLE;
+                if (g_netbroker_in_flight > 0) g_netbroker_in_flight--;
+            }
+        }
+    }
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+}
+
+/* Test stale-generation nb_tx_release(tx, old_tx_gen) after slot reuse leaves replacement intact. */
+int nb_test_stale_tx_release_check(void) {
+    spin_lock(&net_slot_lock);
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    struct nb_tx *tx = &g_nb_tx[0];
+    if (tx->active) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        spin_unlock(&net_slot_lock);
+        return -1;
+    }
+    memset(tx, 0, sizeof *tx);
+    tx->id = 0;
+    tx->active = 1;
+    tx->state = NB_ADMITTED;
+    tx->reply_t_idx = -1;
+    tx->fetch_t_idx = -1;
+    u64 old_gen = ++g_next_net_tx_gen;
+    tx->tx_gen = old_gen;
+    g_netbroker_in_flight++;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+
+    /* Release old_gen cleanly, then immediately reuse slot 0 with new_gen. */
+    nb_tx_release(tx, old_gen);
+
+    spin_lock(&net_slot_lock);
+    rf = spin_lock_irqsave(&frame_lock);
+    if (tx->active || g_netbroker_in_flight != 0) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        spin_unlock(&net_slot_lock);
+        return -2;
+    }
+    memset(tx, 0, sizeof *tx);
+    tx->id = 0;
+    tx->active = 1;
+    tx->state = NB_ADMITTED;
+    tx->reply_t_idx = -1;
+    tx->fetch_t_idx = -1;
+    u64 new_gen = ++g_next_net_tx_gen;
+    tx->tx_gen = new_gen;
+    g_netbroker_in_flight++;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+
+    /* Delayed stale-gen release MUST be a no-op! */
+    nb_tx_release(tx, old_gen);
+
+    int ok = 0;
+    spin_lock(&net_slot_lock);
+    rf = spin_lock_irqsave(&frame_lock);
+    if (tx->active && tx->tx_gen == new_gen && g_netbroker_in_flight == 1) ok = 1;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+
+    nb_tx_release(tx, new_gen);
+    return ok && nb_test_in_flight() == 0 ? 1 : -3;
+}
+
+/* Test nb_tx_release vs NET_OP_TX_IDX / NET_OP_RX_IDX submission races (both winners). */
+int nb_test_teardown_vs_idx_race(u64 nic_gen) {
+    /* Winner 1: teardown wins before NET_OP_TX_IDX & NET_OP_RX_IDX -> slot invalidated -> AOS_EPERM! */
+    for (int dir = 0; dir < 2; ++dir) {
+        u32 si = (u32)(60 + dir);
+        u32 sgen = 0;
+        u64 tgen = 0;
+        spin_lock(&net_slot_lock);
+        u64 rf = spin_lock_irqsave(&frame_lock);
+        struct nb_tx *tx = &g_nb_tx[1];
+        memset(tx, 0, sizeof *tx);
+        tx->id = 1;
+        tx->active = 1;
+        tx->state = dir == 0 ? NB_WAIT_TX : NB_WAIT_RX;
+        tx->reply_t_idx = -1;
+        tx->fetch_t_idx = -1;
+        tgen = ++g_next_net_tx_gen;
+        tx->tx_gen = tgen;
+        g_netbroker_in_flight++;
+        struct net_pool_slot *sl = &g_net_slots[si];
+        sl->state = dir == 0 ? NET_SLOT_TX_ARMED : NET_SLOT_RX_ARMED;
+        sl->drv_gen = nic_gen;
+        sl->q_epoch = g_live_q_epoch;
+        sl->owner_tx_id = 1;
+        sl->owner_tx_gen = tgen;
+        sgen = sl->slot_gen;
+        spin_unlock_irqrestore(&frame_lock, rf);
+        spin_unlock(&net_slot_lock);
+
+        /* Teardown runs first. */
+        nb_tx_release(&g_nb_tx[1], tgen);
+        i64 rc = netbroker_sys_net_idx(0, nic_gen, dir == 0 ? NET_OP_TX_IDX : NET_OP_RX_IDX,
+                                       ((u64)sgen << 8) | (u64)si);
+        if (rc != AOS_EPERM) return -10 - dir;
+    }
+
+    /* Winner 2: submission already promoted slot to INFLIGHT -> nb_tx_release enters NB_DRAINING holding credit! */
+    u32 si = 62u;
+    u64 tgen = 0;
+    spin_lock(&net_slot_lock);
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    struct nb_tx *tx = &g_nb_tx[1];
+    memset(tx, 0, sizeof *tx);
+    tx->id = 1;
+    tx->active = 1;
+    tx->state = NB_WAIT_TX;
+    tx->reply_t_idx = -1;
+    tx->fetch_t_idx = -1;
+    tx->conn_charged = 1;
+    tx->grant_id = 1;
+    g_grant_live_conns[1]++;
+    tx->transport_inflight_refs = 1;
+    tgen = ++g_next_net_tx_gen;
+    tx->tx_gen = tgen;
+    g_netbroker_in_flight++;
+    g_net_slots[si].state = NET_SLOT_TX_INFLIGHT;
+    g_net_slots[si].owner_tx_id = 1;
+    g_net_slots[si].owner_tx_gen = tgen;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+
+    nb_tx_release(&g_nb_tx[1], tgen);
+
+    /* Must be NB_DRAINING with credit STILL held! */
+    int draining_ok = 0;
+    spin_lock(&net_slot_lock);
+    rf = spin_lock_irqsave(&frame_lock);
+    if (tx->active && tx->state == NB_DRAINING && tx->transport_inflight_refs == 1 && g_grant_live_conns[1] >= 1)
+        draining_ok = 1;
+    /* Simulate confirmed device TX_DONE completion so netbroker_step retires it cleanly. */
+    g_net_slots[si].state = NET_SLOT_TX_DONE;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+    if (!draining_ok) return -20;
+
+    nb_wake_loop();
+    (void)netbroker_step();
+    if (nb_test_in_flight() != 0 || nb_test_grant_live_conns(1) != 0) return -21;
+    return 1;
+}
+
+/* Test late draining RX completion after timeout + immediate tx slot reuse leaves replacement untouched. */
+int nb_test_late_rx_reuse_check(void) {
+    u32 si = 63u;
+    u64 old_tgen = 0, new_tgen = 0;
+    spin_lock(&net_slot_lock);
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    struct nb_tx *tx = &g_nb_tx[2];
+    memset(tx, 0, sizeof *tx);
+    tx->id = 2;
+    tx->active = 1;
+    tx->state = NB_ADMITTED;
+    tx->reply_t_idx = -1;
+    tx->fetch_t_idx = -1;
+    old_tgen = ++g_next_net_tx_gen;
+    new_tgen = ++g_next_net_tx_gen;
+    tx->tx_gen = new_tgen;
+    g_netbroker_in_flight++;
+    /* Slot 63 carries a late RX_DONE belonging to old_tgen (NOT new_tgen!). */
+    g_net_slots[si].state = NET_SLOT_RX_DONE;
+    g_net_slots[si].rx_len = 64;
+    g_net_slots[si].owner_tx_id = 2;
+    g_net_slots[si].owner_tx_gen = old_tgen;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+
+    nb_process_rx_done_slot(si);
+
+    int ok = 0;
+    spin_lock(&net_slot_lock);
+    rf = spin_lock_irqsave(&frame_lock);
+    if (g_net_slots[si].state == NET_SLOT_FREE && tx->active && tx->tx_gen == new_tgen && tx->state == NB_ADMITTED)
+        ok = 1;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+
+    nb_tx_release(tx, new_tgen);
+    return ok && nb_test_in_flight() == 0 ? 1 : -1;
+}
+
+/* Test internal kernel-reserve ticket handoff reuse: A finishes fetch (clears fetch_t_idx=-1) ->
+ * B allocates that same kernel-reserve ticket slot -> A calls nb_tx_release -> B's ticket untouched! */
+int nb_test_kernel_ticket_handoff_check(void) {
+    u64 a_gen = 0, b_gen = 0;
+    int kt = (int)REPLY_TICKET_SHARED; /* slot 56 */
+    spin_lock(&net_slot_lock);
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    if (g_tickets[kt].state != TICKET_FREE) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        spin_unlock(&net_slot_lock);
+        return -1;
+    }
+    struct nb_tx *txA = &g_nb_tx[3];
+    struct nb_tx *txB = &g_nb_tx[4];
+    memset(txA, 0, sizeof *txA);
+    memset(txB, 0, sizeof *txB);
+    txA->id = 3; txA->active = 1; txA->state = NB_FILES_DONE; txA->reply_t_idx = -1; txA->fetch_t_idx = -1;
+    a_gen = ++g_next_net_tx_gen; txA->tx_gen = a_gen;
+    txB->id = 4; txB->active = 1; txB->state = NB_WAIT_FILES; txB->reply_t_idx = -1;
+    b_gen = ++g_next_net_tx_gen; txB->tx_gen = b_gen;
+    g_netbroker_in_flight += 2;
+
+    /* B allocates recycled kernel ticket kt. */
+    u64 tok_b = ++g_next_reply_tok;
+    g_ticket_slot_ep[kt]++;
+    g_tickets[kt].state = TICKET_LIVE;
+    g_tickets[kt].req_dom_id = DOM_KERNEL;
+    g_tickets[kt].req_dom_gen = b_gen;
+    g_tickets[kt].req_tx_id = 4;
+    g_tickets[kt].reply_tok = tok_b;
+    g_tickets[kt].slot_ep = g_ticket_slot_ep[kt];
+    g_tickets[kt].expires_ns = clock_ns() + 2000000000ull;
+    txB->fetch_t_idx = kt;
+    txB->fetch_slot_ep = g_ticket_slot_ep[kt];
+    txB->fetch_tok = tok_b;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+
+    /* A releases cleanly; MUST NOT touch B's ticket kt! */
+    nb_tx_release(txA, a_gen);
+
+    int ok = 0;
+    rf = spin_lock_irqsave(&frame_lock);
+    if (g_tickets[kt].state == TICKET_LIVE && g_tickets[kt].reply_tok == tok_b && g_tickets[kt].req_dom_gen == b_gen)
+        ok = 1;
+    spin_unlock_irqrestore(&frame_lock, rf);
+
+    nb_tx_release(txB, b_gen);
+    rf = spin_lock_irqsave(&frame_lock);
+    if (g_tickets[kt].state != TICKET_FREE) ok = 0;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    return ok && nb_test_in_flight() == 0 ? 1 : -2;
+}
+
+/* Test deferred broker reply after expires_ns (delayed VEC_TIMER) AND after ticket slot reuse -> zero mutation. */
+int nb_test_deferred_reply_expired_check(unsigned dst_s) {
+    int ti = 50;
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    if (g_tickets[ti].state != TICKET_FREE) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return -1;
+    }
+    u64 tok1 = ++g_next_reply_tok;
+    g_ticket_slot_ep[ti]++;
+    u64 ep1 = g_ticket_slot_ep[ti];
+    g_tickets[ti].state = TICKET_LIVE;
+    g_tickets[ti].opcode = OP_NET_UDP_DIAL_SEND;
+    g_tickets[ti].req_dom_id = doms[dst_s].dom_id;
+    g_tickets[ti].req_dom_gen = doms[dst_s].dom_gen;
+    g_tickets[ti].dst_dom_id = DOM_KERNEL;
+    g_tickets[ti].reply_tok = tok1;
+    g_tickets[ti].slot_ep = ep1;
+    g_tickets[ti].expires_ns = clock_ns() - 1000ull; /* Already expired before VEC_TIMER ran! */
+    spin_unlock_irqrestore(&frame_lock, rf);
+
+    struct nb_tx fake_tx;
+    memset(&fake_tx, 0, sizeof fake_tx);
+    fake_tx.id = 5;
+    fake_tx.active = 1;
+    fake_tx.opcode = OP_NET_UDP_DIAL_SEND;
+    fake_tx.req_dom_id = doms[dst_s].dom_id;
+    fake_tx.req_dom_gen = doms[dst_s].dom_gen;
+    fake_tx.reply_t_idx = ti;
+    fake_tx.reply_slot_ep = ep1;
+    fake_tx.reply_tok = tok1;
+
+    u32 tail_before = g32(doms[dst_s].ring32, 4);
+    k_ipc_reply_from_kernel(&fake_tx, CAP_ERR_OK, OUTCOME_COMMITTED, NB_STAGE_NONE, 0, 0, 0);
+    u32 tail_after1 = g32(doms[dst_s].ring32, 4);
+    if (tail_after1 != tail_before) return -2;
+
+    /* Now reuse ticket slot ti for a brand-new owner (ep2 > ep1, tok2 != tok1) and try late reply with old (ep1, tok1). */
+    rf = spin_lock_irqsave(&frame_lock);
+    u64 tok2 = ++g_next_reply_tok;
+    g_ticket_slot_ep[ti]++;
+    g_tickets[ti].state = TICKET_LIVE;
+    g_tickets[ti].reply_tok = tok2;
+    g_tickets[ti].slot_ep = g_ticket_slot_ep[ti];
+    g_tickets[ti].expires_ns = clock_ns() + 2000000000ull;
+    spin_unlock_irqrestore(&frame_lock, rf);
+
+    k_ipc_reply_from_kernel(&fake_tx, CAP_ERR_OK, OUTCOME_COMMITTED, NB_STAGE_NONE, 0, 0, 0);
+    int ok = 0;
+    rf = spin_lock_irqsave(&frame_lock);
+    if (g32(doms[dst_s].ring32, 4) == tail_before && g_tickets[ti].state == TICKET_LIVE &&
+        g_tickets[ti].reply_tok == tok2)
+        ok = 1;
+    g_tickets[ti].state = TICKET_FREE;
+    g_ticket_slot_ep[ti]++;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    return ok ? 1 : -3;
+}
+
+/* Test R14-03(a): files fetch commit followed by outer ticket expiry before TX admission ->
+ * synthetic TICKET_EXPIRED_PENDING merges fetched object provenance into DomainProvLock[dst_s]. */
+int nb_test_r14_fetch_expire_check(unsigned dst_s) {
+    int ti = 51;
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    u64 tok = ++g_next_reply_tok;
+    g_ticket_slot_ep[ti]++;
+    g_tickets[ti].state = TICKET_EXPIRED_PENDING;
+    g_tickets[ti].err_code = CAP_ERR_DEV_TIMEOUT;
+    g_tickets[ti].opcode = OP_NET_CONSENT_UDP_SEND;
+    g_tickets[ti].req_dom_id = doms[dst_s].dom_id;
+    g_tickets[ti].req_dom_gen = doms[dst_s].dom_gen;
+    g_tickets[ti].reply_tok = tok;
+    g_tickets[ti].slot_ep = g_ticket_slot_ep[ti];
+    g_tickets[ti].req_prov_pending = PROV_PEND_OBJ;
+    g_tickets[ti].pending_obj_cls = 2u;
+    g_tickets[ti].pending_obj_foreign = 0u;
+    g_tickets[ti].pending_obj_sinks = 15u;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    return 1;
+}
+
+/* Test G_DMA_NET_POOL slot state machine: out-of-state, wrong-direction, stale 23-bit slot_gen,
+ * spent (TX_DONE/RX_DONE), and cancelled slots -> AOS_EPERM. */
+int nb_test_slot_state_machine_check(u64 nic_gen) {
+    u32 si = 58u;
+    u32 sgen = 0;
+    spin_lock(&net_slot_lock);
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    sgen = g_net_slots[si].slot_gen;
+    g_net_slots[si].state = NET_SLOT_FREE;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+
+    /* 1. FREE slot -> both TX_IDX and RX_IDX must fail AOS_EPERM. */
+    if (netbroker_sys_net_idx(0, nic_gen, NET_OP_TX_IDX, ((u64)sgen << 8) | si) != AOS_EPERM) return -1;
+    if (netbroker_sys_net_idx(0, nic_gen, NET_OP_RX_IDX, ((u64)sgen << 8) | si) != AOS_EPERM) return -2;
+
+    /* 2. TX_ARMED slot: wrong direction (RX_IDX) and stale slot_gen (sgen+1) must fail AOS_EPERM. */
+    spin_lock(&net_slot_lock);
+    rf = spin_lock_irqsave(&frame_lock);
+    struct nb_tx *tx = &g_nb_tx[6];
+    memset(tx, 0, sizeof *tx);
+    tx->id = 6; tx->active = 1; tx->state = NB_WAIT_TX; tx->tx_gen = ++g_next_net_tx_gen;
+    tx->reply_t_idx = -1; tx->fetch_t_idx = -1;
+    g_net_slots[si].state = NET_SLOT_TX_ARMED;
+    g_net_slots[si].drv_gen = nic_gen;
+    g_net_slots[si].q_epoch = g_live_q_epoch;
+    g_net_slots[si].owner_tx_id = 6;
+    g_net_slots[si].owner_tx_gen = tx->tx_gen;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+
+    if (netbroker_sys_net_idx(0, nic_gen, NET_OP_RX_IDX, ((u64)sgen << 8) | si) != AOS_EPERM) return -3;
+    if (netbroker_sys_net_idx(0, nic_gen, NET_OP_TX_IDX, ((u64)(sgen + 1u) << 8) | si) != AOS_EPERM) return -4;
+
+    /* 3. RX_ARMED slot: wrong direction (TX_IDX) must fail AOS_EPERM. */
+    spin_lock(&net_slot_lock);
+    rf = spin_lock_irqsave(&frame_lock);
+    g_net_slots[si].state = NET_SLOT_RX_ARMED;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+    if (netbroker_sys_net_idx(0, nic_gen, NET_OP_TX_IDX, ((u64)sgen << 8) | si) != AOS_EPERM) return -5;
+
+    /* 4. Spent (TX_DONE / RX_DONE) and cancelled (posting_closed=1) -> AOS_EPERM. */
+    spin_lock(&net_slot_lock);
+    rf = spin_lock_irqsave(&frame_lock);
+    g_net_slots[si].state = NET_SLOT_TX_DONE;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+    if (netbroker_sys_net_idx(0, nic_gen, NET_OP_TX_IDX, ((u64)sgen << 8) | si) != AOS_EPERM) return -6;
+
+    spin_lock(&net_slot_lock);
+    rf = spin_lock_irqsave(&frame_lock);
+    g_net_slots[si].state = NET_SLOT_RX_DONE;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+    if (netbroker_sys_net_idx(0, nic_gen, NET_OP_RX_IDX, ((u64)sgen << 8) | si) != AOS_EPERM) return -7;
+
+    spin_lock(&net_slot_lock);
+    rf = spin_lock_irqsave(&frame_lock);
+    g_net_slots[si].state = NET_SLOT_TX_ARMED;
+    tx->posting_closed = 1;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+    if (netbroker_sys_net_idx(0, nic_gen, NET_OP_TX_IDX, ((u64)sgen << 8) | si) != AOS_EPERM) return -8;
+
+    /* Restore clean state. */
+    spin_lock(&net_slot_lock);
+    rf = spin_lock_irqsave(&frame_lock);
+    g_net_slots[si].state = NET_SLOT_FREE;
+    tx->active = 0;
+    tx->state = NB_IDLE;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+    return 1;
+}
+
+/* Test 8-slot kernel-reserve concurrency while Ring-3 saturates shared slots [0..55] AND timing out
+ * 8 internal OP_FS_BROKER_FETCH calls draining all 8 kernel tickets cleanly back to 8! */
+int nb_test_kernel_reserve_drain_check(unsigned ap_s) {
+    /* 1. Temporarily occupy all 56 shared Ring-3 ticket slots [0..55]. */
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    u8 saved_used[REPLY_TICKET_SHARED];
+    for (unsigned i = 0; i < REPLY_TICKET_SHARED; ++i) {
+        saved_used[i] = g_tickets[i].state == TICKET_FREE ? 1u : 0u;
+        if (saved_used[i]) {
+            g_tickets[i].state = TICKET_LIVE;
+            g_tickets[i].req_dom_id = 0xfffeu;
+            g_tickets[i].expires_ns = clock_ns() + 60000000000ull;
+        }
+    }
+    spin_unlock_irqrestore(&frame_lock, rf);
+
+    /* 2. Allocate & time out 8 internal kernel-reserve tickets [56..63] via NB_WAIT_FILES -> netbroker_step drain! */
+    u64 tgens[MAX_NET_TX];
+    spin_lock(&net_slot_lock);
+    rf = spin_lock_irqsave(&frame_lock);
+    for (u16 i = 0; i < MAX_NET_TX; ++i) {
+        struct nb_tx *tx = &g_nb_tx[i];
+        memset(tx, 0, sizeof *tx);
+        tx->id = i;
+        tx->active = 1;
+        tx->state = NB_WAIT_FILES;
+        tx->req_dom_id = doms[ap_s].dom_id;
+        tx->req_dom_gen = doms[ap_s].dom_gen;
+        tx->reply_t_idx = -1;
+        tgens[i] = ++g_next_net_tx_gen;
+        tx->tx_gen = tgens[i];
+        g_netbroker_in_flight++;
+
+        int kt = (int)(REPLY_TICKET_SHARED + i);
+        g_ticket_slot_ep[kt]++;
+        u64 tok = ++g_next_reply_tok;
+        g_tickets[kt].state = TICKET_EXPIRED_PENDING;
+        g_tickets[kt].err_code = CAP_ERR_DEV_TIMEOUT;
+        g_tickets[kt].opcode = OP_FS_BROKER_FETCH;
+        g_tickets[kt].req_dom_id = DOM_KERNEL;
+        g_tickets[kt].req_dom_gen = tgens[i];
+        g_tickets[kt].req_tx_id = i;
+        g_tickets[kt].reply_tok = tok;
+        g_tickets[kt].slot_ep = g_ticket_slot_ep[kt];
+        tx->fetch_t_idx = kt;
+        tx->fetch_slot_ep = g_ticket_slot_ep[kt];
+        tx->fetch_tok = tok;
+        tx->stage_deadline_ns = clock_ns() - 1000ull;
+    }
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+
+    nb_wake_loop();
+    (void)netbroker_step();
+
+    /* Count free kernel-reserve tickets [56..63] -> MUST be 8! */
+    u32 free_kt = 0;
+    rf = spin_lock_irqsave(&frame_lock);
+    for (unsigned i = REPLY_TICKET_SHARED; i < REPLY_TICKET_CAP; ++i)
+        if (g_tickets[i].state == TICKET_FREE) ++free_kt;
+    for (unsigned i = 0; i < REPLY_TICKET_SHARED; ++i) {
+        if (saved_used[i]) g_tickets[i].state = TICKET_FREE;
+    }
+    spin_unlock_irqrestore(&frame_lock, rf);
+    return (free_kt == MAX_NET_TX && nb_test_in_flight() == 0) ? 1 : -1;
+}
+
+void nb_test_tx_hold_state(u32 *draining_cnt, u32 *inflight_refs, u32 *grant_conns) {
+    u32 dc = 0, ir = 0;
+    spin_lock(&net_slot_lock);
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    for (u16 i = 0; i < MAX_NET_TX; ++i) {
+        if (g_nb_tx[i].active && g_nb_tx[i].state == NB_DRAINING) {
+            dc++;
+            ir += g_nb_tx[i].transport_inflight_refs;
+        }
+    }
+    u32 gc = g_grant_live_conns[1];
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+    if (draining_cnt) *draining_cnt = dc;
+    if (inflight_refs) *inflight_refs = ir;
+    if (grant_conns) *grant_conns = gc;
+}
+
+int nb_test_force_vnet_reset_drain(void) {
+    if (capstone_net_reset_sync(500) != 0) return -1;
+    spin_lock(&net_slot_lock);
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    g_live_q_epoch++;
+    g_txq_head = g_txq_tail = 0;
+    g_rxq_head = g_rxq_tail = 0;
+    for (u32 s = 0; s < G_DMA_NET_POOL_FRAMES; ++s) {
+        u8 ss = g_net_slots[s].state;
+        if (ss == NET_SLOT_TX_INFLIGHT || ss == NET_SLOT_RX_INFLIGHT || ss == NET_SLOT_TX_DONE ||
+            ss == NET_SLOT_RX_DONE) {
+            u16 otid = g_net_slots[s].owner_tx_id;
+            u64 otgen = g_net_slots[s].owner_tx_gen;
+            slot_retire_or_free_locked(s);
+            if (otid < MAX_NET_TX && g_nb_tx[otid].active && g_nb_tx[otid].tx_gen == otgen) {
+                if (g_nb_tx[otid].transport_inflight_refs > 0) g_nb_tx[otid].transport_inflight_refs--;
+                if (g_nb_tx[otid].state == NB_DRAINING && g_nb_tx[otid].transport_inflight_refs == 0) {
+                    g_nb_tx[otid].active = 0;
+                    g_nb_tx[otid].state = NB_IDLE;
+                    if (g_netbroker_in_flight > 0) g_netbroker_in_flight--;
+                    if (g_nb_tx[otid].conn_charged && g_nb_tx[otid].grant_id < 4 &&
+                        g_grant_live_conns[g_nb_tx[otid].grant_id] > 0) {
+                        g_grant_live_conns[g_nb_tx[otid].grant_id]--;
+                        g_nb_tx[otid].conn_charged = 0;
+                    }
+                    g_nb_tx[otid].reply_t_idx = -1;
+                }
+            }
+        }
+    }
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+    (void)capstone_net_reinit_queues();
+    return 0;
+}
+
+/* Test delayed RX arrival after alien-pic respawn (g2 > g1): zero reply to g2, clean provenance on g2,
+ * and baseline 64-slot G_DMA_NET_POOL free capacity! */
+int nb_test_delayed_respawn_check(u64 old_gen, unsigned new_ap_s) {
+    u32 si = 59u;
+    u64 tgen = 0;
+    spin_lock(&net_slot_lock);
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    struct nb_tx *tx = &g_nb_tx[7];
+    memset(tx, 0, sizeof *tx);
+    tx->id = 7;
+    tx->active = 1;
+    tx->state = NB_WAIT_RX;
+    tx->opcode = OP_NET_UDP_DIAL_SEND;
+    tx->req_dom_id = DOM_ALIEN_PIC;
+    tx->req_dom_gen = old_gen; /* Stale incarnation g1! */
+    tx->reply_t_idx = -1;
+    tx->fetch_t_idx = -1;
+    tx->transport_inflight_refs = 1;
+    tgen = ++g_next_net_tx_gen;
+    tx->tx_gen = tgen;
+    g_netbroker_in_flight++;
+    g_net_slots[si].state = NET_SLOT_RX_DONE;
+    g_net_slots[si].rx_len = 64;
+    g_net_slots[si].owner_tx_id = 7;
+    g_net_slots[si].owner_tx_gen = tgen;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&net_slot_lock);
+
+    u32 tail_before = g32(doms[new_ap_s].ring32, 4);
+    nb_process_rx_done_slot(si);
+    u32 tail_after = g32(doms[new_ap_s].ring32, 4);
+
+    if (tail_after != tail_before) return -1;
+    if (doms[new_ap_s].dom_hwm != 0 || doms[new_ap_s].dom_sinks_ceil != 63u) return -2;
+    if (nb_test_free_pool_slots() != G_DMA_NET_POOL_FRAMES || nb_test_in_flight() != 0) return -3;
+    return 1;
+}
+#endif

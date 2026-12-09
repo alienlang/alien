@@ -140,4 +140,28 @@ u64 cap_ticket_ttl_ns(u32 dst_dom_id, u16 opcode);
 int cap_mem_eq(const u8 *a, const u8 *b, u64 n);
 u16 cap_rd_u16(const u8 *p, u64 off);
 
+#ifdef CAPSTONE_W1_TESTS
+/* Wave-3 NetBroker test-only inspection & fault-injection helpers (defined in knetbroker.c
+ * strictly under #ifdef CAPSTONE_W1_TESTS so release unified.elf has ZERO test symbols). */
+u32 nb_test_in_flight(void);
+u32 nb_test_free_pool_slots(void);
+u32 nb_test_grant_live_conns(u32 gid);
+void nb_test_nic_state(int *live, int *term, u64 *closed_gen);
+u64 nb_test_set_wire_op_id(u64 val);
+u32 nb_test_set_grant_conns(u32 gid, u32 val);
+void nb_test_saturate_pool(int busy);
+void nb_test_saturate_inflight(int hold);
+int nb_test_stale_tx_release_check(void);
+int nb_test_teardown_vs_idx_race(u64 nic_gen);
+int nb_test_late_rx_reuse_check(void);
+int nb_test_kernel_ticket_handoff_check(void);
+int nb_test_deferred_reply_expired_check(unsigned dst_s);
+int nb_test_r14_fetch_expire_check(unsigned dst_s);
+int nb_test_slot_state_machine_check(u64 nic_gen);
+int nb_test_kernel_reserve_drain_check(unsigned ap_s);
+void nb_test_tx_hold_state(u32 *draining_cnt, u32 *inflight_refs, u32 *grant_conns);
+int nb_test_force_vnet_reset_drain(void);
+int nb_test_delayed_respawn_check(u64 old_gen, unsigned new_ap_s);
+#endif
+
 #endif
