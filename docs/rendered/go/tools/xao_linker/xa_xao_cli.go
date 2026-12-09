@@ -156,16 +156,16 @@ func alPut(m any, k, v any) any {
 }
 func alValues(xs ...any) []any { return xs }
 
-// Options vec (12 slots):
+// Options vec (14 slots):
 // 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
-// 11:fp-contract ("", "off" or "fast")
+// 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
 // Construct the default CLI options vector expected by xal-parse-cli.
 // local
 func xalDefaultCliOpts() []any {
-	return []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", "", nil, ""}
+	return []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", "", nil, "", nil, ""}
 }
 
-// Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, and typecheck mode.
+// Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
 func xalParseCli(args XalStrlist, opts []any) any {
 	if (alLen(opts) < 11) {
 		return alValues(nil, "Internal error: xal-parse-cli requires an 11-slot options vector")
@@ -182,6 +182,31 @@ func xalParseCli(args XalStrlist, opts []any) any {
 			return xalParseCli(rem, alPut(opts, 6, true))
 		} else if alEqual(flag, "--verify-ir") {
 			return xalParseCli(rem, alPut(opts, 10, true))
+		} else if (alEqual(flag, "-O2") || alEqual(flag, "--O2")) {
+			if (alLen(opts) < 14) {
+				return alValues(nil, "Internal error: -O2 requires a 14-slot options vector")
+			} else if alEqual(alAt(opts, 13), "acr-coop") {
+				return alValues(nil, "CLI error: --acr-coop cannot be combined with -O2")
+			} else {
+				return xalParseCli(rem, alPut(opts, 12, true))
+			}
+		} else if alEqual(flag, "--acr") {
+			if (alLen(opts) < 14) {
+				return alValues(nil, "Internal error: --acr requires a 14-slot options vector")
+			} else {
+				return xalParseCli(
+					rem,
+					func() any { if alEqual(alAt(opts, 13), "acr-coop") { return opts }; return alPut(opts, 13, "acr") }(),
+				)
+			}
+		} else if alEqual(flag, "--acr-coop") {
+			if (alLen(opts) < 14) {
+				return alValues(nil, "Internal error: --acr-coop requires a 14-slot options vector")
+			} else if alTruthy(alAt(opts, 12)) {
+				return alValues(nil, "CLI error: --acr-coop cannot be combined with -O2")
+			} else {
+				return xalParseCli(rem, alPut(opts, 13, "acr-coop"))
+			}
 		} else if (alEqual(flag, "--fp-contract=fast") || alEqual(flag, "--fp-contract=off")) {
 			if (alLen(opts) < 12) {
 				return alValues(nil, "Internal error: --fp-contract requires a 12-slot options vector")
@@ -2945,16 +2970,46 @@ func xalStXifResolution(comp string) any {
 																																							nil,
 																																						),
 																																						func() any {
-																																							return xalStXifBuild(
-																																								comp,
-																																								"cross-unit &rest packing (bare and typed, direct and apply)",
-																																								[]any{
-																																									"(def g (a &rest xs) (list a xs))\n         (def u1-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))",
-																																									"(def fwd (q) (g q 20 30))",
-																																									"(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))",
+																																							return alOr(
+																																								xalStXifBuild(
+																																									comp,
+																																									"cross-unit &rest packing (bare and typed, direct and apply)",
+																																									[]any{
+																																										"(def g (a &rest xs) (list a xs))\n         (def u1-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))",
+																																										"(def fwd (q) (g q 20 30))",
+																																										"(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))",
+																																									},
+																																									"((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))",
+																																									nil,
+																																								),
+																																								func() any {
+																																									return alOr(
+																																										xalStXifBuild(
+																																											comp,
+																																											"private defmacro with cross-unit module import",
+																																											[]any{
+																																												"(module m1 (export f) (def f () -> i64 42))",
+																																												"(module m2 (export g) (import m1 :as m1) (defmacro id (x) x) (def g () -> i64 (id (m1/f))))",
+																																												"(import m2 :as m2) (def main () -> i64 (m2/g))",
+																																											},
+																																											"42",
+																																											nil,
+																																										),
+																																										func() any {
+																																											return xalStXifBuild(
+																																												comp,
+																																												"private defmacro with unqualified cross-unit import",
+																																												[]any{
+																																													"(module m1 (export f) (def f () -> i64 40))",
+																																													"(module m2 (export g) (import m1) (defmacro add2 (x) `(+ ,x 2)) (def g () -> i64 (add2 (f))))",
+																																													"(import m2 :as m2) (def main () -> i64 (m2/g))",
+																																												},
+																																												"42",
+																																												nil,
+																																											)
+																																										},
+																																									)
 																																								},
-																																								"((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))",
-																																								nil,
 																																							)
 																																						},
 																																					)
