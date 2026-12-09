@@ -18,10 +18,8 @@ static a64_virtio_slot_t g_vslots[A64_VIRTIO_SLOTS] = {
   { 0ULL, 0U, 2U, A64_OWNER_KERNEL, 0U, A64_DMA_FLOOR_PA, 1ULL },
 };
 
-/* Dynamically probes QEMU virt MMIO slots [0x0a000000..0x0a003e00] via hal_a64_virtio_probe_slot:
- * - Skips unrelated devices; rejects legacy v1 (-2) ONLY on target blk/net device IDs (1 or 2).
- * - Binds net immediately (updating GICv3 owner + ISENABLER for its actual discovered INTID).
- * - Collects block candidates for content-based role binding via a64_virtio_bind_blk_role(). */
+/* Probes QEMU virt MMIO slots via hal_a64_virtio_probe_slot, rejecting legacy v1 on blk/net,
+ * binding net immediately and collecting block candidates for role binding. */
 int a64_virtio_probe_all(void) {
   uint32_t found_net = 0U;
   g_blk_cand_cnt = 0U;

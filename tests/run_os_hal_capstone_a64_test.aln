@@ -422,14 +422,73 @@
          (p4 (if (fx>= p3 0) (find-masked-word b (fx+ p3 4) n 4294967295 3573759967) -1)))
     (fx>= p4 0)))
 
-;; Verifies hal_a64_gic_send_sgi0 sequence: dsb ishst + and #0xffff -> msr ICC_SGI1R_EL1 -> isb.
+;; Updates a 31-bit mask of GP registers holding incoming x0 across [pos, end).
+(def- track-arg0-mask ((b str) (pos i64) (end i64) (mask i64)) -> i64
+  (if (fx> (fx+ pos 4) end)
+    mask
+    (let* ((w (rd-u32 b pos))
+           (next
+             (cond
+               ;; orr xRd, xzr, xRm (mov xRd, xRm)
+               ((fx= (fxand w 4292935648) 2852127712)
+                (let ((rd (fxand w 31))
+                      (rm (fxand (fxshr w 16) 31)))
+                  (cond
+                    ((fx>= rd 31) mask)
+                    ((and (fx< rm 31) (not (fx= (fxand mask (fxshl 1 rm)) 0)))
+                     (fxor mask (fxshl 1 rd)))
+                    (t (fxand mask (fx- 2147483647 (fxshl 1 rd)))))))
+               ;; add xRd, xRn, #0
+               ((fx= (fxand w 4294966272) 2432696320)
+                (let ((rd (fxand w 31))
+                      (rn (fxand (fxshr w 5) 31)))
+                  (cond
+                    ((fx>= rd 31) mask)
+                    ((and (fx< rn 31) (not (fx= (fxand mask (fxshl 1 rn)) 0)))
+                     (fxor mask (fxshl 1 rd)))
+                    (t (fxand mask (fx- 2147483647 (fxshl 1 rd)))))))
+               ;; b.cond, b, ret, msr/isb/dsb/nop, or subs xzr (cmp): no GP register clobber
+               ((or (fx= (fxand w 4278190096) 1409286144)
+                    (fx= (fxand w 4227858432) 335544320)
+                    (fx= w 3596551104)
+                    (fx= (fxand w 4292870144) 3573547008)
+                    (fx= (fxand w 31) 31))
+                mask)
+               ;; Any other instruction writing Rd (bits 4:0) clears bit Rd.
+               (t
+                (let ((rd (fxand w 31)))
+                  (fxand mask (fx- 2147483647 (fxshl 1 rd))))))))
+      (track-arg0-mask b (fx+ pos 4) end next))))
+
+;; Checks whether GP register r (< 31) is marked as holding incoming x0 in bitmask m.
+(def- reg-in-mask ((m i64) (r i64)) -> bool
+  (and (fx>= r 0) (fx< r 31) (not (fx= (fxand m (fxshl 1 r)) 0))))
+
+;; Decodes the byte target offset of an AArch64 B.cond instruction at byte offset pos.
+(def- bcond-target ((w i64) (pos i64)) -> i64
+  (let* ((u19 (fxand (fxshr w 5) 524287))
+         (s19 (if (fx>= u19 262144) (fx- u19 524288) u19)))
+    (fx+ pos (fx* s19 4))))
+
+;; Checks whether b has a return-0 sequence (zero x0/w0 + ret) starting at pos within end.
+(def- has-ret0-at ((b str) (pos i64) (end i64)) -> bool
+  (if (or (fx< pos 0) (fx> (fx+ pos 8) end)) nil
+    (let ((w0 (rd-u32 b pos))
+          (w1 (rd-u32 b (fx+ pos 4))))
+      (and (or (fx= w0 3531603968) (fx= w0 2854159328) (fx= w0 1384120320))
+           (fx= w1 3596551104)))))
+
+;; Verifies hal_a64_gic_send_sgi0: dsb ishst + and #0xffff (Rn == target_mask) -> msr ICC_SGI1R_EL1 -> isb.
 (def- check-d4a-send-sgi0 ((b str)) -> bool
   (let* ((n (len b))
          (p0 (find-masked-word b 0 n 4294967295 3573758623))
          (p1 (find-masked-word b 0 n 4294966272 2453683200))
+         (m1 (if (fx>= p1 0) (track-arg0-mask b 0 p1 1) 0))
+         (rn1 (if (fx>= p1 0) (fxand (fxshr (rd-u32 b p1) 5) 31) -1))
          (rd1 (if (fx>= p1 0) (fxand (rd-u32 b p1) 31) -1))
          (after (if (fx> p0 p1) (fx+ p0 4) (fx+ p1 4)))
-         (p2 (if (and (fx>= p0 0) (fx>= p1 0)) (find-sysreg-op b after n 3575172000 rd1) -1))
+         (p2 (if (and (fx>= p0 0) (fx>= p1 0) (reg-in-mask m1 rn1))
+               (find-sysreg-op b after n 3575172000 rd1) -1))
          (p3 (if (fx>= p2 0) (find-masked-word b (fx+ p2 4) n 4294967295 3573759967) -1)))
     (fx>= p3 0)))
 
@@ -444,44 +503,114 @@
            (and (fx= (fxand (fxshr w 5) 31) rt0)
                 (fx= (fxand w 31) 0))))))
 
-;; Verifies hal_a64_gic_eoi sequence: cmp #1023 -> b.cond -> msr ICC_EOIR1_EL1 -> isb.
+;; Verifies hal_a64_gic_eoi: cmp xR,#1023 -> b.eq past msr/isb to ret-0 (or b.ne to msr) -> msr ICC_EOIR1_EL1,xR -> isb.
 (def- check-d4a-eoi ((b str)) -> bool
   (let* ((n (len b))
          (p0 (find-masked-word b 0 n 4294966303 4044356639))
-         (p1 (if (fx>= p0 0) (find-masked-word b (fx+ p0 4) n 4278190096 1409286144) -1))
+         (m0 (if (fx>= p0 0) (track-arg0-mask b 0 p0 1) 0))
+         (rn0 (if (fx>= p0 0) (fxand (fxshr (rd-u32 b p0) 5) 31) -1))
+         (p1 (if (and (fx>= p0 0) (reg-in-mask m0 rn0))
+               (find-masked-word b (fx+ p0 4) n 4278190096 1409286144) -1))
          (p2 (if (fx>= p1 0) (find-sysreg-op b (fx+ p1 4) n 3575172128 -1) -1))
          (p3 (if (fx>= p2 0) (find-masked-word b (fx+ p2 4) n 4294967295 3573759967) -1)))
-    (fx>= p3 0)))
+    (if (fx< p3 0) nil
+      (let* ((bw (rd-u32 b p1))
+             (cond-c (fxand bw 15))
+             (tgt (bcond-target bw p1))
+             (eq-ok (and (fx= cond-c 0) (fx> tgt p3) (fx< p2 tgt) (has-ret0-at b tgt n)))
+             (ne-ok (and (fx= cond-c 1) (fx> tgt p1) (fx>= p2 tgt) (has-ret0-at b (fx+ p1 4) tgt)))
+             (path-start (if eq-ok (fx+ p1 4) tgt))
+             (m2 (if (or eq-ok ne-ok) (track-arg0-mask b path-start p2 m0) 0))
+             (rt2 (fxand (rd-u32 b p2) 31)))
+        (and (or eq-ok ne-ok) (reg-in-mask m2 rt2))))))
 
-;; Runs exact AArch64 D4a instruction-sequence and operand checks over 4 privileged leaf byte slices.
-(def- verify-d4a-slices ((b1 str) (b2 str) (b3 str) (b4 str) (label str)) -> i64 !io
+;; Scans [pos, end) for an AArch64 32-bit store (stur w or str w); returns byte offset or -1.
+(def- find-a64-st32 ((b str) (pos i64) (end i64)) -> i64
+  (cond
+    ((fx> (fx+ pos 4) end) -1)
+    ((let ((w (rd-u32 b pos)))
+       (or (fx= (fxand w 4292873216) 3087007744)
+           (fx= (fxand w 4290772992) 3103784960)))
+     pos)
+    (t (find-a64-st32 b (fx+ pos 4) end))))
+
+;; Scans [pos, end) for an AArch64 32-bit load (ldur w or ldr w); returns byte offset or -1.
+(def- find-a64-ld32 ((b str) (pos i64) (end i64)) -> i64
+  (cond
+    ((fx> (fx+ pos 4) end) -1)
+    ((let ((w (rd-u32 b pos)))
+       (or (fx= (fxand w 4292873216) 3091202048)
+           (fx= (fxand w 4290772992) 3107979264)))
+     pos)
+    (t (find-a64-ld32 b (fx+ pos 4) end))))
+
+;; Verifies hal_a64_virtio_reset_slot ordering: 32-bit STATUS store -> dsb sy (0xd5033f9f) -> 32-bit poll load.
+(def- check-virtio-reset-order ((b str)) -> bool
+  (let* ((n (len b))
+         (p-st (find-a64-st32 b 0 n))
+         (p-dsb (if (fx>= p-st 0) (find-masked-word b (fx+ p-st 4) n 4294967295 3573759903) -1))
+         (p-ld (if (fx>= p-dsb 0) (find-a64-ld32 b (fx+ p-dsb 4) n) -1)))
+    (fx>= p-ld 0)))
+
+;; Runs exact AArch64 D4a + VirtIO reset-barrier instruction audits over 5 leaf byte slices.
+(def- verify-d4a-slices ((b1 str) (b2 str) (b3 str) (b4 str) (b5 str) (label str)) -> i64 !io
   (let ((ok1 (check-d4a-cpu-init b1))
         (ok2 (check-d4a-send-sgi0 b2))
         (ok3 (check-d4a-ack b3))
-        (ok4 (check-d4a-eoi b4)))
-    (if (and ok1 ok2 ok3 ok4)
+        (ok4 (check-d4a-eoi b4))
+        (ok5 (check-virtio-reset-order b5)))
+    (if (and ok1 ok2 ok3 ok4 ok5)
       (progn
-        (print (cat "PASS AArch64 D4a sequence/operand audit (" label
-                    ": cpu_init #255/#1/isb, sgi0 dsb/#0xffff/isb, ack #0xffffff, eoi cmp#1023/b.cond/isb)"))
+        (print (cat "PASS AArch64 D4a + reset-barrier audit (" label
+                    ": cpu_init, sgi0 x0-Rn, ack, eoi EQ/ret0/xR, virtio_reset st32->dsb_sy->ld32)"))
         0)
       (progn
-        (print-err (cat "FAIL AArch64 D4a sequence/operand audit (" label "): cpu_init=" (str ok1)
-                        " send_sgi0=" (str ok2) " ack=" (str ok3) " eoi=" (str ok4)))
+        (print-err (cat "FAIL AArch64 D4a + reset-barrier audit (" label "): cpu_init=" (str ok1)
+                        " send_sgi0=" (str ok2) " ack=" (str ok3) " eoi=" (str ok4)
+                        " reset_order=" (str ok5)))
         1))))
 
-;; Extracts the 4 privileged leaves from a64_hal_leaves.elf and audits their D4a instruction sequences.
+;; Negative regression checks: mutates real compiled slices (EOI b.ne, EOI Rt=0/xzr, SGI Rn!=x0,
+;; VirtIO reset missing dsb sy) and asserts every mutant is rejected by the instruction audits.
+(def- check-audit-negative-regressions ((b-sgi str) (b-eoi str) (b-rst str)) -> i64 !io
+  (let* ((p-bcond (find-masked-word b-eoi 0 (len b-eoi) 4278190096 1409286144))
+         (p-msr (find-sysreg-op b-eoi 0 (len b-eoi) 3575172128 -1))
+         (p-and (find-masked-word b-sgi 0 (len b-sgi) 4294966272 2453683200))
+         (p-dsb (find-masked-word b-rst 0 (len b-rst) 4294967295 3573759903))
+         (m-eoi-ne (put-u32 b-eoi p-bcond (fxor (rd-u32 b-eoi p-bcond) 1)))
+         (m-eoi-z0 (put-u32 b-eoi (fx- p-msr 4) 3531603984))
+         (m-eoi-zr (put-u32 b-eoi p-msr 3575172159))
+         (m-sgi-rn (put-u32 b-sgi p-and (fxor (rd-u32 b-sgi p-and) 32)))
+         (m-rst-nd (put-u32 b-rst p-dsb 3573751839))
+         (r1 (not (check-d4a-eoi m-eoi-ne)))
+         (r2 (not (check-d4a-eoi m-eoi-z0)))
+         (r3 (not (check-d4a-eoi m-eoi-zr)))
+         (r4 (not (check-d4a-send-sgi0 m-sgi-rn)))
+         (r5 (not (check-virtio-reset-order m-rst-nd))))
+    (if (and r1 r2 r3 r4 r5)
+      (progn
+        (print "PASS audit negative regressions: 5/5 mutants rejected (eoi-ne, eoi-zero, eoi-xzr, sgi-rn, reset-nodsb)")
+        0)
+      (progn
+        (print-err (cat "FAIL audit negative regressions: eoi-ne=" (str r1) " eoi-zero=" (str r2)
+                        " eoi-xzr=" (str r3) " sgi-rn=" (str r4) " reset-nodsb=" (str r5)))
+        1))))
+
+;; Extracts the 4 privileged leaves + virtio_reset_slot from a64_hal_leaves.elf and audits sequences.
 (def- verify-a64-elf-d4a ((elf str) (offs-txt str)) -> i64 !io
   (let* ((offs (parse-sym-offs (s/split-lines offs-txt) (map)))
          (c1 (get offs "hal_a64_gic_cpu_init"))
          (c2 (get offs "hal_a64_gic_send_sgi0"))
          (c3 (get offs "hal_a64_gic_ack"))
-         (c4 (get offs "hal_a64_gic_eoi")))
-    (verify-d4a-slices
-      (sub elf (nth 0 c1) (fx+ (nth 0 c1) (nth 1 c1)))
-      (sub elf (nth 0 c2) (fx+ (nth 0 c2) (nth 1 c2)))
-      (sub elf (nth 0 c3) (fx+ (nth 0 c3) (nth 1 c3)))
-      (sub elf (nth 0 c4) (fx+ (nth 0 c4) (nth 1 c4)))
-      "a64_hal_leaves.elf")))
+         (c4 (get offs "hal_a64_gic_eoi"))
+         (c5 (get offs "hal_a64_virtio_reset_slot"))
+         (b1 (sub elf (nth 0 c1) (fx+ (nth 0 c1) (nth 1 c1))))
+         (b2 (sub elf (nth 0 c2) (fx+ (nth 0 c2) (nth 1 c2))))
+         (b3 (sub elf (nth 0 c3) (fx+ (nth 0 c3) (nth 1 c3))))
+         (b4 (sub elf (nth 0 c4) (fx+ (nth 0 c4) (nth 1 c4))))
+         (b5 (sub elf (nth 0 c5) (fx+ (nth 0 c5) (nth 1 c5)))))
+    (if (not (fx= (verify-d4a-slices b1 b2 b3 b4 b5 "a64_hal_leaves.elf") 0)) 1
+      (check-audit-negative-regressions b2 b4 b5))))
 
 ;; Reads a NUL-terminated ASCII string from byte buffer b starting at off.
 (def- rd-cstr ((b str) (off i64)) -> str
@@ -609,13 +738,166 @@
                 (progn (print-err (cat "FAIL a64_hal_leaves.o .text SHA-256 mismatch on " k
                                        " obj=" obj-hex " ref=" ref-hex)) 1)))))))))
 
-;; Compiles a64_hal_leaves.S, gicv3_a64.c, virtio_mmio_a64.c to EM_AARCH64 .o and checks ELF symtab + .text provenance.
-(def- check-tier2-elf-link ((work str) (prov-map (map str str)) (req-user bool)) -> i64 (!fs-ro !fs !io !exec)
+;; Finds SHT_RELA (type 4) section targeting text-shndx; returns `(off sz link ent)` or `(-1 0 0 0)`.
+(def- elf-find-rela-text ((b str) (text-shndx i64)) -> (list i64)
+  (let* ((shoff (rd-i64 b 40))
+         (shent (rd-u16 b 58))
+         (shnum (rd-u16 b 60)))
+    (elf-find-rela-loop b shoff shent shnum text-shndx 0)))
+
+;; Iterates section headers to locate SHT_RELA whose sh_info matches text-shndx.
+(def- elf-find-rela-loop ((b str) (shoff i64) (shent i64) (shnum i64)
+                          (text-shndx i64) (i i64)) -> (list i64)
+  (if (fx>= i shnum) (list -1 0 0 0)
+    (let* ((sh (fx+ shoff (fx* i shent)))
+           (stype (rd-u32 b (fx+ sh 4)))
+           (sinfo (rd-u32 b (fx+ sh 44))))
+      (if (and (fx= stype 4) (fx= sinfo text-shndx))
+        (list (rd-i64 b (fx+ sh 24)) (rd-i64 b (fx+ sh 32))
+              (rd-u32 b (fx+ sh 40)) (rd-i64 b (fx+ sh 56)))
+        (elf-find-rela-loop b shoff shent shnum text-shndx (fx+ i 1))))))
+
+;; Reads the NUL-terminated symbol name for symtab index idx in an ELF64 object.
+(def- elf-sym-name-at ((b str) (sym-off i64) (sym-ent i64) (strtab str) (idx i64)) -> str
+  (rd-cstr strtab (rd-u32 b (fx+ sym-off (fx* idx sym-ent)))))
+
+;; Verifies every .rela.text relocation targeting hal_a64_* is R_AARCH64_CALL26 at a BL opcode
+;; resolving to a STB_GLOBAL STT_FUNC symbol in leaf-syms, and covers all want-cnt unique targets.
+(def- verify-rela-hal-calls ((b str) (leaf-syms (map str (list i64)))
+                             (want-cnt i64) (label str)) -> i64 !io
+  (let* ((tinfo (elf-find-text-sec b))
+         (tsh (nth 0 tinfo))
+         (toff (nth 1 tinfo))
+         (tsz (nth 2 tinfo))
+         (rinfo (if (fx>= tsh 0) (elf-find-rela-text b tsh) (list -1 0 0 0)))
+         (roff (nth 0 rinfo))
+         (rsz (nth 1 rinfo))
+         (sym-shndx (nth 2 rinfo))
+         (rent (nth 3 rinfo)))
+    (if (or (fx< tsh 0) (fx< roff 0) (fx<= rent 0))
+      (progn (print-err (cat "FAIL " label " missing .text or .rela.text")) 1)
+      (let* ((shoff (rd-i64 b 40))
+             (shent (rd-u16 b 58))
+             (sym-sh (fx+ shoff (fx* sym-shndx shent)))
+             (sym-off (rd-i64 b (fx+ sym-sh 24)))
+             (str-idx (rd-u32 b (fx+ sym-sh 40)))
+             (sym-ent (rd-i64 b (fx+ sym-sh 56)))
+             (str-sh (fx+ shoff (fx* str-idx shent)))
+             (str-off (rd-i64 b (fx+ str-sh 24)))
+             (str-sz (rd-i64 b (fx+ str-sh 32)))
+             (strtab (sub b str-off (fx+ str-off str-sz)))
+             (seen (rela-hal-loop b roff (fx+ roff rsz) rent toff tsz sym-off sym-ent strtab leaf-syms (map) label)))
+        (if (fx= (len seen) want-cnt) 0
+          (progn
+            (print-err (cat "FAIL " label " .rela.text hal_a64_* CALL26 count got="
+                            (str (len seen)) " want=" (str want-cnt)))
+            1))))))
+
+;; Iterates Elf64_Rela entries in .rela.text and validates every hal_a64_* R_AARCH64_CALL26 site.
+(def- rela-hal-loop ((b str) (cur i64) (end i64) (rent i64) (toff i64) (tsz i64)
+                     (sym-off i64) (sym-ent i64) (strtab str)
+                     (leaf-syms (map str (list i64))) (seen (map str i64)) (label str)) -> (map str i64) !io
+  (if (fx>= cur end) seen
+    (let* ((r-off (rd-i64 b cur))
+           (r-info (rd-i64 b (fx+ cur 8)))
+           (r-add (rd-i64 b (fx+ cur 16)))
+           (r-type (fxand r-info 4294967295))
+           (r-sym (fxshr r-info 32))
+           (nm (elf-sym-name-at b sym-off sym-ent strtab r-sym)))
+      (if (not (s/starts-with nm "hal_a64_"))
+        (rela-hal-loop b (fx+ cur rent) end rent toff tsz sym-off sym-ent strtab leaf-syms seen label)
+        (let* ((in-bounds (and (fx>= r-off 0) (fx<= (fx+ r-off 4) tsz) (fx= (fxand r-off 3) 0)))
+               (insn (if in-bounds (rd-u32 b (fx+ toff r-off)) 0))
+               (linfo (if (has leaf-syms nm) (get leaf-syms nm) nil))
+               (leaf-ok (and (not (null linfo)) (fx= (nth 0 linfo) 1)
+                             (fx= (nth 1 linfo) 2) (not (fx= (nth 2 linfo) 0)))))
+          (if (and (fx= r-type 283) (fx= r-add 0) in-bounds
+                   (fx= (fxand insn 4227858432) 2483027968) leaf-ok)
+            (rela-hal-loop b (fx+ cur rent) end rent toff tsz sym-off sym-ent strtab leaf-syms
+                           (put seen nm 1) label)
+            (progn
+              (print-err (cat "FAIL " label " bad .rela.text entry for " nm
+                              " type=" (str r-type) " add=" (str r-add) " insn=" (str insn)))
+              (map))))))))
+
+;; Finds an AArch64-capable ELF linker (ld.lld or aarch64-linux-gnu-ld), returning `(path)` or nil.
+(def- find-a64-linker () -> (list str) (!fs-ro !exec)
+  (let ((lld (sh/which "ld.lld")))
+    (if (not (null lld))
+      (list lld)
+      (let ((gld (sh/which "aarch64-linux-gnu-ld")))
+        (if (not (null gld)) (list gld) nil)))))
+
+;; Finds `.text` section `(shndx sh_addr sh_offset sh_size)` in a linked ELF64 image.
+(def- elf-find-text-vma ((b str)) -> (list i64)
+  (let* ((tinfo (elf-find-text-sec b))
+         (shndx (nth 0 tinfo)))
+    (if (fx< shndx 0) (list -1 0 0 0)
+      (let* ((shoff (rd-i64 b 40))
+             (shent (rd-u16 b 58))
+             (sh (fx+ shoff (fx* shndx shent))))
+        (list shndx (rd-i64 b (fx+ sh 16)) (nth 1 tinfo) (nth 2 tinfo))))))
+
+;; Builds a map `vma -> sym-name` for all 12 hal_a64_* global function symbols in a linked ELF.
+(def- hal-vma-map ((syms (list str)) (sym-map (map str (list i64)))
+                   (acc (map i64 str))) -> (map i64 str)
+  (if (null syms) acc
+    (let* ((k (car syms))
+           (info (if (has sym-map k) (get sym-map k) nil)))
+      (if (and (not (null info)) (fx= (nth 0 info) 1) (fx= (nth 1 info) 2) (not (fx= (nth 2 info) 0)))
+        (hal-vma-map (cdr syms) sym-map (put acc (nth 3 info) k))
+        (hal-vma-map (cdr syms) sym-map acc)))))
+
+;; Scans linked `.text` for AArch64 BL instructions and records every hal_a64_* target hit.
+(def- scan-linked-bl ((b str) (pos i64) (end i64) (vma-base i64) (off-base i64)
+                      (vmas (map i64 str)) (hits (map str i64))) -> (map str i64)
+  (if (fx> (fx+ pos 4) end) hits
+    (let ((w (rd-u32 b pos)))
+      (if (not (fx= (fxand w 4227858432) 2483027968))
+        (scan-linked-bl b (fx+ pos 4) end vma-base off-base vmas hits)
+        (let* ((u26 (fxand w 67108863))
+               (s26 (if (fx>= u26 33554432) (fx- u26 67108864) u26))
+               (pc (fx+ vma-base (fx- pos off-base)))
+               (tgt (fx+ pc (fx* s26 4)))
+               (next (if (has vmas tgt) (put hits (get vmas tgt) 1) hits)))
+          (scan-linked-bl b (fx+ pos 4) end vma-base off-base vmas next))))))
+
+;; Links gicv3_a64.c.o, virtio_mmio_a64.c.o, and a64_hal_leaves.o with ld.lld/aarch64-linux-gnu-ld
+;; when available, verifying all 12 hal_a64_* BL call targets; returns `(rc skips)`.
+(def- check-tier2-a64-link ((work str) (gic-o str) (vio-o str) (leaf-o str)) -> (list i64) (!fs-ro !fs !io !exec)
+  (let ((ld (find-a64-linker)))
+    (if (null ld)
+      (progn
+        (print "[SKIP] Tier-2 AArch64 link: ld.lld / aarch64-linux-gnu-ld not found")
+        (list 0 1))
+      (let* ((out-elf (cat work "/tier2_hal_linked.elf"))
+             (ok (run-ok (list (car ld) "-static" "-e" "a64_gicv3_init" "-Ttext=0x40000000"
+                               gic-o vio-o leaf-o "-o" out-elf) 60)))
+        (if (not ok) (list 1 0)
+          (let* ((eb (read-file out-elf))
+                 (tinfo (elf-find-text-vma eb))
+                 (ls (elf-parse-hal-syms eb))
+                 (vmas (hal-vma-map (all-hal-symbols) ls (map)))
+                 (hits (if (and (fx= (rd-u16 eb 18) 183) (fx>= (nth 0 tinfo) 0) (fx= (len vmas) 12))
+                         (scan-linked-bl eb (nth 2 tinfo) (fx+ (nth 2 tinfo) (nth 3 tinfo))
+                                         (nth 1 tinfo) (nth 2 tinfo) vmas (map))
+                         (map))))
+            (if (fx= (len hits) 12)
+              (progn
+                (print "PASS Tier-2 AArch64 static link: 12/12 hal_a64_* BL targets resolved to exact entry addresses")
+                (list 0 0))
+              (progn
+                (print-err (cat "FAIL Tier-2 AArch64 static link: resolved " (str (len hits)) "/12 hal_a64_* BL targets"))
+                (list 1 0)))))))))
+
+;; Compiles a64_hal_leaves.S, gicv3_a64.c, virtio_mmio_a64.c to EM_AARCH64 .o and checks ELF symtab,
+;; .rela.text CALL26, .text provenance, and optional AArch64 link; returns `(rc skips)`.
+(def- check-tier2-elf-link ((work str) (prov-map (map str str)) (req-user bool)) -> (list i64) (!fs-ro !fs !io !exec)
   (let ((clang (sh/which "clang")))
     (if (null clang)
       (if req-user
-        (progn (print-err "FAIL Tier-2 EM_AARCH64 compile: --require-a64-user set but clang not found") 1)
-        (progn (print "[SKIP] Tier-2 EM_AARCH64 .o compile/symtab/provenance: clang not found") 0))
+        (progn (print-err "FAIL Tier-2 EM_AARCH64 compile: --require-a64-user set but clang not found") (list 1 0))
+        (progn (print "[SKIP] Tier-2 EM_AARCH64 .o compile/symtab/provenance: clang not found") (list 0 1)))
       (let* ((leaf-o (cat work "/a64_hal_leaves.o"))
              (gic-o (cat work "/gicv3_a64.c.o"))
              (vio-o (cat work "/virtio_mmio_a64.c.o"))
@@ -627,10 +909,12 @@
              (ok3 (run-ok (list clang "--target=aarch64-unknown-none-elf" "-march=armv8.1-a"
                                 "-ffreestanding" "-fno-pic" "-Wall" "-Wextra" "-Werror"
                                 "-c" "examples/alien_os/unified_a64/virtio_mmio_a64.c" "-o" vio-o) 60)))
-        (if (not (and ok1 ok2 ok3)) 1
-          (verify-tier2-objs (read-file leaf-o) (read-file gic-o) (read-file vio-o) prov-map))))))
+        (if (not (and ok1 ok2 ok3)) (list 1 0)
+          (let ((vr (verify-tier2-objs (read-file leaf-o) (read-file gic-o) (read-file vio-o) prov-map)))
+            (if (not (fx= vr 0)) (list 1 0)
+              (check-tier2-a64-link work gic-o vio-o leaf-o))))))))
 
-;; Verifies EM_AARCH64 .o machine headers, .symtab resolution, .text SHA-256 provenance, and .o D4a sequences.
+;; Verifies EM_AARCH64 .o headers, .symtab, .rela.text CALL26, .text SHA-256 provenance, and D4a/reset audits.
 (def- verify-tier2-objs ((lb str) (gb str) (vb str) (prov-map (map str str))) -> i64 !io
   (if (or (not (fx= (rd-u16 lb 18) 183)) (not (fx= (rd-u16 gb 18) 183))
           (not (fx= (rd-u16 vb 18) 183)))
@@ -648,15 +932,19 @@
              (not (fx= (verify-undefs-resolved (map-keys vs) vs ls "virtio_mmio_a64.c.o") 0)))
          (progn (print-err (cat "FAIL ELF symtab resolution: gic=" (str (len gs))
                                 " virtio=" (str (len vs)) " leaves=" (str (len ls)))) 1))
+        ((or (not (fx= (verify-rela-hal-calls gb ls 8 "gicv3_a64.c.o") 0))
+             (not (fx= (verify-rela-hal-calls vb ls 4 "virtio_mmio_a64.c.o") 0)))
+         1)
         (t
          (let* ((toff (nth 1 text-info))
                 (b1 (elf-extract-sym-bytes lb toff (get ls "hal_a64_gic_cpu_init")))
                 (b2 (elf-extract-sym-bytes lb toff (get ls "hal_a64_gic_send_sgi0")))
                 (b3 (elf-extract-sym-bytes lb toff (get ls "hal_a64_gic_ack")))
-                (b4 (elf-extract-sym-bytes lb toff (get ls "hal_a64_gic_eoi"))))
-           (if (not (fx= (verify-d4a-slices b1 b2 b3 b4 "a64_hal_leaves.o") 0)) 1
+                (b4 (elf-extract-sym-bytes lb toff (get ls "hal_a64_gic_eoi")))
+                (b5 (elf-extract-sym-bytes lb toff (get ls "hal_a64_virtio_reset_slot"))))
+           (if (not (fx= (verify-d4a-slices b1 b2 b3 b4 b5 "a64_hal_leaves.o") 0)) 1
              (progn
-               (print "PASS Tier-2 EM_AARCH64 .o provenance + .symtab (12/12 STB_GLOBAL STT_FUNC .text SHA-256 == ref, 8+4 SHN_UNDEF resolved)")
+               (print "PASS Tier-2 EM_AARCH64 .o provenance + .symtab + .rela.text (12/12 SHA-256 == ref, 8+4 R_AARCH64_CALL26 BL verified)")
                0))))))))
 
 ;; Audits gicv3_a64.c and virtio_mmio_a64.c for zero inline __asm__ and zero volatile uint32_t MMIO.
@@ -719,14 +1007,14 @@
             (print "PASS MIR gates: 8 unpriv --strict-unpriv (A64+x64), 4/4 priv D4a individual --strict-unpriv REJECT + PASS, 12 all PASS")
             0))))))
 
-;; Builds x64_hal_runner and executes all 40 vectors live on x86-64 and qemu-aarch64 with bit parity.
-(def- run-live-parity ((work str) (req-user bool)) -> i64 (!fs-ro !fs !io !exec)
+;; Builds x64_hal_runner and executes all 40 vectors live on x86-64 and qemu-aarch64; returns `(rc skips)`.
+(def- run-live-parity ((work str) (req-user bool)) -> (list i64) (!fs-ro !fs !io !exec)
   (let ((as-bin (sh/which "as"))
         (cc-bin (sh/which "cc")))
     (if (or (null as-bin) (null cc-bin))
       (if req-user
-        (progn (print-err "FAIL live execution: --require-a64-user set but as/cc not found") 1)
-        (progn (print "[SKIP] x86-64/AArch64 live execution: as/cc not found") 0))
+        (progn (print-err "FAIL live execution: --require-a64-user set but as/cc not found") (list 1 0))
+        (progn (print "[SKIP] x86-64/AArch64 live execution: as/cc not found") (list 0 1)))
       (let* ((c-src (cat work "/x64_hal_main.c"))
              (x64-obj (cat work "/x64_hal_leaves.o"))
              (x64-bin (cat work "/x64_hal_runner"))
@@ -737,33 +1025,33 @@
         (if (not (and (run-ok (list "chmod" "+x" a64-bin) 10)
                       (run-ok (list as-bin "-I" work (cat work "/x64_hal_leaves.S") "-o" x64-obj) 60)
                       (run-ok (list cc-bin "-O2" "-Wall" "-Wextra" c-src x64-obj "-o" x64-bin) 60)))
-          1
+          (list 1 0)
           (run-live-exec x64-bin a64-bin vecs exp req-user))))))
 
-;; Executes x64_hal_runner and qemu-aarch64 a64_hal_runner over vecs and checks bit-for-bit parity.
+;; Executes x64_hal_runner and qemu-aarch64 a64_hal_runner over vecs; returns `(rc skips)`.
 (def- run-live-exec ((x64-bin str) (a64-bin str) (vecs str)
-                     (exp (list (list i64))) (req-user bool)) -> i64 (!fs-ro !io !exec)
+                     (exp (list (list i64))) (req-user bool)) -> (list i64) (!fs-ro !io !exec)
   (let* ((rx (sh/exec-timeout 60 nil (list x64-bin) vecs))
          (x-out (at rx 1)))
     (cond
       ((or (not (fx= (at rx 0) 0)) (not (fx= (len x-out) (fx* (len exp) 48))))
-       (progn (print-err (cat "FAIL x64_hal_runner rc=" (str (at rx 0)) " len=" (str (len x-out)))) 1))
-      ((not (fx= (verify-hal-rows x-out exp 0) 0)) 1)
+       (progn (print-err (cat "FAIL x64_hal_runner rc=" (str (at rx 0)) " len=" (str (len x-out)))) (list 1 0)))
+      ((not (fx= (verify-hal-rows x-out exp 0) 0)) (list 1 0))
       (t
        (let ((q (find-qemu-user)))
          (if (null q)
            (if req-user
-             (progn (print-err "FAIL live execution: --require-a64-user set but qemu-aarch64 not found") 1)
-             (progn (print "[SKIP] qemu-aarch64 live execution: qemu-aarch64 not found") 0))
+             (progn (print-err "FAIL live execution: --require-a64-user set but qemu-aarch64 not found") (list 1 0))
+             (progn (print "[SKIP] qemu-aarch64 live execution: qemu-aarch64 not found") (list 0 1)))
            (let* ((ra (sh/exec-timeout 120 nil (list (car q) a64-bin) vecs))
                   (a-out (at ra 1)))
              (if (or (not (fx= (at ra 0) 0)) (not (equal a-out x-out)))
                (progn (print-err (cat "FAIL qemu-aarch64 parity rc=" (str (at ra 0))
-                                      " len=" (str (len a-out)))) 1)
+                                      " len=" (str (len a-out)))) (list 1 0))
                (progn
                  (print (cat "PASS live execution: " (str (len exp)) "/" (str (len exp))
                              " vectors bit-for-bit x86-64 == qemu-aarch64 parity"))
-                 0)))))))))
+                 (list 0 0))))))))))
 
 ;; Main gate orchestrator: runs all CAPSTONE-A64-V1 HW-HAL checks inside an isolated temp dir.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
@@ -785,12 +1073,15 @@
                    (verify-a64-elf-d4a (read-file (cat work "/a64_hal_leaves.elf"))
                                        (read-file (cat work "/a64_hal_sym_offsets.txt")))
                    1))
-             (r5 (if (fx= r4 0) (run-live-parity work req-user) 1))
-             (r6 (if (fx= r5 0) (check-tier2-elf-link work prov-map req-user) 1)))
+             (r5 (if (fx= r4 0) (run-live-parity work req-user) (list 1 0)))
+             (r6 (if (fx= (nth 0 r5) 0) (check-tier2-elf-link work prov-map req-user) (list 1 0)))
+             (skips (fx+ (nth 1 r5) (nth 1 r6))))
         (sh/exec-timeout 30 nil (list "rm" "-rf" work) "")
-        (if (fx= r6 0)
+        (if (fx= (nth 0 r6) 0)
           (progn
             (print "PASS provenance: 12/12 Tier-2 + 8/8 runner symbols BYTE_EQ=1")
-            (print "ALL CAPSTONE-A64-V1 HW-HAL CHECKS PASSED")
+            (if (fx= skips 0)
+              (print "ALL CAPSTONE-A64-V1 HW-HAL CHECKS PASSED")
+              (print (cat "ALL CAPSTONE-A64-V1 HW-HAL CHECKS PASSED-WITH-SKIPS (skips=" (str skips) ")")))
             0)
           1)))))
