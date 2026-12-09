@@ -13,15 +13,18 @@
     PL022-CR0 PL022-CR1 PL022-DR PL022-SR PL022-CPSR PL022-IMSC PL022-ICR PL022-DMACR
     DW-CTRLR0 DW-SSIENR DW-SER DW-BAUDR DW-SR DW-IMR DW-DR
     BCM-SPI-CS BCM-SPI-FIFO BCM-SPI-CLK
-    SpiGpioCs make-spigpiocs spigpiocs-p spigpiocs-win spigpiocs-set-off spigpiocs-clr-off
-    spigpiocs-rd-off spigpiocs-mask spigpiocs-active-high spigpiocs-is-set-clr
+    SpiGpioCs make-spigpiocs spigpiocs-p spigpiocs-win spigpiocs-gpio-kind spigpiocs-pin
+    spigpiocs-set-off spigpiocs-clr-off spigpiocs-rd-off spigpiocs-mask
+    spigpiocs-active-high spigpiocs-is-set-clr spigpiocs-serialized
     SpiCfg make-spicfg spicfg-p spicfg-kind spicfg-win spicfg-mode spicfg-cs
-    spicfg-clk-div spicfg-poll-us spicfg-max-polls spicfg-fifo-depth spicfg-cs-gpio
+    spicfg-clk-hz spicfg-clk-div spicfg-poll-us spicfg-max-polls spicfg-fifo-depth spicfg-cs-gpio
+    SpiPort spiport-p spiport-cfg spiport-dirty
     SpiRegSpec make-spiregspec spiregspec-p spiregspec-off spiregspec-width
     spiregspec-rw spiregspec-readback
-    spi-pl022-div spi-gpio-cs-ok-p spi-cfg-ok-p spi-reg-table
+    spi-pl022-div spi-wire-us spi-gpio-cs-ok-p spi-cfg-ok-p spi-reg-table
     spi-cfg-to-words spi-words-to-cfg spi-outcome-dirty-p
-    spi-init-begin spi-cs-begin spi-xfer-begin spi-xfer-begin-checked spi-step)
+    spi-port-from-init spi-port-record spi-port-recover
+    spi-init-begin spi-cs-begin spi-xfer-begin spi-step)
 
   (import result :as res)
   (import os_hal_core :as core)
@@ -84,16 +87,19 @@
   (def BCM-SPI-CLK () -> i64 8)
 
   ;; GPIO chip-select descriptor on a separate GPIO MMIO window (required for PL022, optional for DW/BCM).
-  ;; When is-set-clr is true (e.g. BCM2835 GPSET/GPCLR), writes mask to set-off for high and mask to clr-off
-  ;; for low; otherwise (e.g. PL061 masked GPIODATA) writes mask for high and 0 for low.
+  ;; Binds controller kind (1=PL061, 2=BCM2835), pin index and serialized bank-lock ownership.
   (struct SpiGpioCs
-    (win i64) (set-off i64) (clr-off i64) (rd-off i64) (mask i64) (active-high bool) (is-set-clr bool))
+    (win i64) (gpio-kind i64) (pin i64) (set-off i64) (clr-off i64) (rd-off i64)
+    (mask i64) (active-high bool) (is-set-clr bool) (serialized bool))
 
-  ;; SPI controller configuration: kind 1..3, window 0..5, SPI mode 0..3 (CPOL=bit1, CPHA=bit0), CS line 0..3,
-  ;; even clock divider, poll interval in us, max polls, TX FIFO depth (1..256), and optional GPIO CS.
+  ;; SPI controller configuration: kind 1..3, window 0..5, mode 0..3, CS 0..3, input clock Hz, even divider,
+  ;; poll interval in us, max polls, TX FIFO depth (1..256), and optional qualified GPIO CS.
   (struct SpiCfg
-    (kind i64) (win i64) (mode i64) (cs i64) (clk-div i64) (poll-us i64) (max-polls i64)
-    (fifo-depth i64) (cs-gpio (res/Option SpiGpioCs)))
+    (kind i64) (win i64) (mode i64) (cs i64) (clk-hz i64) (clk-div i64)
+    (poll-us i64) (max-polls i64) (fifo-depth i64) (cs-gpio (res/Option SpiGpioCs)))
+
+  ;; Attachment-scoped SPI controller handle enforcing health quarantine across transfers and CS ops.
+  (struct SpiPort (cfg SpiCfg) (dirty bool))
 
   ;; Frozen register table entry: byte offset, exact width (4), rw mask (1 RO, 2 WO, 3 RW) and readback flag.
   (struct SpiRegSpec (off i64) (width i64) (rw i64) (readback bool))
@@ -113,29 +119,46 @@
       (vec 0 0)
       (pl022-div-loop dv 2)))
 
-  ;; True iff GPIO chip-select descriptor gcs is valid and on a distinct MMIO window from spi-win.
-  (def spi-gpio-cs-ok-p ((spi-win i64) (gcs SpiGpioCs)) -> bool
-    (let ((gw (spigpiocs-win gcs)) (so (spigpiocs-set-off gcs)) (co (spigpiocs-clr-off gcs))
-          (ro (spigpiocs-rd-off gcs)) (m (spigpiocs-mask gcs)))
-      (and (fx>= gw 0) (fx<= gw 5) (not (fx= gw spi-win))
-           (fx>= so 0) (fx= (fxand so 3) 0)
-           (fx>= co 0) (fx= (fxand co 3) 0)
-           (fx>= ro 0) (fx= (fxand ro 3) 0)
-           (fx>= m 1) (fx<= m 4294967295) (fx= (fxand m (fx- m 1)) 0))))
+  ;; Compute wire time in microseconds for an n-byte SPI frame at clk-hz / clk-div (minimum 1 us).
+  (def spi-wire-us ((clk-hz i64) (clk-div i64) (n i64)) -> i64
+    (let ((sclk (if (fx> clk-div 0) (fx/ clk-hz clk-div) 0)))
+      (if (or (fx<= sclk 0) (fx<= n 0))
+        1
+        (let ((u (fx/ (fx+ (fx* n 8000000) (fx- sclk 1)) sclk))) (if (fx< u 1) 1 u)))))
 
-  ;; True iff cfg satisfies controller, window, mode, chip-select, clock-divider, FIFO and GPIO-CS invariants.
+  ;; True iff GPIO CS descriptor binds a serialized PL061 or BCM2835 pin on a distinct MMIO window.
+  (def spi-gpio-cs-ok-p ((spi-win i64) (gcs SpiGpioCs)) -> bool
+    (let ((gw (spigpiocs-win gcs)) (gk (spigpiocs-gpio-kind gcs)) (pin (spigpiocs-pin gcs))
+          (so (spigpiocs-set-off gcs)) (co (spigpiocs-clr-off gcs)) (ro (spigpiocs-rd-off gcs))
+          (m (spigpiocs-mask gcs)) (sc (spigpiocs-is-set-clr gcs)))
+      (and (fx>= gw 0) (fx<= gw 5) (not (fx= gw spi-win)) (spigpiocs-serialized gcs)
+           (cond
+             ((fx= gk 1)
+              (let ((moff (fxshl 1 (fx+ pin 2))))
+                (and (fx>= pin 0) (fx< pin 8) (not sc) (fx= m (fxshl 1 pin))
+                     (fx= so moff) (fx= co moff) (fx= ro moff))))
+             ((fx= gk 2)
+              (let ((boff (if (fx< pin 32) 0 4))
+                    (bit (fxshl 1 (if (fx< pin 32) pin (fx- pin 32)))))
+                (and (fx>= pin 0) (fx< pin 54) sc (fx= m bit)
+                     (fx= so (fx+ 28 boff)) (fx= co (fx+ 40 boff)) (fx= ro (fx+ 52 boff)))))
+             (t nil)))))
+
+  ;; True iff cfg satisfies controller, window, mode, CS, clock-rate/divider, FIFO and GPIO-CS invariants.
   (def spi-cfg-ok-p ((cfg SpiCfg)) -> bool
     (let ((k (spicfg-kind cfg)) (w (spicfg-win cfg)) (m (spicfg-mode cfg))
-          (cs (spicfg-cs cfg)) (dv (spicfg-clk-div cfg))
+          (cs (spicfg-cs cfg)) (clk (spicfg-clk-hz cfg)) (dv (spicfg-clk-div cfg))
           (pu (spicfg-poll-us cfg)) (mp (spicfg-max-polls cfg))
           (fd (spicfg-fifo-depth cfg)) (gcs (spicfg-cs-gpio cfg)))
       (and (fx>= k 1) (fx<= k 3)
            (fx>= w 0) (fx<= w 5)
            (fx>= m 0) (fx<= m 3)
            (fx>= cs 0) (if (fx= k (SPI-KIND-BCM2835)) (fx<= cs 2) (fx<= cs 3))
+           (fx>= clk 200000) (fx<= clk 1000000000)
            (if (fx= k (SPI-KIND-PL022))
              (fx>= (at (spi-pl022-div dv) 0) 2)
              (and (fx>= dv 2) (fx<= dv 65534) (fx= (fxand dv 1) 0)))
+           (fx>= (fx/ clk dv) 100000)
            (fx>= pu 1) (fx<= pu 1000000)
            (fx>= mp 1) (fx<= mp (SPI-POLL-MAX))
            (fx>= fd 1) (fx<= fd 256)
@@ -147,54 +170,52 @@
   (def spi-reg-table ((kind i64)) -> (list SpiRegSpec)
     (cond
       ((fx= kind (SPI-KIND-PL022))
-       (list (make-spiregspec (PL022-CR0) 4 3 nil)
-             (make-spiregspec (PL022-CR1) 4 3 t)
-             (make-spiregspec (PL022-DR) 4 3 nil)
-             (make-spiregspec (PL022-SR) 4 1 nil)
-             (make-spiregspec (PL022-CPSR) 4 3 nil)
-             (make-spiregspec (PL022-IMSC) 4 3 t)
-             (make-spiregspec (PL022-ICR) 4 2 nil)
-             (make-spiregspec (PL022-DMACR) 4 3 t)))
+       (list (make-spiregspec (PL022-CR0) 4 3 nil) (make-spiregspec (PL022-CR1) 4 3 t)
+             (make-spiregspec (PL022-DR) 4 3 nil) (make-spiregspec (PL022-SR) 4 1 nil)
+             (make-spiregspec (PL022-CPSR) 4 3 nil) (make-spiregspec (PL022-IMSC) 4 3 t)
+             (make-spiregspec (PL022-ICR) 4 2 nil) (make-spiregspec (PL022-DMACR) 4 3 t)))
       ((fx= kind (SPI-KIND-DW))
-       (list (make-spiregspec (DW-CTRLR0) 4 3 nil)
-             (make-spiregspec (DW-SSIENR) 4 3 t)
-             (make-spiregspec (DW-SER) 4 3 t)
-             (make-spiregspec (DW-BAUDR) 4 3 nil)
-             (make-spiregspec (DW-SR) 4 1 nil)
-             (make-spiregspec (DW-IMR) 4 3 t)
+       (list (make-spiregspec (DW-CTRLR0) 4 3 nil) (make-spiregspec (DW-SSIENR) 4 3 t)
+             (make-spiregspec (DW-SER) 4 3 t) (make-spiregspec (DW-BAUDR) 4 3 nil)
+             (make-spiregspec (DW-SR) 4 1 nil) (make-spiregspec (DW-IMR) 4 3 t)
              (make-spiregspec (DW-DR) 4 3 nil)))
       (t
-       (list (make-spiregspec (BCM-SPI-CS) 4 3 t)
-             (make-spiregspec (BCM-SPI-FIFO) 4 3 nil)
+       (list (make-spiregspec (BCM-SPI-CS) 4 3 t) (make-spiregspec (BCM-SPI-FIFO) 4 3 nil)
              (make-spiregspec (BCM-SPI-CLK) 4 3 nil)))))
 
-  ;; Serialize SpiCfg into a 16-word integer vector for storage in outer flash DrvState words.
+  ;; Serialize SpiCfg into a 16-word integer vector (word 14 packs GPIO CS flags/kind/pin, word 15 is clk-hz).
   (def spi-cfg-to-words ((cfg SpiCfg)) -> (vec i64)
     (match (spicfg-cs-gpio cfg)
       ((res/None)
        (vec (spicfg-kind cfg) (spicfg-win cfg) (spicfg-mode cfg) (spicfg-cs cfg)
             (spicfg-clk-div cfg) (spicfg-poll-us cfg) (spicfg-max-polls cfg) (spicfg-fifo-depth cfg)
-            0 0 0 0 0 0 0 0))
+            0 0 0 0 0 0 0 (spicfg-clk-hz cfg)))
       ((res/Some g)
-       (vec (spicfg-kind cfg) (spicfg-win cfg) (spicfg-mode cfg) (spicfg-cs cfg)
-            (spicfg-clk-div cfg) (spicfg-poll-us cfg) (spicfg-max-polls cfg) (spicfg-fifo-depth cfg)
-            1 (spigpiocs-win g) (spigpiocs-set-off g) (spigpiocs-clr-off g) (spigpiocs-rd-off g)
-            (spigpiocs-mask g) (if (spigpiocs-active-high g) 1 0) (if (spigpiocs-is-set-clr g) 1 0)))))
+       (let ((fl (fxor (if (spigpiocs-active-high g) 1 0)
+                       (fxor (if (spigpiocs-is-set-clr g) 2 0)
+                             (fxor (if (spigpiocs-serialized g) 4 0)
+                                   (fxor (fxshl (spigpiocs-gpio-kind g) 3)
+                                         (fxshl (spigpiocs-pin g) 5)))))))
+         (vec (spicfg-kind cfg) (spicfg-win cfg) (spicfg-mode cfg) (spicfg-cs cfg)
+              (spicfg-clk-div cfg) (spicfg-poll-us cfg) (spicfg-max-polls cfg) (spicfg-fifo-depth cfg)
+              1 (spigpiocs-win g) (spigpiocs-set-off g) (spigpiocs-clr-off g) (spigpiocs-rd-off g)
+              (spigpiocs-mask g) fl (spicfg-clk-hz cfg))))))
 
   ;; Reconstruct SpiCfg from a 16-word slice starting at base in ws.
   (def spi-words-to-cfg ((ws (vec i64)) (base i64)) -> SpiCfg
     (let ((gcs (if (fx= (at ws (fx+ base 8)) 1)
-                 (res/Some (make-spigpiocs (at ws (fx+ base 9)) (at ws (fx+ base 10))
-                                           (at ws (fx+ base 11)) (at ws (fx+ base 12))
-                                           (at ws (fx+ base 13)) (fx= (at ws (fx+ base 14)) 1)
-                                           (fx= (at ws (fx+ base 15)) 1)))
+                 (let ((fl (at ws (fx+ base 14))))
+                   (res/Some (make-spigpiocs (at ws (fx+ base 9)) (fxand (fxshr fl 3) 3) (fxand (fxshr fl 5) 63)
+                                             (at ws (fx+ base 10)) (at ws (fx+ base 11)) (at ws (fx+ base 12))
+                                             (at ws (fx+ base 13)) (fx= (fxand fl 1) 1)
+                                             (fx= (fxand fl 2) 2) (fx= (fxand fl 4) 4))))
                  (res/None))))
       (make-spicfg (at ws base) (at ws (fx+ base 1)) (at ws (fx+ base 2)) (at ws (fx+ base 3))
-                   (at ws (fx+ base 4)) (at ws (fx+ base 5)) (at ws (fx+ base 6))
-                   (at ws (fx+ base 7)) gcs)))
+                   (at ws (fx+ base 15)) (at ws (fx+ base 4)) (at ws (fx+ base 5))
+                   (at ws (fx+ base 6)) (at ws (fx+ base 7)) gcs)))
 
   ;; ---------------------------------------------------------------------------
-  ;; 2. State constructors (*-begin)
+  ;; 2. State constructors (*-begin) and SpiPort lifecycle
   ;; ---------------------------------------------------------------------------
 
   ;; Build a 22-word SPI state vector: [0]=op [1..16]=cfg-words [17]=hold/on [18]=ip [19]=tlen [20]=err-tag [21]=err-code.
@@ -204,9 +225,28 @@
            (at cw 8) (at cw 9) (at cw 10) (at cw 11) (at cw 12) (at cw 13) (at cw 14) (at cw 15)
            w17 w18 w19 0 0)))
 
-  ;; Build a refused initial state (code-id 1 ERR_ARG, 2 ERR_LIMIT).
+  ;; Build a refused initial state (code-id 1 ERR_ARG, 2 ERR_LIMIT, 3 ERR_STATE).
   (def- bad-state ((code-id i64)) -> ht/DrvState
     (ht/make-drvstate 0 (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 code-id) ""))
+
+  ;; True iff an SPI error outcome indicates failed cleanup (controller dirty until re-init).
+  (def spi-outcome-dirty-p ((o ht/DevOutcome)) -> bool
+    (and (not (fx= (ht/dev-outcome-tag o) 0))
+         (not (fx= (fxand (ht/dev-outcome-diag o) (SPI-DIAG-DIRTY)) 0))))
+
+  ;; Produce a healthy SpiPort handle from a successful spi-init-begin DevOutcome.
+  (def spi-port-from-init ((cfg SpiCfg) (out ht/DevOutcome)) -> (res/Result SpiPort str)
+    (if (and (spi-cfg-ok-p cfg) (fx= (ht/dev-outcome-tag out) 0))
+      (res/Ok (make-spiport cfg nil))
+      (res/Err "ERR_STATE")))
+
+  ;; Record an SPI operation outcome on port, latching dirty quarantine on any failed cleanup.
+  (def spi-port-record ((p SpiPort) (out ht/DevOutcome)) -> SpiPort
+    (if (or (spiport-dirty p) (spi-outcome-dirty-p out)) (make-spiport (spiport-cfg p) t) p))
+
+  ;; Clear dirty quarantine on port only after a verified spi-init-begin DevOk outcome.
+  (def spi-port-recover ((p SpiPort) (init-out ht/DevOutcome)) -> (res/Result SpiPort str)
+    (spi-port-from-init (spiport-cfg p) init-out))
 
   ;; Begin polled SPI controller initialization (8-bit frames, interrupts masked, PL022 DMA off, CS inactive).
   (def spi-init-begin ((cfg SpiCfg)) -> ht/DrvState
@@ -214,29 +254,23 @@
       (bad-state 1)
       (ht/make-drvstate 0 (make-spi-ws 1 cfg 0 0 0) "")))
 
-  ;; Begin explicit chip-select assert/deassert with readback; refused for DW without GPIO CS.
-  (def spi-cs-begin ((cfg SpiCfg) (assert bool)) -> ht/DrvState
-    (cond
-      ((not (spi-cfg-ok-p cfg)) (bad-state 1))
-      ((and (fx= (spicfg-kind cfg) (SPI-KIND-DW)) (match (spicfg-cs-gpio cfg) ((res/None) t) (_ nil)))
-       (bad-state 1))
-      (t (ht/make-drvstate 0 (make-spi-ws 2 cfg (if assert 1 0) 0 0) ""))))
-
-  ;; True iff an SPI error outcome indicates failed cleanup (controller dirty until re-init).
-  (def spi-outcome-dirty-p ((o ht/DevOutcome)) -> bool
-    (and (not (fx= (ht/dev-outcome-tag o) 0))
-         (not (fx= (fxand (ht/dev-outcome-diag o) (SPI-DIAG-DIRTY)) 0))))
-
-  ;; Begin a full-duplex SPI transfer guarded by controller health; refuses with ERR_STATE while dirty.
-  (def spi-xfer-begin-checked ((cfg SpiCfg) (dirty bool) (tx-bytes str) (cs-hold bool)) -> ht/DrvState
-    (if dirty (bad-state 3) (spi-xfer-begin cfg tx-bytes cs-hold)))
-
-  ;; Begin a full-duplex SPI transfer; DW native CS requires !cs-hold and len <= fifo-depth.
-  (def spi-xfer-begin ((cfg SpiCfg) (tx-bytes str) (cs-hold bool)) -> ht/DrvState
-    (let ((n (len tx-bytes))
-          (dw-nat (and (fx= (spicfg-kind cfg) (SPI-KIND-DW))
-                       (match (spicfg-cs-gpio cfg) ((res/None) t) (_ nil)))))
+  ;; Begin explicit chip-select assert/deassert on port; refuses while dirty or for DW without GPIO CS.
+  (def spi-cs-begin ((port SpiPort) (assert bool)) -> ht/DrvState
+    (let ((cfg (spiport-cfg port)))
       (cond
+        ((spiport-dirty port) (bad-state 3))
+        ((not (spi-cfg-ok-p cfg)) (bad-state 1))
+        ((and (fx= (spicfg-kind cfg) (SPI-KIND-DW)) (match (spicfg-cs-gpio cfg) ((res/None) t) (_ nil)))
+         (bad-state 1))
+        (t (ht/make-drvstate 0 (make-spi-ws 2 cfg (if assert 1 0) 0 0) "")))))
+
+  ;; Begin a full-duplex SPI transfer on port; refuses while dirty; DW native CS requires !cs-hold and len <= fifo-depth.
+  (def spi-xfer-begin ((port SpiPort) (tx-bytes str) (cs-hold bool)) -> ht/DrvState
+    (let* ((cfg (spiport-cfg port)) (n (len tx-bytes))
+           (dw-nat (and (fx= (spicfg-kind cfg) (SPI-KIND-DW))
+                        (match (spicfg-cs-gpio cfg) ((res/None) t) (_ nil)))))
+      (cond
+        ((spiport-dirty port) (bad-state 3))
         ((or (not (spi-cfg-ok-p cfg)) (fx<= n 0) (fx> n (SPI-MAX-XFER))) (bad-state 1))
         ((and dw-nat cs-hold) (bad-state 1))
         ((and dw-nat (fx> n (spicfg-fifo-depth cfg))) (bad-state 2))
@@ -267,23 +301,32 @@
   (def- has-gcs-p ((ws (vec i64))) -> bool
     (fx= (at ws 9) 1))
 
+  ;; Emit GPIO mux/direction ownership read ops for GPIO CS (PL061 AFSEL+DIR or BCM2835 GPFSEL).
+  (def- gcs-owner-ops ((ws (vec i64)) (tg-a i64) (tg-d i64)) -> (list ht/BusOp)
+    (let* ((gw (at ws 10)) (fl (at ws 15)) (gk (fxand (fxshr fl 3) 3)) (pin (fxand (fxshr fl 5) 63)))
+      (if (fx= gk 1)
+        (list (ht/MmioRd gw 1056 4 tg-a) (ht/MmioRd gw 1024 4 tg-d))
+        (list (ht/MmioRd gw (fx* (fx/ pin 10) 4) 4 tg-d)))))
+
+  ;; True iff PL061 AFSEL readback lo has GPIO mode (bit pin == 0).
+  (def- gcs-afsel-ok-p ((ws (vec i64)) (lo i64)) -> bool
+    (fx= (fxand (fxshr lo (fxand (fxshr (at ws 15) 5) 63)) 1) 0))
+
+  ;; True iff PL061 DIR or BCM2835 GPFSEL readback lo confirms output direction for the CS pin.
+  (def- gcs-dir-ok-p ((ws (vec i64)) (lo i64)) -> bool
+    (let* ((fl (at ws 15)) (gk (fxand (fxshr fl 3) 3)) (pin (fxand (fxshr fl 5) 63)))
+      (if (fx= gk 1)
+        (fx= (fxand (fxshr lo pin) 1) 1)
+        (let ((sh (fx* (fx- pin (fx* (fx/ pin 10) 10)) 3)))
+          (fx= (fxand (fxshr lo sh) 7) 1)))))
+
   ;; Emit BusOps to assert (on = 1) or deassert (on = 0) CS and read back with tag tg.
   (def- cs-ops ((ws (vec i64)) (on i64) (tg i64)) -> (list ht/BusOp)
     (if (has-gcs-p ws)
-      (let* ((gw (at ws 10))
-             (so (at ws 11))
-             (co (at ws 12))
-             (ro (at ws 13))
-             (m (at ws 14))
-             (ah (fx= (at ws 15) 1))
-             (sc (fx= (at ws 16) 1))
-             (hi (if ah (fx= on 1) (fx= on 0)))
-             (woff (if hi so co))
-             (wval
-               (cond
-                 (sc m)
-                 (hi m)
-                 (t 0))))
+      (let* ((gw (at ws 10)) (so (at ws 11)) (co (at ws 12)) (ro (at ws 13)) (m (at ws 14))
+             (fl (at ws 15)) (ah (fx= (fxand fl 1) 1)) (sc (fx= (fxand fl 2) 2))
+             (hi (if ah (fx= on 1) (fx= on 0))) (woff (if hi so co))
+             (wval (cond (sc m) (hi m) (t 0))))
         (list (ht/MmioWr gw woff 4 wval 0) (ht/Fence (ht/FENCE-WRITE)) (ht/MmioRd gw ro 4 tg)))
       (let ((k (at ws 1)) (w (at ws 2)) (m (at ws 3)) (cs (at ws 4)))
         (if (fx= k (SPI-KIND-DW))
@@ -295,7 +338,7 @@
   ;; True iff CS readback value lo matches requested state on (0/1).
   (def- cs-rb-ok-p ((ws (vec i64)) (on i64) (lo i64)) -> bool
     (if (has-gcs-p ws)
-      (let* ((m (at ws 14)) (ah (fx= (at ws 15) 1)) (hi (if ah (fx= on 1) (fx= on 0)))
+      (let* ((m (at ws 14)) (ah (fx= (fxand (at ws 15) 1) 1)) (hi (if ah (fx= on 1) (fx= on 0)))
              (is-hi (not (fx= (fxand lo m) 0))))
         (if hi is-hi (not is-hi)))
       (let ((k (at ws 1)) (cs (at ws 4)))
@@ -459,23 +502,31 @@
         ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_FAULT" c)))
         (_ (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))))))
 
-  ;; Step explicit chip-select control with strict readback verification.
+  ;; Step explicit chip-select control with GPIO output ownership check and readback verification.
   (def- step-cs ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
     (let ((ph (ht/drvstate-phase st)) (on (at ws 17)))
       (match ev
         ((ht/EvStart)
-         (if (not (fx= ph 0))
-           (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))
-           (ht/drv-continue (next-st 5 ws 0 0 0 "") (cs-ops ws on 5))))
+         (cond
+           ((not (fx= ph 0)) (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph)))
+           ((has-gcs-p ws) (ht/drv-continue (next-st 4 ws 0 0 0 "") (gcs-owner-ops ws 3 4)))
+           (t (ht/drv-continue (next-st 5 ws 0 0 0 "") (cs-ops ws on 5)))))
         ((ht/EvRead tg lo _)
-         (if (and (fx= ph 5) (fx= tg 5))
-           (if (cs-rb-ok-p ws on lo)
-             (ht/drv-finish (next-st 99 ws 0 0 0 "") (core/hal-ok (ht/DvInt on) 0))
-             (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))
-           (ht/drv-finish st (core/hal-err 3 "ERR_STATE" tg))))
-        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_TIMEOUT" ph)))
-        ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_FAULT" c)))
-        (_ (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))))))
+         (cond
+           ((and (fx= ph 4) (fx= tg 3))
+            (if (gcs-afsel-ok-p ws lo) (ht/drv-continue st nil) (ht/drv-finish st (core/hal-err 1 "ERR_STATE" lo))))
+           ((and (fx= ph 4) (fx= tg 4))
+            (if (gcs-dir-ok-p ws lo)
+              (ht/drv-continue (next-st 5 ws 0 0 0 "") (cs-ops ws on 5))
+              (ht/drv-finish st (core/hal-err 1 "ERR_STATE" lo))))
+           ((and (fx= ph 5) (fx= tg 5))
+            (if (cs-rb-ok-p ws on lo)
+              (ht/drv-finish (next-st 99 ws 0 0 0 "") (core/hal-ok (ht/DvInt on) 0))
+              (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo))))
+           (t (ht/drv-finish st (core/hal-err (if (fx= ph 4) 1 3) "ERR_STATE" tg)))))
+        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (if (fx<= ph 4) 1 3) "ERR_DEV_TIMEOUT" ph)))
+        ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (fx<= ph 4) 1 3) "ERR_DEV_FAULT" c)))
+        (_ (ht/drv-finish st (core/hal-err (if (fx<= ph 4) 1 3) "ERR_STATE" ph))))))
 
   ;; Classify error tag for SPI transfer: DevErrClean before any byte/SER may reach the wire, else Indeterminate.
   (def- xfer-err-tag ((dw-nat bool) (ph i64) (idx i64)) -> i64
@@ -488,16 +539,12 @@
       (cond
         ((fx= k (SPI-KIND-DW))
          (ht/drv-continue (next-st 20 ws (at ws 18) et ec bs)
-                          (list (ht/MmioWr w (DW-SER) 4 0 0)
-                                (ht/Fence (ht/FENCE-WRITE))
-                                (ht/MmioRd w (DW-SER) 4 19))))
+                          (list (ht/MmioWr w (DW-SER) 4 0 0) (ht/Fence (ht/FENCE-WRITE)) (ht/MmioRd w (DW-SER) 4 19))))
         ((fx= k (SPI-KIND-BCM2835))
          (ht/drv-continue (next-st 20 ws (at ws 18) et ec bs)
                           (list (ht/MmioWr w (BCM-SPI-CS) 4 (bcm-cs-clear-val m cs) 0)
-                                (ht/Fence (ht/FENCE-WRITE))
-                                (ht/MmioRd w (BCM-SPI-CS) 4 19))))
-        (t
-         (ht/drv-continue (next-st 18 ws (at ws 18) et ec bs) (cs-ops ws 0 18))))))
+                                (ht/Fence (ht/FENCE-WRITE)) (ht/MmioRd w (BCM-SPI-CS) 4 19))))
+        (t (ht/drv-continue (next-st 18 ws (at ws 18) et ec bs) (cs-ops ws 0 18))))))
 
   ;; Map numeric cleanup error code to os_sys error token.
   (def- cleanup-tok ((ec i64)) -> str
@@ -509,18 +556,9 @@
 
   ;; Step cleanup/FIFO-drain readbacks (phases 18..24): retires controller FIFOs, checks idle, verifies CS release.
   (def- step-cleanup-rd ((st ht/DrvState) (ws (vec i64)) (tg i64) (lo i64)) -> ht/DrvStep
-    (let* ((ph (ht/drvstate-phase st))
-           (k (at ws 1))
-           (w (at ws 2))
-           (pu (at ws 6))
-           (mp (at ws 7))
-           (fd (at ws 8))
-           (ip (at ws 18))
-           (idx (unpack-idx ip))
-           (drn (unpack-polls ip))
-           (et (at ws 20))
-           (ec (at ws 21))
-           (bs (ht/drvstate-bytes st)))
+    (let* ((ph (ht/drvstate-phase st)) (k (at ws 1)) (w (at ws 2)) (pu (at ws 6)) (mp (at ws 7))
+           (fd (at ws 8)) (ip (at ws 18)) (idx (unpack-idx ip)) (drn (unpack-polls ip))
+           (et (at ws 20)) (ec (at ws 21)) (bs (ht/drvstate-bytes st)))
       (cond
         ((and (fx= ph 20) (fx= tg 19))
          (cond
@@ -528,48 +566,36 @@
             (if (not (fx= lo 0))
               (dirty-fault st "ERR_DEV_FAULT" lo)
               (ht/drv-continue (next-st 21 ws ip et ec bs)
-                               (list (ht/MmioWr w (DW-SSIENR) 4 0 0)
-                                     (ht/Fence (ht/FENCE-WRITE))
-                                     (ht/MmioRd w (DW-SSIENR) 4 21)))))
+                               (list (ht/MmioWr w (DW-SSIENR) 4 0 0) (ht/Fence (ht/FENCE-WRITE)) (ht/MmioRd w (DW-SSIENR) 4 21)))))
            ((not (fx= (fxand lo 128) 0)) (dirty-fault st "ERR_DEV_FAULT" lo))
-           ((has-gcs-p ws)
-            (ht/drv-continue (next-st 18 ws ip et ec bs) (cs-ops ws 0 18)))
-           (t
-            (ht/drv-finish (next-st 99 ws ip 0 0 "") (core/hal-err et (cleanup-tok ec) idx)))))
+           ((has-gcs-p ws) (ht/drv-continue (next-st 18 ws ip et ec bs) (cs-ops ws 0 18)))
+           (t (ht/drv-finish (next-st 99 ws ip 0 0 "") (core/hal-err et (cleanup-tok ec) idx)))))
         ((and (fx= ph 21) (fx= tg 21))
          (if (not (fx= (fxand lo 1) 0))
            (dirty-fault st "ERR_DEV_FAULT" lo)
            (ht/drv-continue (next-st 22 ws ip et ec bs)
-                            (list (ht/MmioWr w (DW-SSIENR) 4 1 0)
-                                  (ht/Fence (ht/FENCE-WRITE))
-                                  (ht/MmioRd w (DW-SSIENR) 4 22)))))
+                            (list (ht/MmioWr w (DW-SSIENR) 4 1 0) (ht/Fence (ht/FENCE-WRITE)) (ht/MmioRd w (DW-SSIENR) 4 22)))))
         ((and (fx= ph 22) (fx= tg 22))
          (cond
            ((not (fx= (fxand lo 1) 1)) (dirty-fault st "ERR_DEV_FAULT" lo))
-           ((has-gcs-p ws)
-            (ht/drv-continue (next-st 18 ws ip et ec bs) (cs-ops ws 0 18)))
-           (t
-            (ht/drv-finish (next-st 99 ws ip 0 0 "") (core/hal-err et (cleanup-tok ec) idx)))))
+           ((has-gcs-p ws) (ht/drv-continue (next-st 18 ws ip et ec bs) (cs-ops ws 0 18)))
+           (t (ht/drv-finish (next-st 99 ws ip 0 0 "") (core/hal-err et (cleanup-tok ec) idx)))))
         ((and (fx= ph 18) (fx= tg 18))
          (cond
            ((not (cs-rb-ok-p ws 0 lo)) (dirty-fault st "ERR_DEV_FAULT" lo))
            ((fx= k (SPI-KIND-PL022))
             (ht/drv-continue (next-st 23 ws (pack-ip idx 0) et ec bs) (list (ht/MmioRd w (PL022-SR) 4 23))))
-           (t
-            (ht/drv-finish (next-st 99 ws ip 0 0 "") (core/hal-err et (cleanup-tok ec) idx)))))
+           (t (ht/drv-finish (next-st 99 ws ip 0 0 "") (core/hal-err et (cleanup-tok ec) idx)))))
         ((and (fx= ph 23) (fx= tg 23))
          (cond
            ((rx-ready-p k lo)
             (if (fx> drn fd)
               (dirty-fault st "ERR_DEV_FAULT" lo)
-              (ht/drv-continue (next-st 24 ws (pack-ip idx (fx+ drn 1)) et ec bs)
-                               (list (ht/MmioRd w (PL022-DR) 4 24)))))
-           ((idle-p k lo)
-            (ht/drv-finish (next-st 99 ws ip 0 0 "") (core/hal-err et (cleanup-tok ec) idx)))
+              (ht/drv-continue (next-st 24 ws (pack-ip idx (fx+ drn 1)) et ec bs) (list (ht/MmioRd w (PL022-DR) 4 24)))))
+           ((idle-p k lo) (ht/drv-finish (next-st 99 ws ip 0 0 "") (core/hal-err et (cleanup-tok ec) idx)))
            ((fx>= drn mp) (dirty-fault st "ERR_DEV_TIMEOUT" lo))
-           (t
-            (ht/drv-continue (next-st 23 ws (pack-ip idx (fx+ drn 1)) et ec bs)
-                             (list (ht/WaitEvent (ht/WAIT-POLL) pu) (ht/MmioRd w (PL022-SR) 4 23))))))
+           (t (ht/drv-continue (next-st 23 ws (pack-ip idx (fx+ drn 1)) et ec bs)
+                               (list (ht/WaitEvent (ht/WAIT-POLL) pu) (ht/MmioRd w (PL022-SR) 4 23))))))
         ((and (fx= ph 24) (fx= tg 24))
          (ht/drv-continue (next-st 23 ws ip et ec bs) (list (ht/MmioRd w (PL022-SR) 4 23))))
         (t (dirty-fault st "ERR_STATE" tg)))))
@@ -583,6 +609,12 @@
            (dw-nat (and (fx= k (SPI-KIND-DW)) (not (has-gcs-p ws)))))
       (cond
         ((fx>= ph 18) (step-cleanup-rd st ws tg lo))
+        ((and (fx= ph 6) (fx= tg 5))
+         (if (gcs-afsel-ok-p ws lo) (ht/drv-continue st nil) (ht/drv-finish st (core/hal-err 1 "ERR_STATE" lo))))
+        ((and (fx= ph 6) (fx= tg 6))
+         (if (gcs-dir-ok-p ws lo)
+           (ht/drv-continue (next-st 10 ws 0 0 0 bs) (cs-ops ws 1 10))
+           (ht/drv-finish st (core/hal-err 1 "ERR_STATE" lo))))
         ((and (fx= ph 8) (fx= tg 8))
          (cond
            ((rx-ready-p k lo)
@@ -591,7 +623,7 @@
               (ht/drv-continue (next-st 7 ws (pack-ip 0 (fx+ polls 1)) 0 0 bs)
                                (list (ht/MmioRd w (PL022-DR) 4 7)))))
            ((idle-p k lo)
-            (ht/drv-continue (next-st 10 ws 0 0 0 bs) (cs-ops ws 1 10)))
+            (ht/drv-continue (next-st 6 ws 0 0 0 bs) (gcs-owner-ops ws 5 6)))
            ((fx>= polls mp)
             (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" polls)))
            (t
@@ -710,6 +742,7 @@
            (dw-nat
             (ht/drv-continue (next-st 9 ws 0 0 0 bs)
                              (list (ht/MmioWr w (DW-SER) 4 0 0) (ht/MmioRd w (DW-SER) 4 9))))
+           ((has-gcs-p ws) (ht/drv-continue (next-st 6 ws 0 0 0 bs) (gcs-owner-ops ws 5 6)))
            (t (ht/drv-continue (next-st 10 ws 0 0 0 bs) (cs-ops ws 1 10)))))
         ((ht/EvRead tg lo _) (step-xfer-rd st ws tg lo))
         ((ht/EvTimeout _)
