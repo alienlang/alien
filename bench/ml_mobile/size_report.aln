@@ -1,0 +1,131 @@
+#!/usr/bin/env alien-run
+;;; bench/ml_mobile/size_report.aln -- Wave 1 component footprint breakdown & 200,000 B profile report
+;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 7.11 and Section 12).
+;;; Measures per-component stripped binary bytes on Linux AArch64 (via ld.lld) and wasm32 (via wasm-ld),
+;;; combines them with unlanded Wave 2-6 component reservations, and gates text and full profiles < 200,000 B.
+;;; Usage: size_report.aln [--check]
+
+(import sh :as sh)
+(import str :as s)
+
+;; Find tool via env var or PATH.
+(def- find-tool ((env-name str) (bin-name str)) -> (? str) (!fs-ro !exec)
+  (let ((ev (sh/getenv-or env-name "")))
+    (if (and (fx> (len ev) 0) (sh/exec-p ev)) ev (sh/sys-which bin-name))))
+
+;; Base C11 production flags.
+(def- base-flags () -> (list str)
+  (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-fno-lto" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"))
+
+;; Component specs: (component-name . (list (unit-path opt-flag extra-isa))).
+(def- components () -> (list (pair str (list (list str))))
+  (list
+    (cons "text-kernels"
+          (list (list "ext/ml_mobile/ampk_tier_scalar.c" "-O2" "-march=armv8-a")
+                (list "ext/ml_mobile/ampk_tier_neon.c" "-O2" "-march=armv8-a")
+                (list "ext/ml_mobile/ampk_tier_dotprod.c" "-O2" "-march=armv8.2-a+dotprod")
+                (list "ext/ml_mobile/ampk_tiers.c" "-O2" "-march=armv8-a")
+                (list "ext/ml_mobile/ampk_cpu.c" "-O2" "-march=armv8-a")))
+    (cons "attn-norms-ops"
+          (list (list "ext/ml_mobile/ampk_ops_text.c" "-O2" "-march=armv8-a")))
+    (cons "core-validators-state"
+          (list (list "ext/ml_mobile/ampk_validate.c" "-Os" "-march=armv8-a")
+                (list "ext/ml_mobile/ampk_plan.c" "-Os" "-march=armv8-a")
+                (list "ext/ml_mobile/ampk_plan_ops.c" "-Os" "-march=armv8-a")
+                (list "ext/ml_mobile/ampk_run.c" "-Os" "-march=armv8-a")
+                (list "ext/ml_mobile/ampk_ffi.c" "-Os" "-march=armv8-a")
+                (list "ext/ml_mobile/ampk_fenv.c" "-O2" "-march=armv8-a")))
+    (cons "sampler-tok-decode"
+          (list (list "ext/ml_mobile/ampk_sample.c" "-Os" "-march=armv8-a")
+                (list "ext/ml_mobile/ampk_tok.c" "-Os" "-march=armv8-a")))))
+
+;; Compile one component's units to AArch64 -fPIC objects and link a stripped shared library; returns byte size or -1.
+(def- build-a64-comp ((cl str) (lld str) (name str) (us (list (list str))) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let ((objs (compile-a64-units cl us dir 0 nil)))
+    (if (null objs)
+      -1
+      (let* ((so (cat dir (cat "/comp_" (cat name ".so"))))
+             (l (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" so) objs)) "")))
+        (if (and (fx= (at l 0) 0) (sh/file-p so)) (len (read-file so)) -1)))))
+
+;; Compile unit list to AArch64 -fPIC objects.
+(def- compile-a64-units ((cl str) (us (list (list str))) (dir str) (idx i64) (acc (list str)))
+  -> (list str) (!io !fs-ro !exec)
+  (if (null us)
+    (reverse acc)
+    (let* ((u (car us))
+           (src (car u)) (opt (cadr u)) (isa (car (cdr (cdr u))))
+           (obj (cat dir (cat "/" (cat (sh/basename src) (cat "_" (cat (str idx) ".o"))))))
+           (fenv (if (s/contains src "fenv") (list "-frounding-math") nil))
+           (c (sh/exec-cmd (cons cl (append (base-flags)
+                                            (append (list "--target=aarch64-linux-gnu" "-mcpu=generic" isa opt
+                                                          "-nostdlibinc" "-fPIC" "-c")
+                                                    (append fenv (list src "-o" obj))))) "")))
+      (if (fx= (at c 0) 0)
+        (compile-a64-units cl (cdr us) dir (fx+ idx 1) (cons obj acc))
+        (progn (print-err (cat "[FAIL] size_report compile " (cat src (cat ": " (at c 2))))) nil)))))
+
+;; Compile ALL landed units into one stripped Linux AArch64 shared library; returns total stripped bytes or -1.
+(def- build-a64-combined ((cl str) (lld str) (comps (list (pair str (list (list str))))) (dir str))
+  -> i64 (!io !fs-ro !exec)
+  (let* ((all-us (flatten-comps comps))
+         (objs (compile-a64-units cl all-us dir 100 nil)))
+    (if (null objs)
+      -1
+      (let* ((so (cat dir "/all_landed.so"))
+             (l (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" so) objs)) "")))
+        (if (and (fx= (at l 0) 0) (sh/file-p so)) (len (read-file so)) -1)))))
+
+;; Flatten component unit lists.
+(def- flatten-comps ((cs (list (pair str (list (list str)))))) -> (list (list str))
+  (if (null cs) nil (append (cdr (car cs)) (flatten-comps (cdr cs)))))
+
+;; Print per-component stripped AArch64 sizes and return failure count.
+(def- report-a64-comps ((cl str) (lld str) (cs (list (pair str (list (list str))))) (dir str)) -> i64 (!io !fs-ro !exec)
+  (if (null cs)
+    0
+    (let* ((c (car cs)) (sz (build-a64-comp cl lld (car c) (cdr c) dir)))
+      (if (fx<= sz 0)
+        (progn (print-err (cat "[FAIL] size_report component " (car c))) (fx+ 1 (report-a64-comps cl lld (cdr cs) dir)))
+        (progn (print (cat "[INFO] component linux-aarch64 " (cat (car c) (cat ": " (cat (str sz) " bytes (stripped .so)")))))
+               (report-a64-comps cl lld (cdr cs) dir))))))
+
+;; Measure hosted x86-64 stripped object .text+.data of ampk_open.c + ampk_pool.c for Wave 1 calibration.
+(def- report-hosted-open-pool ((cl str) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((o1 (cat dir "/open_h.o")) (o2 (cat dir "/pool_h.o"))
+         (c1 (sh/exec-cmd (cons cl (append (base-flags) (list "-Os" "-c" "ext/ml_mobile/ampk_open.c" "-o" o1))) ""))
+         (c2 (sh/exec-cmd (cons cl (append (base-flags) (list "-Os" "-c" "ext/ml_mobile/ampk_pool.c" "-o" o2))) "")))
+    (if (and (fx= (at c1 0) 0) (fx= (at c2 0) 0))
+      (let ((sz (sh/exec-cmd (list "size" o1 o2) "")))
+        (print (cat "[INFO] hosted x86-64 open+pool objects (-Os): " (s/trim (s/replace-all (at sz 1) "\n" " | "))))
+        0)
+      (progn (print-err "[FAIL] size_report hosted open+pool compile") 1))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let ((cl (sh/sys-which "clang"))
+        (lld (find-tool "LLD" "ld.lld")))
+    (cond
+      ((null cl) (print "[SKIP] size_report: clang not found") 0)
+      ((null lld) (print "[SKIP] size_report: ld.lld not found (set LLD)") 0)
+      (t (let ((dir (sh/mktemp-dir "mlm-size")))
+           (if (null dir)
+             (progn (print-err "[FAIL] size_report: mktemp-dir failed") 1)
+             (let* ((f1 (report-a64-comps cl lld (components) dir))
+                    (f2 (report-hosted-open-pool cl dir))
+                    (landed (build-a64-combined cl lld (components) dir))
+                    (text-res 20000) ;; hosted open/pool 12,000 + BPE encode 8,000
+                    (full-res 76000) ;; + speech 14,000 + vision 8,000 + Metal host/MSL 34,000
+                    (text-tot (fx+ landed text-res))
+                    (full-tot (fx+ landed full-res))
+                    (ok (and (fx= f1 0) (fx= f2 0) (fx> landed 0) (fx< text-tot 200000) (fx< full-tot 200000))))
+               (sh/rm-rf dir)
+               (if ok
+                 (progn (print (cat "[PASS] size_report linux-aarch64: landed=" (cat (str landed)
+                                    (cat " B; text=" (cat (str text-tot)
+                                         (cat " B (< 200000); full=" (cat (str full-tot)
+                                              " B (< 200000, including hosted open/pool, BPE, speech, vision, Metal reserves)")))))))
+                        0)
+                 (progn (print-err (cat "[FAIL] size_report: landed=" (cat (str landed)
+                                        (cat " text=" (cat (str text-tot) (cat " full=" (str full-tot)))))))
+                        1)))))))))
