@@ -207,16 +207,6 @@
           (res/Err (s/DwErrCorrupt "truncated length-prefixed string")))
          (t (res/Ok (cons (sub bs (fx+ off 4) (fx+ (fx+ off 4) slen)) (fx+ (fx+ off 4) slen))))))))
 
-  ;; Convert u8-vec[i..n) into a byte string via 8B/1B chunks.
-  (def- u8-vec-to-str-loop ((uv u8-vec) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (u8-vec-to-str-loop uv (fx+ i 1) n (cons (bytes-byte (u8-vec-ref uv i)) acc))))
-
-  ;; Convert u8-vec uv into an immutable Alien byte string.
-  (def- u8-vec->str ((uv u8-vec)) -> str
-    (u8-vec-to-str-loop uv 0 (u8-vec-len uv) nil))
-
   ;; Copy string slice bs[off..off+n) into a fresh u8-vec of length n.
   (def- str-slice->u8-vec ((bs str) (off i64) (n i64)) -> u8-vec
     (u8-vec-copy-str (u8-vec-make n 0) 0 (sub bs off (fx+ off n))))
@@ -879,57 +869,46 @@
                                             (fx+ q 11))))))))))))))))
           (t (res/Err (s/DwErrCorrupt "unknown zone map tag")))))))
 
+  ;; Validate FltZone metadata bounds against stripe row count `nrows`.
+  (def- flt-zone-valid-p ((zm c/DwZoneMap) (nrows i64)) -> bool
+    (match zm
+      ((c/FltZone mn mx fc nc nanc fl)
+       (let ((tot (fx+ fc (fx+ nc nanc)))
+             (has-inf (not (fx= (fxand fl 48) 0))))
+         (and (fx>= fc 0) (fx>= nc 0) (fx>= nanc 0) (fx>= fl 0) (fx<= fl 127)
+              (fx<= tot nrows) (or has-inf (fx= tot nrows))
+              (equal (fx> nanc 0) (not (fx= (fxand fl 64) 0)))
+              (or (fx= fc 0) (and (s/dw-f64-finite-p mn) (s/dw-f64-finite-p mx) (or (f64< mn mx) (f64= mn mx)))))))
+      (_ nil)))
+
+  ;; Validate placeholder zero IntZone for non-ordered composite column types.
+  (def- zero-zone-valid-p ((zm c/DwZoneMap)) -> bool
+    (match zm ((c/IntZone mn mx nn nc fl) (and (fx= mn 0) (fx= mx 0) (fx= nn 0) (fx= nc 0) (fx= fl 0))) (_ nil)))
+
   ;; Validate decoded zone map matches column type, row counts, finite/sorted bounds, and flag domain.
   (def- zone-valid-for-col-p ((ty s/DwType) (zm c/DwZoneMap) (nrows i64)) -> bool
     (match ty
-      (s/DwF64
-       (match zm
-         ((c/FltZone mn mx fc nc nanc fl)
-          (let ((tot (fx+ fc (fx+ nc nanc)))
-                (has-inf (not (fx= (fxand fl 48) 0))))
-            (and (fx>= fc 0) (fx>= nc 0) (fx>= nanc 0) (fx>= fl 0) (fx<= fl 127)
-                 (fx<= tot nrows) (or has-inf (fx= tot nrows))
-                 (equal (fx> nanc 0) (not (fx= (fxand fl 64) 0)))
-                 (or (fx= fc 0) (and (s/dw-f64-finite-p mn) (s/dw-f64-finite-p mx) (or (f64< mn mx) (f64= mn mx)))))))
-         (_ nil)))
-      (s/DwF32
-       (match zm
-         ((c/FltZone mn mx fc nc nanc fl)
-          (let ((tot (fx+ fc (fx+ nc nanc)))
-                (has-inf (not (fx= (fxand fl 48) 0))))
-            (and (fx>= fc 0) (fx>= nc 0) (fx>= nanc 0) (fx>= fl 0) (fx<= fl 127)
-                 (fx<= tot nrows) (or has-inf (fx= tot nrows))
-                 (equal (fx> nanc 0) (not (fx= (fxand fl 64) 0)))
-                 (or (fx= fc 0) (and (s/dw-f64-finite-p mn) (s/dw-f64-finite-p mx) (or (f64< mn mx) (f64= mn mx)))))))
-         (_ nil)))
-      (s/DwStrDict
-       (match zm
-         ((c/StrZone _ _ mn mx hm nn nc fl)
-          (and (fx>= nn 0) (fx>= nc 0) (fx= (fx+ nn nc) nrows) (fx>= fl 0) (fx<= fl 7)
-               (or (fx= nn 0) (not hm) (fx<= (s/dw-str-cmp mn mx) 0))))
-         (_ nil)))
-      (s/DwStrView
-       (match zm
-         ((c/StrZone _ _ mn mx hm nn nc fl)
-          (and (fx>= nn 0) (fx>= nc 0) (fx= (fx+ nn nc) nrows) (fx>= fl 0) (fx<= fl 7)
-               (or (fx= nn 0) (not hm) (fx<= (s/dw-str-cmp mn mx) 0))))
-         (_ nil)))
-      (s/DwBytes
-       (match zm
-         ((c/StrZone _ _ mn mx hm nn nc fl)
-          (and (fx>= nn 0) (fx>= nc 0) (fx= (fx+ nn nc) nrows) (fx>= fl 0) (fx<= fl 7)
-               (or (fx= nn 0) (not hm) (fx<= (s/dw-str-cmp mn mx) 0))))
-         (_ nil)))
-      ((s/DwFixedF32 _)
-       (match zm ((c/IntZone mn mx nn nc fl) (and (fx= mn 0) (fx= mx 0) (fx= nn 0) (fx= nc 0) (fx= fl 0))) (_ nil)))
-      (s/DwListI64
-       (match zm ((c/IntZone mn mx nn nc fl) (and (fx= mn 0) (fx= mx 0) (fx= nn 0) (fx= nc 0) (fx= fl 0))) (_ nil)))
+      (s/DwF64 (flt-zone-valid-p zm nrows))
+      (s/DwF32 (flt-zone-valid-p zm nrows))
+      (s/DwStrDict (str-zone-valid-p zm nrows))
+      (s/DwStrView (str-zone-valid-p zm nrows))
+      (s/DwBytes (str-zone-valid-p zm nrows))
+      ((s/DwFixedF32 _) (zero-zone-valid-p zm))
+      (s/DwListI64 (zero-zone-valid-p zm))
       (_
        (match zm
          ((c/IntZone mn mx nn nc fl)
           (and (fx>= nn 0) (fx>= nc 0) (fx= (fx+ nn nc) nrows) (fx>= fl 0) (fx<= fl 7)
                (or (fx= nn 0) (<= mn mx))))
          (_ nil)))))
+
+  ;; Validate StrZone metadata bounds against stripe row count `nrows`.
+  (def- str-zone-valid-p ((zm c/DwZoneMap) (nrows i64)) -> bool
+    (match zm
+      ((c/StrZone _ _ mn mx hm nn nc fl)
+       (and (fx>= nn 0) (fx>= nc 0) (fx= (fx+ nn nc) nrows) (fx>= fl 0) (fx<= fl 7)
+            (or (fx= nn 0) (not hm) (fx<= (s/dw-str-cmp mn mx) 0))))
+      (_ nil)))
 
   ;; Parse ncols DwZoneMap entries validating each zone map against schema column type and stripe row count.
   (def- parse-zones-loop ((sc s/DwSchema) (bs str) (off i64) (ci i64) (ncols i64) (nrows i64)
@@ -965,79 +944,9 @@
                 ((res/Ok bf) (parse-blooms-loop bs (fx+ p blen) (fx- rem 1)
                                                 (fx+ sbbf-tot blen) (pvec-push acc bf)))))))))))
 
-  ;; Fail-closed open of an ALNDW1 stripe binary validating header, trailer, footer CRC & bounds.
-  (def dw-stripe-open ((sc s/DwSchema) (bs str) (trust DwTrustTier)) -> (res/Result DwStripeHandle s/DwErr)
-    (let* ((flen (len bs))
-           (tb (dw-crc32c-make-table)))
-      (cond
-        ((or (fx< flen 80) (fx> flen (s/DW-MAX-STRIPE-ENC)))
-         (res/Err (s/DwErrCorrupt "ALNDW1 file length outside 80..64MiB")))
-        ((not (equal (sub bs 0 8) (cat "ALNDW1" (bytes-byte 0) (bytes-byte 0))))
-         (res/Err (s/DwErrCorrupt "bad ALNDW1 header magic")))
-        ((not (equal (sub bs (fx- flen 8) flen) (cat "1WDNLA" (bytes-byte 0) (bytes-byte 0))))
-         (res/Err (s/DwErrCorrupt "bad ALNDW1 trailer magic")))
-        ((not (check-zero-loop bs 48 64))
-         (res/Err (s/DwErrCorrupt "non-zero reserved header bytes")))
-        ((not (fx= (dw-crc32c-slice tb bs 0 44) (bytes-u32-at bs 44)))
-         (res/Err (s/DwErrCorrupt "ALNDW1 header CRC32C mismatch")))
-        (t
-         (let* ((maj (fxor (byte bs 8) (fxshl (byte bs 9) 8)))
-                (mflags (bytes-u32-at bs 12))
-                (ncols (bytes-u32-at bs 24))
-                (ch-rows (bytes-u32-at bs 28))
-                (flen-hdr (bytes-u32-at bs 40))
-                (flen-trl (bytes-u32-at bs (fx- flen 16)))
-                (fcrc-trl (bytes-u32-at bs (fx- flen 12))))
-           (cond
-             ((not (fx= maj 1)) (res/Err (s/DwErrCorrupt "unsupported ALNDW1 major_ver")))
-             ((not (fx= mflags 0)) (res/Err (s/DwErrCorrupt "unknown must_understand_flags")))
-             ((not (fx= ch-rows (s/DW-VEC-LEN))) (res/Err (s/DwErrCorrupt "chunk_rows != 2048")))
-             ((not (fx= flen-hdr flen-trl)) (res/Err (s/DwErrCorrupt "header/trailer footer_len mismatch")))
-             ((not (fx= ncols (s/dw-schema-col-count sc)))
-              (res/Err (s/DwErrSchemaMismatch "stripe col_count != schema col_count")))
-             (t
-              (match (dw-read-u56 bs 16)
-                ((res/Err e) (res/Err e))
-                ((res/Ok nrows)
-                 (match (dw-read-u56 bs 32)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok foff)
-                    (cond
-                      ((or (fx<= nrows 0) (fx> nrows (s/DW-STRIPE-ROWS)))
-                       (res/Err (s/DwErrCorrupt "row_count outside 1..65536")))
-                      ((or (fx< foff 64)
-                           (not (dw-bounds-ok-p foff flen-hdr (fx- flen 16)))
-                           (not (fx= (fx+ foff flen-hdr) (fx- flen 16))))
-                       (res/Err (s/DwErrCorrupt "footer range mismatch")))
-                      ((not (fx= (dw-crc32c-slice tb bs foff (fx+ foff flen-hdr)) fcrc-trl))
-                       (res/Err (s/DwErrCorrupt "footer CRC32C mismatch")))
-                      (t
-                       (let ((fstr (sub bs foff (fx+ foff flen-hdr))))
-                         (match (dw-read-i64 fstr 0)
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok shash)
-                            (if (not (fx= shash (s/dwschema-hash sc)))
-                              (res/Err (s/DwErrSchemaMismatch "stripe schema_hash mismatch"))
-                              (match (parse-cmetas-loop sc fstr 8 0 ncols foff 64 nrows trust 0 (pvec-empty))
-                                ((res/Err e) (res/Err e))
-                                ((res/Ok cmpr)
-                                 (match (parse-zones-loop sc fstr (cdr cmpr) 0 ncols nrows (pvec-empty))
-                                   ((res/Err e) (res/Err e))
-                                   ((res/Ok zmpr)
-                                    (match (parse-blooms-loop fstr (cdr zmpr) ncols 0 (pvec-empty))
-                                      ((res/Err e) (res/Err e))
-                                      ((res/Ok bfpr)
-                                       (if (not (fx= (cdr bfpr) (len fstr)))
-                                         (res/Err (s/DwErrCorrupt "trailing bytes in ALNDW1 footer"))
-                                         ;; Under TrustUntrusted, NEVER expose unverified zone maps or blooms on the handle!
-                                         (let ((safe-zms (match trust (TrustUntrusted (pvec-empty)) (_ (car zmpr))))
-                                               (safe-bfs (match trust (TrustUntrusted (pvec-empty)) (_ (car bfpr)))))
-                                           (res/Ok (make-dwstripehandle bs nrows shash (car cmpr)
-                                                                        safe-zms safe-bfs trust)))))))))))))))))))))))))))
-
-  ;; Zero-copy header+trailer+footer validator for mmap ALNDW1 readers (avoids loading entire stripe!).
-  (def dw-stripe-open-parts ((sc s/DwSchema) (hdr64 str) (trl16 str) (fstr str)
-                             (flen i64) (trust DwTrustTier)) -> (res/Result DwStripeHandle s/DwErr)
+  ;; Shared fail-closed ALNDW1 header+trailer+footer validator used by both full-buffer and mmap-parts openers.
+  (def- stripe-open-parts-impl ((sc s/DwSchema) (raw-bs str) (hdr64 str) (trl16 str) (fstr str)
+                                (flen i64) (trust DwTrustTier)) -> (res/Result DwStripeHandle s/DwErr)
     (cond
       ((or (not (fx= (len hdr64) 64)) (not (fx= (len trl16) 16))
            (fx< flen 80) (fx> flen (s/DW-MAX-STRIPE-ENC)))
@@ -1099,10 +1008,33 @@
                                   ((res/Ok bfpr)
                                    (if (not (fx= (cdr bfpr) (len fstr)))
                                      (res/Err (s/DwErrCorrupt "trailing bytes in ALNDW1 footer"))
+                                     ;; Under TrustUntrusted, NEVER expose unverified zone maps or blooms on the handle!
                                      (let ((safe-zms (match trust (TrustUntrusted (pvec-empty)) (_ (car zmpr))))
                                            (safe-bfs (match trust (TrustUntrusted (pvec-empty)) (_ (car bfpr)))))
-                                       (res/Ok (make-dwstripehandle "" nrows shash (car cmpr)
+                                       (res/Ok (make-dwstripehandle raw-bs nrows shash (car cmpr)
                                                                     safe-zms safe-bfs trust)))))))))))))))))))))))))
+
+  ;; Fail-closed open of an ALNDW1 stripe binary validating header, trailer, footer CRC & bounds.
+  (def dw-stripe-open ((sc s/DwSchema) (bs str) (trust DwTrustTier)) -> (res/Result DwStripeHandle s/DwErr)
+    (let ((flen (len bs)))
+      (if (or (fx< flen 80) (fx> flen (s/DW-MAX-STRIPE-ENC)))
+        (res/Err (s/DwErrCorrupt "ALNDW1 file length outside 80..64MiB"))
+        (let* ((hdr64 (sub bs 0 64))
+               (trl16 (sub bs (fx- flen 16) flen))
+               (flen-hdr (bytes-u32-at hdr64 40)))
+          (match (dw-read-u56 hdr64 32)
+            ((res/Err e) (res/Err e))
+            ((res/Ok foff)
+             (if (or (fx< foff 64)
+                     (not (dw-bounds-ok-p foff flen-hdr (fx- flen 16)))
+                     (not (fx= (fx+ foff flen-hdr) (fx- flen 16))))
+               (res/Err (s/DwErrCorrupt "footer range mismatch"))
+               (stripe-open-parts-impl sc bs hdr64 trl16 (sub bs foff (fx+ foff flen-hdr)) flen trust))))))))
+
+  ;; Zero-copy header+trailer+footer validator for mmap ALNDW1 readers (avoids loading entire stripe!).
+  (def dw-stripe-open-parts ((sc s/DwSchema) (hdr64 str) (trl16 str) (fstr str)
+                             (flen i64) (trust DwTrustTier)) -> (res/Result DwStripeHandle s/DwErr)
+    (stripe-open-parts-impl sc "" hdr64 trl16 fstr flen trust))
 
   ;; Decode local dictionary payload verifying CRC32C, exact length, and strict bijection.
   (def- decode-local-dict ((tb i64-vec) (bs str) (cm DwColMeta)) -> (res/Result (pvec str) s/DwErr)
@@ -1469,24 +1401,21 @@
   (def- i32-in-range-p ((x i64)) -> bool
     (and (>= x -2147483648) (<= x 2147483647)))
 
+  ;; Encode an integer PK scalar `x` into canonical LE bytes for i32/date32/i64/ts_us columns.
+  (def- enc-pk-int ((ty s/DwType) (x i64)) -> (res/Result str s/DwErr)
+    (match ty
+      (s/DwI32 (if (i32-in-range-p x) (res/Ok (bytes-u32 x)) (res/Err (s/DwErrOverflow "PK integer outside i32 range"))))
+      (s/DwDate32 (if (i32-in-range-p x) (res/Ok (bytes-u32 x)) (res/Err (s/DwErrOverflow "PK integer outside date32 range"))))
+      (s/DwI64 (res/Ok (bytes-u64 x)))
+      (s/DwTsUs (res/Ok (bytes-u64 x)))
+      (_ (res/Err (s/DwErrTypeError "PK integer/type mismatch (Dec64 requires DwValDec64)")))))
+
   ;; Encode one non-NULL scalar DwVal into normative canonical LE bytes enforcing exact type, scale & range!
   (def- enc-canonical-scalar ((ty s/DwType) (v s/DwVal)) -> (res/Result str s/DwErr)
     (match v
       (s/DwValNull (res/Err (s/DwErrInvalidArg "NULL PK component forbidden")))
-      ((s/DwValI64 x)
-       (match ty
-         (s/DwI32 (if (i32-in-range-p x) (res/Ok (bytes-u32 x)) (res/Err (s/DwErrOverflow "PK i64 outside i32 range"))))
-         (s/DwDate32 (if (i32-in-range-p x) (res/Ok (bytes-u32 x)) (res/Err (s/DwErrOverflow "PK i64 outside date32 range"))))
-         (s/DwI64 (res/Ok (bytes-u64 x)))
-         (s/DwTsUs (res/Ok (bytes-u64 x)))
-         (_ (res/Err (s/DwErrTypeError "PK value/type mismatch (Dec64 requires DwValDec64)")))))
-      ((s/DwValI32 x)
-       (match ty
-         (s/DwI32 (if (i32-in-range-p x) (res/Ok (bytes-u32 x)) (res/Err (s/DwErrOverflow "PK i32 out of range"))))
-         (s/DwDate32 (if (i32-in-range-p x) (res/Ok (bytes-u32 x)) (res/Err (s/DwErrOverflow "PK date32 out of range"))))
-         (s/DwI64 (res/Ok (bytes-u64 x)))
-         (s/DwTsUs (res/Ok (bytes-u64 x)))
-         (_ (res/Err (s/DwErrTypeError "PK value/type mismatch")))))
+      ((s/DwValI64 x) (enc-pk-int ty x))
+      ((s/DwValI32 x) (enc-pk-int ty x))
       ((s/DwValDec64 x vsc)
        (match ty
          ((s/DwDec64 tsc)
@@ -1496,26 +1425,17 @@
             (t (res/Ok (bytes-u64 x)))))
          (_ (res/Err (s/DwErrTypeError "PK Dec64/type mismatch")))))
       ((s/DwValBool b)
-       (match ty
-         (s/DwBool (res/Ok (bytes-byte (if b 1 0))))
-         (_ (res/Err (s/DwErrTypeError "PK Bool/type mismatch")))))
+       (match ty (s/DwBool (res/Ok (bytes-byte (if b 1 0)))) (_ (res/Err (s/DwErrTypeError "PK Bool/type mismatch")))))
       ((s/DwValF64 x)
-       (match ty
-         (s/DwF64 (let ((pr (s/dw-f64-canon-bits x))) (res/Ok (cat (bytes-u32 (car pr)) (bytes-u32 (cdr pr))))))
+       (match ty (s/DwF64 (let ((pr (s/dw-f64-canon-bits x))) (res/Ok (cat (bytes-u32 (car pr)) (bytes-u32 (cdr pr))))))
          (_ (res/Err (s/DwErrTypeError "PK F64/type mismatch")))))
       ((s/DwValF32 x)
-       (match ty
-         (s/DwF32 (res/Ok (bytes-u32 (s/dw-f32-canon-bits x))))
-         (_ (res/Err (s/DwErrTypeError "PK F32/type mismatch")))))
+       (match ty (s/DwF32 (res/Ok (bytes-u32 (s/dw-f32-canon-bits x)))) (_ (res/Err (s/DwErrTypeError "PK F32/type mismatch")))))
       ((s/DwValStr st)
-       (match ty
-         (s/DwStrDict (res/Ok (cat (bytes-u32 (len st)) st)))
-         (s/DwStrView (res/Ok (cat (bytes-u32 (len st)) st)))
+       (match ty (s/DwStrDict (res/Ok (cat (bytes-u32 (len st)) st))) (s/DwStrView (res/Ok (cat (bytes-u32 (len st)) st)))
          (_ (res/Err (s/DwErrTypeError "PK Str/type mismatch")))))
       ((s/DwValBytes st)
-       (match ty
-         (s/DwBytes (res/Ok (cat (bytes-u32 (len st)) st)))
-         (_ (res/Err (s/DwErrTypeError "PK Bytes/type mismatch")))))))
+       (match ty (s/DwBytes (res/Ok (cat (bytes-u32 (len st)) st))) (_ (res/Err (s/DwErrTypeError "PK Bytes/type mismatch")))))))
 
   ;; Encode all PK column values of a row into normative pk_canonical_bytes (<= 4,096 B).
   (def- enc-pk-loop ((sc s/DwSchema) (pks (pvec i64)) (row (pvec s/DwVal))
@@ -1540,6 +1460,12 @@
         ((not (fx= (pvec-len row) (s/dw-schema-col-count sc)))
          (res/Err (s/DwErrInvalidArg "row column count != schema column count")))
         (t (enc-pk-loop sc pks row 0 (pvec-len pks) nil)))))
+
+  ;; Verify a length-prefixed PK string/bytes field at `off` and return its next offset.
+  (def- verify-pk-lstr ((pk-bs str) (off i64)) -> (res/Result i64 s/DwErr)
+    (match (read-lstr pk-bs off (s/DW-MAX-PK-BYTES))
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (res/Ok (cdr pr)))))
 
   ;; Verify one canonical PK column component at offset off inside pk-bs, returning next offset.
   (def- verify-pk-col ((ty s/DwType) (pk-bs str) (off i64)) -> (res/Result i64 s/DwErr)
@@ -1580,18 +1506,9 @@
                ((and (fx> (fxand u 2147483647) 2139095040) (not (fx= u 2143289344)))
                 (res/Err (s/DwErrCorrupt "non-canonical f32 NaN in PK")))
                (t (res/Ok (fx+ off 4)))))))
-        (s/DwStrDict
-         (match (read-lstr pk-bs off (s/DW-MAX-PK-BYTES))
-           ((res/Err e) (res/Err e))
-           ((res/Ok pr) (res/Ok (cdr pr)))))
-        (s/DwStrView
-         (match (read-lstr pk-bs off (s/DW-MAX-PK-BYTES))
-           ((res/Err e) (res/Err e))
-           ((res/Ok pr) (res/Ok (cdr pr)))))
-        (s/DwBytes
-         (match (read-lstr pk-bs off (s/DW-MAX-PK-BYTES))
-           ((res/Err e) (res/Err e))
-           ((res/Ok pr) (res/Ok (cdr pr)))))
+        (s/DwStrDict (verify-pk-lstr pk-bs off))
+        (s/DwStrView (verify-pk-lstr pk-bs off))
+        (s/DwBytes (verify-pk-lstr pk-bs off))
         (_ (res/Err (s/DwErrCorrupt "unsupported composite PK type"))))))
 
   ;; Verify all PK columns [i..n) consume pk-bs exactly with zero trailing bytes.
@@ -1645,11 +1562,8 @@
            (res/Err (s/DwErrValueTooLarge "ALNDVD1 pk_bytes outside 1..4096")))
           ((or (fx< tx 1) (fx> tx (s/DW-U56-MAX)) (fx< sq 0) (fx> sq (s/DW-U56-MAX)))
            (res/Err (s/DwErrOverflow "ALNDVD1 tx_id/seq outside u56 range")))
-          ((and (fx> i 0) (fx< (del-entry-cmp (pvec-ref es (fx- i 1)) e) 0))
+          ((or (fx= i 0) (fx< (del-entry-cmp (pvec-ref es (fx- i 1)) e) 0))
            (enc-delvec-loop es (fx+ i 1) n
-                            (cons (bytes-u64 sq) (cons (bytes-u64 tx) (cons pk (cons (bytes-u32 (len pk)) acc))))))
-          ((fx= i 0)
-           (enc-delvec-loop es 1 n
                             (cons (bytes-u64 sq) (cons (bytes-u64 tx) (cons pk (cons (bytes-u32 (len pk)) acc))))))
           (t (res/Err (s/DwErrInvalidArg "ALNDVD1 entries must be strictly ascending")))))))
 
