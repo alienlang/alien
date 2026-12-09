@@ -1,291 +1,270 @@
-;;; Offline AlienBrowser V11 demo for the AlienTouch Wave 14C/14D checked frontend.
-;;; Uses Layout Engine v2 flex-wrap toolbars with LTR/RTL direction, 4 tabs
-;;; (Article, Reader, Media, Shield), Wave 14C/14D a11y roles/labels/test-ids,
-;;; and ADML v1 WAL bookmark persistence state. The URL bar never starts a network request.
+;;; Offline AlienBrowser V12 demo for AlienTouch Wave 17E (--release --aot-only --a11y-strict).
+;;; Uses Layout Engine v2 flex-wrap toolbars with LTR/RTL mirroring, 4 tabs (Article, Reader,
+;;; Media, Shield), canonical Android/iOS a11y roles ("header", "button", "text"), prefers-color-scheme
+;;; Dark/Light toggle, Find-in-Page bar (toggle + counter + Next/Close), Omnibox instant bookmark
+;;; prefix filter, and ADML v1 WAL bookmark state. Zero ambient capabilities, zero network requests.
 
-(struct Nav (pages (vec i64)) (cursor i64) (reloads i64))
-(struct Prefs (dark bool) (rtl bool) (finding bool) (query str))
-(struct Media (pdf-page i64) (audio-playing bool) (audio-track i64))
-(struct State (tab-idx i64) (nav Nav) (prefs Prefs) (stars i64) (wal-lsn i64) (section i64) (media Media))
+;; Bit layout in `Ui-flags`: bit0=dark, bit1=rtl, bit2=finding, bit3=section, bit4=wav-playing,
+;; bits5..6=pdf-page-0based (0..2), bits7..8=wav-track (0..2).
+(struct Ui (flags i64) (fidx i64) (query str) (omni str))
+(struct State (tab i64) (pages (vec i64)) (cur i64) (reloads i64) (stars i64) (lsn i64) (ui Ui))
 
-;; Mount the V11 mobile browser with 1 history entry, LTR layout, standby media, and empty WAL.
+;; Mount the V12 mobile browser with 1 history entry, Light theme, LTR layout, and empty WAL.
 (def init () -> State
-  (make-State 0 (make-Nav (vec 0) 0 0)
-    (make-Prefs (not t) (not t) (not t) "") 0 0 0 (make-Media 1 (not t) 0)))
+  (make-State 0 (vec 0) 0 0 0 0 (make-Ui 0 0 "" "")))
 
-;; Resolve the active bookmark index from the committed history cursor.
-(def- page-idx ((n Nav)) -> i64
-  (vec-get (Nav-pages n) (Nav-cursor n)))
+;; Read a single boolean flag bit from `Ui-flags`.
+(def- flag? ((f i64) (bit i64)) -> bool
+  (not (= (bit-and f bit) 0)))
 
-;; Map a fixture index to its owning V11 tab (0..1 -> Article, 2 -> Media, 3 -> Shield).
-(def- tab-for-page ((page i64)) -> i64
-  (case page
-    (2 2)
-    (3 2)
-    (else 0)))
+;; Update only the `Ui` sub-record of `State`.
+(def- with-ui ((s State) (u Ui)) -> State
+  (make-State (State-tab s) (State-pages s) (State-cur s) (State-reloads s)
+    (State-stars s) (State-lsn s) u))
 
-;; Keep the current tab independent of history until a navigation succeeds.
-(def- select-tab ((s State) (tab i64)) -> State
-  (make-State tab (State-nav s) (State-prefs s) (State-stars s) (State-wal-lsn s)
-    (State-section s) (State-media s)))
+;; Replace only `Ui-flags` without resetting Find match index.
+(def- with-flags ((s State) (f i64)) -> State
+  (let ((u (State-ui s)))
+    (with-ui s (make-Ui f (Ui-fidx u) (Ui-query u) (Ui-omni u)))))
 
-;; Show the new history entry, switch to its tab, and reset the article section.
-(def- show-page ((s State) (n Nav)) -> State
-  (make-State (tab-for-page (page-idx n)) n (State-prefs s) (State-stars s) (State-wal-lsn s)
-    0 (State-media s)))
+;; Resolve the active fixture index from the committed history cursor.
+(def- page-idx ((s State)) -> i64
+  (vec-get (State-pages s) (State-cur s)))
 
-;; Append a bookmark, discarding forward history and retaining at most 32 entries.
+;; Commit a new history vector + cursor, switching to its tab and resetting section bit3.
+(def- show-nav ((s State) (pages (vec i64)) (cur i64)) -> State
+  (let* ((u (State-ui s)) (f (Ui-flags u)) (p (vec-get pages cur)))
+    (make-State (if (>= p 2) 2 0) pages cur 0 (State-stars s) (State-lsn s)
+      (make-Ui (- f (bit-and f 8)) (Ui-fidx u) (Ui-query u) (Ui-omni u)))))
+
+;; Append a bookmark to history (up to 32 entries), discarding forward entries.
 (def- navigate ((s State) (page i64)) -> State
-  (let* ((n (State-nav s)) (end (+ (Nav-cursor n) 1)))
-    (if (= (page-idx n) page)
-      (select-tab s (tab-for-page page))
-      (let* ((past (vec-slice (Nav-pages n) (mob-max 0 (- end 31)) end))
-             (pages (vec-push past page)))
-        (show-page s (make-Nav pages (- (vec-len pages) 1) 0))))))
+  (let ((end (+ (State-cur s) 1)))
+    (if (= (page-idx s) page)
+      (make-State (if (>= page 2) 2 0) (State-pages s) (State-cur s) (State-reloads s)
+        (State-stars s) (State-lsn s) (State-ui s))
+      (let ((pages (vec-push (vec-slice (State-pages s) (mob-max 0 (- end 31)) end) page)))
+        (show-nav s pages (- (vec-len pages) 1))))))
 
-;; Move only to valid history entries, leaving the current screen alone at an endpoint.
+;; Move history cursor by delta when in bounds.
 (def- move-history ((s State) (delta i64)) -> State
-  (let* ((n (State-nav s)) (cursor (+ (Nav-cursor n) delta)))
-    (if (or (< cursor 0) (>= cursor (vec-len (Nav-pages n))))
-      s
-      (show-page s (make-Nav (Nav-pages n) cursor 0)))))
+  (let ((cur (+ (State-cur s) delta)))
+    (if (or (< cur 0) (>= cur (vec-len (State-pages s)))) s
+      (show-nav s (State-pages s) cur))))
 
-;; Update view preferences without changing tab, history, WAL, or media state.
-(def- with-prefs ((s State) (p Prefs)) -> State
-  (make-State (State-tab-idx s) (State-nav s) p (State-stars s) (State-wal-lsn s)
-    (State-section s) (State-media s)))
-
-;; Update PDF/Audio media state without changing tab, history, WAL, or preferences.
-(def- with-media ((s State) (m Media)) -> State
-  (make-State (State-tab-idx s) (State-nav s) (State-prefs s) (State-stars s) (State-wal-lsn s)
-    (State-section s) m))
-
-;; Count active bookmarks in the 4-bit star bitmask.
-(def- star-count ((mask i64)) -> i64
-  (+ (+ (bit-and mask 1) (bit-and (/ mask 2) 1))
-     (+ (bit-and (/ mask 4) 1) (bit-and (/ mask 8) 1))))
-
-;; Apply a committed widget tap. Handler IDs are independent of widget keys.
+;; Apply a committed widget tap across tabs, history, theme, RTL, Find-in-Page, WAL, and Media.
 (def- tap ((s State) (id i64)) -> State
-  (let* ((n (State-nav s)) (p (State-prefs s)) (m (State-media s)) (page (page-idx n)))
+  (let* ((u (State-ui s)) (f (Ui-flags u)) (tab (State-tab s)) (page (page-idx s)))
     (cond
-      ((and (>= id 1) (<= id 4)) (select-tab s (- id 1)))
-      ((= id 5) (move-history s -1))
-      ((= id 6) (move-history s 1))
+      ((and (>= id 1) (<= id 4))
+       (make-State (- id 1) (State-pages s) (State-cur s) (State-reloads s) (State-stars s) (State-lsn s) u))
+      ((or (= id 5) (= id 6)) (move-history s (if (= id 5) -1 1)))
       ((= id 7)
-       (make-State (State-tab-idx s) (make-Nav (Nav-pages n) (Nav-cursor n) (+ (Nav-reloads n) 1))
-         p (State-stars s) (State-wal-lsn s) (State-section s) m))
+       (make-State tab (State-pages s) (State-cur s) (+ (State-reloads s) 1) (State-stars s) (State-lsn s) u))
       ((and (>= id 10) (<= id 13)) (navigate s (- id 10)))
-      ((= id 22) (with-prefs s (make-Prefs (Prefs-dark p) (Prefs-rtl p) (not (Prefs-finding p)) (Prefs-query p))))
-      ((and (= id (+ 60 page)) (= (State-tab-idx s) 0))
-       (make-State 0 n p (bit-xor (State-stars s) (mob-shl 1 page)) (+ (State-wal-lsn s) 1)
-         (State-section s) m))
-      ((and (= id (+ 64 page)) (or (= (State-tab-idx s) 0) (= (State-tab-idx s) 1)))
-       (make-State (State-tab-idx s) n p (State-stars s) (State-wal-lsn s) (- 1 (State-section s)) m))
-      ((and (= id 70) (= (State-tab-idx s) 2))
-       (with-media s (make-Media (mob-max 1 (- (Media-pdf-page m) 1)) (Media-audio-playing m) (Media-audio-track m))))
-      ((and (= id 71) (= (State-tab-idx s) 2))
-       (with-media s (make-Media (mob-min 3 (+ (Media-pdf-page m) 1)) (Media-audio-playing m) (Media-audio-track m))))
-      ((and (= id 80) (= (State-tab-idx s) 2))
-       (with-media s (make-Media (Media-pdf-page m) (not (Media-audio-playing m)) (Media-audio-track m))))
-      ((and (= id 81) (= (State-tab-idx s) 2))
-       (with-media s (make-Media (Media-pdf-page m) (Media-audio-playing m) (% (+ (Media-audio-track m) 1) 3))))
+      ((= id 20) (with-flags s (bit-xor f 1)))
+      ((= id 21) (with-flags s (bit-xor f 2)))
+      ((= id 22) (with-ui s (make-Ui (bit-xor f 4) 0 (Ui-query u) (Ui-omni u))))
+      ((and (= id 24) (flag? f 4)) (with-ui s (make-Ui f (+ (Ui-fidx u) 1) (Ui-query u) (Ui-omni u))))
+      ((= id 25) (with-ui s (make-Ui (- f (bit-and f 4)) 0 (Ui-query u) (Ui-omni u))))
+      ((and (= id (+ 60 page)) (= tab 0))
+       (make-State 0 (State-pages s) (State-cur s) (State-reloads s)
+         (bit-xor (State-stars s) (mob-shl 1 page)) (+ (State-lsn s) 1) u))
+      ((and (= id (+ 64 page)) (<= tab 1)) (with-flags s (bit-xor f 8)))
+      ((and (or (= id 70) (= id 71)) (= tab 2))
+       (let* ((p0 (bit-and (/ f 32) 3))
+              (p1 (if (= id 70) (mob-max 0 (- p0 1)) (mob-min 2 (+ p0 1)))))
+         (with-flags s (+ (- f (* p0 32)) (* p1 32)))))
+      ((and (= id 80) (= tab 2)) (with-flags s (bit-xor f 16)))
+      ((and (= id 81) (= tab 2))
+       (let ((t0 (bit-and (/ f 128) 3)))
+         (with-flags s (+ (- f (* t0 128)) (* (% (+ t0 1) 3) 128)))))
       (t s))))
 
-;; Decode the checked Event ABI and bound search work independently of host input size.
+;; Decode checked Event ABI for taps (kind 2), Find query (handler 23), and Omnibox filter (handler 26).
 (def update ((s State) (ev Event)) -> (pair State (list Effect))
-  (let* ((id (ev-handler-id ev)) (kind (ev-kind ev)) (p (State-prefs s)) (on (= (ev-arg1 ev) 1)))
+  (let* ((id (ev-handler-id ev)) (kind (ev-kind ev)) (u (State-ui s)) (f (Ui-flags u)))
     (cons
       (cond
         ((= kind 2) (tap s id))
-        ((and (= kind 5) (= id 20))
-         (with-prefs s (make-Prefs on (Prefs-rtl p) (Prefs-finding p) (Prefs-query p))))
-        ((and (= kind 5) (= id 21))
-         (with-prefs s (make-Prefs (Prefs-dark p) on (Prefs-finding p) (Prefs-query p))))
-        ((and (= kind 4) (= id 23) (Prefs-finding p) (<= (str-byte-len (ev-text ev)) 48))
-         (with-prefs s (make-Prefs (Prefs-dark p) (Prefs-rtl p) t (ev-text ev))))
+        ((and (= kind 4) (= id 23) (flag? f 4) (<= (str-byte-len (ev-text ev)) 48))
+         (with-ui s (make-Ui f 0 (ev-text ev) (Ui-omni u))))
+        ((and (= kind 4) (= id 26) (<= (str-byte-len (ev-text ev)) 48))
+         (with-ui s (make-Ui f (Ui-fidx u) (Ui-query u) (ev-text ev))))
         (t s))
       nil)))
 
+;; Map fixture index 0..3 to its display-only offline bookmark host.
+(def- bm-host ((i i64)) -> str
+  (case i
+    (0 "alienbrowser.dev/v12/article")
+    (1 "example.com")
+    (2 "news.ycombinator.com")
+    (else "en.wikipedia.org")))
+
 ;; Resolve a display-only URL for the active tab and fixture.
 (def- active-url ((s State)) -> str
-  (case (State-tab-idx s)
+  (case (State-tab s)
     (1 "alien://reader/safe-mode")
-    (2 "file:///builtin/alien-media-v11.pdf")
+    (2 "file:///builtin/alien-media-v12.pdf")
     (3 "alien://shield/aosn1-aosd1")
-    (else
-     (case (page-idx (State-nav s))
-       (0 "https://alienbrowser.dev/v11/article")
-       (1 "https://example.com")
-       (2 "https://news.ycombinator.com")
-       (else "https://en.wikipedia.org")))))
+    (else (str-cat "https://" (bm-host (page-idx s))))))
 
-;; Give each HTML article fixture a distinct, searchable heading.
-(def- article-title ((page i64)) -> str
-  (case page
-    (0 "AlienBrowser V11 Article")
-    (1 "Example Domain")
-    (2 "Hacker News Reader")
-    (else "Wikipedia Reader")))
+;; Scan the 4 offline bookmarks for exact prefix `q`, returning count and first matching host.
+(def- omni-scan ((i i64) (q str) (qn i64) (cnt i64) (top str)) -> str
+  (if (= i 4)
+    (str-cat "Omnibox (" (int->str cnt) "): " (if (= cnt 0) "no match" top))
+    (let ((h (bm-host i)))
+      (if (and (<= qn (str-byte-len h)) (str-eq (str-slice-bytes h 0 qn) q))
+        (omni-scan (+ i 1) q qn (+ cnt 1) (if (= cnt 0) h top))
+        (omni-scan (+ i 1) q qn cnt top)))))
 
-;; Switch between two sections of the selected offline HTML article.
-(def- article-body ((page i64) (section i64)) -> str
-  (if (= section 1)
-    "Pure-Alien HTML/CSS layout with Wave 14C/14D a11y, RTL support, and zero WebView."
-    (case page
-      (0 "AlienBrowser V11 isolates each tab in a confined AlienOS sub-surface with ADML v1 WAL bookmarks.")
-      (1 "Example Domain is reserved for illustrative examples in documents.")
-      (2 "Curated snapshot on systems, compilers, and formal proofs.")
-      (else "Offline introduction to collaborative encyclopedias."))))
-
-;; Format the active WAV track name for the consolidated Media tab.
-(def- audio-track-name ((trk i64)) -> str
-  (case trk
-    (0 "Alien Synth 440Hz")
-    (1 "Chord Progression")
-    (else "Harmonic Pulse")))
-
-;; Format the consolidated Media tab body covering both PDF pages and WAV playback.
-(def- media-body ((m Media)) -> str
-  (str-cat "PDF Page " (int->str (Media-pdf-page m))
-    (str-cat "/3 | Audio: "
-      (str-cat (if (Media-audio-playing m) "Playing " "Paused ")
-        (audio-track-name (Media-audio-track m))))))
-
-;; Share the visible content heading with Find, excluding browser chrome and controls.
+;; Share the visible content heading with Find, excluding browser chrome.
 (def- content-title ((s State)) -> str
-  (case (State-tab-idx s)
-    (0 (article-title (page-idx (State-nav s))))
-    (1 (str-cat "Reader: " (article-title (page-idx (State-nav s)))))
-    (2 "Pure-Alien Media (PDF + WAV)")
-    (else "AlienOS Shield Inspector")))
+  (let ((art (case (page-idx s)
+               (0 "AlienBrowser V12 Article") (1 "Example Domain")
+               (2 "Hacker News Reader") (else "Wikipedia Reader"))))
+    (case (State-tab s)
+      (0 art) (1 (str-cat "Reader: " art)) (2 "Pure-Alien Media (PDF + WAV)")
+      (else "AlienOS Shield Inspector"))))
 
-;; Share the changing body text with Find instead of indexing stale sections.
+;; Share the visible body text with Find instead of indexing stale sections.
 (def- content-body ((s State)) -> str
-  (case (State-tab-idx s)
-    (0 (article-body (page-idx (State-nav s)) (State-section s)))
-    (1 (article-body (page-idx (State-nav s)) (State-section s)))
-    (2 (media-body (State-media s)))
-    (else "AOSN1+AOSD1 | TLS 1.3 | 0 WebView | Wave 14C/14D A11y | ADML v1 WAL.")))
+  (let ((f (Ui-flags (State-ui s))))
+    (case (State-tab s)
+      (2 (str-cat "PDF Page " (int->str (+ (bit-and (/ f 32) 3) 1)) "/3 | Audio: "
+           (if (flag? f 16) "Playing " "Paused ")
+           (case (bit-and (/ f 128) 3) (0 "Alien Synth 440Hz") (1 "Chord Progression") (else "Harmonic Pulse"))))
+      (3 "AOSN1+AOSD1 | TLS 1.3 | 0 WebView | Wave 17E A11y | ADML v1 WAL.")
+      (else
+       (if (flag? f 8)
+         "Pure-Alien HTML/CSS layout with Wave 17E a11y, RTL support, and zero WebView."
+         (case (page-idx s)
+           (0 "AlienBrowser V12 isolates each tab in a confined AlienOS sub-surface with ADML v1 WAL bookmarks.")
+           (1 "Example Domain is reserved for illustrative examples in documents.")
+           (2 "Curated snapshot on systems, compilers, and formal proofs.")
+           (else "Offline introduction to collaborative encyclopedias.")))))))
 
 ;; Count non-overlapping exact matches in one ASCII fixture label.
-(def- scan-matches ((text str) (query str) (at i64) (last i64) (width i64) (matches i64)) -> i64
+(def- scan-matches ((text str) (q str) (at i64) (last i64) (w i64) (acc i64)) -> i64
   (cond
-    ((> at last) matches)
-    ((str-eq (str-slice-bytes text at (+ at width)) query)
-     (scan-matches text query (+ at width) last width (+ matches 1)))
-    (t (scan-matches text query (+ at 1) last width matches))))
+    ((> at last) acc)
+    ((str-eq (str-slice-bytes text at (+ at w)) q) (scan-matches text q (+ at w) last w (+ acc 1)))
+    (t (scan-matches text q (+ at 1) last w acc))))
 
-;; Skip empty searches and queries longer than the label.
-(def- matches ((text str) (query str)) -> i64
-  (let ((n (str-byte-len query)))
-    (if (= n 0) 0 (scan-matches text query 0 (- (str-byte-len text) n) n 0))))
+;; Format Find-in-Page match counter ("Match cur/total" when total > 0, else "Matches: 0").
+(def- find-counter ((s State) (q str) (idx i64)) -> str
+  (let ((qn (str-byte-len q)))
+    (if (= qn 0) "Matches: 0"
+      (let* ((t1 (content-title s)) (t2 (content-body s))
+             (n (+ (scan-matches t1 q 0 (- (str-byte-len t1) qn) qn 0)
+                   (scan-matches t2 q 0 (- (str-byte-len t2) qn) qn 0))))
+        (if (= n 0) "Matches: 0" (str-cat "Match " (int->str (+ (% idx n) 1)) "/" (int->str n)))))))
 
-;; Root and card stacks share padding and direction-aware Layout Engine v2 flags.
-(def- stack-style ((pad i64) (gap i64) (rtl bool)) -> Style
-  (make-style -1 -1 0 536870911 0 536870911 pad pad pad pad gap 0 1 -1 3 0 255
-    (if rtl (pack-layout-flags 0 0 1) (pack-layout-flags 0 0 0))))
+;; Shared Layout Engine v2 style builder for stacks and flex-wrap toolbars.
+(def- box-style ((pad i64) (gap i64) (wrap i64) (grow i64) (f i64)) -> Style
+  (make-style -1 -1 0 536870911 0 536870911 pad pad pad pad gap grow 1 (if (= grow 1) 0 -1)
+    (if (= wrap 1) 1 3) 0 255 (pack-layout-flags wrap 0 (if (flag? f 2) 1 0))))
 
-;; Layout Engine v2 flex-wrap toolbar row with LTR/RTL mirroring on narrow screens.
-(def- wrap-row-style ((rtl bool)) -> Style
-  (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 64 0 1 -1 1 0 255
-    (if rtl (pack-layout-flags 1 0 1) (pack-layout-flags 1 0 0))))
+;; Shared 44pt+ accessible style for buttons (w=-1) and text fields (w=2560).
+(def- ctrl-style ((w i64) (hpad i64)) -> Style
+  (make-style w 704 704 536870911 704 536870911 0 hpad 0 hpad 0 (if (> w 0) 1 0) 1 -1 0 0 255
+    (pack-layout-flags 0 0 0)))
 
-;; Use 44 pt minimum touch-target dimensions so every control passes mobile a11y checks.
-(def- button-style () -> Style
-  (make-style -1 704 704 536870911 704 536870911 0 96 0 96 0 0 1 -1 0 0 255 (pack-layout-flags 0 0 0)))
+;; Render a direction-aware label (negative size selects canonical role="header", positive="text").
+(def- label ((id i64) (f i64) (size i64) (text str)) -> VNode
+  (let ((hdr (< size 0)))
+    (v-node 4 id (vec (make-prop 2 (if (flag? f 1) -252380161 320017151))
+                      (make-prop 3 (if hdr (- 0 size) size))
+                      (make-prop 15 (if (flag? f 2) 2 0)) (make-prop 100 text)
+                      (make-prop 104 (if hdr "header" "text")))
+      nil nil (default-style) nil)))
 
-;; Render a direction-aware label with explicit foreground color and Wave 14C/14D a11y role.
-(def- label ((id i64) (dark bool) (rtl bool) (size i64) (role str) (text str)) -> VNode
-  (v-node 4 id (vec (make-prop 2 (if dark -252380161 320017151)) (make-prop 3 size)
-                    (make-prop 15 (if rtl 2 0)) (make-prop 100 text) (make-prop 104 role))
-    nil nil (default-style) nil))
+;; Render a 44pt+ accessible button with canonical role="button", clean a11y label, and stable test-id.
+(def- a11y-btn ((id i64) (txt str) (tid str) (hid i64)) -> VNode
+  (v-node 5 id (vec (make-prop 100 txt) (make-prop 103 txt) (make-prop 104 "button") (make-prop 105 tid))
+    (vec (make-bind 2 hid)) nil (ctrl-style -1 96) nil))
 
-;; Render a 44pt+ accessible button with Wave 14C/14D a11y label, role, and test-id.
-(def- a11y-btn ((id i64) (txt str) (role str) (tid str) (hid i64)) -> VNode
-  (v-node 5 id (vec (make-prop 100 txt) (make-prop 103 txt) (make-prop 104 role) (make-prop 105 tid))
-    (vec (make-bind 2 hid)) nil (button-style) nil))
+;; Render a 44pt+ accessible text field with canonical role="text", explicit a11y label, and stable test-id.
+(def- a11y-field ((id i64) (fid i64) (val str) (lbl str) (tid str) (hid i64)) -> VNode
+  (v-node 6 id (vec (make-prop 16 fid) (make-prop 100 val) (make-prop 103 lbl)
+                    (make-prop 104 "text") (make-prop 105 tid))
+    (vec (make-bind 4 hid)) nil (ctrl-style 2560 0) nil))
 
-;; Preserve tab keys and handler bindings across all 4 V11 tabs.
-(def- tab-strip ((tab i64) (rtl bool)) -> VNode
-  (v-hstack 2 (wrap-row-style rtl)
-    (vec (a11y-btn 3 (if (= tab 0) "[Article]" "Article") "tab" "tab-article" 1)
-         (a11y-btn 4 (if (= tab 1) "[Reader]" "Reader") "tab" "tab-reader" 2)
-         (a11y-btn 5 (if (= tab 2) "[Media]" "Media") "tab" "tab-media" 3)
-         (a11y-btn 6 (if (= tab 3) "[Shield]" "Shield") "tab" "tab-shield" 4))))
+;; Render a 44pt+ accessible tab button with clean active state and stable test-id.
+(def- tab-btn ((id i64) (active bool) (name str) (tid str) (hid i64)) -> VNode
+  (a11y-btn id (if active (str-cat name " (active)") name) tid hid))
 
-;; Build a native toggle and its separate text label using stable sibling keys.
-(def- switch-group ((key i64) (dark bool) (rtl bool) (name str) (on bool) (handler i64)) -> VNode
-  (v-hstack key (wrap-row-style rtl)
-    (vec (label (+ key 1) dark rtl 208 "text" name) (v-toggle (+ key 2) (button-style) on handler))))
-
-;; Format compact ADML v1 WAL bookmark persistence status for browser chrome.
-(def- wal-status ((s State)) -> str
-  (str-cat "ADML v1 WAL: LSN " (int->str (State-wal-lsn s))
-    (str-cat " | Bookmarks: " (int->str (star-count (State-stars s))))))
-
-;; Render persistent V11 chrome: tabs, URL bar, nav, Dark/RTL toggles, WAL status, and Find.
-(def- chrome ((s State) (dark bool) (rtl bool)) -> VNode
-  (let* ((p (State-prefs s)) (query (Prefs-query p)))
-    (v-vstack 13 (stack-style 0 64 rtl)
-      (vec (label 57 dark rtl 288 "heading" "AlienBrowser V11")
-           (tab-strip (State-tab-idx s) rtl)
-           (label 7 dark rtl 240 "text" (active-url s))
-           (v-hstack 8 (wrap-row-style rtl)
-             (vec (a11y-btn 9 "V11" "button" "bm-v11" 10)
-                  (a11y-btn 10 "Example" "button" "bm-example" 11)
-                  (a11y-btn 11 "Media" "button" "bm-media" 12)
-                  (a11y-btn 15 "Back" "button" "nav-back" 5)
-                  (a11y-btn 16 "Forward" "button" "nav-fwd" 6)
-                  (a11y-btn 17 "Reload" "button" "nav-reload" 7)
-                  (a11y-btn 18 (if (Prefs-finding p) "Hide Find" "Find") "button" "nav-find" 22)))
-           (v-hstack 19 (wrap-row-style rtl)
-             (vec (switch-group 20 dark rtl "Dark" dark 20)
-                  (switch-group 23 dark rtl (if rtl "Dir: RTL" "Dir: LTR") rtl 21)))
-           (label 26 dark rtl 208 "text" (wal-status s))
-           (if (Prefs-finding p)
-             (v-hstack 28 (wrap-row-style rtl)
-               (vec (v-text-field 29 (make-style 2560 704 704 536870911 704 536870911 0 0 0 0 0 1 1 -1 0 0 255 (pack-layout-flags 0 0 0))
-                                  1 query 23)
-                    (label 33 dark rtl 224 "text" (str-cat "Matches: " (int->str
-                      (+ (matches (content-title s) query) (matches (content-body s) query)))))))
+;; Render persistent V12 chrome: tabs, Omnibox filter, nav, theme/RTL toggles, WAL status, and Find bar.
+(def- chrome ((s State) (f i64)) -> VNode
+  (let* ((u (State-ui s)) (tab (State-tab s)) (mask (State-stars s))
+         (finding (flag? f 4)) (omni (Ui-omni u)) (qn (str-byte-len omni))
+         (row (box-style 0 64 1 0 f))
+         (stars (+ (+ (bit-and mask 1) (bit-and (/ mask 2) 1))
+                   (+ (bit-and (/ mask 4) 1) (bit-and (/ mask 8) 1)))))
+    (v-vstack 13 (box-style 0 64 0 0 f)
+      (vec (label 57 f -288 "AlienBrowser V12")
+           (v-hstack 2 row
+             (vec (tab-btn 3 (= tab 0) "Article" "tab-article" 1)
+                  (tab-btn 4 (= tab 1) "Reader" "tab-reader" 2)
+                  (tab-btn 5 (= tab 2) "Media" "tab-media" 3)
+                  (tab-btn 6 (= tab 3) "Shield" "tab-shield" 4)))
+           (label 7 f 240 (active-url s))
+           (v-hstack 34 row
+             (vec (a11y-field 35 2 omni "Search bookmarks and history" "input-omnibox" 26)
+                  (label 36 f 208
+                    (if (= qn 0) "Omnibox: Search bookmarks/history" (omni-scan 0 omni qn 0 "")))))
+           (v-hstack 8 row
+             (vec (a11y-btn 9 "V12" "bm-v12" 10)
+                  (a11y-btn 10 "Example" "bm-example" 11)
+                  (a11y-btn 11 "Media" "bm-media" 12)
+                  (a11y-btn 15 "Back" "btn-back" 5)
+                  (a11y-btn 16 "Forward" "btn-forward" 6)
+                  (a11y-btn 17 "Reload" "btn-reload" 7)
+                  (a11y-btn 18 (if finding "Hide Find" "Find") "btn-find" 22)))
+           (v-hstack 19 row
+             (vec (a11y-btn 20 (if (flag? f 1) "Theme: Dark" "Theme: Light") "btn-theme" 20)
+                  (a11y-btn 21 (if (flag? f 2) "Dir: RTL" "Dir: LTR") "btn-rtl" 21)))
+           (label 26 f 208
+             (str-cat "ADML v1 WAL: LSN " (int->str (State-lsn s)) " | Bookmarks: " (int->str stars)))
+           (if finding
+             (v-hstack 28 row
+               (vec (a11y-field 29 1 (Ui-query u) "Find in page" "input-find" 23)
+                    (label 33 f 224 (find-counter s (Ui-query u) (Ui-fidx u)))
+                    (a11y-btn 37 "Next" "btn-find-next" 24)
+                    (a11y-btn 38 "Close" "btn-find-close" 25)))
              (v-vstack 28 (default-style) nil))))))
 
 ;; Expose tab-specific actions across Article, Reader, Media, and Shield.
-(def- page-actions ((s State) (dark bool) (rtl bool)) -> VNode
-  (let ((page (page-idx (State-nav s))) (m (State-media s)))
-    (case (State-tab-idx s)
-      (0 (v-hstack 41 (wrap-row-style rtl)
-           (vec (a11y-btn 42
-                  (if (= (bit-and (State-stars s) (mob-shl 1 page)) 0) "Bookmark" "Unbookmark")
-                  "button" "act-bookmark" (+ 60 page))
-                (a11y-btn 43 "Next section" "button" "act-section" (+ 64 page)))))
-      (1 (v-hstack 41 (wrap-row-style rtl)
-           (vec (a11y-btn 43 "Next section" "button" "act-reader-section" (+ 64 page)))))
-      (2 (v-hstack 44 (wrap-row-style rtl)
-           (vec (a11y-btn 45 "Prev PDF" "button" "act-pdf-prev" 70)
-                (a11y-btn 46 "Next PDF" "button" "act-pdf-next" 71)
-                (a11y-btn 48 (if (Media-audio-playing m) "Pause WAV" "Play WAV") "button" "act-wav-play" 80)
-                (a11y-btn 49 "Next track" "button" "act-wav-next" 81))))
-      (else (label 40 dark rtl 224 "text" "AlienOS Shield: confined local content (0 ambient caps)")))))
+(def- page-actions ((s State) (f i64)) -> VNode
+  (let ((tab (State-tab s)) (page (page-idx s)) (row (box-style 0 64 1 0 f)))
+    (cond
+      ((<= tab 1)
+       (let ((nsec (a11y-btn 43 "Next section" "btn-next-section" (+ 64 page)))
+             (starred (not (= (bit-and (State-stars s) (mob-shl 1 page)) 0))))
+         (v-hstack 41 row
+           (if (= tab 0)
+             (vec (a11y-btn 42 (if starred "Unbookmark" "Bookmark") "btn-bookmark" (+ 60 page)) nsec)
+             (vec nsec)))))
+      ((= tab 2)
+       (v-hstack 44 row
+         (vec (a11y-btn 45 "Prev PDF" "btn-pdf-prev" 70)
+              (a11y-btn 46 "Next PDF" "btn-pdf-next" 71)
+              (a11y-btn 48 (if (flag? f 16) "Pause WAV" "Play WAV") "btn-wav-play" 80)
+              (a11y-btn 49 "Next track" "btn-wav-next" 81))))
+      (t (label 40 f 224 "AlienOS Shield: confined local content (0 ambient caps)")))))
 
-;; Enlarge article text in Reader tab and keep title/body IDs stable.
-(def- page-view ((s State) (dark bool) (rtl bool)) -> VNode
-  (let ((reader (= (State-tab-idx s) 1)))
-    (v-node 1 51 (vec (make-prop 1 (if dark 572662527 -1)) (make-prop 5 192)) nil
-      (vec (label 52 dark rtl 336 "heading" (content-title s))
-           (label 53 dark rtl (if reader 288 256) "text" (content-body s))
-           (page-actions s dark rtl)) (stack-style 192 128 rtl) nil)))
-
-;; Scroll chrome and page together when landscape or keyboard reduces available height.
+;; Scroll chrome and page card together when landscape or keyboard reduces available height.
 (def view ((s State)) -> VNode
-  (let* ((p (State-prefs s)) (dark (Prefs-dark p)) (rtl (Prefs-rtl p))
-         (sc (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 1 1 0 3 0 255
-               (if rtl (pack-layout-flags 0 0 1) (pack-layout-flags 0 0 0)))))
+  (let* ((f (Ui-flags (State-ui s))) (dark (flag? f 1)) (vbox (box-style 192 128 0 0 f))
+         (card (v-node 1 51 (vec (make-prop 1 (if dark 572662527 -1)) (make-prop 5 192)) nil
+                 (vec (label 52 f -336 (content-title s))
+                      (label 53 f (if (= (State-tab s) 1) 288 256) (content-body s))
+                      (page-actions s f)) vbox nil)))
     (v-node 1 1 (vec (make-prop 1 (if dark 269752575 -168363009))) nil
-      (vec (v-scroll-view 50 sc
-             (vec (v-vstack 56 (stack-style 192 128 rtl)
-                    (vec (chrome s dark rtl) (page-view s dark rtl)
-                         (label 54 dark rtl 224 "text"
-                           (str-cat "Fixture reloads: " (int->str (Nav-reloads (State-nav s))))))))))
-      (stack-style 0 0 rtl) nil)))
+      (vec (v-scroll-view 50 (box-style 0 0 0 1 f)
+             (vec (v-vstack 56 vbox
+                    (vec (chrome s f) card
+                         (label 54 f 224
+                           (str-cat "Fixture reloads: " (int->str (State-reloads s)))))))))
+      (box-style 0 0 0 0 f) nil)))
