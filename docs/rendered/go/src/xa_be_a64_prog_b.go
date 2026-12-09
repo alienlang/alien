@@ -1164,14 +1164,14 @@ func xaBeA64RtDataShaken(bcloRefs any, jitSyms any, liveLbls any) any {
 	}
 }
 
-// Route the original ABI entries to any standalone alternatives retained by the runtime walk.
+// Route the original ABI entries to retained standalone alternatives when the original entry is absent from `fns`.
 // local
 func xaBeA64StandaloneJitStubs(alts any, fns any, acc any) any {
 	if (alts == nil) {
 		return acc
 	} else {
 		edge := alHead(alts)
-		next := func() any { if alTruthy(xaAirRtFindFn(fns, alTail(edge))) { return alCons([]any{alSym("lbl"), alHead(edge)}, alCons([]any{alSym("b"), alTail(edge)}, acc)) }; return acc }()
+		next := func() any { if (alTruthy(xaAirRtFindFn(fns, alTail(edge))) && (!(alTruthy(xaAirRtFindFn(fns, alHead(edge)))))) { return alCons([]any{alSym("lbl"), alHead(edge)}, alCons([]any{alSym("b"), alTail(edge)}, acc)) }; return acc }()
 		return xaBeA64StandaloneJitStubs(alTail(alts), fns, next)
 	}
 }

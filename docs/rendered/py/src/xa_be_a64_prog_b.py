@@ -993,7 +993,7 @@ def xa_be_a64_rt_data_shaken(bclo_refs, jit_syms, live_lbls):
     else:
         return xa_be_a64_shake_rt_data_loop(base, live_lbls, None, None, None, None)
 
-# Route the original ABI entries to any standalone alternatives retained by the runtime walk.
+# Route the original ABI entries to retained standalone alternatives when the original entry is absent from `fns`.
 # local
 def xa_be_a64_standalone_jit_stubs(alts, fns, acc):
     if (alts is None):
@@ -1002,7 +1002,8 @@ def xa_be_a64_standalone_jit_stubs(alts, fns, acc):
         edge = head(alts)
         next = (
             cons([sym("lbl"), head(edge)], cons([sym("b"), tail(edge)], acc))
-            if al_truthy(xa_air_rt_find_fn(fns, tail(edge)))
+            if (al_truthy(xa_air_rt_find_fn(fns, tail(edge))) and
+                (not al_truthy(xa_air_rt_find_fn(fns, head(edge)))))
             else acc
         )
         return xa_be_a64_standalone_jit_stubs(tail(alts), fns, next)

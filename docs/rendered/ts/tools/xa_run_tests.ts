@@ -2810,6 +2810,7 @@ export function xrtMtMlJobs(cfg: unknown): unknown {
     xrtCmdJob("p12-wasm32-opt-w2", "", xrtAlnScript(repo, "tests/multi_target/p12_wasm32_opt_w2_test.aln", null), env, wd, 120n),
     xrtCmdJob("wasm32-rt-diet", "", xrtAlnScript(repo, "tests/multi_target/wasm32_rt_diet_test.aln", null), env, wd, 180n),
     xrtCmdJob("wasm32-simd-2x128", "", xrtAlnScript(repo, "tests/multi_target/wasm32_simd_2x128_test.aln", null), env, wd, 300n),
+    xrtCmdJob("native-elf-diet", "", xrtAlnScript(repo, "tests/multi_target/native_elf_diet_test.aln", null), env, wd, 180n),
     xrtCmdJob("wasm32-serial-par-r6", "", xrtAlnScript(repo, "tests/multi_target/wasm32_serial_par_r6_test.aln", null), env, wd, 180n),
     xrtCmdJob("r2-r3-crc32-adler32", "", xrtAlnScript(repo, "tests/multi_target/r2_r3_crc32_adler32_test.aln", null), env, wd, 180n),
     xrtCmdJob("w13a-csp-targets", "", xrtAlnScript(repo, "tests/multi_target/w13a_csp_targets_test.aln", null), env, wd, 300n),

@@ -1045,7 +1045,7 @@ function xaBeA64RtDataShaken(bcloRefs, jitSyms, liveLbls) {
   }
 }
 
-/** Route the original ABI entries to any standalone alternatives retained by the runtime walk. */
+/** Route the original ABI entries to retained standalone alternatives when the original entry is absent from `fns`. */
 // local
 function xaBeA64StandaloneJitStubs(alts, fns, acc) {
   if ((alts === null)) {
@@ -1053,7 +1053,7 @@ function xaBeA64StandaloneJitStubs(alts, fns, acc) {
   } else {
     const edge = head(alts);
     const next = (
-      al_truthy(xaAirRtFindFn(fns, tail(edge)))
+      (al_truthy(xaAirRtFindFn(fns, tail(edge))) && (!(al_truthy(xaAirRtFindFn(fns, head(edge))))))
         ? cons([sym("lbl"), head(edge)], cons([sym("b"), tail(edge)], acc))
         : acc
     );
