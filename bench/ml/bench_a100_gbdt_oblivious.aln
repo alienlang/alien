@@ -1,0 +1,127 @@
+;;; bench/ml/bench_a100_gbdt_oblivious.aln -- A100-40GB benchmark for ml.cuda_gbdt_oblivious (m26).
+;;; Measures 1-CUDA-Graph depth-6 oblivious tree training (ms/tree) and 100-tree branchless
+;;; inference (ms) across RecSys scales (100k..5M rows, 64..256 features, 32..64 bins).
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_gbdt_oblivious :as cg)
+(import ml.cuda_moe_route_fused :as mr)
+
+(def- unwrap ((lbl str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat lbl ": " (format-sexp r)))))
+
+(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (let* ((kl (rt/rt-kernel-list sess))
+         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
+    (if (fx> dhit 0) (cons 'ok dhit)
+      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
+        (if (eq (car ra) 'err) ra
+          (let* ((sra (str (cdr ra))) (sp (s/index-of sra " "))
+                 (bid (sub sra 0 sp)) (path (sub sra (fx+ sp 1) (len sra)))
+                 (_w (write-file path ptx)))
+            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
+
+(def- run-n! ((sess rt/RtSession) (pid i64) (in-hs (list i64)) (prev (list i64)) (i i64) (n i64)) -> (list i64) (!io !net !try)
+  (if (fx>= i n) prev (run-n! sess pid in-hs (unwrap "run" (rt/rt-plan-run sess pid in-hs prev)) (fx+ i 1) n)))
+
+
+;; Fill packed u8x4 qmat [F * nw] with deterministic pseudo-random bins in [0, nb) on GPU
+;; (matches real uniform/quantile-binned RecSys feature distributions, avoiding artificial 100%-same-bin fill).
+(def- fill-qmat-ptx () -> str
+  (cat ".version 7.8\n.target sm_80\n.address_size 64\n"
+       ".visible .entry bench_fill_qmat(.param .u64 p_q, .param .u64 p_ql, .param .u32 p_nw, .param .u32 p_nb) {\n"
+       "  .reg .u64 %pq, %off, %addr; .reg .u32 %nw, %nb, %m, %i, %t, %h, %b0, %b1, %b2, %b3, %pk; .reg .pred %p0;\n"
+       "  ld.param.u64 %pq, [p_q]; ld.param.u32 %nw, [p_nw]; ld.param.u32 %nb, [p_nb]; sub.u32 %m, %nb, 1;\n"
+       "  mov.u32 %t, %tid.x; mov.u32 %i, %ctaid.x; mad.lo.u32 %i, %i, 256, %t; setp.ge.u32 %p0, %i, %nw; @%p0 bra R;\n"
+       "  mul.lo.u32 %h, %i, 2654435761; and.b32 %b0, %h, %m;\n"
+       "  shr.u32 %h, %h, 8; and.b32 %b1, %h, %m; shl.b32 %b1, %b1, 8;\n"
+       "  shr.u32 %h, %h, 8; and.b32 %b2, %h, %m; shl.b32 %b2, %b2, 16;\n"
+       "  shr.u32 %h, %h, 8; and.b32 %b3, %h, %m; shl.b32 %b3, %b3, 24;\n"
+       "  or.b32 %pk, %b0, %b1; or.b32 %pk, %pk, %b2; or.b32 %pk, %pk, %b3;\n"
+       "  cvt.u64.u32 %off, %i; shl.b64 %off, %off, 2; add.u64 %addr, %pq, %off; st.global.u32 [%addr], %pk;\n"
+       "R: ret; }\n"))
+
+(def- make-rand-qmat! ((sess rt/RtSession) (nf i64) (nw i64) (nb i64)) -> i64 (!io !fs !net !try)
+  (let* ((tot (fx* nf nw))
+         (kf (unwrap "kf" (load-ptx! sess "bench_fill_qmat" (fill-qmat-ptx) 256)))
+         (p0 (mr/pe-alloc (mr/make-mpe nil 0) 'i32 tot nil))
+         (p1 (mr/pe-klaunch "fq" p0 (put (map) "bench_fill_qmat" kf) "bench_fill_qmat"
+                            (list (fx/ (fx+ tot 255) 256) 1 1) 256
+                            (list "w:i32:r:0" (cat "s:u32:" (str tot)) (cat "s:u32:" (str nb)))))
+         (pid (unwrap "pfq" (rt/rt-plan-create sess 0 (list 0) (reverse (mr/mpe-rev p1)))))
+         (outs (unwrap "rfq" (rt/rt-plan-run sess pid nil nil))))
+    (rt/rt-plan-free sess pid) (car outs)))
+
+(def- bench-train-cell! ((sess rt/RtSession) (name str) (n i64) (nf i64) (nb i64) (dep i64)
+                         (ntiles i64) (warmup i64) (iters i64)) -> i64 (!io !fs !net !try)
+  (let* ((nw (cg/gbdt-n-words n))
+         (cfg (cg/make-gbdtcudacfg n nf nb dep ntiles 'bce
+                (cg/gbdt-f32-bits-scale-default) (cg/gbdt-f32-bits-inv-scale-default)
+                1073741824 1065353216 1036831949 (cg/gbdt-f32-bits-eps-default)))
+         (h (unwrap "ct" (cg/gbdt-tree-train-plan-compile!
+              (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+              (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+              cfg (put (put (put (put (put (map) "qmat" "p:0") "preds" "p:1") "labels" "p:2")
+                         "weights" "p:3") "col_mask" "p:4") 5)))
+         ;; Device-side fill (zero host 64 MiB limit even at 5M x 128!)
+         (hq (make-rand-qmat! sess nf nw nb))
+         (hp (unwrap "p" (rt/rt-fill sess 'f32 n -1.5)))
+         (hy (unwrap "y" (rt/rt-fill sess 'f32 n 0.2)))
+         (hw (unwrap "w" (rt/rt-fill sess 'f32 n 1.0)))
+         (hcm (unwrap "cm" (rt/rt-fill sess 'i32 nf 1)))
+         (ins (list hq hp hy hw hcm))
+         (w0 (run-n! sess (cg/gbdthandle-pid h) ins nil 0 warmup))
+         (_s0 (unwrap "s0" (rt/rt-sync sess)))
+         (t0 (sys-time-ns))
+         (o1 (run-n! sess (cg/gbdthandle-pid h) ins w0 0 iters))
+         (_s1 (unwrap "s1" (rt/rt-sync sess)))
+         (t1 (sys-time-ns))
+         (us (f64/ (f64 (fx- t1 t0)) (f64* (f64 iters) 1000.0))))
+    (print (cat "ALIEN_GBDT " name " mode=train_tree n=" (str n) " f=" (str nf) " b=" (str nb)
+                " d=" (str dep) " us=" (str us)))
+    (cg/gbdt-plan-free! (lambda ((id i64)) (rt/rt-plan-free sess id)) h)
+    (rt/rt-free sess hq) (rt/rt-free sess hp) (rt/rt-free sess hy) (rt/rt-free sess hw) (rt/rt-free sess hcm)
+    0))
+
+(def- bench-infer-cell! ((sess rt/RtSession) (name str) (n i64) (nf i64) (ntrees i64) (dep i64)
+                         (warmup i64) (iters i64)) -> i64 (!io !fs !net !try)
+  (let* ((nw (cg/gbdt-n-words n)) (nl (cg/gbdt-pow2 dep))
+         (h (unwrap "ci" (cg/gbdt-infer-plan-compile!
+              (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+              (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+              n nf ntrees dep 0
+              (put (put (put (put (map) "qmat" "p:0") "tree_feats" "p:1") "tree_bins" "p:2") "tree_leaves" "p:3") 4)))
+         (hq (make-rand-qmat! sess nf nw 32))
+         (htf (unwrap "tf" (rt/rt-fill sess 'i32 (fx* ntrees dep) 3)))
+         (htb (unwrap "tb" (rt/rt-fill sess 'i32 (fx* ntrees dep) 15)))
+         (htl (unwrap "tl" (rt/rt-fill sess 'f32 (fx* ntrees nl) 0.01)))
+         (ins (list hq htf htb htl))
+         (w0 (run-n! sess (cg/gbdthandle-pid h) ins nil 0 warmup))
+         (_s0 (unwrap "s0" (rt/rt-sync sess)))
+         (t0 (sys-time-ns))
+         (o1 (run-n! sess (cg/gbdthandle-pid h) ins w0 0 iters))
+         (_s1 (unwrap "s1" (rt/rt-sync sess)))
+         (t1 (sys-time-ns))
+         (us (f64/ (f64 (fx- t1 t0)) (f64* (f64 iters) 1000.0))))
+    (print (cat "ALIEN_GBDT " name " mode=infer_100t n=" (str n) " f=" (str nf) " t=" (str ntrees)
+                " d=" (str dep) " us=" (str us)))
+    (cg/gbdt-plan-free! (lambda ((id i64)) (rt/rt-plan-free sess id)) h)
+    (rt/rt-free sess hq) (rt/rt-free sess htf) (rt/rt-free sess htb) (rt/rt-free sess htl)
+    0))
+
+(def main () -> i64 (!io !fs !net !exec !try)
+  (let* ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt"))
+         (sess (unwrap "rt" (rt/rt-start bin "cuda")))
+         (_fi (rt/rt-enable-fast-ipc! sess))
+         (_cg (unwrap "cg" (rt/rt-set-plan-cgraph sess t))))
+    ;; 4 Training cells (1 complete depth-6 oblivious tree per call, 0 host syncs)
+    (bench-train-cell! sess "train_n100k_f128_b32_d6"  100000 128 32 6  8 10 40)
+    (bench-train-cell! sess "train_n500k_f128_b32_d6"  500000 128 32 6 16  6 25)
+    (bench-train-cell! sess "train_n1m_f128_b32_d6"   1000000 128 32 6 32  5 20)
+    (bench-train-cell! sess "train_n5m_f128_b32_d6"   5000000 128 32 6 64  3 10)
+    (bench-train-cell! sess "train_n1m_f128_b64_d6"   1000000 128 64 6 32  5 15)
+    ;; 2 Branchless 100-tree inference cells
+    (bench-infer-cell! sess "infer_n100k_f128_t100_d6"  100000 128 100 6 10 50)
+    (bench-infer-cell! sess "infer_n1m_f128_t100_d6"   1000000 128 100 6  5 25)
+    (rt/rt-stop sess) 0))
