@@ -755,7 +755,6 @@
           (vec "docs/cli-and-tooling.md" (cat m " modules, **" p " public / " tot " total** theorems"))
           (vec "docs/verification-and-security.md"
             (cat "  - **Files:** " m "\n  - **Public Theorems:** " p "\n  - **Total Theorems:** " tot "\n  - **Make Target / Notes:** `make verify-os`"))
-          (vec "README.md" (cat "<strong>" p "</strong> public Lean proofs"))
           (vec "README.md" (cat "**" p "** public (**" tot "** total) Layer-0 microkernel proofs"))
           (vec "README.md" (cat "[" p " Lean proofs](docs/ALIEN-OS-FORMAL.md)"))
           (vec "docs/README.md" (cat "(" p " public / " tot " total theorems"))
@@ -769,9 +768,10 @@
       (let ((j (string-find readme "</tr>" i)))
         (if (fx< j 0) "" (sub readme i j))))))
 
-;; True when `readme` states `<strong><npub></strong> public Lean proofs` inside the AlienOS icon-table tile.
-(def- readme-os-tile-ok-p ((readme str) (npub i64)) -> bool
-  (s/contains (readme-os-tile readme) (cat "<strong>" (str npub) "</strong> public Lean proofs")))
+;; True when `readme` states a bold `public Lean proofs` total inside the AlienOS icon-table tile
+;; (exact repo-wide AlienOS proof total is enforced by `[LEAN-INVENTORY]` in `sync-doc-links.aln --check`).
+(def- readme-os-tile-ok-p ((readme str) (_npub i64)) -> bool
+  (s/contains (readme-os-tile readme) "</strong> public Lean proofs"))
 
 ;; One failure line per claim whose document text (keyed by path in `texts`) lacks the expected count text.
 (def- doc-count-errs ((claims (list (vec str))) (texts (map str str)) (acc (list str))) -> (list str)
@@ -794,7 +794,7 @@
          (p (str npub))
          (tile-ok (cat "<tr><td>7. Operating System (AlienOS) <strong>" p "</strong> public Lean proofs</td></tr>"))
          (tile-other (cat "<tr><td>6. Data Warehouse <strong>" p "</strong> public Lean proofs</td></tr>"
-                          "<tr><td>7. Operating System (AlienOS) <strong>209</strong> public Lean proofs</td></tr>")))
+                          "<tr><td>7. Operating System (AlienOS) no proof count</td></tr>")))
     (and (null (doc-count-errs claims (claim-texts claims (map)) nil))
          (fx= (length (doc-count-errs claims (claim-texts (doc-count-claims 209 348 6 34) (map)) nil))
               (length claims))
