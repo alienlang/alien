@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 81 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 82 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2809,5 +2809,105 @@ pub fn xa_be_x64_avx2_dual_selftest() -> Val {
         },
         __th_7
     )
+}
+
+/// Verify x86-64 `raw-mv` / multi-return liveness and callee-saved remapping invariants: with `mv-ret-p = t` and zero
+/// TC ops, `liveness-opt-r3` preserves `rdx`/`rcx`/`r8` defs before `ret` and `remap-callee-saved-ex` refuses to remap
+/// `rbx` onto a live `r8` return value (while `mv-ret-p = nil` drops/remaps them, keeping the check non-vacuous).
+pub fn xa_be_x64_raw_mv_peep_selftest() -> Val {
+    let lv_ir = vec![vec![0, "xfn_rmv_lv"], vec![4, 0, 8], vec![4, 2, 16], vec![4, 1, 24], vec![4, 8, 32], vec![21]];
+    let lv_mv = xa_be_x64_liveness_opt_r3(lv_ir, None, None, None, None, true);
+    let lv_sv = xa_be_x64_liveness_opt_r3(lv_ir, None, None, None, None, None);
+    let fr_cs = vec![
+        sym("x64-frame"),
+        None,
+        None,
+        0,
+        0,
+        0,
+        1,
+        None,
+        vec![cons("rbx", -16)],
+        HashMap::new(),
+        -32,
+        -48,
+        -64,
+        -80,
+        96,
+        96,
+        HashMap::new(),
+        None,
+        HashMap::new(),
+        None,
+        0,
+        0,
+        HashMap::new(),
+        0,
+        0,
+        HashMap::new()
+    ];
+    let rcs_ir = vec![
+        vec![0, "xfn_rmv_rcs"],
+        vec![18, 5],
+        vec![1, 5, 4],
+        vec![20, 0],
+        vec![12, 4, 8],
+        vec![3, 5, -16, 3],
+        vec![4, 8, 7],
+        vec![4, 10, 1],
+        vec![4, 9, 2],
+        vec![4, 0, 3],
+        vec![4, 1, 4],
+        vec![4, 2, 5],
+        vec![1, 3, 7],
+        vec![23, 0, 6],
+        vec![23, 0, 7],
+        vec![23, 0, 9],
+        vec![23, 0, 10],
+        vec![23, 1, 2],
+        vec![23, 0, 1],
+        vec![23, 0, 2],
+        vec![1, 2, 3],
+        vec![2, 3, 5, -16],
+        vec![1, 4, 5],
+        vec![19, 5],
+        vec![21]
+    ];
+    let rcs_mv = xa_be_x64_remap_callee_saved_ex(rcs_ir, fr_cs, None, None, None, true);
+    let rcs_sv = xa_be_x64_remap_callee_saved_ex(rcs_ir, fr_cs, None, None, None, None);
+    let ok = if al_truthy(&(xa_be_x64_ir_has_exact_op_p(lv_mv, vec![4, 2, 16]))) {
+        if al_truthy(&(xa_be_x64_ir_has_exact_op_p(lv_mv, vec![4, 1, 24]))) {
+            if al_truthy(&(xa_be_x64_ir_has_exact_op_p(lv_mv, vec![4, 8, 32]))) {
+                if (!(al_truthy(&(xa_be_x64_ir_has_exact_op_p(lv_sv, vec![4, 8, 32]))))) {
+                    if al_truthy(&(xa_be_x64_ir_has_exact_op_p(rcs_mv, vec![3, 5, -16, 3]))) {
+                        if (!(al_truthy(&(xa_be_x64_ir_has_exact_op_p(rcs_mv, vec![1, 8, 7]))))) {
+                            if (!(al_truthy(&(xa_be_x64_ir_has_exact_op_p(rcs_sv, vec![3, 5, -16, 3]))))) {
+                                xa_be_x64_ir_has_exact_op_p(rcs_sv, vec![1, 8, 7])
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if al_truthy(&(ok)) {
+        true
+    } else {
+        panic!("{}", "x64 raw-mv peephole/RCS selftest failed");
+    }
 }
 

@@ -1631,7 +1631,12 @@ fn xa_air_opt_lv_vt_f32(a: Val, cx: Val, lds: Val) -> Val {
                 (wop == "l.fmax"))) {
             let vop = xa_air_opt_lv_map_vop(wop, "f32");
             let lx = xa_air_opt_lv_vt_f32_leaf(nth(0, wa), cx, lds);
-            let ly = xa_air_opt_lv_vt_f32_leaf(nth(1, wa), cx, lds);
+            let ly0 = xa_air_opt_lv_vt_f32_leaf(nth(1, wa), cx, lds);
+            let ly = if (pairp(ly0) && al_eq(head(ly0), sym("l")) && ((vop == "v.min") || (vop == "v.max"))) {
+                vec![sym("o"), "v.add", ly0, vec![sym("if32-nz")]]
+            } else {
+                ly0
+            };
             if (al_truthy(&(vop)) && al_truthy(&(lx)) && al_truthy(&(ly))) {
                 vec![sym("o"), vop, lx, ly]
             } else {

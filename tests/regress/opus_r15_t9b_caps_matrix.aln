@@ -110,7 +110,9 @@
          (r2 (run (list "./build/alien" "--compiler" "./build/alien-compiler" "--xao-linker" "./build/alien-link"
                     "--file" main2 "--auto-xao" "--bin" bin2)))
          (r3 (if (fx= (car r2) 0) (run (list bin2 "--call" "app-main")) (cons 1 ""))))
-    (list (and (not (fx= (car r1) 0)) (has-any-p (cdr r1) (list "dynamic closure call requires !dyn")))
+    (list (and (not (fx= (car r1) 0))
+               (has-any-p (cdr r1)
+                 (list "dynamic closure call requires !dyn" "cannot link pure dynamic closure call")))
           (and (fx= (car r3) 0) (has-any-p (cdr r3) (list "42"))))))
 
 ;; The follow-up reproducers of review a99d404c, each refused in every mode of `modes` with one of its diagnostics.

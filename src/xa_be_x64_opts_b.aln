@@ -210,10 +210,10 @@
             ir
             (xa-be-x64-mv-emit-blks blks last nb lbl-to-bid live-in-m sv-m nil)))))))
 
-;; Run the full x86-64 peephole pipeline: exact jump-table label seeding, forward-edge/cold-stub merges, 17-bit GPR+flag
-;; liveness with module `sv-m`, stub hoisting, runtime tail calls, dead MV-marker clear, scalar XMM peepholes and dead
-;; slot-store removal.
-(def xa-be-x64-peephole-sv (ir-list fr has-jtbl-p has-fp-get-p cmod-in cmod-out cold-first call-arity-m sv-m)
+;; Run the full x86-64 peephole pipeline with explicit `mv-ret-p` multi-return liveness seeding: exact jump-table label
+;; seeding, forward-edge/cold-stub merges, 17-bit GPR+flag liveness with module `sv-m`, stub hoisting, runtime tail calls,
+;; dead MV-marker clear, scalar XMM peepholes and dead slot-store removal.
+(def xa-be-x64-peephole-sv-ex (ir-list fr has-jtbl-p has-fp-get-p cmod-in cmod-out cold-first call-arity-m sv-m mv-ret-p)
   (if (null ir-list)
     ir-list
     (let* ((ref0 (if (and has-jtbl-p (not (null cmod-out)))
@@ -240,13 +240,17 @@
            ;; Re-collect the referenced labels: the forward pass or duplication can leave a former join label with no
            ;; jump at all, and the liveness pass then drops it so its folds see across.
            (ref2 (xa-be-x64-collect-ref-lbls (car rot) ref0))
-           (p2 (xa-be-x64-liveness-opt-r2 (car rot) ref2 cold-first call-arity-m
-                 (if has-fp-get-p nil safe-slot-min)))
+           (p2 (xa-be-x64-liveness-opt-r3 (car rot) ref2 cold-first call-arity-m
+                 (if has-fp-get-p nil safe-slot-min) mv-ret-p))
            (p3 (xa-be-x64-post-lv-br-clean p2 ref0 cold-first (xa-be-x64-fr-counted-p fr)))
            (p3h (xa-be-x64-steady-peep p3 fr has-fp-get-p call-arity-m safe-slot-min cmod-out))
            (p4 (xa-be-x64-dead-mv-clear p3h fr sv-m))
            (p4x (xa-be-x64-xs-peep p4 fr has-fp-get-p safe-slot-min)))
       (xa-be-x64-dead-slot-stores p4x fr safe-slot-min has-fp-get-p))))
+
+;; Backwards-compatible 9-argument peephole entry point (`mv-ret-p` inferred from TC ops only).
+(def xa-be-x64-peephole-sv (ir-list fr has-jtbl-p has-fp-get-p cmod-in cmod-out cold-first call-arity-m sv-m)
+  (xa-be-x64-peephole-sv-ex ir-list fr has-jtbl-p has-fp-get-p cmod-in cmod-out cold-first call-arity-m sv-m nil))
 
 ;; Backwards-compatible 8-argument peephole entry point without module-wide `sv-m`.
 (def xa-be-x64-peephole-ex (ir-list fr has-jtbl-p has-fp-get-p cmod-in cmod-out cold-first call-arity-m)
@@ -637,10 +641,11 @@
      (xa-rev-prepend (cons (list 20 new-hdr) (cons '(1 5 4) (cons '(18 5) acc))) (cdr (cdr (cdr xs)))))
     (t (xa-be-x64-rcs-patch-hdr (cdr xs) old-hdr new-hdr (cons (car xs) acc)))))
 
-;; Post-liveness callee-saved register remapper for uncounted framed functions: uses exact 17-bit interference to
-;; remap callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs
-;; header tag), and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
-(def xa-be-x64-remap-callee-saved (ir fr clo-self-vids has-fp-get-p call-arity-m)
+;; Post-liveness callee-saved register remapper for uncounted framed functions: uses exact 17-bit interference (with
+;; explicit `mv-ret-p` keeping `rdx`/`rcx`/`r8` live at `ret` for `raw-mv` and multi-return `no-tc` functions) to remap
+;; callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs header tag),
+;; and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
+(def xa-be-x64-remap-callee-saved-ex (ir fr clo-self-vids has-fp-get-p call-arity-m mv-ret-p)
   (cond
     ((or (null ir)
          (xa-be-x64-fr-frameless-p fr)
@@ -665,7 +670,7 @@
        ir
        (let* ((has-call (cdr chk))
               (ir-m (xa-be-x64-rcs-mask-sr ir cs-off-m nil))
-              (sp (xa-be-x64-lv-split ir-m nil nil 0 nil nil nil nil nil (map)))
+              (sp (xa-be-x64-lv-split ir-m nil nil 0 nil nil nil mv-ret-p nil (map)))
               (blks-raw (nth 0 sp))
               (lbl-to-bid (nth 1 sp))
               (ret-mask (fxand (if (nth 2 sp) 61759 61497) (fxxor 131071 cs-mask))))
@@ -696,6 +701,10 @@
                               (xa-be-x64-rcs-can-strip-frame-p ir-rw nil))
                        (xa-be-x64-rcs-strip-frame ir-rw nil nil)
                        ir-rw)))))))))))))
+
+;; Backwards-compatible 5-argument callee-saved remapper entry point (`mv-ret-p` inferred from TC ops only).
+(def xa-be-x64-remap-callee-saved (ir fr clo-self-vids has-fp-get-p call-arity-m)
+  (xa-be-x64-remap-callee-saved-ex ir fr clo-self-vids has-fp-get-p call-arity-m nil))
 
 ;; Return `(cons rmask wmask)` of GPRs read/written by a pure/load/cmp instruction allowed in shrink-wrap hoisted
 ;; prefixes or clean early-exit bodies, or nil on disallowed ops (calls, stores, push/pop, branches, or unmodeled ops).
@@ -1964,6 +1973,8 @@
           (pairp clo-self-vids)
           (and (xa-be-x64-fr-counted-p fr)
                (not (fx= (xa-be-x64-fr-n-tot fr) (xa-list-len (xa-be-x64-fr-saved-roots fr)))))
+          (and (not (null air-l-fn))
+               (fx>= (xa-be-x64-ret-gpr-count (xa-air-fn-rets air-l-fn) 0) 2))
           (xa-cmod-sandbox-p cmod))
     (cons ir cmod)
     (let* ((pk (xa-be-x64-count-params-kinds (xa-air-fn-params air-l-fn) 0 0))

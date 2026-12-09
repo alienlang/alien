@@ -1975,7 +1975,16 @@ func xaAirOptLvVtF32(a any, cx any, lds any) any {
 				alEqual(wop, "l.fmax"))) {
 			vop := xaAirOptLvMapVop(wop, "f32")
 			lx := xaAirOptLvVtF32Leaf(nth(0, wa), cx, lds)
-			ly := xaAirOptLvVtF32Leaf(nth(1, wa), cx, lds)
+			ly0 := xaAirOptLvVtF32Leaf(nth(1, wa), cx, lds)
+			ly := func() any {
+				if (pairp(ly0) &&
+					alEq(alHead(ly0), alSym("l")) &&
+					(alEqual(vop, "v.min") || alEqual(vop, "v.max"))) {
+					return []any{alSym("o"), "v.add", ly0, []any{alSym("if32-nz")}}
+				} else {
+					return ly0
+				}
+			}()
 			if (alTruthy(vop) && alTruthy(lx) && alTruthy(ly)) {
 				return []any{alSym("o"), vop, lx, ly}
 			} else {

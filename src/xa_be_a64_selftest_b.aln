@@ -1969,6 +1969,28 @@
        "    (block done ((ix i64))\n      (ret d))\n"
        "    (block done2 ((iy i64))\n      (ret a))))\n"))
 
+;; Preheader-chained `lv-avx2` fixture with intra-header `(len-of d2)` param fact and `v.div` f32 fixture.
+(def- xa-be-a64-w256-lenof-src ()
+  (cat "(air-module a64_w256_lf\n"
+       "  (func w256_lf ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64)) -> (val)\n"
+       "    (attrs (effects read write div sync) loop-opt)\n"
+       "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64))\n"
+       "      (= (l4 i64) (l.sub n (i 4))) (= (l2 i64) (l.sub n (i 2))) (jump sel))\n"
+       "    (block sel () (attrs lv-avx2) (= (hx b1) (l.cpu.has (sym avx2-fma))) (br hx p4 p2))\n"
+       "    (block p4 () (jump (h4 (i 0) d)))\n"
+       "    (block h4 ((i4 i64 ((len-of d4))) (d4 val ((kind f64-vec)))) (attrs loop-header) (= (c4 b1) (l.le i4 l4)) (br c4 b4 vz))\n"
+       "    (block b4 () (= (s4 i64) (l.shl i4 (i 3))) (= (o4 i64) (l.add s4 (i 11))) (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4)) (v.store (type (vec f64 4)) d4 o4 va) (= (n4 i64) (l.add i4 (i 4))) (jump (h4 n4 d4)))\n"
+       "    (block vz () (v.zeroupper) (jump (done i4)))\n"
+       "    (block p2 () (jump (h2 (i 0) d)))\n"
+       "    (block h2 ((i2 i64 ((len-of d2))) (d2 val ((kind f64-vec)))) (attrs loop-header) (= (c2 b1) (l.le i2 l2)) (br c2 b2 (done i2)))\n"
+       "    (block b2 () (= (s2 i64) (l.shl i2 (i 3))) (= (o2 i64) (l.add s2 (i 11))) (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2)) (v.store (type (vec f64 2)) d2 o2 va2) (= (n2 i64) (l.add i2 (i 2))) (jump (h2 n2 d2)))\n"
+       "    (block done ((ix i64)) (ret d)))\n"
+       "  (func f32_vdiv ((d val ((kind f32-vec))) (a val ((kind f32-vec))) (b val ((kind f32-vec)))) -> (val)\n"
+       "    (attrs (effects read write) loop-opt)\n"
+       "    (block entry ((d val ((kind f32-vec))) (a val ((kind f32-vec))) (b val ((kind f32-vec))))\n"
+       "      (= (va (vec f32 4)) (v.load (type (vec f32 4)) a (i 11))) (= (vb (vec f32 4)) (v.load (type (vec f32 4)) b (i 11)))\n"
+       "      (= (vr (vec f32 4)) (v.div va vb)) (v.store (type (vec f32 4)) d (i 11) vr) (ret d))))\n"))
+
 ;; Self-test for AArch64 dual-128-bit NEON legalization (`xa-be-a64-neon-w256-fn`), `f32` quieting, and `ldp`/`stp q`.
 (def xa-be-a64-w256-selftest ()
   (let* ((fwd (xa-be-a64-peep-pair-ldst-ex '((add-i 2 1 16) (ldr-rq 0 20 1 0) (ldr-rq 1 20 2 0)) nil nil))
@@ -1976,6 +1998,8 @@
          (dup-ld (xa-be-a64-peep-pair-ldst-ex '((add-i 2 1 16) (ldr-rq 0 20 1 0) (ldr-rq 0 20 2 0)) nil nil))
          (dup-st (xa-be-a64-peep-pair-ldst-ex '((add-i 2 1 16) (str-rq 0 19 1 0) (str-rq 0 19 2 0)) nil nil))
          (clob (xa-be-a64-peep-pair-ldst-ex '((add-i 2 1 16) (add-i 1 1 8) (ldr-rq 0 20 1 0) (ldr-rq 1 20 2 0)) nil nil))
+         (clob-ldp (xa-be-a64-peep-pair-ldst-ex '((add-i 2 1 16) (ldp-post 5 6 1 16) (ldr-rq 0 20 1 0) (ldr-rq 1 20 2 0)) nil nil))
+         (clob-stp (xa-be-a64-peep-pair-ldst-ex '((add-i 2 1 16) (stp-pre 5 6 1 -16) (ldr-rq 0 20 1 0) (ldr-rq 1 20 2 0)) nil nil))
          (vol (xa-be-a64-peep-pair-ldst-ex '((add-i 2 1 16) (ldr-rq 0 20 1 0) (ldr-rq 1 20 2 0)) nil t))
          (pr (xa-air-parse-str (xa-be-a64-w256-selftest-src)))
          (fn0 (if (car pr) (car (xa-air-mod-funcs (cdr pr))) nil))
@@ -1985,6 +2009,16 @@
          (bfn1 (if (null bfn0) nil (xa-be-a64-neon-w256-fn bfn0)))
          (b-strip (if (null bfn1) nil (equal (xa-air-blk-name (vec-ref (xa-air-fn-blocks bfn1) 1)) "sel")))
          (b-no-h4 (if (null bfn1) nil (null (get (xa-air-fn-blkidx bfn1) "h4"))))
+         (lpr (xa-air-parse-str (xa-be-a64-w256-lenof-src)))
+         (lf0 (if (car lpr) (nth 0 (xa-air-mod-funcs (cdr lpr))) nil))
+         (lf1 (if (null lf0) nil (xa-be-a64-neon-w256-fn lf0)))
+         (lp2 (if (null lf1) nil (let ((pi (get (xa-air-fn-blkidx lf1) "p2"))) (if (numberp pi) (vec-ref (xa-air-fn-blocks lf1) pi) nil))))
+         (lf-ok (and (not (null lp2)) (equal (xa-air-v-param-facts (car (xa-air-blk-params lp2)))
+                                             (list (list "len-of" (xa-air-v-param-name (nth 1 (xa-air-blk-params lp2))))))))
+         (dv0 (if (car lpr) (nth 1 (xa-air-mod-funcs (cdr lpr))) nil))
+         (dv1 (if (null dv0) nil (xa-be-a64-neon-f32-quiet-fn dv0)))
+         (dv-ok (and (not (null dv1)) (fx> (vec-len (xa-air-blk-insts (vec-ref (xa-air-fn-blocks dv1) 0)))
+                                           (vec-len (xa-air-blk-insts (vec-ref (xa-air-fn-blocks dv0) 0))))))
          (cr (if (null fn0) (xa-air-err "parse")
                (xa-be-a64-compile-mod-opts (cdr pr) (map) (xa-cmod-new) nil t)))
          (ir (if (xa-air-err-p cr) nil (car (nth 0 (cdr cr)))))
@@ -1993,16 +2027,19 @@
                   (equal dup-ld '((add-i 2 1 16) (ldr-rq 0 20 1 0) (ldr-rq 0 20 2 0)))
                   (equal dup-st '((add-i 2 1 16) (add-r 16 19 1) (stp-q-off 0 0 16 0)))
                   (equal clob '((add-i 2 1 16) (add-i 1 1 8) (ldr-rq 0 20 1 0) (ldr-rq 1 20 2 0)))
+                  (equal clob-ldp '((add-i 2 1 16) (ldp-post 5 6 1 16) (ldr-rq 0 20 1 0) (ldr-rq 1 20 2 0)))
+                  (equal clob-stp '((add-i 2 1 16) (stp-pre 5 6 1 -16) (ldr-rq 0 20 1 0) (ldr-rq 1 20 2 0)))
                   (equal vol '((add-i 2 1 16) (ldr-rq 0 20 1 0) (ldr-rq 1 20 2 0)))
                   (not (null fn1)) (not (xa-air-opt-lv-avx2-p fn1))
-                  (not (null bfn1)) (not (xa-air-opt-lv-avx2-p bfn1)) b-strip b-no-h4
+                  (not (null bfn1)) (not (xa-air-opt-lv-avx2-p bfn1)) b-strip b-no-h4 lf-ok dv-ok
                   (not (null ir)) (xa-be-a64-ir-has-op-p ir 'ldp-q-off) (xa-be-a64-ir-has-op-p ir 'stp-q-off)
                   (xa-be-a64-ir-has-op-p ir 'v-fadd))))
     (if ok
       t
       (error (cat "w256 selftest: "
                (format-sexp (list 'pr (car pr) 'fn1 (not (null fn1)) 'avx2 (if fn1 (xa-air-opt-lv-avx2-p fn1) 'no)
-                                  'bpr (car bpr) 'b-no-h4 b-no-h4
+                                  'bpr (car bpr) 'b-no-h4 b-no-h4 'lf-ok lf-ok 'dv-ok dv-ok
+                                  'clob-ldp clob-ldp 'clob-stp clob-stp
                                   'cr (if (xa-air-err-p cr) cr 'ok)
                                   'ldp (if ir (xa-be-a64-ir-has-op-p ir 'ldp-q-off) nil)
                                   'stp (if ir (xa-be-a64-ir-has-op-p ir 'stp-q-off) nil)

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 115 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -217,6 +217,18 @@ pub fn xa_be_x64_load_imm_typed_args(items: Val, loc_map: Val, vmap: Val, fr: Va
 }
 
 /// Split `ret` operands into GPR return items and FP/SIMD return items while preserving vector types.
+/// Count GPR return lanes of `rets` (FP/SIMD reps return in XMM regs), matching `xa-be-x64-partition-ret-args`.
+pub fn xa_be_x64_ret_gpr_count(rets: Val, n: Val) -> Val {
+    if rets.is_none() {
+        n
+    } else {
+        let r0 = head(rets);
+        let rty = (if r0.is_none() { "val" } else { (if pairp(r0) { r0 } else { r0.to_string() }) });
+        let rk = xa_air_ra_rep_kind(xa_air_ra_norm_rep(rty));
+        xa_be_x64_ret_gpr_count(tail(rets), (if (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd"))) { n } else { al_wrap((n + 1)) }))
+    }
+}
+
 pub fn xa_be_x64_partition_ret_args(args: Val, rets: Val, valtbl: Val, gacc: Val, facc: Val) -> Val {
     if args.is_none() {
         cons(reverse(gacc), reverse(facc))
@@ -403,16 +415,20 @@ pub fn xa_be_x64_emit_ret(args: Val, air_fn: Val, ctx: Val, st: Val) -> Val {
         };
         let st3 = xa_be_x64_load_imm_typed_args(imm_items, loc_map, vmap, fr, data_map, st2);
         let frameless_p = xa_be_x64_fr_frameless_p(fr);
-        let st4 = (if al_truthy(&(no_tc_p)) { st3 } else { (if al_truthy(&(raw_mv_p)) { xa_be_x64_emit(vec![70, 11, 224], st3) } else { {
-            let __th_1 = st3;
-            let __th_2 = xa_be_x64_emit(vec![4, 11, ng], __th_1);
-            let __th_3 = xa_be_x64_emit(vec![71, 216, 11], __th_2);
-            let __th_4 = xa_be_x64_emit(
-                (if al_truthy(&(frameless_p)) { vec![14, 11, 4, 8] } else { vec![14, 11, 5, 16] }),
-                __th_3
-            );
-            xa_be_x64_emit(vec![71, 224, 11], __th_4)
-        } }) });
+        let st4 = if (al_truthy(&(no_tc_p)) || al_truthy(&(raw_mv_p))) {
+            st3
+        } else {
+            {
+                let __th_1 = st3;
+                let __th_2 = xa_be_x64_emit(vec![4, 11, ng], __th_1);
+                let __th_3 = xa_be_x64_emit(vec![71, 216, 11], __th_2);
+                let __th_4 = xa_be_x64_emit(
+                    (if al_truthy(&(frameless_p)) { vec![14, 11, 4, 8] } else { vec![14, 11, 5, 16] }),
+                    __th_3
+                );
+                xa_be_x64_emit(vec![71, 224, 11], __th_4)
+            }
+        };
         let __th_1 = st4;
         let __th_2 = xa_be_x64_emit_prof_exit(fr, __th_1);
         let __th_3 = xa_be_x64_emit_epilogue(fr, __th_2);

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 131 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 135 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -461,6 +461,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 [[nodiscard]] AlVal xa_be_a64_sw_retarget_br(auto br_ins, auto new_lbl);
 [[nodiscard]] AlVal xa_be_a64_w256_fresh_params(auto ps, auto valtbl, auto taken, auto acc);
+[[nodiscard]] AlVal xa_be_a64_w256_fresh_names(auto ps, auto valtbl, auto taken, auto vren, auto acc);
 [[nodiscard]] AlVal xa_be_a64_w256_split_alu(auto op, auto dnm, auto dty, auto args, auto valtbl, auto insts_rev, auto wmap, auto offm, auto taken);
 [[nodiscard]] AlVal xa_be_a64_w256_insts_any_wide_p(auto insts, int64_t i, int64_t n, auto valtbl);
 
@@ -4877,6 +4878,50 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// Build renaming map `old-param-name -> (var new-param-name)` across parallel parameter lists `ps1` and `ps2`.
+// local
+[[nodiscard]] AlVal xa_be_a64_w256_param_vren(auto ps1, auto ps2, auto m) {
+  if (al_is_null(ps1) || al_is_null(ps2)) {
+    return m;
+  } else {
+    return xa_be_a64_w256_param_vren(
+      al_tail(ps1),
+      al_tail(ps2),
+      al_put(m, xa_air_v_param_name(al_head(ps1)), al_list(al_sym("var"), xa_air_v_param_name(al_head(ps2))))
+    );
+  }
+}
+
+/// True when `h4`'s parameter facts cover `h2`'s parameter facts (modulo `h2 -> h4` parameter renaming).
+// local
+[[nodiscard]] AlVal xa_be_a64_w256_pfacts_ok_p(auto p4s, auto p2s, auto vren) {
+  if (al_is_null(p4s) && al_is_null(p2s)) {
+    return true;
+  } else if (al_is_null(p4s) || al_is_null(p2s)) {
+    return nullptr;
+  } else {
+    const auto f4 = xa_air_v_param_facts(al_head(p4s));
+    const auto f2 = xa_air_opt_bw_ren_facts(xa_air_v_param_facts(al_head(p2s)), vren, nullptr);
+    if (al_truthy(xa_air_opt_licm_facts_sub_p(f2, f4))) {
+      return xa_be_a64_w256_pfacts_ok_p(al_tail(p4s), al_tail(p2s), vren);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Remove `"lv-avx2"` from block attribute list `attrs`, preserving any other attributes.
+// local
+[[nodiscard]] AlVal xa_be_a64_w256_drop_avx2_attr(auto attrs, auto acc) {
+  if (al_is_null(attrs)) {
+    return al_reverse(acc);
+  } else if (al_equal(al_head(attrs), "lv-avx2")) {
+    return xa_be_a64_w256_drop_avx2_attr(al_tail(attrs), acc);
+  } else {
+    return xa_be_a64_w256_drop_avx2_attr(al_tail(attrs), al_cons(al_head(attrs), acc));
+  }
+}
+
 /// Validate one `lv-avx2` select block `b` (either preheader-based `p4`/`p2` or CFG-threaded directly to `h4`/`h2`):
 /// returns `(list b ent4 p2i h2i vzi h0nm hv h4vars mode)` (`mode`: `'direct`, `'pre2`, or `'hdr2`) or nil.
 // local
@@ -5026,8 +5071,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
         nullptr
       );
       const auto same_lim = ((!al_is_null(lim4)) && al_equal(lim4, lim2));
-      const auto h4vs = xa_air_opt_loop_param_vars(xa_air_blk_params(h4), nullptr);
-      const auto h2vs = xa_air_opt_loop_param_vars(xa_air_blk_params(h2), nullptr);
+      const auto h4ps = xa_air_blk_params(h4);
+      const auto h2ps = xa_air_blk_params(h2);
+      const auto h4vs = xa_air_opt_loop_param_vars(h4ps, nullptr);
+      const auto h2vs = xa_air_opt_loop_param_vars(h2ps, nullptr);
       const auto ex_ok = al_and(
         (!al_is_null(ex2)),
         [&]() -> AlVal {
@@ -5045,7 +5092,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
           return al_and(
             al_equal(e4, e2),
             [&]() -> AlVal {
-              return xa_be_a64_w256_ptys_eq_p(xa_air_blk_params(h4), xa_air_blk_params(h2));
+              return al_and(
+                xa_be_a64_w256_ptys_eq_p(h4ps, h2ps),
+                [&]() -> AlVal {
+                  return xa_be_a64_w256_pfacts_ok_p(h4ps, h2ps, xa_be_a64_w256_param_vren(h2ps, h4ps, AlMap{}));
+                }
+              );
             }
           );
         }
@@ -5132,7 +5184,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       xa_air_blk_params(sblk),
       xa_air_blk_insts(sblk),
       xa_air_opt_loop_jump(ent4),
-      nullptr
+      xa_be_a64_w256_drop_avx2_attr(xa_air_blk_attrs(sblk), nullptr)
     );
     const auto vref = [&]() -> AlVal {
       if (al_eq(mode, al_sym("pre2"))) {
@@ -5179,20 +5231,29 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Allocate fresh parameter names matching parameter list `ps`: returns `(new-params . taken)`.
+/// Allocate fresh parameter names matching parameter list `ps`, renaming intra-list `len-of` facts: returns `(new-params . taken)`.
 // local
-[[nodiscard]] AlVal xa_be_a64_w256_fresh_params(auto ps, auto valtbl, auto taken, auto acc) {
+[[nodiscard]] AlVal xa_be_a64_w256_fresh_params(auto ps, auto valtbl, auto taken, [[maybe_unused]] auto acc) {
+  const auto r = xa_be_a64_w256_fresh_names(ps, valtbl, taken, AlMap{}, nullptr);
+  const auto vren = al_nth(int64_t{0}, r);
+  const auto rps = xa_air_opt_bw_ren_defs(ps, vren, nullptr);
+  return al_cons(rps, al_nth(int64_t{1}, r));
+}
+
+/// Allocate one fresh `a64w_p_*` name per param in `ps`, populating `vren` (`old -> (var new)`): returns `(vren taken)`.
+// local
+[[nodiscard]] AlVal xa_be_a64_w256_fresh_names(auto ps, auto valtbl, auto taken, auto vren, auto acc) {
   if (al_is_null(ps)) {
-    return al_cons(al_reverse(acc), taken);
+    return al_list(vren, taken);
   } else {
     const auto p = al_head(ps);
     const auto nm = xa_air_opt_licm_fresh("a64w_p", "_", int64_t{0}, valtbl, taken);
-    const auto np = al_if(al_is_pair(al_tail(al_tail(p))), [&]() { return al_list(nm, al_nth(int64_t{1}, p), al_nth(int64_t{2}, p)); }, [&]() { return al_list(nm, al_nth(int64_t{1}, p)); });
-    return xa_be_a64_w256_fresh_params(
+    return xa_be_a64_w256_fresh_names(
       al_tail(ps),
       valtbl,
       al_put(taken, nm, true),
-      al_cons(np, acc)
+      al_put(vren, xa_air_v_param_name(p), al_list(al_sym("var"), nm)),
+      al_cons(nm, acc)
     );
   }
 }
@@ -5619,6 +5680,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return (al_equal(op, "v.add") ||
     al_equal(op, "v.sub") ||
     al_equal(op, "v.mul") ||
+    al_equal(op, "v.div") ||
     al_equal(op, "v.min") ||
     al_equal(op, "v.max"));
 }

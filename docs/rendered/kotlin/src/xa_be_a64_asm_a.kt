@@ -2259,13 +2259,21 @@ private fun xaBeA64PeepA16Step(ins: Any?, m: Any?): Any? {
         xaBeA64PeepSingleGprDefP(op) != null -> {
             return xaBeA64PeepA16Kill(mapKeys(m), nth(1L, ins), m)
         }
-        (op == "ldp-off" || op == "ldp-post") -> {
+        op == "ldp-off" -> {
             val m1 = xaBeA64PeepA16Kill(mapKeys(m), nth(1L, ins), m)
             return xaBeA64PeepA16Kill(mapKeys(m1), nth(2L, ins), m1)
         }
+        op == "ldp-post" -> {
+            val m1 = xaBeA64PeepA16Kill(mapKeys(m), nth(1L, ins), m)
+            val m2 = xaBeA64PeepA16Kill(mapKeys(m1), nth(2L, ins), m1)
+            return xaBeA64PeepA16Kill(mapKeys(m2), nth(3L, ins), m2)
+        }
+        op == "stp-pre" -> {
+            return xaBeA64PeepA16Kill(mapKeys(m), nth(3L, ins), m)
+        }
         run {
             when (op) {
-                "ldr-d", "ldur-d", "ldr-s", "ldur-s", "ldr-q", "ldur-q", "ldr-rd", "ldr-rs", "ldr-rq", "ldp-d-off", "ldp-q-off", "str-x", "stur-x", "str-w", "stur-w", "str-h", "stur-h", "str-b", "stur-b", "str-d", "stur-d", "str-s", "stur-s", "str-q", "stur-q", "str-rx", "str-rw", "str-rh", "str-rb", "str-rd", "str-rs", "str-rq", "stp-off", "stp-pre", "stp-d-off", "stp-q-off", "v-add", "v-sub", "v-mul", "v-mla", "v-smin", "v-smax", "v-cmeq", "v-cmgt", "v-fadd", "v-fsub", "v-fmul", "v-fdiv", "v-fsqrt", "v-fmla", "v-fmls", "v-fcmeq", "v-fcmgt", "v-orr", "v-and", "v-eor", "v-bsl", "v-mov", "v-movi0", "v-dup-elt", "v-dup-gpr", "v-dup-s", "v-dup-d", "v-fcvtl", "v-fcvtl2", "v-sxtl", "v-ushr", "v-usra", "v-addv", "v-sminv", "v-smaxv", "v-addp-d", "v-faddp-d", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "fsqrt-s", "fmov-dd", "fmov-ss", "fcvt-ds", "fcvt-sd", "cmp-r", "cmp-i", "cmn-i", "cmp-i12", "cmn-i12", "tst-r", "tst-bm", "fcmp-d", "fcmp-s" -> {
+                "ldr-d", "ldur-d", "ldr-s", "ldur-s", "ldr-q", "ldur-q", "ldr-rd", "ldr-rs", "ldr-rq", "ldp-d-off", "ldp-q-off", "str-x", "stur-x", "str-w", "stur-w", "str-h", "stur-h", "str-b", "stur-b", "str-d", "stur-d", "str-s", "stur-s", "str-q", "stur-q", "str-rx", "str-rw", "str-rh", "str-rb", "str-rd", "str-rs", "str-rq", "stp-off", "stp-d-off", "stp-q-off", "v-add", "v-sub", "v-mul", "v-mla", "v-smin", "v-smax", "v-cmeq", "v-cmgt", "v-fadd", "v-fsub", "v-fmul", "v-fdiv", "v-fsqrt", "v-fmla", "v-fmls", "v-fcmeq", "v-fcmgt", "v-orr", "v-and", "v-eor", "v-bsl", "v-mov", "v-movi0", "v-dup-elt", "v-dup-gpr", "v-dup-s", "v-dup-d", "v-fcvtl", "v-fcvtl2", "v-sxtl", "v-ushr", "v-usra", "v-addv", "v-sminv", "v-smaxv", "v-addp-d", "v-faddp-d", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "fsqrt-s", "fmov-dd", "fmov-ss", "fcvt-ds", "fcvt-sd", "cmp-r", "cmp-i", "cmn-i", "cmp-i12", "cmn-i12", "tst-r", "tst-bm", "fcmp-d", "fcmp-s" -> {
                     true
                 }
                 else -> {

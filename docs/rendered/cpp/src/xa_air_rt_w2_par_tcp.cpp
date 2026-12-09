@@ -1606,19 +1606,53 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
         sexp(al_sym("ret"), sexp(al_sym("=="), int64_t{0}, int64_t{1}))
       ),
       sexp(
-        al_sym("ret"),
+        al_sym("let*"),
         sexp(
-          al_sym("=="),
           sexp(
-            al_sym("load"),
+            al_sym("got"),
             al_sym("i64"),
-            sexp(al_sym("i64->ptr"), al_sym("obj")),
-            int64_t{-16}
+            sexp(
+              al_sym("load"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), al_sym("obj")),
+              int64_t{-16}
+            )
           ),
           sexp(
-            al_sym("call"),
-            "rt_w2p_xf_map_bytes",
+            al_sym("need"),
+            al_sym("i64"),
             sexp(al_sym("+"), sexp(al_sym("shr"), al_sym("hdr"), int64_t{8}), int64_t{24})
+          ),
+          sexp(
+            al_sym("mask"),
+            al_sym("i64"),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("=="), sexp(al_sym("arch-id")), int64_t{1}),
+              int64_t{16383},
+              int64_t{4095}
+            )
+          ),
+          sexp(
+            al_sym("pg_bytes"),
+            al_sym("i64"),
+            sexp(
+              al_sym("and"),
+              sexp(al_sym("+"), al_sym("need"), al_sym("mask")),
+              sexp(al_sym("xor"), al_sym("mask"), int64_t{-1})
+            )
+          )
+        ),
+        sexp(
+          al_sym("ret"),
+          sexp(
+            al_sym("or"),
+            sexp(al_sym("=="), al_sym("got"), al_sym("pg_bytes")),
+            sexp(
+              al_sym("=="),
+              al_sym("got"),
+              sexp(al_sym("call"), "rt_w2p_xf_map_bytes", al_sym("need"))
+            )
           )
         )
       )

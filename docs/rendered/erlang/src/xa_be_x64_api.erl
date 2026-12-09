@@ -2547,13 +2547,26 @@ end, al_nth(1, ColdFirst), true);
         false -> xa_be_x64_collect_fn_arities(Blks, 0, xa_air_v_nblks(Blks), FnLblMap, #{})
     end,
     IsrP = xa_air_v_has_attr_p(xa_air_fn_attrs(AirLFn), "isr"),
+    MvRetP = (xa_be_x64_ret_gpr_count(xa_air_fn_rets(AirLFn), 0) >= 2),
     IrPeep = case al_truthy(IsrP) of
         true -> IrRaw;
-        false -> xa_be_x64_peephole_sv(IrRaw, Fr, HasSw, HasFpGet, Cmod1, al_nth(2, St3), ColdFirst, CallArM, SvM)
+        false ->
+            xa_be_x64_peephole_sv_ex(
+                IrRaw,
+                Fr,
+                HasSw,
+                HasFpGet,
+                Cmod1,
+                al_nth(2, St3),
+                ColdFirst,
+                CallArM,
+                SvM,
+                MvRetP
+            )
     end,
     IrRcs = case al_truthy(IsrP) of
         true -> IrPeep;
-        false -> xa_be_x64_remap_callee_saved(IrPeep, Fr, CloSelfVids, HasFpGet, CallArM)
+        false -> xa_be_x64_remap_callee_saved_ex(IrPeep, Fr, CloSelfVids, HasFpGet, CallArM, MvRetP)
     end,
     IrGcd = case al_truthy(IsrP) of
         true -> xa_be_x64_trim_frame(IrRcs, Fr);
@@ -3176,7 +3189,10 @@ xa_be_x64_sv_init_loop(Funcs, FnLblMap, SvM, Deps) ->
             Fn = al_car(Funcs),
             Blks = xa_air_fn_blocks(Fn),
             Flbl = xa_be_x64_fn_lbl(xa_air_fn_name(Fn), FnLblMap),
-            Sr = xa_be_x64_sv_scan_blks(Blks, 0, xa_air_v_nblks(Blks), FnLblMap, nil),
+            Sr = case al_truthy(xa_air_int_fn_raw_mv_p(Fn)) of
+                true -> [nil];
+                false -> xa_be_x64_sv_scan_blks(Blks, 0, xa_air_v_nblks(Blks), FnLblMap, nil)
+            end,
             case al_truthy(al_car(Sr)) of
                 true ->
                     xa_be_x64_sv_init_loop(
