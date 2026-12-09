@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 264 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 265 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -3513,15 +3513,20 @@ def xa_be_wasm_wasi_imports(wasi):
     else:
         return None
 
-# Verify user AIR before emitting Wasm. Lowering marks modules with validated extern-c imports privileged for FFI.
-def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes):
+# Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
+# Lowering marks modules with validated extern-c imports privileged for FFI.
+def xa_be_wasm_compile_mod_opts(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes, shake_p):
     ffi_priv_p = (xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged") if pairp(exts) else None)
     check = xa_air_verify_mod_opts(lmod, ffi_priv_p)
     _ = (True if al_truthy(head(check)) else raise_err(xa_air_drv_join_errs(nth(1, check), "")))
     td = tgt_desc
     wasi = xa_tgt_wasi_p(td)
     has_ffi = (al_bool((not (exps is None))) or al_bool((not (exts is None))))
-    lmod1 = xa_be_wasm_shake_user_lmod(lmod, cmod, top_fn, fn_lbl_map, lib_p, exps)
+    lmod1 = (
+        xa_be_wasm_shake_user_lmod(lmod, cmod, top_fn, fn_lbl_map, lib_p, exps)
+        if al_truthy(shake_p)
+        else lmod
+    )
     bclo_tbl = xa_air_rt_bclo_table()
     bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod1, cmod)
     bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None)
@@ -3678,7 +3683,12 @@ def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_
     gen_names = xa_be_wasm_rec_names(xa_append_fast(gens, helpers), None)
     exports0 = cons(["memory", 2, 0], xa_be_wasm_exports_for(gen_names, al_wrap((gen_base + 2)), None))
     exp_fidxs = xa_be_wasm_export_fidxs(exports0, None)
-    dl = xa_be_wasm_layout_data_shaken(pre_recs, nimp, exp_fidxs, bclo_refs1, mc3)
+    root_fidxs = (
+        exp_fidxs
+        if al_truthy(shake_p)
+        else xa_append_fast(exp_fidxs, xa_be_wasm_iota_from(tail(r0), al_wrap((tail(r1) - tail(r0))), None))
+    )
+    dl = xa_be_wasm_layout_data_shaken(pre_recs, nimp, root_fidxs, bclo_refs1, mc3)
     segs = nth(0, dl)
     amap = nth(1, dl)
     ffi_base = nth(2, dl)
@@ -3699,7 +3709,7 @@ def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_
     imp_mem = nth(2, mplan)
     nthunk = mc6.get("nthunk")
     tslots = xa_be_wasm_iota_from(thunk_base, nthunk, None)
-    shk = xa_obj_wasm_pp_shake(nth(0, fin), nimp, xa_append_fast(tslots, exp_fidxs))
+    shk = xa_obj_wasm_pp_shake(nth(0, fin), nimp, xa_append_fast(tslots, root_fidxs))
     remap = tail(shk)
     exports = xa_be_wasm_remap_exports(exports0, remap, None)
     types = xa_obj_wasm_pp_types(reverse(mc6.get("typelist")), head(imp_r), head(shk))
@@ -3736,6 +3746,10 @@ def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_
         )
     ]
     return xa_obj_wasm_emit(spec)
+
+# Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.
+def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes):
+    return xa_be_wasm_compile_mod_opts(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes, True)
 
 # Encoder import entries with interned type indices.
 def xa_be_wasm_import_types(imps, mc, acc):
