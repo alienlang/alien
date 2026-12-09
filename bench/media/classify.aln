@@ -17,6 +17,9 @@
 ;;;        --args '("<png|webp>" "<group>" "<inventory>" "<alien-out>" "<oracle-out>" "<manifest>" "<summary-out>")'
 
 (import deflate :as z)
+(import result :as res)
+(import webp_huffman :as wh)
+(import webp_pixels :as wp)
 (import str :as s)
 (import sjson :as j)
 
@@ -417,6 +420,283 @@
 (def- riff-end ((d str)) -> i64
   (if (fx< (len d) 8) (len d) (let ((e (fx+ 8 (le32 d 4)))) (if (fx< e (len d)) e (len d)))))
 
+;; Finds the byte span (start . end) of the VP8L chunk inside RIFF/WEBP bytes d, or (0 . 0).
+(def- find-vp8l-span ((d str) (i i64) (n i64)) -> (pair i64 i64)
+  (if (fx> (fx+ i 8) n)
+    (cons 0 0)
+    (let* ((sz (le32 d (fx+ i 4))) (data (fx+ i 8)) (stop (fx+ data sz)) (next (fx+ stop (fxand sz 1))))
+      (cond
+        ((fx> next n) (cons 0 0))
+        ((string-eq-at d i "VP8L") (if (fx>= sz 5) (cons data stop) (cons 0 0)))
+        (t (find-vp8l-span d next n))))))
+
+;; Independent LSB-first bit reader over string d[0..end-bit) (does NOT rely on webp_huffman/read-tree-budget).
+(def- ibits ((d str) (p i64) (end-bit i64) (n i64)) -> i64
+  (if (or (fx< p 0) (fx< n 0) (fx> n 24) (fx> (fx+ p n) end-bit))
+    -1
+    (ibits-go d p n 0 0)))
+
+;; Accumulates n LSB-first bits from d starting at bit p.
+(def- ibits-go ((d str) (p i64) (n i64) (k i64) (acc i64)) -> i64
+  (if (fx>= k n)
+    acc
+    (let ((b (fxand (fxshr (byte d (fxshr (fx+ p k) 3)) (fxand (fx+ p k) 7)) 1)))
+      (ibits-go d p n (fx+ k 1) (fxor acc (fxshl b k))))))
+
+;; Reverses low k bits of v (for independent 10-bit prefix secondary-table sizing).
+(def- irev ((v i64) (k i64) (acc i64)) -> i64
+  (if (fx= k 0) acc (irev (fxshr v 1) (fx- k 1) (fxor (fxshl acc 1) (fxand v 1)))))
+
+;; Independent adaptive 2-level table size from validated code-length vector lens[0..n).
+;; Returns -1 if empty/oversubscribed/incomplete, 0 for singleton, else exact 1<<min(10,max) + secondary entries.
+(def- indep-lut-size ((lens u8-vec)) -> i64
+  (let* ((n (u8-vec-len lens))
+         (cnt (indep-hist lens 0 n (i64-vec-make 16 0)))
+         (nz (fx- n (i64-vec-ref cnt 0))))
+    (cond
+      ((fx= nz 0) -1)
+      ((fx= nz 1) 0)
+      (t (indep-kraft cnt 1 0 0 (i64-vec-make 16 0))))))
+
+;; Counts code lengths into cnt[0..15].
+(def- indep-hist ((lens u8-vec) (i i64) (n i64) (cnt !i64-vec)) -> i64-vec
+  (if (fx>= i n) cnt
+    (let ((k (u8-vec-ref lens i)))
+      (indep-hist lens (fx+ i 1) n (i64-vec-set cnt k (fx+ (i64-vec-ref cnt k) 1))))))
+
+;; Checks Kraft sum and sums exact adaptive 2-level table size independently of lib/webp_huffman.
+(def- indep-kraft ((cnt i64-vec) (len0 i64) (first i64) (last i64) (starts !i64-vec)) -> i64
+  (if (fx= len0 16)
+    (cond
+      ((not (fx= first 65536)) -1)
+      ((fx<= last 10) (fxshl 1 last))
+      (t
+       (let ((sb (indep-sec-scan cnt starts 11 0 (u8-vec-make 1024 0))))
+         (fx+ 1024 (indep-sec-sum sb 0 0)))))
+    (let* ((c (i64-vec-ref cnt len0)) (nx (fx+ first c)))
+      (if (fx> nx (fxshl 1 len0))
+        -1
+        (indep-kraft cnt (fx+ len0 1) (fxshl nx 1) (if (fx= c 0) last len0) (i64-vec-set starts len0 first))))))
+
+;; Scans canonical codes of lengths 11..15 to compute max secondary width per 10-bit prefix.
+(def- indep-sec-scan ((cnt i64-vec) (starts i64-vec) (len0 i64) (i i64) (sb !u8-vec)) -> u8-vec
+  (cond
+    ((fx> len0 15) sb)
+    ((fx>= i (i64-vec-ref cnt len0)) (indep-sec-scan cnt starts (fx+ len0 1) 0 sb))
+    (t (let* ((pfx (fxand (irev (fx+ (i64-vec-ref starts len0) i) len0 0) 1023))
+              (need (fx- len0 10))
+              (cur (u8-vec-ref sb pfx)))
+         (indep-sec-scan cnt starts len0 (fx+ i 1) (if (fx> need cur) (u8-vec-set sb pfx need) sb))))))
+
+;; Sums secondary subtable entries from sb[0..1024).
+(def- indep-sec-sum ((sb u8-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i 1024) acc
+    (let ((k (u8-vec-ref sb i))) (indep-sec-sum sb (fx+ i 1) (if (fx> k 0) (fx+ acc (fxshl 1 k)) acc)))))
+
+;; Independently parses one VP8L prefix tree from d at bit p (alphabet size n) and returns (next-bit . exact-lut-entries) or (-1 . 0).
+;; Uses independent canonical code-length decoding + indep-lut-size without calling wh/read-tree-budget's debit!
+(def- indep-read-tree ((d str) (p i64) (end-bit i64) (n i64)) -> (pair i64 i64)
+  (let ((k (ibits d p end-bit 1)))
+    (cond
+      ((fx< k 0) (cons -1 0))
+      ((fx= k 1)
+       (let* ((fl (ibits d (fx+ p 1) end-bit 2))
+              (bits (if (fx>= fl 2) 8 1))
+              (a (ibits d (fx+ p 3) end-bit bits))
+              (r (fx+ (fx+ p 3) bits))
+              (two (fx= (fxand fl 1) 1))
+              (b (if two (ibits d r end-bit 8) a))
+              (q (if two (fx+ r 8) r)))
+         (cond
+           ((or (fx< fl 0) (fx< a 0) (fx< b 0) (fx>= a n) (fx>= b n)) (cons -1 0))
+           ((fx= a b) (cons q 0))
+           (t (cons q 2)))))
+      (t
+       (let* ((k4 (ibits d (fx+ p 1) end-bit 4)) (cnt (fx+ k4 4)) (q (fx+ p 5)) (e0 (fx+ q (fx* cnt 3))))
+         (if (or (fx< k4 0) (fx> e0 end-bit))
+           (cons -1 0)
+           (let* ((ord (cat (bytes-u64 361417177238082065) (bytes-u64 867798387104613904) (sub (bytes-u32 986637) 0 3)))
+                  (cl-lens (indep-read-cl d q 0 cnt ord (u8-vec-make 19 0))))
+             ;; Parse code lengths independently using cl-lens to obtain exact target lens vector!
+             (indep-parse-normal d e0 end-bit cl-lens n))))))))
+
+;; Reads 3-bit code-length alphabet entries.
+(def- indep-read-cl ((d str) (p i64) (i i64) (cnt i64) (ord str) (out !u8-vec)) -> u8-vec
+  (if (fx>= i cnt) out
+    (indep-read-cl d (fx+ p 3) (fx+ i 1) cnt ord (u8-vec-set out (byte ord i) (ibits d p (fx+ p 3) 3)))))
+
+;; Independently decodes one canonical symbol from 19-symbol cl lengths (max_len <= 7) at bit p.
+(def- indep-cl-sym ((d str) (p i64) (end-bit i64) (cl u8-vec)) -> (pair i64 i64)
+  (let* ((cnt (indep-hist cl 0 19 (i64-vec-make 16 0)))
+         (nz (fx- 19 (i64-vec-ref cnt 0))))
+    (cond
+      ((fx= nz 0) (cons -1 -1))
+      ((fx= nz 1) (cons p (indep-sole cl 0)))
+      (t (indep-cl-match d p end-bit cl cnt 1 0 0)))))
+
+;; Locates sole nonzero symbol in cl[0..19).
+(def- indep-sole ((cl u8-vec) (i i64)) -> i64
+  (if (fx= (u8-vec-ref cl i) 0) (indep-sole cl (fx+ i 1)) i))
+
+;; Canonical MSB-first bit-by-bit match for tiny 19-symbol cl alphabet (<= 7 bits).
+(def- indep-cl-match ((d str) (p i64) (end-bit i64) (cl u8-vec) (cnt i64-vec)
+                      (len0 i64) (first i64) (code i64)) -> (pair i64 i64)
+  (if (or (fx> len0 7) (fx>= (fx+ p (fx- len0 1)) end-bit))
+    (cons -1 -1)
+    (let* ((bit (ibits d (fx+ p (fx- len0 1)) end-bit 1))
+           (v (fxor (fxshl code 1) bit))
+           (c (i64-vec-ref cnt len0))
+           (diff (fx- v first)))
+      (if (and (fx>= diff 0) (fx< diff c))
+        (cons (fx+ p len0) (indep-nth-sym cl len0 diff 0))
+        (indep-cl-match d p end-bit cl cnt (fx+ len0 1) (fxshl (fx+ first c) 1) v)))))
+
+;; Finds the idx-th symbol with code length target in cl[0..19).
+(def- indep-nth-sym ((cl u8-vec) (target i64) (idx i64) (i i64)) -> i64
+  (if (fx= (u8-vec-ref cl i) target)
+    (if (fx= idx 0) i (indep-nth-sym cl target (fx- idx 1) (fx+ i 1)))
+    (indep-nth-sym cl target idx (fx+ i 1))))
+
+;; Parses normal target code lengths independently and returns (next-bit . indep-lut-size).
+(def- indep-parse-normal ((d str) (p i64) (end-bit i64) (cl u8-vec) (n i64)) -> (pair i64 i64)
+  (let ((sm (ibits d p end-bit 1)) (q (fx+ p 1)))
+    (cond
+      ((fx< sm 0) (cons -1 0))
+      ((fx= sm 0) (indep-read-lens d q end-bit cl n 0 n 8 (u8-vec-make n 0)))
+      (t (let* ((sel (ibits d q end-bit 3))
+                (bits (fx+ 2 (fxshl sel 1)))
+                (cap (if (fx< sel 0) -1 (ibits d (fx+ q 3) end-bit bits))))
+           (if (or (fx< cap 0) (fx> (fx+ cap 2) n))
+             (cons -1 0)
+             (indep-read-lens d (fx+ (fx+ q 3) bits) end-bit cl (fx+ cap 2) 0 n 8 (u8-vec-make n 0))))))))
+
+;; Reads target length tokens into affine lens[0..n) and computes indep-lut-size.
+(def- indep-read-lens ((d str) (p i64) (end-bit i64) (cl u8-vec) (rem i64) (i i64) (n i64) (prev i64)
+                       (out !u8-vec)) -> (pair i64 i64)
+  (if (or (fx= i n) (fx= rem 0))
+    (let ((sz (indep-lut-size out))) (if (fx< sz 0) (cons -1 0) (cons p sz)))
+    (let* ((r (indep-cl-sym d p end-bit cl)) (q (car r)) (k (cdr r)))
+      (cond
+        ((fx< q 0) (cons -1 0))
+        ((fx< k 16)
+         (indep-read-lens d q end-bit cl (fx- rem 1) (fx+ i 1) n (if (fx= k 0) prev k) (u8-vec-set out i k)))
+        (t (let* ((bits (cond ((fx= k 16) 2) ((fx= k 17) 3) (t 7)))
+                  (ex (ibits d q end-bit bits))
+                  (rep (fx+ ex (if (fx= k 18) 11 3))))
+             (if (or (fx< ex 0) (fx> rep (fx- n i)))
+               (cons -1 0)
+               (indep-read-lens d (fx+ q bits) end-bit cl (fx- rem 1) (fx+ i rep) n prev
+                                (if (fx= k 16) (u8-vec-fill out i rep prev) out)))))))))
+
+;; Parses one 5-tree group independently, returning (next-bit . exact-entries) or (-1 . 0).
+(def- count-group-entries ((d str) (p i64) (end-bit i64) (greens i64)) -> (pair i64 i64)
+  (let ((g (indep-read-tree d p end-bit greens)))
+    (if (fx< (car g) 0) (cons -1 0)
+      (let ((r (indep-read-tree d (car g) end-bit 256)))
+        (if (fx< (car r) 0) (cons -1 0)
+          (let ((b (indep-read-tree d (car r) end-bit 256)))
+            (if (fx< (car b) 0) (cons -1 0)
+              (let ((a (indep-read-tree d (car b) end-bit 256)))
+                (if (fx< (car a) 0) (cons -1 0)
+                  (let ((ds (indep-read-tree d (car a) end-bit 40)))
+                    (if (fx< (car ds) 0) (cons -1 0)
+                      (cons (car ds) (fx+ (cdr g) (fx+ (cdr r) (fx+ (cdr b) (fx+ (cdr a) (cdr ds)))))))))))))))))
+
+;; Sums cumulative decoding-LUT entries independently across n groups; stops early once acc > 8,388,608.
+(def- count-groups-entries ((d str) (p i64) (end-bit i64) (n i64) (greens i64) (acc i64)) -> i64
+  (cond
+    ((fx> acc 8388608) acc)
+    ((fx<= n 0) acc)
+    (t (let ((r (count-group-entries d p end-bit greens)))
+         (if (fx< (car r) 0) acc (count-groups-entries d (car r) end-bit (fx- n 1) greens (fx+ acc (cdr r))))))))
+
+;; Max group id in entropy image pixels[0..n).
+(def- max-meta-id ((v i32-vec) (i i64) (n i64) (m i64)) -> i64
+  (if (fx>= i n) m
+    (let ((id (fxand (fxshr (i32-vec-ref v i) 8) 65535)))
+      (max-meta-id v (fx+ i 1) n (if (fx> id m) id m)))))
+
+;; Independently counts decoding-LUT entries for a single-group auxiliary sub-image (palette, predictor, color, or entropy)
+;; directly from bitstream d at bit p (without trusting decode-pixels-owned's remaining-budget slot).
+(def- count-subimg-entries ((d str) (p i64) (end-bit i64)) -> i64
+  (let ((cf (ibits d p end-bit 1)))
+    (cond
+      ((fx< cf 0) -1)
+      ((fx= cf 0) (let ((r (count-group-entries d (fx+ p 1) end-bit 280))) (if (fx< (car r) 0) -1 (cdr r))))
+      (t (let ((cb (ibits d (fx+ p 1) end-bit 4)))
+           (if (or (fx< cb 1) (fx> cb 11))
+             -1
+             (let ((r (count-group-entries d (fx+ p 5) end-bit (fx+ 280 (fxshl 1 cb)))))
+               (if (fx< (car r) 0) -1 (cdr r)))))))))
+
+;; Skips VP8L transforms while independently accumulating auxiliary sub-image decoding-LUT entries; returns (pos . (w . used)).
+(def- skip-trs-count ((d str) (in wh/BitInput) (p i64) (end-bit i64) (w i64) (h i64) (acc i64)) -> (pair i64 (pair i64 i64))
+  (let ((flag (wh/read-bits in p 1)) (q (fx+ p 1)))
+    (cond
+      ((fx< flag 0) (cons -1 (cons w acc)))
+      ((fx= flag 0) (cons q (cons w acc)))
+      (t (let ((kind (wh/read-bits in q 2)) (adv (fx+ q 2)))
+           (cond
+             ((fx< kind 0) (cons -1 (cons w acc)))
+             ((fx= kind 2) (skip-trs-count d in adv end-bit w h acc))
+             ((fx= kind 3)
+              (let ((v (wh/read-bits in adv 8)))
+                (if (fx< v 0) (cons -1 (cons w acc))
+                  (let* ((pn (fx+ v 1))
+                         (sh (cond ((fx<= pn 2) 3) ((fx<= pn 4) 2) ((fx<= pn 16) 1) (t 0)))
+                         (used (count-subimg-entries d (fx+ adv 8) end-bit))
+                         (px (wp/decode-pixels-owned in (fx+ adv 8) pn 1 nil 524288 256 8388608))
+                         (ln (i32-vec-len px)) (st (i32-vec-ref px (fx- ln 3)))
+                         (nx (i32-vec-ref px (fx- ln 2))))
+                    (if (or (fx< st 0) (fx< used 0)) (cons -1 (cons w acc))
+                      (skip-trs-count d in nx end-bit (wp/ceil-shift w sh) h (fx+ acc used)))))))
+             (t (let ((v (wh/read-bits in adv 3)))
+                  (if (fx< v 0) (cons -1 (cons w acc))
+                    (let* ((sh (fx+ v 2)) (sw (wp/ceil-shift w sh)) (shy (wp/ceil-shift h sh))
+                           (used (count-subimg-entries d (fx+ adv 3) end-bit))
+                           (px (wp/decode-pixels-owned in (fx+ adv 3) sw shy nil 524288 8388608 8388608))
+                           (ln (i32-vec-len px)) (st (i32-vec-ref px (fx- ln 3)))
+                           (nx (i32-vec-ref px (fx- ln 2))))
+                      (if (or (fx< st 0) (fx< used 0)) (cons -1 (cons w acc))
+                        (skip-trs-count d in nx end-bit w h (fx+ acc used)))))))))))))
+
+;; Structural predicate for vp8l-huff-table-limit: verifies valid VP8L framing, <= 4,096 groups, and exact
+;; cumulative decoding-LUT entry count > 8,388,608 directly from the file bytes (independent of Alien's error text).
+(def- vp8l-huff-entries-over-cap? ((d str)) -> bool
+  (if (or (fx< (len d) 26) (not (string-eq-at d 0 "RIFF")) (not (string-eq-at d 8 "WEBP")))
+    nil
+    (let* ((sp (find-vp8l-span d 12 (riff-end d))) (st (car sp)) (en (cdr sp)))
+      (if (or (fx= st 0) (not (fx= (byte d st) 47)))
+        nil
+        (let* ((head (le32 d (fx+ st 1)))
+               (w (fx+ 1 (fxand head 16383)))
+               (h (fx+ 1 (fxand (fxshr head 14) 16383)))
+               (eb (fxshl en 3))
+               (in (wh/make-bitinput d eb))
+               (tr (skip-trs-count d in (fxshl (fx+ st 5) 3) eb w h 0))
+               (p0 (car tr)) (cw (car (cdr tr))) (acc0 (cdr (cdr tr))))
+          (if (fx< p0 0)
+            nil
+            (let* ((cf (wh/read-bits in p0 1))
+                   (cb (if (fx= cf 1) (wh/read-bits in (fx+ p0 1) 4) 0))
+                   (p1 (if (fx= cf 1) (fx+ p0 5) (fx+ p0 1)))
+                   (mf (wh/read-bits in p1 1))
+                   (greens (fx+ 280 (if (fx= cb 0) 0 (fxshl 1 cb)))))
+              (cond
+                ((or (fx< cf 0) (fx< cb 0) (fx> cb 11) (fx< mf 0)) nil)
+                ((fx= mf 0) (fx> (count-groups-entries d (fx+ p1 1) eb 1 greens acc0) 8388608))
+                (t (let ((sh (wh/read-bits in (fx+ p1 1) 3)))
+                     (if (fx< sh 0) nil
+                       (let* ((bits (fx+ sh 2)) (ew (wp/ceil-shift cw bits)) (eh (wp/ceil-shift h bits))
+                              (eused (count-subimg-entries d (fx+ p1 4) eb))
+                              (ep (wp/decode-pixels-owned in (fx+ p1 4) ew eh nil 524288 8388608 8388608))
+                              (el (i32-vec-len ep)) (est (i32-vec-ref ep (fx- el 3)))
+                              (enx (i32-vec-ref ep (fx- el 2))))
+                         (if (or (fx< est 0) (fx< eused 0)) nil
+                           (let ((ng (fx+ 1 (max-meta-id ep 0 (fx* ew eh) 0))))
+                             (and (fx<= ng 4096)
+                                  (fx> (count-groups-entries d enx eb ng greens (fx+ acc0 eused)) 8388608))))))))))))))))
+
 ;; The class of a WebP input, or "FAIL:<reason>".
 (def- classify-webp ((d str) (a (map str str)) (o (map str str))) -> str
   (let* ((ao (fget a "alien")) (wo (fget o "webp")) (err (fget a "error"))
@@ -438,6 +718,9 @@
        "vp8l-reads-pad")
       ((and (equal ao "rej") (equal wo "acc") (equal err "webp:_prefix_groups_exceed_limits") (fx> (num (fget o "vp8l_groups")) 4096))
        "vp8l-group-limit")
+      ((and (equal ao "rej") (equal wo "acc") (equal err "webp:_Huffman_tables_exceed_memory_limit")
+            (fx<= (num (fget o "vp8l_groups")) 4096) (vp8l-huff-entries-over-cap? d))
+       "vp8l-huff-table-limit")
       (t (cat "FAIL:unlisted split alien=" ao " libwebp=" wo " (" err ")")))))
 
 ;; Wuffs bookkeeping of one PNG input: "compared", "excluded-trns", "excluded-layout", "scratch-limit", "split",
@@ -646,8 +929,89 @@
 (def- verdict ((bad bool) (want-bad bool)) -> i64
   (if (equal bad want-bad) 0 1))
 
+;; Writes n LSB-first bits into affine byte vector dst at bit pos (self-test helper).
+(def- st-put-bits ((dst !u8-vec) (pos i64) (val i64) (n i64)) -> !u8-vec
+  (if (fx<= n 0)
+    dst
+    (let* ((bi (fxshr pos 3)) (sh (fxand pos 7)) (cur (u8-vec-ref dst bi))
+           (nx (if (fx= (fxand val 1) 1) (fxor cur (fxshl 1 sh)) cur)))
+      (st-put-bits (u8-vec-set dst bi nx) (fx+ pos 1) (fxshr val 1) (fx- n 1)))))
+
+;; Writes a 16-symbol 15-bit normal tree (1024 root + 32 secondary = 1056 entries, 136 bits) into dst.
+(def- st-norm-15bit ((dst !u8-vec) (pos i64)) -> !u8-vec
+  (let* (((d0 !u8-vec) (st-put-bits dst pos 30 5))
+         ((d1 !u8-vec) (st-put-bits d0 (fx+ pos 5) 546457856 30))
+         ((d2 !u8-vec) (st-put-bits d1 (fx+ pos 35) 76695844 27))
+         ((d3 !u8-vec) (st-put-bits d2 (fx+ pos 62) 229 10))
+         ((d4 !u8-vec) (st-put-bits d3 (fx+ pos 72) 6958152 24))
+         ((d5 !u8-vec) (st-put-bits d4 (fx+ pos 96) 4020510 24)))
+    (st-put-bits d5 (fx+ pos 120) 65403 16)))
+
+;; Writes k big groups of 4,224 entries (4 x 1,056 + singleton D = 548 bits each).
+(def- st-emit-big-groups ((dst !u8-vec) (pos i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0)
+    dst
+    (let* (((d1 !u8-vec) (st-norm-15bit dst pos))
+           ((d2 !u8-vec) (st-norm-15bit d1 (fx+ pos 136)))
+           ((d3 !u8-vec) (st-norm-15bit d2 (fx+ pos 272)))
+           ((d4 !u8-vec) (st-norm-15bit d3 (fx+ pos 408)))
+           ((d5 !u8-vec) (st-put-bits d4 (fx+ pos 544) 1 4)))
+      (st-emit-big-groups d5 (fx+ pos 548) (fx- k 1)))))
+
+;; Writes twos simple 2-sym (0,1) trees (12b each, 2 entries each) followed by 5-twos singletons (4b each, 0 entries).
+(def- st-emit-tail-grp ((dst !u8-vec) (pos i64) (twos i64)) -> !u8-vec
+  (let* (((d1 !u8-vec) (if (fx>= twos 1) (st-put-bits dst pos 19 12) (st-put-bits dst pos 1 4)))
+         (p1 (fx+ pos (if (fx>= twos 1) 12 4)))
+         ((d2 !u8-vec) (if (fx>= twos 2) (st-put-bits d1 p1 19 12) (st-put-bits d1 p1 1 4)))
+         (p2 (fx+ p1 (if (fx>= twos 2) 12 4)))
+         ((d3 !u8-vec) (if (fx>= twos 3) (st-put-bits d2 p2 19 12) (st-put-bits d2 p2 1 4)))
+         (p3 (fx+ p2 (if (fx>= twos 3) 12 4)))
+         ((d4 !u8-vec) (if (fx>= twos 4) (st-put-bits d3 p3 19 12) (st-put-bits d3 p3 1 4)))
+         (p4 (fx+ p3 (if (fx>= twos 4) 12 4))))
+    (st-put-bits d4 p4 1 4)))
+
+;; Emits entropy tile pixels 0..n-1 with id = min(i, 2052) encoded as 8-bit rev8 G + 4-bit rev4 R.
+(def- st-emit-ent-px ((dst !u8-vec) (pos i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (let* ((id (if (fx< i 2053) i 0))
+           (g (irev (fxand id 255) 8 0))
+           (r (irev (fxshr id 8) 4 0)))
+      (st-emit-ent-px (st-put-bits dst pos (fxor g (fxshl r 8)) 12) (fx+ pos 12) (fx+ i 1) n))))
+
+;; Emits k groups of 4 x 2-entry trees + 1 singleton (8 entries, 52 bits each).
+(def- st-emit-8-groups ((dst !u8-vec) (pos i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0)
+    dst
+    (st-emit-8-groups (st-emit-tail-grp dst pos 4) (fx+ pos 52) (fx- k 1))))
+
+;; Builds a complete, valid 184x184 2,053-group VP8L WebP (including all 33,856 main-image pixels!) at exact cap
+;; (over=0 -> 272 + 8,388,336 = 8,388,608 entries) or +2 over cap (over=1 -> 8,388,610 entries).
+(def- st-mk-cap-webp ((over i64)) -> str
+  (let* (((v0 !u8-vec) (u8-vec-make 160000 0))
+         ((v1 !u8-vec) (st-put-bits (st-put-bits v0 0 47 8) 8 2998455 32))
+         ((v2 !u8-vec) (st-put-bits v1 40 4 7))
+         ;; Entropy G tree (256 syms len 8 -> 256 entries) + R tree (16 syms len 4 -> 16 entries) + B/A/D singletons
+         ((v3 !u8-vec) (st-put-bits (st-put-bits (st-put-bits v2 47 16 5) 85 1 3) 88 (fxor 1 (fxor (fxshl 3 1) (fxshl 254 4))) 12))
+         ((v4 !u8-vec) (st-put-bits (st-put-bits (st-put-bits v3 100 6 5) 123 1 3) 126 (fxor 1 (fxor (fxshl 1 1) (fxshl 14 4))) 8))
+         ((v5 !u8-vec) (st-put-bits v4 134 273 12))
+         ((v6 !u8-vec) (st-emit-ent-px v5 146 0 2116))
+         (pg (fx+ 146 (fx* 2116 12)))
+         ((v7 !u8-vec) (st-emit-big-groups v6 pg 1985))
+         (pg1 (fx+ pg (fx* 1985 548)))
+         ((v8 !u8-vec) (st-put-bits (st-norm-15bit (st-norm-15bit (st-norm-15bit v7 pg1) (fx+ pg1 136)) (fx+ pg1 272)) (fx+ pg1 408) 17 8))
+         ((v9 !u8-vec) (st-emit-8-groups v8 (fx+ pg1 416) 66))
+         (pg2 (fx+ (fx+ pg1 416) (fx* 66 52)))
+         ((v10 !u8-vec) (st-emit-tail-grp v9 pg2 over))
+         ;; Exact main-image pixel payload bits (every G/R/B/A sym 0 encodes as 0 bit: 16 px/tile ->
+         ;; 1,985+66+63=2,114 tiles x 4b/px + 1 tile (grp 1985) x 3b/px + 1 tile (grp 2052) x over b/px = 135,344 + 16*over zero bits!)
+         (pix-bits (fx+ 135344 (fx* 16 over)))
+         (tot-b (fxshr (fx+ (fx+ (fx+ pg2 (if (fx= over 1) 28 20)) pix-bits) 7) 3))
+         (even-b (if (fx= (fxand tot-b 1) 1) (fx+ tot-b 1) tot-b)))
+    (cat "RIFF" (bytes-u32 (fx+ 12 even-b)) "WEBPVP8L" (bytes-u32 tot-b) (bytes-from-tvec v10 0 even-b))))
+
 ;; Negative and positive cases of the record validators, the Wuffs manifest schema, the fixture digest rule, and the
-;; VP8L limit predicate; run by the media test runner.
+;; VP8L limit predicate (including end-to-end classify-webp at exact 8,388,608 cap and +2 over cap); run by the media test runner.
 (def self-test () -> str
   (let* ((z64 "0000000000000000000000000000000000000000000000000000000000000000")
          (h64 "33464a3b16e36e9846cae9ae7a50d2880bc33c5ab34add3dffc22bfdda9b14df")
@@ -668,6 +1032,10 @@
          (fr-a (fields "path=x alien=rej sha=- meta=- error=webp:_invalid_VP8L_chunk sha_variant=-"))
          (fr-exact (fields "path=x webp=acc sha=- meta=- vp8l_cs=10 vp8l_rest=10 vp8l_groups=-1 webp_trunc=- webp_trunc_nopad=- status=0"))
          (fr-short (fields "path=x webp=acc sha=- meta=- vp8l_cs=10 vp8l_rest=30 vp8l_groups=-1 webp_trunc=- webp_trunc_nopad=- status=0"))
+         (hl-a (fields "path=x alien=rej sha=- meta=- error=webp:_Huffman_tables_exceed_memory_limit sha_variant=-"))
+         (hl-o (fields "path=x webp=acc sha=- meta=- vp8l_cs=10 vp8l_rest=10 vp8l_groups=2053 webp_trunc=- webp_trunc_nopad=- status=0"))
+         (at-cap-webp (st-mk-cap-webp 0))
+         (over-cap-webp (st-mk-cap-webp 1))
          (geo-a (put (map) "x" good-a)) (geo-o (put (map) "x" (fields png-ok)))
          (bad (+ (verdict (fx> (len (alien-bad good-a)) 0) nil)
                  (+ (verdict (fx> (len (alien-bad bad-a)) 0) t)
@@ -682,12 +1050,15 @@
                                             (+ (verdict (fx> (len (alien-bad huge-a)) 0) t)
                                                (+ (verdict (equal (classify-webp v5 fr-a fr-exact) "vp8l-chunk-framing") nil)
                                                   (+ (verdict (equal (classify-webp v5 fr-a fr-short) "vp8l-chunk-framing") t)
-                                                     (+ (verdict (fx= (len (geometry-mismatch "png" (list "x") geo-a geo-o (put (map) "x" "37x19x3x8"))) 0) t)
-                                                        (+ (verdict (fx= (len (geometry-mismatch "png" (list "x") geo-a geo-o (put (map) "x" "1920x1080x3x8"))) 0)
-                                                                    nil)
-                                                           (+ (verdict (fx= (len (group-rule "acceptance" "png" "both-accept" "split" (fields png-ok))) 0) nil)
-                                                              (verdict (fx= (len (group-rule "scored" "png" "both-accept" "compared"
-                                                                                             (fields (s/replace-all png-ok "strict=acc" "strict=rej"))))
-                                                                            0)
-                                                                       nil)))))))))))))))))))
-    (if (= bad 0) "MEDIA_CLASSIFY_SELFTEST_OK cases=17" (cat "MEDIA_CLASSIFY_SELFTEST_FAIL wrong=" (str bad)))))
+                                                     (+ (verdict (equal (classify-webp v5 hl-a hl-o) "vp8l-huff-table-limit") nil)
+                                                        (+ (verdict (equal (classify-webp at-cap-webp hl-a hl-o) "vp8l-huff-table-limit") nil)
+                                                           (+ (verdict (equal (classify-webp over-cap-webp hl-a hl-o) "vp8l-huff-table-limit") t)
+                                                              (+ (verdict (fx= (len (geometry-mismatch "png" (list "x") geo-a geo-o (put (map) "x" "37x19x3x8"))) 0) t)
+                                                                 (+ (verdict (fx= (len (geometry-mismatch "png" (list "x") geo-a geo-o (put (map) "x" "1920x1080x3x8"))) 0)
+                                                                             nil)
+                                                                    (+ (verdict (fx= (len (group-rule "acceptance" "png" "both-accept" "split" (fields png-ok))) 0) nil)
+                                                                       (verdict (fx= (len (group-rule "scored" "png" "both-accept" "compared"
+                                                                                                      (fields (s/replace-all png-ok "strict=acc" "strict=rej"))))
+                                                                                     0)
+                                                                                nil))))))))))))))))))))))
+    (if (= bad 0) "MEDIA_CLASSIFY_SELFTEST_OK cases=20" (cat "MEDIA_CLASSIFY_SELFTEST_FAIL wrong=" (str bad)))))

@@ -23,47 +23,47 @@ When a sanitizing C compiler is available (selected through `ALIEN_ML_SAN_CC`, `
 
 ## Measured Results
 
-Medians of 5 interleaved rounds with rotating arm order, pinned to CPU 4 (`taskset -c 4`) on a shared 192-vCPU AMD EPYC Genoa host (load average `128.63, 126.83, 151.67` at start; `127.24, 126.90, 148.68` at end). C baseline verified ASan+UBSan clean on 6/6 workloads. All decode outputs and VP8L round-trips matched SHA-256 bit-for-bit across all participating arms:
+Medians of 3 interleaved rounds with rotating arm order, pinned to CPU 4 (`taskset -c 4`) on a shared 192-vCPU AMD EPYC Genoa host (load average `37.55, 32.38, 32.30` at start; `25.03, 30.23, 31.59` at end). C baseline verified ASan+UBSan clean on 6/6 workloads. All decode outputs and VP8L round-trips matched SHA-256 bit-for-bit across all participating arms:
 
-- `gif-dec-ios` (595f): `1f4db7adcd808054e0d49d67d786e2fc3d2c1ef4575402fc06a352d59b3bf6e9`
+- `gif-dec-ios` (595f): `e59203c3b78ff4a24fd8aa8f9a1499ac78433e436eb260b04e47f89d61e1dea9`
 - `gif-dec-60` (60f): `ee30f481dae33f0e20573d62689b1b05cc9ae076ffe98034caa38f0a658b0085`
 - `vp8l-enc-512` (round-trip): `940bd717cc2bf88a0d890efcc63d38f6129240be491b4be90deb5b87679ae865`
 - `vp8l-dec-1024`: `78d911db3c6301601e985fe396767dc981d475a1b3d76484adc6cbd22f4c8a8d`
 - `bmp-dec-1024`: `1147ddaa8af667a710d6cf35b37c0740d676d42368cc2acdbe498f3d50098b62`
 
 - **GIF decode (repo iOS GIF, 595f):**
-  - **Alien -O2 (ms):** 1191.7
-  - **C -O3 (ms):** 628.7
-  - **Go stdlib (ms):** 1119.5
-  - **Node V8 (ms):** 738.8
+  - **Alien -O2 (ms):** 392.7
+  - **C -O3 (ms):** 428.5
+  - **Go stdlib (ms):** 746.2
+  - **Node V8 (ms):** 522.7
   - **Python 3 (ms):** -
 - **GIF decode (60f 512x512):**
-  - **Alien -O2 (ms):** 170.6
-  - **C -O3 (ms):** 71.1
-  - **Go stdlib (ms):** 147.1
-  - **Node V8 (ms):** 140.4
-  - **Python 3 (ms):** 5793.2
+  - **Alien -O2 (ms):** 94.4
+  - **C -O3 (ms):** 65.6
+  - **Go stdlib (ms):** 132.9
+  - **Node V8 (ms):** 120.4
+  - **Python 3 (ms):** 5209.3
 - **GIF encode (512x512):**
-  - **Alien -O2 (ms):** 20.2
-  - **C -O3 (ms):** 5.8
-  - **Go stdlib (ms):** 177.7
-  - **Node V8 (ms):** 16.9
-  - **Python 3 (ms):** 1066.6
+  - **Alien -O2 (ms):** 10.3
+  - **C -O3 (ms):** 5.3
+  - **Go stdlib (ms):** 165.5
+  - **Node V8 (ms):** 14.2
+  - **Python 3 (ms):** 955.3
 - **VP8L encode (512x512):**
-  - **Alien -O2 (ms):** 6.1
-  - **C -O3 (ms):** 1.6
+  - **Alien -O2 (ms):** 5.3
+  - **C -O3 (ms):** 1.4
   - **Go stdlib (ms):** -
-  - **Node V8 (ms):** 21.4
-  - **Python 3 (ms):** 505.4
+  - **Node V8 (ms):** 19.4
+  - **Python 3 (ms):** 414.9
 - **VP8L decode (1024x1024):**
-  - **Alien -O2 (ms):** 27.0
-  - **C -O3 (ms):** 20.3
+  - **Alien -O2 (ms):** 21.7
+  - **C -O3 (ms):** 17.4
   - **Go stdlib (ms):** -
-  - **Node V8 (ms):** 60.9
-  - **Python 3 (ms):** 1917.6
+  - **Node V8 (ms):** 52.3
+  - **Python 3 (ms):** 1668.2
 - **BMP24+32 decode (1024x1024):**
-  - **Alien -O2 (ms):** 11.8
-  - **C -O3 (ms):** 3.9
-  - **Go stdlib (ms):** 7.2
-  - **Node V8 (ms):** 15.5
-  - **Python 3 (ms):** 14.9
+  - **Alien -O2 (ms):** 6.0
+  - **C -O3 (ms):** 2.4
+  - **Go stdlib (ms):** 6.2
+  - **Node V8 (ms):** 11.1
+  - **Python 3 (ms):** 12.2
