@@ -204,7 +204,7 @@ struct egress_snapshot {
     uint32_t zone_mask;     /* 16..19 */
     uint32_t max_req_bytes; /* 20..23 */
     uint32_t flags;         /* 24..27 */
-    uint32_t res;           /* 28..31 */
+    uint32_t ev_m_gen;      /* 28..31 */
 };
 
 struct cap_inp_event {

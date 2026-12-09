@@ -134,7 +134,7 @@ enum dom_end { END_NONE, END_EXIT, END_FAULT, END_KILLED, END_GUARD };
 struct dom {
     u64 pml4, pdpt, pd, pt, cr3, entry, arg[3];
     int used, parent, end, exit_code, irq_wait, ipc_wait, moved;
-    u32 cpu_mask, move_slots, move_pending, caps_granted;
+    u32 cpu_mask, loaded_cpu_mask, move_slots, move_pending, caps_granted;
     u64 fvec, ferr, fcr2, frip, pages;
     u8 ring[IPC_RING_LEN];
     /* Capstone certified-mode metadata (untouched in legacy !capstone_mode). */
@@ -271,7 +271,7 @@ i64 capstone_gpu_commit_user(unsigned d, u32 band, u32 rx, u32 ry, u32 rw, u32 r
 i64 capstone_gpu_emergency_takeover(u64 timeout_ms);
 int capstone_display_quarantined(void);
 int capstone_inp_try_pop(void *out32);
-int capstone_inp_arm_wait(unsigned d, void *out32);
+int capstone_inp_arm_wait(unsigned d, void *out32, u64 *srf_out);
 void capstone_inp_clear_waiter(unsigned d);
 #ifdef CAPSTONE_W1_TESTS
 void capstone_inp_test_inject_overflow(void);
