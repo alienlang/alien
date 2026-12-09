@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 68 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 69 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -107,6 +107,8 @@ export function xaWordBuiltinInfo(name: unknown): unknown {
     return [3n, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"];
   } else if (al_equal(name, "bytes-blake2b-param")) {
     return [5n, "rt_b_bytes_blake2b_param", "rt_clo_bytes_blake2b_param"];
+  } else if (al_equal(name, "bytes-modexp-ct")) {
+    return [3n, "rt_b_bytes_modexp_ct", "rt_clo_bytes_modexp_ct"];
   } else if (al_equal(name, "bytes-keccak-absorb")) {
     return [3n, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"];
   } else if (al_equal(name, "bytes-keccak-sponge")) {
@@ -262,6 +264,11 @@ export function xaWordHmacKeyedP(hn: unknown, argc: unknown): unknown {
   }
 }
 
+/** The constant-time Montgomery modular exponentiation builtin `(bytes-modexp-ct base exp mod)`. */
+export function xaWordModexpP(hn: unknown, argc: unknown): unknown {
+  return (al_equal(hn, "bytes-modexp-ct") && al_equal(argc, 3n));
+}
+
 /**
  * Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
  * f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
@@ -312,6 +319,8 @@ export function xaWordRetType(hn: unknown, argc: unknown): unknown {
   } else if (al_truthy(xaWordSha1P(hn, argc))) {
     return "str";
   } else if (al_truthy(xaWordHmacKeyedP(hn, argc))) {
+    return "str";
+  } else if (al_truthy(xaWordModexpP(hn, argc))) {
     return "str";
   } else if ((al_equal(argc, 4n) && al_truthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) {
     return "i64-vec";
@@ -376,6 +385,8 @@ export function xaWordArgType(hn: unknown, argc: unknown, idx: unknown): unknown
   } else if (al_truthy(xaWordSha1P(hn, argc))) {
     return "str";
   } else if (al_truthy(xaWordHmacKeyedP(hn, argc))) {
+    return "str";
+  } else if (al_truthy(xaWordModexpP(hn, argc))) {
     return "str";
   } else if ((al_equal(argc, 4n) && al_equal(hn, "i64-vec-ntt"))) {
     if (al_equal(idx, 0n)) {
@@ -485,6 +496,7 @@ export function xaWordRtKind(rtn: unknown): unknown {
     "rt_b_bytes_hmac_sha256_mac",
     "rt_b_bytes_blake2b",
     "rt_b_bytes_blake2b_param",
+    "rt_b_bytes_modexp_ct",
     "rt_b_bytes_keccak_f1600_4x",
     "rt_b_bytes_keccak_xof4x"
   ))) {
@@ -682,7 +694,7 @@ export function xaWordNttRtP(rtn: unknown): unknown {
 }
 
 /**
- * Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b,
+ * Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b, modexp,
  * Adler-32 combine, and the IEEE CRC-32 HW leaf.
  */
 export function xaWordRtArity3P(rtn: unknown): unknown {
@@ -690,6 +702,7 @@ export function xaWordRtArity3P(rtn: unknown): unknown {
     rtn,
     "rt_b_bytes_keccak_absorb",
     "rt_b_bytes_blake2b",
+    "rt_b_bytes_modexp_ct",
     "rt_b_adler32_combine",
     "rt_crc32_ieee_hw"
   );
@@ -764,6 +777,7 @@ export function xaWordAbiSelftest(): unknown {
     al_truthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha1", 2n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_init", 1n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_mac", 2n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_bytes_modexp_ct", 3n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_crc32_ieee_str", 4n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_crc32_ieee_u8_vec", 4n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_adler32_update", 4n)) &&

@@ -585,6 +585,7 @@ fun xaAirRtParseRoutineHdr(form: Any?): Any? {
 // Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
 fun xaAirRtNogcExtP(fnm: Any?): Any? {
     return (fnm == "rt_sha256_blocks_shani" ||
+        fnm == "rt_sha1_blocks_shani" ||
         fnm == "rt_crc32c_hw" ||
         fnm == "rt_aead_hw_probe" ||
         fnm == "rt_aead_aes128_ecb_hw" ||
@@ -607,6 +608,16 @@ fun xaAirRtNogcExtP(fnm: Any?): Any? {
         fnm == "rt_fe25519_sub_hw" ||
         fnm == "rt_p256_add_hw" ||
         fnm == "rt_p256_sub_hw" ||
+        fnm == "rt_p256_dbl_hw" ||
+        fnm == "rt_p256_madd_hw" ||
+        fnm == "rt_fe25519_ed_dbl_hw" ||
+        fnm == "rt_fe25519_ed_add_hw" ||
+        fnm == "rt_ecc_lookup_hw" ||
+        fnm == "rt_modexp_hw_probe" ||
+        fnm == "rt_mont_mul_hw" ||
+        fnm == "rt_mont_sqr_hw" ||
+        fnm == "rt_mont_gather_hw" ||
+        fnm == "rt_mont_rmodn_hw" ||
         fnm == "rt_ffi_bmi2_probe" ||
         fnm == "rt_ffi_leb128_dec_bmi2" ||
         fnm == "rt_ffi_leb128_enc_bmi2")
@@ -624,37 +635,48 @@ fun xaAirRtDefaultSigs(): Any? {
     val m_8 = xaSbPut("rt_jit_invoke_tramp", listOf("val"), m_7)
     val m_9 = xaSbPut("rt_sb_longjmp", null, m_8)
     val m_10 = xaSbPut("rt_sha256_blocks_shani", null, m_9)
-    val m_11 = xaSbPut("rt_crc32c_hw", listOf("i64"), m_10)
-    val m_12 = xaSbPut("rt_aead_hw_probe", listOf("i64"), m_11)
-    val m_13 = xaSbPut("rt_aead_aes128_ecb_hw", listOf("i64"), m_12)
-    val m_14 = xaSbPut("rt_aead_aes128_gcm_hw", listOf("i64"), m_13)
-    val m_15 = xaSbPut("rt_aead_aes256_gcm_hw", listOf("i64"), m_14)
-    val m_16 = xaSbPut("rt_aead_chacha20_avx2", listOf("i64"), m_15)
-    val m_17 = xaSbPut("rt_sha512_hw_probe", listOf("i64"), m_16)
-    val m_18 = xaSbPut("rt_sha512_blocks_hw", listOf("i64"), m_17)
-    val m_19 = xaSbPut("rt_pqc_hw_probe", listOf("i64"), m_18)
-    val m_20 = xaSbPut("rt_keccak4x_hw", listOf("i64"), m_19)
-    val m_21 = xaSbPut("rt_keccak1x_hw", listOf("i64"), m_20)
-    val m_22 = xaSbPut("rt_pqmul_avx2", listOf("i64"), m_21)
-    val m_23 = xaSbPut("rt_ntt_avx2", listOf("i64"), m_22)
-    val m_24 = xaSbPut("rt_ecc_hw_probe", listOf("i64"), m_23)
-    val m_25 = xaSbPut("rt_fe25519_mul_hw", listOf("i64"), m_24)
-    val m_26 = xaSbPut("rt_fe25519_sq_hw", listOf("i64"), m_25)
-    val m_27 = xaSbPut("rt_p256_mont_mul_hw", listOf("i64"), m_26)
-    val m_28 = xaSbPut("rt_p256_mont_sq_hw", listOf("i64"), m_27)
-    val m_29 = xaSbPut("rt_fe25519_add_hw", listOf("i64"), m_28)
-    val m_30 = xaSbPut("rt_fe25519_sub_hw", listOf("i64"), m_29)
-    val m_31 = xaSbPut("rt_p256_add_hw", listOf("i64"), m_30)
-    val m_32 = xaSbPut("rt_p256_sub_hw", listOf("i64"), m_31)
-    val m_33 = xaSbPut("rt_ffi_bmi2_probe", listOf("i64"), m_32)
-    val m_34 = xaSbPut("rt_ffi_leb128_dec_bmi2", listOf("val"), m_33)
-    val m_35 = xaSbPut("rt_ffi_leb128_enc_bmi2", listOf("val"), m_34)
-    val m_36 = xaSbPut("rt_b_xa_try", listOf("val"), m_35)
-    val m_37 = xaSbPut("rt_unwind_return", null, m_36)
-    val m_38 = xaSbPut("rt_lib_run_init_on_tc", listOf("i64"), m_37)
-    val m_39 = xaSbPut("rt_restore_heap_regs", null, m_38)
-    val m_40 = xaSbPut("xa_init_program", null, m_39)
-    return m_40
+    val m_11 = xaSbPut("rt_sha1_blocks_shani", null, m_10)
+    val m_12 = xaSbPut("rt_crc32c_hw", listOf("i64"), m_11)
+    val m_13 = xaSbPut("rt_aead_hw_probe", listOf("i64"), m_12)
+    val m_14 = xaSbPut("rt_aead_aes128_ecb_hw", listOf("i64"), m_13)
+    val m_15 = xaSbPut("rt_aead_aes128_gcm_hw", listOf("i64"), m_14)
+    val m_16 = xaSbPut("rt_aead_aes256_gcm_hw", listOf("i64"), m_15)
+    val m_17 = xaSbPut("rt_aead_chacha20_avx2", listOf("i64"), m_16)
+    val m_18 = xaSbPut("rt_sha512_hw_probe", listOf("i64"), m_17)
+    val m_19 = xaSbPut("rt_sha512_blocks_hw", listOf("i64"), m_18)
+    val m_20 = xaSbPut("rt_pqc_hw_probe", listOf("i64"), m_19)
+    val m_21 = xaSbPut("rt_keccak4x_hw", listOf("i64"), m_20)
+    val m_22 = xaSbPut("rt_keccak1x_hw", listOf("i64"), m_21)
+    val m_23 = xaSbPut("rt_pqmul_avx2", listOf("i64"), m_22)
+    val m_24 = xaSbPut("rt_ntt_avx2", listOf("i64"), m_23)
+    val m_25 = xaSbPut("rt_ecc_hw_probe", listOf("i64"), m_24)
+    val m_26 = xaSbPut("rt_fe25519_mul_hw", listOf("i64"), m_25)
+    val m_27 = xaSbPut("rt_fe25519_sq_hw", listOf("i64"), m_26)
+    val m_28 = xaSbPut("rt_p256_mont_mul_hw", listOf("i64"), m_27)
+    val m_29 = xaSbPut("rt_p256_mont_sq_hw", listOf("i64"), m_28)
+    val m_30 = xaSbPut("rt_fe25519_add_hw", listOf("i64"), m_29)
+    val m_31 = xaSbPut("rt_fe25519_sub_hw", listOf("i64"), m_30)
+    val m_32 = xaSbPut("rt_p256_add_hw", listOf("i64"), m_31)
+    val m_33 = xaSbPut("rt_p256_sub_hw", listOf("i64"), m_32)
+    val m_34 = xaSbPut("rt_p256_dbl_hw", listOf("i64"), m_33)
+    val m_35 = xaSbPut("rt_p256_madd_hw", listOf("i64"), m_34)
+    val m_36 = xaSbPut("rt_fe25519_ed_dbl_hw", listOf("i64"), m_35)
+    val m_37 = xaSbPut("rt_fe25519_ed_add_hw", listOf("i64"), m_36)
+    val m_38 = xaSbPut("rt_ecc_lookup_hw", listOf("i64"), m_37)
+    val m_39 = xaSbPut("rt_modexp_hw_probe", listOf("i64"), m_38)
+    val m_40 = xaSbPut("rt_mont_mul_hw", listOf("i64"), m_39)
+    val m_41 = xaSbPut("rt_mont_sqr_hw", listOf("i64"), m_40)
+    val m_42 = xaSbPut("rt_mont_gather_hw", listOf("i64"), m_41)
+    val m_43 = xaSbPut("rt_mont_rmodn_hw", listOf("i64"), m_42)
+    val m_44 = xaSbPut("rt_ffi_bmi2_probe", listOf("i64"), m_43)
+    val m_45 = xaSbPut("rt_ffi_leb128_dec_bmi2", listOf("val"), m_44)
+    val m_46 = xaSbPut("rt_ffi_leb128_enc_bmi2", listOf("val"), m_45)
+    val m_47 = xaSbPut("rt_b_xa_try", listOf("val"), m_46)
+    val m_48 = xaSbPut("rt_unwind_return", null, m_47)
+    val m_49 = xaSbPut("rt_lib_run_init_on_tc", listOf("i64"), m_48)
+    val m_50 = xaSbPut("rt_restore_heap_regs", null, m_49)
+    val m_51 = xaSbPut("xa_init_program", null, m_50)
+    return m_51
 }
 
 // Pre-scans module forms to collect every routine's declared return-type list before lowering calls.

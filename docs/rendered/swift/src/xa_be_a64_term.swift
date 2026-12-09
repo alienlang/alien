@@ -3312,7 +3312,7 @@ func xaBeA64ChkOneInst(_ ins: Any?, _ idx: Any?, _ errs: Any?) -> Any? {
             } else {
                 return ("invalid stlxr operand at #" + String(idx), errs)
             }
-        case "add-r", "adds-r", "sub-r", "subs-r", "add-ext", "sub-ext", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "crc32cb", "crc32ch", "crc32cw", "crc32cx", "v-sha256h", "v-sha256h2", "v-sha256su1", "casal-x", "casal-w", "casal-h", "casal-b", "ldaddal-x", "ldaddal-w", "ldaddal-h", "ldaddal-b", "swpal-x", "swpal-w", "swpal-h", "swpal-b", "ldsetal-x", "ldsetal-w", "ldclral-x", "ldclral-w":
+        case "add-r", "adds-r", "sub-r", "subs-r", "add-ext", "sub-ext", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "crc32cb", "crc32ch", "crc32cw", "crc32cx", "v-sha1c", "v-sha1p", "v-sha1m", "v-sha1su0", "v-sha256h", "v-sha256h2", "v-sha256su1", "casal-x", "casal-w", "casal-h", "casal-b", "ldaddal-x", "ldaddal-w", "ldaddal-h", "ldaddal-b", "swpal-x", "swpal-w", "swpal-h", "swpal-b", "ldsetal-x", "ldsetal-w", "ldclral-x", "ldclral-w":
             if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
                 xaBeA64ChkReg31P(nth(2, ins)) != nil &&
                 xaBeA64ChkReg31P(nth(3, ins)) != nil) {
@@ -3618,7 +3618,7 @@ private func xaBeA64ChkOneInstG2(_ ins: Any?, _ idx: Any?, _ errs: Any?, _ op: A
         } else {
             return ("invalid signed-dot 3-reg operand at #" + String(idx), errs)
         }
-    case "v-mov", "v-fcvtl", "v-fcvtl2", "v-fcvtl-h", "v-fcvtl2-h", "v-fcvtn-h", "v-fcvtn2-h", "v-sxtl", "v-addp-d", "v-faddp-d", "v-rev32", "v-sha256su0", "v-saddlp-s4":
+    case "v-mov", "v-fcvtl", "v-fcvtl2", "v-fcvtl-h", "v-fcvtl2-h", "v-fcvtn-h", "v-fcvtn2-h", "v-sxtl", "v-addp-d", "v-faddp-d", "v-rev32", "v-sha1h", "v-sha1su1", "v-sha256su0", "v-saddlp-s4":
         if (xaBeA64ChkReg31P(nth(1, ins)) != nil && xaBeA64ChkReg31P(nth(2, ins)) != nil) {
             return errs
         } else {

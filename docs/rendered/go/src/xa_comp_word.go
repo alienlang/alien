@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 68 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 69 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -144,6 +144,8 @@ func xaWordBuiltinInfo(name any) any {
 		return []any{3, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"}
 	} else if alEqual(name, "bytes-blake2b-param") {
 		return []any{5, "rt_b_bytes_blake2b_param", "rt_clo_bytes_blake2b_param"}
+	} else if alEqual(name, "bytes-modexp-ct") {
+		return []any{3, "rt_b_bytes_modexp_ct", "rt_clo_bytes_modexp_ct"}
 	} else if alEqual(name, "bytes-keccak-absorb") {
 		return []any{3, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"}
 	} else if alEqual(name, "bytes-keccak-sponge") {
@@ -293,6 +295,11 @@ func xaWordHmacKeyedP(hn any, argc any) any {
 	}
 }
 
+// The constant-time Montgomery modular exponentiation builtin `(bytes-modexp-ct base exp mod)`.
+func xaWordModexpP(hn any, argc any) any {
+	return (alEqual(hn, "bytes-modexp-ct") && alEqual(argc, 3))
+}
+
 // Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 // f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 // XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -341,6 +348,8 @@ func xaWordRetType(hn any, argc any) any {
 	} else if alTruthy(xaWordSha1P(hn, argc)) {
 		return "str"
 	} else if alTruthy(xaWordHmacKeyedP(hn, argc)) {
+		return "str"
+	} else if alTruthy(xaWordModexpP(hn, argc)) {
 		return "str"
 	} else if (alEqual(argc, 4) && alTruthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))) {
 		return "i64-vec"
@@ -403,6 +412,8 @@ func xaWordArgType(hn any, argc any, idx any) any {
 	} else if alTruthy(xaWordSha1P(hn, argc)) {
 		return "str"
 	} else if alTruthy(xaWordHmacKeyedP(hn, argc)) {
+		return "str"
+	} else if alTruthy(xaWordModexpP(hn, argc)) {
 		return "str"
 	} else if (alEqual(argc, 4) && alEqual(hn, "i64-vec-ntt")) {
 		if alEqual(idx, 0) {
@@ -510,6 +521,7 @@ func xaWordRtKind(rtn any) any {
 		"rt_b_bytes_hmac_sha256_mac",
 		"rt_b_bytes_blake2b",
 		"rt_b_bytes_blake2b_param",
+		"rt_b_bytes_modexp_ct",
 		"rt_b_bytes_keccak_f1600_4x",
 		"rt_b_bytes_keccak_xof4x",
 	)) {
@@ -715,13 +727,14 @@ func xaWordNttRtP(rtn any) any {
 	)
 }
 
-// Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b,
+// Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b, modexp,
 // Adler-32 combine, and the IEEE CRC-32 HW leaf.
 func xaWordRtArity3P(rtn any) any {
 	return xaStrIn(
 		rtn,
 		"rt_b_bytes_keccak_absorb",
 		"rt_b_bytes_blake2b",
+		"rt_b_bytes_modexp_ct",
 		"rt_b_adler32_combine",
 		"rt_crc32_ieee_hw",
 	)
@@ -792,6 +805,7 @@ func xaWordAbiSelftest() any {
 		alTruthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha1", 2)) &&
 		alTruthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_init", 1)) &&
 		alTruthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_mac", 2)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_bytes_modexp_ct", 3)) &&
 		alTruthy(xaWordAbiArityOkP("rt_b_crc32_ieee_str", 4)) &&
 		alTruthy(xaWordAbiArityOkP("rt_b_crc32_ieee_u8_vec", 4)) &&
 		alTruthy(xaWordAbiArityOkP("rt_b_adler32_update", 4)) &&

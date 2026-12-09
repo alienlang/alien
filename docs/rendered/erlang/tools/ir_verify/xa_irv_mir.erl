@@ -786,12 +786,12 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
             Alen = xav_list_len(Ins),
             case ((not is_number(Op)) orelse
                 (Op < 0) orelse
-                (Op > 238) orelse
+                (Op > 242) orelse
                 (Op =:= 146) orelse
                 (Op =:= 147) orelse
                 (Op =:= 149) orelse
                 (Op =:= 182)) of
-                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..238: " ++ al_str(Op));
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..242: " ++ al_str(Op));
                 false ->
                     case Op of
                         AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 17; AlCase_1 =:= 47; AlCase_1 =:= 180 -> xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, StrictP, Op, Alen);
@@ -953,13 +953,13 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
                             true -> nil;
                             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid movdqu-mx operand in op 151")
                         end;
-                        AlCase_11 when AlCase_11 =:= 152; AlCase_11 =:= 153; AlCase_11 =:= 154; AlCase_11 =:= 156; AlCase_11 =:= 158; AlCase_11 =:= 159; AlCase_11 =:= 160; AlCase_11 =:= 179; AlCase_11 =:= 181; AlCase_11 =:= 184; AlCase_11 =:= 185; AlCase_11 =:= 192; AlCase_11 =:= 193; AlCase_11 =:= 194; AlCase_11 =:= 195; AlCase_11 =:= 198; AlCase_11 =:= 199; AlCase_11 =:= 200; AlCase_11 =:= 201; AlCase_11 =:= 202; AlCase_11 =:= 203; AlCase_11 =:= 204; AlCase_11 =:= 205; AlCase_11 =:= 206; AlCase_11 =:= 208; AlCase_11 =:= 209 -> case ((Alen =:= 3) andalso
+                        AlCase_11 when AlCase_11 =:= 152; AlCase_11 =:= 153; AlCase_11 =:= 154; AlCase_11 =:= 156; AlCase_11 =:= 158; AlCase_11 =:= 159; AlCase_11 =:= 160; AlCase_11 =:= 179; AlCase_11 =:= 181; AlCase_11 =:= 184; AlCase_11 =:= 185; AlCase_11 =:= 192; AlCase_11 =:= 193; AlCase_11 =:= 194; AlCase_11 =:= 195; AlCase_11 =:= 198; AlCase_11 =:= 199; AlCase_11 =:= 200; AlCase_11 =:= 201; AlCase_11 =:= 202; AlCase_11 =:= 203; AlCase_11 =:= 204; AlCase_11 =:= 205; AlCase_11 =:= 206; AlCase_11 =:= 208; AlCase_11 =:= 209; AlCase_11 =:= 240; AlCase_11 =:= 241; AlCase_11 =:= 242 -> case ((Alen =:= 3) andalso
                             al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i2(Ins)))) of
                             true -> nil;
                             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid SSE/SHA-NI reg-reg operand in op " ++ al_str(Op))
                         end;
-                        AlCase_12 when AlCase_12 =:= 155; AlCase_12 =:= 157 -> case ((Alen =:= 4) andalso
+                        AlCase_12 when AlCase_12 =:= 155; AlCase_12 =:= 157; AlCase_12 =:= 239 -> case ((Alen =:= 4) andalso
                             al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i2(Ins))) andalso
                             al_truthy(fixnump(xav_i3(Ins))) andalso
@@ -1968,7 +1968,7 @@ xav_amir_nhr_scan_insts(Insts, Idx, BlkStart, Imap, L2b, StrictNoalloc, AllowR12
             end,
             case ((not is_number(Op)) orelse
                 (Op < 0) orelse
-                (Op > 238) orelse
+                (Op > 242) orelse
                 (Op =:= 146) orelse
                 (Op =:= 147) orelse
                 (Op =:= 149) orelse

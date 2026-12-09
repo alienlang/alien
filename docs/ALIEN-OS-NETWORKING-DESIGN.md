@@ -372,7 +372,7 @@ A deployment is one AlienFS profile plus one network profile.
 - **`lib/os_net_flow_exec.aln`:**
   - **Kind:** effectful
   - **Role:** the ONLY module that calls AlienFS's amended EXPORT entry points (the owner lookup, the `os-acc-check-flow` snapshot wrapper, whose AlienFS-owned snapshot it translates into `FlowPreflight`, `fs-export-open`, `fs-export-read`, `fs-export-close`, and the per-chunk export-stream check; the quarantine latch is the permanent CORE hook of `os_fs_core`, called by every broker loop, and `FsLatch` dispatches to that same election): it provides the `FsExportCmd` executor function that the flow-capable entry point of `os_net_host_loop` receives (`FsOwnerLookup` non-waiting before admission, holding no AlienNet lock, evaluated by AlienFS under its own slot-table guard, amendment item 8; `FsPreflight`, `FsOpen`, `FsChunkCheck`, and `FsLatch` non-waiting inside the joint section; `FsRead` and `FsClose` outside every network lock); the pure modules never call it
-  - **Imports (exact):** `os_net_abi`, `os_fs_core`, `os_access`, `os_net_flow`, `os_net_core`, `result`
+  - **Imports (exact):** `os_net_abi`, `os_fs_wire`, `os_fs_store`, `os_fs_core`, `os_access`, `os_net_flow`, `os_net_host_loop`, `result`
   - **Track:** `anet-6`
 - **`lib/os_net_virtio.aln`:**
   - **Kind:** effectful
@@ -392,17 +392,17 @@ A deployment is one AlienFS profile plus one network profile.
 - **`lib/os_net_wasm_port.aln`:**
   - **Kind:** effectful
   - **Role:** shared `KernelPort` glue of both Wasm images (the syscall shim and handle marshalling; no transport)
-  - **Imports (exact):** `os_sys`, `os_net_abi`, `os_net_core`, `os_net_access`, `os_net_url`, `os_fs_core`, `result`
+  - **Imports (exact):** `os_sys`, `os_access`, `os_net_abi`, `os_net_core_state`, `os_net_core`, `os_net_access`, `os_net_url`, `os_fs_store`, `os_fs_core`, `result`
   - **Track:** `anet-5`
 - **`lib/os_net_wasm.aln`:**
   - **Kind:** effectful
   - **Role:** the live `fetch` adapter of `browser-live` (production only)
-  - **Imports (exact):** `os_net_abi`, `os_access`, `os_net_wasm_port`, `os_net_core`, `os_net_url`, `os_fs_core`, `result`
+  - **Imports (exact):** `os_net_abi`, `os_access`, `os_net_wasm_port`, `os_net_core_state`, `os_net_core`, `os_net_access`, `os_net_url`, `os_fs_store`, `os_fs_core`, `result`
   - **Track:** `anet-5`
 - **`lib/os_net_mock.aln`:**
   - **Kind:** effectful
   - **Role:** deterministic `mock` backend (tests and the offline demo only): owns the demo's sequencing of DNS, HTTP framing, and flows, and executes `FsExportCmd` commands against a simulated store
-  - **Imports (exact):** `os_net_abi`, `os_access`, `os_net_wasm_port`, `os_net_core`, `os_net_access`, `os_net_url`, `os_net_dns`, `os_net_http1`, `os_net_flow`, `os_fs_core`, `result`
+  - **Imports (exact):** `os_net_abi`, `os_access`, `os_net_wasm_port`, `os_net_core_state`, `os_net_core`, `os_net_core_ifc`, `os_net_core_pipe`, `os_net_access`, `os_net_url`, `os_net_dns`, `os_net_http1`, `os_net_flow`, `os_net_profiles`, `os_fs_store`, `os_fs_core`, `result`
   - **Track:** `anet-5`
 
 `os_access` is the AlienFS module landed by `afs-1`; until it is on `main`, `os_net_core` and `os_net_flow` cannot land (Section 13).
@@ -2076,6 +2076,26 @@ All numbers are design targets until `bench/alien_os/aliennet_results.json` reco
 - **`host` HTTPS 4 MiB flow-export over a local test link:** broker overhead `<= 2%` versus a raw `acr_tls` transfer of the same bytes that SERIALIZES the same storage reads (one 64 KiB staging buffer per flow, so media reads and TLS writes do not overlap in either case); compared against Go `net/http` with `crypto/tls` and Rust `rustls` on the same host
 - **`T0`:** `0 B` network code and data
 - **`T1`:** `<= 16,384 B` static network data (page-mapped layout, Appendix A.6), `<= 24 KiB` `.text`, `0 B` crypto, no allocation after init
+
+`mock` timings are reported separately and never presented as browser or NIC performance.
+
+
+### 12.1 Measured Native `-O2` Results (`anet-5`)
+
+Measured on x86-64 Linux with `build/alien -O2` via [`bench/alien_os/aliennet_bench.aln`](../bench/alien_os/aliennet_bench.aln) (`>= 50,000` iterations per root; full data in [`bench/alien_os/aliennet_results.json`](../bench/alien_os/aliennet_results.json); reproduce with `./build/alien -O2 --lib-dir lib --file bench/alien_os/aliennet_bench.aln --bin /tmp/aliennet_bench_O2 && /tmp/aliennet_bench_O2 --write`):
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench-aliennet-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench-aliennet-light.svg"><img src="assets/bench-aliennet-light.svg" alt="AlienNet Native -O2 Benchmarks" width="390"></picture>
+</p>
+
+- **`os-net-zone-v4`:** p50 **8.12 ns**, p99 **13.94 ns** (target `< 10 ns`, 402,000 iters)
+- **`os-net-zone-v6`:** p50 **8.05 ns**, p99 **14.57 ns** (target `< 20 ns`, 402,000 iters)
+- **`os-net-tx-chunk-ok`:** p50 **20.10 ns**, p99 **28.70 ns** (target `< 30 ns`, 201,000 iters)
+- **`os-net-dial-allowed-core`:** p50 **40.94 ns**, p99 **66.60 ns** (target `< 60 ns` / `< 150 ns`, 201,000 iters)
+- **`os-net-url-parse`:** p50 **547.83 ns**, p99 **617.71 ns** (50,500 iters)
+- **`os-net-policy-validate` (`aosn1_demo_t2h`):** p50 **2,462.02 ns** (`2.46 us`), p99 **2,655.62 ns** (`2.66 us`, 50,500 iters)
+- **`l2l3-eth-build-unpadded` + `l2l3-eth-pad-frame` (A.3.3 50 B -> 60 B):** p50 **47.85 ns**, p99 **63.50 ns** (50,500 iters)
+- **Footprint (`T0` / `T1`):** `T0` has **0 B** network code/data; `T1` **16 KiB A.6 static data design budget** (`16,384 B`, **0 B** crypto); the full standalone `examples/alien_os/embedded/embedded_net_udp.aln` ELF64 `.o` (including Alien runtime, broker, FS store, and demo) measures `3,103,174 B` `.text`, `469,000 B` `.data`, and `68,640 B` `.bss` (`3,640,814 B` total) via `size`.
 
 `mock` timings are reported separately and never presented as browser or NIC performance.
 

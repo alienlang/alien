@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 171 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3545,5 +3545,540 @@ pub fn xa_be_x64_lower_isa(ins: Val, dsts: Val, args: Val, loc_map: Val, vmap: V
     } else {
         panic!("{}", concat("xa_be_x64: unsupported or wrong-arch l.isa kind: ", kind));
     }
+}
+
+/// Concatenate a list of raw byte integers into a binary string for `(ascii ...)`.
+// local
+fn xa_md_bytes_loop(bs: Val, acc: Val) -> Val {
+    if bs.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        xa_md_bytes_loop(tail(bs), cons(bytes_byte(head(bs)), acc))
+    }
+}
+
+/// Emit raw x86-64 instruction bytes onto an xa-asm accumulator.
+// local
+fn xa_md_emit_bytes(acc: Val, bs: Val) -> Val {
+    xa_asm(acc, ascii(xa_md_bytes_loop(bs, None)))
+}
+
+/// Store a list of 32-bit little-endian words to `[rsp + off]` using scratch GPR `tmp`.
+// local
+fn xa_md_store_u32s(acc: Val, tmp: Val, off: Val, ws: Val) -> Val {
+    if ws.is_none() {
+        acc
+    } else {
+        xa_md_store_u32s(xa_asm(acc, mov_ri(tmp, head(ws)), mov_mr32(4, off, tmp)), tmp, (off + 4), tail(ws))
+    }
+}
+
+/// Materialize a 128-bit constant via instructions into `[rsp + off]` and load into `xmm` (clobbers `tmp`).
+// local
+fn xa_md_load_xmm128(acc: Val, xmm: Val, tmp: Val, off: Val, ws: Val) -> Val {
+    xa_asm(xa_md_store_u32s(acc, tmp, off, ws), movdqu_xm(xmm, 4, off))
+}
+
+/// Materialize a 256-bit constant via instructions into `[rsp + off]` and load into `ymm` (clobbers `tmp`).
+// local
+fn xa_md_load_ymm256(acc: Val, ymm: Val, tmp: Val, off: Val, ws: Val) -> Val {
+    xa_asm(xa_md_store_u32s(acc, tmp, off, ws), vmovdqu_ym(ymm, 4, off))
+}
+
+/// Compute optional REX prefix (0 when unnecessary) for two register indices (reg, rm).
+// local
+fn xa_md_rex(reg: Val, rm: Val) -> Val {
+    let r = (if (reg >= 8) { 4 } else { 0 });
+    let b = (if (rm >= 8) { 1 } else { 0 });
+    if ((r == 0) && (b == 0)) {
+        0
+    } else {
+        (64 + r + b)
+    }
+}
+
+/// Compute register-to-register ModRM byte (`11 reg[2:0] rm[2:0]`).
+// local
+fn xa_md_modrm(reg: Val, rm: Val) -> Val {
+    (192 + (al_mod(reg, 8) * 8) + al_mod(rm, 8))
+}
+
+/// Emit `66 [REX] 0F opc2 ModRM` (pand=0xDB, pmaddwd=0xF5, psadbw=0xF6).
+// local
+fn xa_md_sse2(acc: Val, opc2: Val, dst: Val, src: Val) -> Val {
+    let rex = xa_md_rex(dst, src);
+    let m = xa_md_modrm(dst, src);
+    xa_md_emit_bytes(acc, (if (rex == 0) { vec![102, 15, opc2, m] } else { vec![102, rex, 15, opc2, m] }))
+}
+
+/// Emit `66 [REX] 0F 38 opc3 ModRM` (pmaddubsw=0x04).
+// local
+fn xa_md_sse38(acc: Val, opc3: Val, dst: Val, src: Val) -> Val {
+    let rex = xa_md_rex(dst, src);
+    let m = xa_md_modrm(dst, src);
+    xa_md_emit_bytes(acc, (if (rex == 0) { vec![102, 15, 56, opc3, m] } else { vec![102, rex, 15, 56, opc3, m] }))
+}
+
+/// Emit `pclmulqdq dst, src, imm8` (`66 [REX] 0F 3A 44 ModRM imm8`).
+// local
+fn xa_md_pclmul(acc: Val, dst: Val, src: Val, imm: Val) -> Val {
+    let rex = xa_md_rex(dst, src);
+    let m = xa_md_modrm(dst, src);
+    xa_md_emit_bytes(acc, (if (rex == 0) { vec![102, 15, 58, 68, m, imm] } else { vec![102, rex, 15, 58, 68, m, imm] }))
+}
+
+/// Emit `66 [REX.B] 0F opc /ext dst, imm8` (pslld=0x72/6, psrldq=0x73/3).
+// local
+fn xa_md_sse_shift(acc: Val, opc: Val, ext: Val, dst: Val, imm: Val) -> Val {
+    let rex = xa_md_rex(0, dst);
+    let m = xa_md_modrm(ext, dst);
+    xa_md_emit_bytes(acc, (if (rex == 0) { vec![102, 15, opc, m, imm] } else { vec![102, rex, 15, opc, m, imm] }))
+}
+
+/// Emit a 3-byte VEX instruction (pp=66) with explicit W, L, map (1=0F, 2=0F38, 3=0F3A), vvvv, opcode, reg, rm,
+/// and optional trailing imm8 (`imm < 0` omits imm8).
+// local
+fn xa_md_vex(acc: Val, mmmmm: Val, w: Val, l: Val, vvvv: Val, opc: Val, reg: Val, rm: Val, imm: Val) -> Val {
+    let r_inv = (if (reg >= 8) { 0 } else { 128 });
+    let b_inv = (if (rm >= 8) { 0 } else { 32 });
+    let b1 = (r_inv + 64 + b_inv + mmmmm);
+    let b2 = ((w * 128) + ((15 - vvvv) * 8) + (l * 4) + 1);
+    let m = xa_md_modrm(reg, rm);
+    xa_md_emit_bytes(acc, (if (imm < 0) { vec![196, b1, b2, opc, m] } else { vec![196, b1, b2, opc, m, imm] }))
+}
+
+/// Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3.
+/// `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only); `=2` clears AVX2 (bit 2) to exercise the SSSE3 leaf.
+// local
+fn xa_rt_media_probe_x64_ir() -> Val {
+    reverse(
+        xa_asm(
+            None,
+            label("rt_media_hw_probe"),
+            mov_ri(6, -1),
+            cmp_ri(7, 0),
+            jcc("e", 5),
+            sub_ri(4, 24),
+            mov_ri(0, 1162431553),
+            mov_mr32(4, 0, 0),
+            mov_ri(0, 1330536270),
+            mov_mr32(4, 4, 0),
+            mov_ri(0, 1599555679),
+            mov_mr32(4, 8, 0),
+            mov_ri(0, 1229210957),
+            mov_mr32(4, 12, 0),
+            mov_ri(0, 65),
+            mov_mr8(4, 16, 0),
+            mov_ri(0, 61),
+            mov_mr8(4, 17, 0),
+            mov_rr(8, 7),
+            label(1),
+            mov_rm(9, 8, 0),
+            cmp_ri(9, 0),
+            jcc("e", 4),
+            add_ri(8, 8),
+            mov_rr(10, 4),
+            mov_ri(11, 18),
+            label(2),
+            cmp_ri(11, 0),
+            jcc("e", 3),
+            movzx_rm8(0, 9, 0),
+            movzx_rm8(2, 10, 0),
+            cmp_rr(0, 2),
+            jcc("ne", 1),
+            add_ri(9, 1),
+            add_ri(10, 1),
+            sub_ri(11, 1),
+            jmp(2),
+            label(3),
+            movzx_rm8(0, 9, 1),
+            cmp_ri(0, 0),
+            jcc("ne", 1),
+            movzx_rm8(0, 9, 0),
+            cmp_ri(0, 49),
+            jcc("e", 9),
+            cmp_ri(0, 50),
+            jcc("ne", 1),
+            mov_ri(6, -5),
+            jmp(4),
+            label(9),
+            add_ri(4, 24),
+            mov_ri(0, 1),
+            ret(),
+            label(4),
+            add_ri(4, 24),
+            label(5),
+            push(3),
+            mov_ri(8, 1),
+            xor_rr(0, 0),
+            cpuid(),
+            mov_rr(11, 0),
+            cmp_ri(11, 1),
+            jcc("b", 8),
+            mov_ri(0, 1),
+            xor_rr(1, 1),
+            cpuid(),
+            mov_rr(9, 1),
+            test_ri(9, 2),
+            jcc("e", 6),
+            or_ri(8, 2),
+            label(6),
+            test_ri(9, 512),
+            jcc("e", 7),
+            or_ri(8, 8),
+            label(7),
+            cmp_ri(11, 7),
+            jcc("b", 8),
+            mov_rr(10, 9),
+            and_ri(10, 402653184),
+            cmp_ri(10, 402653184),
+            jcc("ne", 8),
+            xor_rr(1, 1),
+            xgetbv(),
+            and_ri(0, 6),
+            cmp_ri(0, 6),
+            jcc("ne", 8),
+            mov_ri(0, 7),
+            xor_rr(1, 1),
+            cpuid(),
+            test_ri(3, 32),
+            jcc("e", 8),
+            or_ri(8, 4),
+            label(8),
+            and_rr(8, 6),
+            pop(3),
+            mov_rr(0, 8),
+            ret()
+        )
+    )
+}
+
+/// Fold one 128-bit XMM accumulator `reg` by key `keyreg` (`[k_lo, k_hi]`) and XOR with `[rsi + off]`.
+// local
+fn xa_md_crc_fold_mem(acc: Val, reg: Val, keyreg: Val, off: Val) -> Val {
+    let a0 = xa_asm(acc, movdqa_xx(4, reg));
+    let a1 = xa_md_pclmul(xa_md_pclmul(a0, reg, keyreg, 0), 4, keyreg, 17);
+    xa_asm(a1, movdqu_xm(7, 6, off), pxor_xx(reg, 4), pxor_xx(reg, 7))
+}
+
+/// Fold 128-bit XMM `src` into `dst` using key `keyreg` (`[rk3, rk4]`).
+// local
+fn xa_md_crc_fold_reg(acc: Val, src: Val, dst: Val, keyreg: Val) -> Val {
+    let a0 = xa_asm(acc, movdqa_xx(4, src));
+    let a1 = xa_md_pclmul(xa_md_pclmul(a0, src, keyreg, 0), 4, keyreg, 17);
+    xa_asm(a1, pxor_xx(dst, src), pxor_xx(dst, 4))
+}
+
+/// Emit `rt_crc32_ieee_hw(rdi=seed_u32, rsi=ptr, rdx=len16) -> rax=crc_u32` (len16 >= 64, multiple of 16).
+/// 4-way 64-byte PCLMULQDQ folding + 16-byte fold + 128->64->32 Barrett reduction for IEEE 0xEDB88320.
+// local
+fn xa_rt_crc32_ieee_x64_ir() -> Val {
+    let a0 = xa_asm(
+        None,
+        label("rt_crc32_ieee_hw"),
+        sub_ri(4, 24),
+        movdqu_xm(0, 6, 0),
+        movdqu_xm(1, 6, 16),
+        movdqu_xm(2, 6, 32),
+        movdqu_xm(3, 6, 48),
+        mov_rr32(0, 7),
+        mov_ri(1, 4294967295),
+        xor_rr(0, 1),
+        movq_xr(4, 0),
+        pxor_xx(0, 4),
+        add_ri(6, 64),
+        sub_ri(2, 64),
+        cmp_ri(2, 64),
+        jcc("b", 2)
+    );
+    let a1 = xa_asm(xa_md_load_xmm128(a0, 5, 0, 0, vec![1413753812, 1, 3336836502, 1]), label(1));
+    let a2 = xa_md_crc_fold_mem(xa_md_crc_fold_mem(xa_md_crc_fold_mem(xa_md_crc_fold_mem(a1, 0, 5, 0), 1, 5, 16), 2, 5, 32), 3, 5, 48);
+    let a3 = xa_md_load_xmm128(xa_asm(a2, add_ri(6, 64), sub_ri(2, 64), cmp_ri(2, 64), jcc("ae", 1), label(2)), 6, 0, 0, vec![1964611536, 1, 3433693342, 0]);
+    let a4 = xa_md_crc_fold_reg(xa_md_crc_fold_reg(xa_md_crc_fold_reg(a3, 0, 1, 6), 1, 2, 6), 2, 3, 6);
+    let a5 = xa_asm(
+        xa_md_crc_fold_mem(xa_asm(a4, label(3), cmp_ri(2, 16), jcc("b", 4)), 3, 6, 0),
+        add_ri(6, 16),
+        sub_ri(2, 16),
+        jmp(3),
+        label(4)
+    );
+    let a6 = xa_asm(
+        xa_md_pclmul(xa_md_sse_shift(xa_asm(a5, movdqa_xx(4, 3)), 115, 3, 4, 8), 3, 6, 16),
+        pxor_xx(3, 4)
+    );
+    let a7 = xa_md_load_xmm128(a6, 5, 0, 0, vec![1674404132, 1, 0, 0]);
+    let a8 = xa_asm(
+        xa_md_pclmul(xa_md_sse2(xa_md_sse_shift(xa_asm(a7, mov_ri(0, 4294967295), movq_xr(7, 0), movdqa_xx(4, 3)), 115, 3, 4, 4), 219, 3, 7), 3, 5, 0),
+        pxor_xx(3, 4)
+    );
+    let a9 = xa_md_load_xmm128(a8, 5, 0, 0, vec![4144043585, 1, 3681617473, 1]);
+    let a10 = xa_md_pclmul(xa_md_sse2(xa_md_pclmul(xa_md_sse2(xa_asm(a9, movdqa_xx(4, 3)), 219, 3, 7), 3, 5, 0), 219, 3, 7), 3, 5, 16);
+    reverse(
+        xa_asm(
+            a10,
+            pxor_xx(3, 4),
+            movq_rx(0, 3),
+            shr_ri(0, 32),
+            mov_ri(1, 4294967295),
+            xor_rr(0, 1),
+            add_ri(4, 24),
+            ret()
+        )
+    )
+}
+
+/// Horizontally reduce 8x u32 lanes of `ymm` (0 or 1) into zero-extended 32-bit GPR `dst` (8 or 9) via VEX ops.
+// local
+fn xa_md_adler_avx_hsum(acc: Val, ymm: Val, dst: Val) -> Val {
+    let a0 = xa_md_vex(acc, 3, 0, 1, 0, 57, ymm, 7, 1);
+    let a1 = xa_md_vex(a0, 1, 0, 0, ymm, 254, ymm, 7, -1);
+    let a2 = xa_md_vex(a1, 1, 0, 0, 0, 112, 7, ymm, 238);
+    let a3 = xa_md_vex(a2, 1, 0, 0, ymm, 254, ymm, 7, -1);
+    let a4 = xa_md_vex(a3, 1, 0, 0, 0, 112, 7, ymm, 85);
+    let a5 = xa_md_vex(a4, 1, 0, 0, ymm, 254, ymm, 7, -1);
+    xa_md_vex(a5, 1, 0, 0, 0, 126, ymm, dst, -1)
+}
+
+/// Emit the AVX2 32-byte/iter body of `rt_adler32_hw` (r8=a, r9=b, rsi=ptr, rdx=len32 > 0); jumps to label 9 on exit.
+// local
+fn xa_md_adler_avx_onto(acc: Val) -> Val {
+    let a0 = xa_md_load_ymm256(acc, 4, 0, 0, vec![488513312, 421141276, 353769240, 286397204, 219025168, 151653132, 84281096, 16909060]);
+    let a1 = xa_md_load_ymm256(a0, 5, 0, 0, vec![65537, 65537, 65537, 65537, 65537, 65537, 65537, 65537]);
+    let a2 = xa_asm(
+        a1,
+        vpxor_yyy(6, 6, 6),
+        label(1),
+        mov_rr(10, 2),
+        shr_ri(10, 5),
+        mov_ri(11, 128),
+        cmp_rr(10, 11),
+        cmovcc("a", 10, 11),
+        mov_rr(11, 10),
+        shl_ri(11, 5),
+        sub_rr(2, 11)
+    );
+    let a3 = xa_asm(
+        xa_md_vex(xa_md_vex(a2, 1, 1, 0, 0, 110, 0, 8, -1), 1, 1, 0, 0, 110, 1, 9, -1),
+        vpxor_yyy(2, 2, 2),
+        label(2),
+        vmovdqu_ym(3, 6, 0),
+        vpaddd_yyy(2, 2, 0)
+    );
+    let a4 = xa_md_vex(a3, 1, 0, 1, 3, 246, 7, 6, -1);
+    let a5 = xa_md_vex(xa_md_vex(xa_asm(a4, vpaddd_yyy(0, 0, 7)), 2, 0, 1, 3, 4, 3, 4, -1), 1, 0, 1, 3, 245, 3, 5, -1);
+    let a6 = xa_asm(a5, vpaddd_yyy(1, 1, 3), add_ri(6, 32), sub_ri(10, 1), jcc("ne", 2));
+    let a7 = xa_asm(xa_md_vex(a6, 1, 0, 1, 2, 114, 6, 2, 5), vpaddd_yyy(1, 1, 2));
+    let a8 = xa_md_adler_avx_hsum(xa_md_adler_avx_hsum(a7, 0, 8), 1, 9);
+    xa_asm(
+        a8,
+        mov_rr(1, 2),
+        mov_ri(11, 65521),
+        mov_rr(0, 8),
+        xor_rr(2, 2),
+        div_r(11),
+        mov_rr(8, 2),
+        mov_rr(0, 9),
+        xor_rr(2, 2),
+        div_r(11),
+        mov_rr(9, 2),
+        mov_rr(2, 1),
+        cmp_ri(2, 0),
+        jcc("ne", 1),
+        vzeroupper(),
+        jmp(9)
+    )
+}
+
+/// Emit the SSSE3 16-byte/iter body of `rt_adler32_hw` (label 5 entry, r8=a, r9=b, rsi=ptr, rdx=len16 > 0).
+// local
+fn xa_md_adler_ssse3_onto(acc: Val) -> Val {
+    let a0 = xa_md_load_xmm128(xa_asm(acc, label(5)), 4, 0, 0, vec![219025168, 151653132, 84281096, 16909060]);
+    let a1 = xa_md_load_xmm128(a0, 5, 0, 0, vec![65537, 65537, 65537, 65537]);
+    let a2 = xa_asm(
+        a1,
+        pxor_xx(6, 6),
+        label(6),
+        mov_rr(10, 2),
+        shr_ri(10, 4),
+        mov_ri(11, 128),
+        cmp_rr(10, 11),
+        cmovcc("a", 10, 11),
+        mov_rr(11, 10),
+        shl_ri(11, 4),
+        sub_rr(2, 11),
+        movq_xr(0, 8),
+        movq_xr(1, 9),
+        pxor_xx(2, 2),
+        label(7),
+        movdqu_xm(3, 6, 0),
+        paddd_xx(2, 0),
+        movdqa_xx(7, 3)
+    );
+    let a3 = xa_md_sse2(xa_md_sse38(xa_asm(xa_md_sse2(a2, 246, 7, 6), paddd_xx(0, 7)), 4, 3, 4), 245, 3, 5);
+    let a4 = xa_asm(
+        xa_md_sse_shift(xa_asm(a3, paddd_xx(1, 3), add_ri(6, 16), sub_ri(10, 1), jcc("ne", 7)), 114, 6, 2, 4),
+        paddd_xx(1, 2),
+        pshufd_xxi(7, 0, 238),
+        paddd_xx(0, 7),
+        pshufd_xxi(7, 0, 85),
+        paddd_xx(0, 7)
+    );
+    let a5 = xa_md_emit_bytes(a4, vec![102, 65, 15, 126, 192]);
+    let a6 = xa_asm(a5, pshufd_xxi(7, 1, 238), paddd_xx(1, 7), pshufd_xxi(7, 1, 85), paddd_xx(1, 7));
+    let a7 = xa_md_emit_bytes(a6, vec![102, 65, 15, 126, 201]);
+    xa_asm(
+        a7,
+        mov_rr(1, 2),
+        mov_ri(11, 65521),
+        mov_rr(0, 8),
+        xor_rr(2, 2),
+        div_r(11),
+        mov_rr(8, 2),
+        mov_rr(0, 9),
+        xor_rr(2, 2),
+        div_r(11),
+        mov_rr(9, 2),
+        mov_rr(2, 1),
+        cmp_ri(2, 0),
+        jcc("ne", 6)
+    )
+}
+
+/// Emit `rt_adler32_hw(rdi=state_u32, rsi=ptr, rdx=len, rcx=mode) -> rax=state_u32`.
+/// mode == 2 runs AVX2 32B/iter (len % 32 == 0, len >= 32); mode == 1 runs SSSE3 16B/iter (len % 16 == 0, len >= 16).
+// local
+fn xa_rt_adler32_x64_ir() -> Val {
+    let a0 = xa_asm(
+        None,
+        label("rt_adler32_hw"),
+        sub_ri(4, 40),
+        mov_rr(8, 7),
+        and_ri(8, 65535),
+        mov_rr(9, 7),
+        shr_ri(9, 16),
+        and_ri(9, 65535),
+        cmp_ri(1, 2),
+        jcc("ne", 5)
+    );
+    let a1 = xa_md_adler_ssse3_onto(xa_md_adler_avx_onto(a0));
+    reverse(xa_asm(a1, label(9), shl_ri(9, 16), or_rr(9, 8), mov_rr(0, 9), add_ri(4, 40), ret()))
+}
+
+/// Dispatch hand-assembled x86-64 SysV `x64-hw-leaf` runtime leaves by routine name.
+pub fn xa_x64_media_leaf_ir(fname: Val) -> Val {
+    if (fname == "rt_media_hw_probe") {
+        xa_rt_media_probe_x64_ir()
+    } else if (fname == "rt_crc32_ieee_hw") {
+        xa_rt_crc32_ieee_x64_ir()
+    } else if (fname == "rt_adler32_hw") {
+        xa_rt_adler32_x64_ir()
+    } else {
+        panic!("{}", concat("xa-x64-media-leaf-ir: unknown x64-hw-leaf ", fname));
+    }
+}
+
+/// Shift every numeric local label (0=label, 5=jcc, 7=jmp) in a media leaf IR by `base` so labels stay unique across chunks.
+// local
+fn xa_md_rebase_lbls(ir: Val, base: Val, acc: Val) -> Val {
+    if ir.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(ir);
+        let op = head(ins);
+        let ni = (if (((op == 0) || (op == 7)) && numberp(nth(1, ins))) { vec![op, al_wrap((base + nth(1, ins)))] } else { (if ((op == 5) && numberp(nth(2, ins))) { vec![op, nth(1, ins), al_wrap((base + nth(2, ins)))] } else { ins }) });
+        xa_md_rebase_lbls(tail(ir), base, cons(ni, acc))
+    }
+}
+
+/// Compile one `x64-hw-leaf` media routine, reserving 16 unique numeric labels in `cmod` so XAO and .o bundles never collide.
+pub fn xa_x64_compile_media_leaf(fname: Val, cmod: Val) -> Val {
+    let bl = xa_be_x64_reserve_blk_lbls(16, cmod);
+    let base = head(bl);
+    let cmod2 = tail(bl);
+    let ir = xa_md_rebase_lbls(xa_x64_media_leaf_ir(fname), base, None);
+    xa_air_ok(vec![ir, cmod2, vec![0, 0, 0, sym("fast"), vec![None, 0, true, 0]]])
+}
+
+/// Emit one 4-round Intel SHA-NI SHA-1 group g (0..19) with interleaved message-schedule expansion onto reversed acc.
+// local
+fn xa_be_x64_sha1_group(g: Val, acc: Val) -> Val {
+    let m0 = (3 + (g & 3));
+    let m1 = (3 + ((g + 1) & 3));
+    let m2 = (3 + ((g + 2) & 3));
+    let m3 = (3 + ((g + 3) & 3));
+    let e_cur = (if ((g & 1) == 0) { 1 } else { 2 });
+    let e_nxt = (if ((g & 1) == 0) { 2 } else { 1 });
+    let imm = al_div(g, 5);
+    let a1 = (if (g < 4) { cons(vec![156, m0, 9], cons(vec![81, m0, 6, (g * 16)], acc)) } else { acc });
+    let a2 = (if (g == 0) { cons(vec![154, 1, 3], a1) } else { cons(vec![240, e_cur, m0], a1) });
+    let a3 = cons(vec![152, e_nxt, 0], a2);
+    let a4 = (if ((g >= 3) && (g <= 18)) { cons(vec![242, m1, m0], a3) } else { a3 });
+    let a5 = cons(vec![239, 0, e_cur, imm], a4);
+    let a6 = (if ((g >= 1) && (g <= 16)) { cons(vec![241, m3, m0], a5) } else { a5 });
+    if ((g >= 2) && (g <= 17)) {
+        cons(vec![168, m2, m0], a6)
+    } else {
+        a6
+    }
+}
+
+/// Tail-recursively emit all 20 4-round SHA-NI SHA-1 groups (rounds 0..79).
+// local
+fn xa_be_x64_sha1_groups(g: Val, acc: Val) -> Val {
+    if (g >= 20) {
+        acc
+    } else {
+        xa_be_x64_sha1_groups((g + 1), xa_be_x64_sha1_group(g, acc))
+    }
+}
+
+/// Emit the frameless x86-64 SHA-NI multi-block SHA-1 leaf `rt_sha1_blocks_shani(rdi=st_u32x5, rsi=msg, rdx=nblks)`;
+/// preserves all callee-saved registers and zeroes rax and xmm0..xmm9 before returning.
+pub fn xa_be_x64_sha1_hw_ir(lbl: Val, l_lp: Val, l_ret: Val) -> Val {
+    let __th_1 = vec![
+        vec![152, 8, 1],
+        vec![152, 7, 0],
+        vec![0, l_lp],
+        vec![155, 9, 9, 27],
+        vec![180, 9, "m4b_shani_shuf"],
+        vec![155, 1, 1, 21],
+        vec![79, 1, 0],
+        vec![135, 0, 7, 16],
+        vec![155, 0, 0, 27],
+        vec![81, 0, 7, 0],
+        vec![5, "le", l_ret],
+        vec![10, 2, 0],
+        vec![0, lbl]
+    ];
+    let __th_2 = xa_be_x64_sha1_groups(0, __th_1);
+    let __th_3 = xa_rev_prepend(
+        vec![
+            vec![240, 1, 8],
+            vec![154, 0, 7],
+            vec![11, 6, 64],
+            vec![12, 2, 1],
+            vec![5, "ne", l_lp],
+            vec![155, 0, 0, 27],
+            vec![151, 7, 0, 0],
+            vec![155, 1, 1, 27],
+            vec![80, 0, 1],
+            vec![136, 7, 16, 0],
+            vec![163, 0, 0],
+            vec![168, 0, 0],
+            vec![168, 1, 1],
+            vec![168, 2, 2],
+            vec![168, 3, 3],
+            vec![168, 4, 4],
+            vec![168, 5, 5],
+            vec![168, 6, 6],
+            vec![168, 7, 7],
+            vec![168, 8, 8],
+            vec![168, 9, 9],
+            vec![0, l_ret],
+            vec![21]
+        ],
+        __th_2
+    );
+    reverse(__th_3)
 }
 

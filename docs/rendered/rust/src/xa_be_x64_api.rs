@@ -3722,119 +3722,140 @@ pub fn xa_be_x64_compile_fn_ra_sv_td_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_
 
 /// Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
 pub fn xa_be_x64_compile_fn_legalized(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target0: Val, sv_m: Val, td: Val, nogc_fns: Val, nhr_ctx: Val, ipra_m: Val) -> Val {
-    let fn0_name = xa_air_fn_name(air_l_fn0);
-    let nhr_tag = (if pairp(nhr_ctx) { head(nhr_ctx) } else { nhr_ctx });
-    let nhr_tgt = (if pairp(nhr_ctx) { tail(nhr_ctx) } else { None });
-    let is_nhr = if (!al_truthy(&(fast_ra_p))) {
-        if (!al_truthy(&(xa_cmod_sandbox_p(cmod)))) {
-            if (xa_air_ra_tgt_name(target0) == "x86-64") {
-                (if al_eq(nhr_tag, sym("local")) { xa_be_x64_fn_local_nhr_p(air_l_fn0) } else { (if nhr_tag.is_none() { None } else { nhr_tag.contains_key(fn0_name) }) })
+    if (al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "x64-hw-leaf"))) &&
+        (td.is_none() || (!al_truthy(&(xa_tgt_windows_p(td)))))) {
+        xa_x64_compile_media_leaf(xa_air_fn_name(air_l_fn0), cmod)
+    } else if ((xa_air_fn_name(air_l_fn0) == "rt_sha1_blocks_shani") &&
+        al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "hw-sha1"))) &&
+        al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "noguard"))) &&
+        (td.is_none() || (!al_truthy(&(xa_tgt_windows_p(td)))))) {
+        let bl = xa_be_x64_reserve_blk_lbls(2, cmod);
+        xa_air_ok(
+            vec![
+                xa_be_x64_sha1_hw_ir(
+                    xa_be_x64_fn_lbl("rt_sha1_blocks_shani", fn_lbl_map),
+                    head(bl),
+                    al_wrap((head(bl) + 1))
+                ),
+                tail(bl),
+                vec![0, 0, 0, sym("fast"), (if al_truthy(&(check_p)) { vec![None, 0, true, 0] } else { None })]
+            ]
+        )
+    } else {
+        let fn0_name = xa_air_fn_name(air_l_fn0);
+        let nhr_tag = (if pairp(nhr_ctx) { head(nhr_ctx) } else { nhr_ctx });
+        let nhr_tgt = (if pairp(nhr_ctx) { tail(nhr_ctx) } else { None });
+        let is_nhr = if (!al_truthy(&(fast_ra_p))) {
+            if (!al_truthy(&(xa_cmod_sandbox_p(cmod)))) {
+                if (xa_air_ra_tgt_name(target0) == "x86-64") {
+                    (if al_eq(nhr_tag, sym("local")) { xa_be_x64_fn_local_nhr_p(air_l_fn0) } else { (if nhr_tag.is_none() { None } else { nhr_tag.contains_key(fn0_name) }) })
+                } else {
+                    None
+                }
             } else {
                 None
             }
         } else {
             None
-        }
-    } else {
-        None
-    };
-    let target = if al_truthy(&(is_nhr)) {
-        (if nhr_tgt.is_none() { xa_air_ra_target_x64_for_nhr(target0) } else { nhr_tgt })
-    } else {
-        target0
-    };
-    let eff_nogc = (if (!al_truthy(&(is_nhr))) { nogc_fns } else { (if nogc_fns.is_none() { map_put(HashMap::new(), fn0_name, true) } else { (if nogc_fns.contains_key(fn0_name) { nogc_fns } else { map_put(nogc_fns, fn0_name, true) }) }) });
-    let rm = xa_be_x64_ra_remat_ipra(air_l_fn0, fast_ra_p, check_p, target, eff_nogc, ipra_m);
-    let air_l_fn = nth(0, rm);
-    let mir_res = nth(1, rm);
-    let mfn = nth(0, mir_res);
-    let vmap = nth(1, mir_res);
-    let vrep_m = nth(2, mir_res);
-    let bmap = nth(3, mir_res);
-    let clo_self_vids = nth(4, mir_res);
-    let ra_res = nth(2, rm);
-    let ra_chk = if al_truthy(&(check_p)) {
-        xa_air_ra_check_result(mfn, target, ra_res)
-    } else {
-        vec![true, None]
-    };
-    if (nth(0, ra_chk)).is_none() {
-        xa_air_err(concat("Post-RA check failed in ", concat(xa_air_fn_name(air_l_fn), concat(": ", xa_be_x64_join_errs(nth(1, ra_chk))))))
-    } else {
-        let fname = xa_air_fn_name(air_l_fn);
-        let fn_lbl = xa_be_x64_fn_lbl(fname, fn_lbl_map);
-        let fattrs = xa_air_fn_attrs(air_l_fn);
-        let noguard_p = xa_air_v_has_attr_p(fattrs, "noguard");
-        let entry_aliases = xa_be_x64_fn_entry_aliases(fattrs, None);
-        let blks = xa_air_fn_blocks(air_l_fn);
-        let nblks = xa_air_v_nblks(blks);
-        let bl_res = xa_be_x64_reserve_blk_lbls(nblks, cmod);
-        let blk_lbl_map = head(bl_res);
-        let cmod1 = tail(bl_res);
-        let loc_map = xa_air_ra_res_loc_map(ra_res);
-        let use_cnt_m = xa_be_x64_count_fn_uses(blks, nblks, vmap, xa_air_ra_mfn_vregs(mfn).len());
-        let bjoin_m = xa_be_x64_map_or_nil(xa_be_x64_build_bool_joins(blks, 0, nblks, use_cnt_m, HashMap::new()));
-        let emit_ord = xa_be_x64_partition_cold_order_ex(xa_air_ra_res_order(ra_res), blks, bjoin_m, None, None);
-        let fr0 = xa_be_x64_fr_with_scratch(
-            xa_be_x64_build_frame_opts(air_l_fn, mfn, ra_res, vrep_m, sym("try-frameless")),
-            target
-        );
-        let res0 = xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr0, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, target, clo_self_vids, cmod1, sv_m, td);
-        let need_retry = if al_truthy(&(xa_be_x64_fr_frameless_p(fr0))) {
-            xa_be_x64_ir_uses_neg_rbp_p(head(res0))
-        } else {
-            None
         };
-        let fr = if al_truthy(&(need_retry)) {
-            xa_be_x64_fr_with_scratch(
-                xa_be_x64_build_frame_opts(air_l_fn, mfn, ra_res, vrep_m, sym("force-frame")),
+        let target = if al_truthy(&(is_nhr)) {
+            (if nhr_tgt.is_none() { xa_air_ra_target_x64_for_nhr(target0) } else { nhr_tgt })
+        } else {
+            target0
+        };
+        let eff_nogc = (if (!al_truthy(&(is_nhr))) { nogc_fns } else { (if nogc_fns.is_none() { map_put(HashMap::new(), fn0_name, true) } else { (if nogc_fns.contains_key(fn0_name) { nogc_fns } else { map_put(nogc_fns, fn0_name, true) }) }) });
+        let rm = xa_be_x64_ra_remat_ipra(air_l_fn0, fast_ra_p, check_p, target, eff_nogc, ipra_m);
+        let air_l_fn = nth(0, rm);
+        let mir_res = nth(1, rm);
+        let mfn = nth(0, mir_res);
+        let vmap = nth(1, mir_res);
+        let vrep_m = nth(2, mir_res);
+        let bmap = nth(3, mir_res);
+        let clo_self_vids = nth(4, mir_res);
+        let ra_res = nth(2, rm);
+        let ra_chk = if al_truthy(&(check_p)) {
+            xa_air_ra_check_result(mfn, target, ra_res)
+        } else {
+            vec![true, None]
+        };
+        if (nth(0, ra_chk)).is_none() {
+            xa_air_err(concat("Post-RA check failed in ", concat(xa_air_fn_name(air_l_fn), concat(": ", xa_be_x64_join_errs(nth(1, ra_chk))))))
+        } else {
+            let fname = xa_air_fn_name(air_l_fn);
+            let fn_lbl = xa_be_x64_fn_lbl(fname, fn_lbl_map);
+            let fattrs = xa_air_fn_attrs(air_l_fn);
+            let noguard_p = xa_air_v_has_attr_p(fattrs, "noguard");
+            let entry_aliases = xa_be_x64_fn_entry_aliases(fattrs, None);
+            let blks = xa_air_fn_blocks(air_l_fn);
+            let nblks = xa_air_v_nblks(blks);
+            let bl_res = xa_be_x64_reserve_blk_lbls(nblks, cmod);
+            let blk_lbl_map = head(bl_res);
+            let cmod1 = tail(bl_res);
+            let loc_map = xa_air_ra_res_loc_map(ra_res);
+            let use_cnt_m = xa_be_x64_count_fn_uses(blks, nblks, vmap, xa_air_ra_mfn_vregs(mfn).len());
+            let bjoin_m = xa_be_x64_map_or_nil(xa_be_x64_build_bool_joins(blks, 0, nblks, use_cnt_m, HashMap::new()));
+            let emit_ord = xa_be_x64_partition_cold_order_ex(xa_air_ra_res_order(ra_res), blks, bjoin_m, None, None);
+            let fr0 = xa_be_x64_fr_with_scratch(
+                xa_be_x64_build_frame_opts(air_l_fn, mfn, ra_res, vrep_m, sym("try-frameless")),
                 target
-            )
-        } else {
-            fr0
-        };
-        let res1 = if al_truthy(&(need_retry)) {
-            xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, target, clo_self_vids, cmod1, sv_m, td)
-        } else {
-            res0
-        };
-        let ir_list = head(res1);
-        let new_cmod = tail(res1);
-        let n_vregs = xa_air_ra_mfn_vregs(mfn).len();
-        let n_gc_slots = xa_be_x64_fr_n_tot(fr);
-        let tot_bytes = xa_be_x64_fr_tot_bytes(fr);
-        let pushi0 = xa_be_x64_ir_first_pushi(ir_list);
-        let n_gc_min = if (numberp(pushi0) && (pushi0 < n_gc_slots) && al_truthy(&(xa_cmod_o2_p(cmod1)))) {
-            xa_list_len(xa_be_x64_fr_saved_roots(fr))
-        } else {
-            n_gc_slots
-        };
-        let min_guard = (if al_truthy(&(xa_be_x64_fr_frameless_p(fr))) { 0 } else { al_wrap((tot_bytes + 16)) });
-        let chk = if al_truthy(&(check_p)) {
-            xa_be_x64_check_ir_full(ir_list, xa_be_x64_fr_counted_p(fr), n_gc_min, noguard_p, min_guard)
-        } else {
-            cons(true, None)
-        };
-        if head(chk).is_none() {
-            xa_air_err(concat("Post-emission IR check failed in ", concat(fname, concat(": ", xa_be_x64_join_errs(tail(chk))))))
-        } else {
-            xa_air_ok(
-                vec![
-                    ir_list,
-                    new_cmod,
+            );
+            let res0 = xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr0, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, target, clo_self_vids, cmod1, sv_m, td);
+            let need_retry = if al_truthy(&(xa_be_x64_fr_frameless_p(fr0))) {
+                xa_be_x64_ir_uses_neg_rbp_p(head(res0))
+            } else {
+                None
+            };
+            let fr = if al_truthy(&(need_retry)) {
+                xa_be_x64_fr_with_scratch(
+                    xa_be_x64_build_frame_opts(air_l_fn, mfn, ra_res, vrep_m, sym("force-frame")),
+                    target
+                )
+            } else {
+                fr0
+            };
+            let res1 = if al_truthy(&(need_retry)) {
+                xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, target, clo_self_vids, cmod1, sv_m, td)
+            } else {
+                res0
+            };
+            let ir_list = head(res1);
+            let new_cmod = tail(res1);
+            let n_vregs = xa_air_ra_mfn_vregs(mfn).len();
+            let n_gc_slots = xa_be_x64_fr_n_tot(fr);
+            let tot_bytes = xa_be_x64_fr_tot_bytes(fr);
+            let pushi0 = xa_be_x64_ir_first_pushi(ir_list);
+            let n_gc_min = if (numberp(pushi0) && (pushi0 < n_gc_slots) && al_truthy(&(xa_cmod_o2_p(cmod1)))) {
+                xa_list_len(xa_be_x64_fr_saved_roots(fr))
+            } else {
+                n_gc_slots
+            };
+            let min_guard = (if al_truthy(&(xa_be_x64_fr_frameless_p(fr))) { 0 } else { al_wrap((tot_bytes + 16)) });
+            let chk = if al_truthy(&(check_p)) {
+                xa_be_x64_check_ir_full(ir_list, xa_be_x64_fr_counted_p(fr), n_gc_min, noguard_p, min_guard)
+            } else {
+                cons(true, None)
+            };
+            if head(chk).is_none() {
+                xa_air_err(concat("Post-emission IR check failed in ", concat(fname, concat(": ", xa_be_x64_join_errs(tail(chk))))))
+            } else {
+                xa_air_ok(
                     vec![
-                        n_vregs,
-                        n_gc_slots,
-                        tot_bytes,
-                        xa_air_ra_res_mode(ra_res),
-                        if al_truthy(&(check_p)) {
-                            vec![xa_be_x64_fr_counted_p(fr), n_gc_min, noguard_p, min_guard]
-                        } else {
-                            None
-                        }
+                        ir_list,
+                        new_cmod,
+                        vec![
+                            n_vregs,
+                            n_gc_slots,
+                            tot_bytes,
+                            xa_air_ra_res_mode(ra_res),
+                            if al_truthy(&(check_p)) {
+                                vec![xa_be_x64_fr_counted_p(fr), n_gc_min, noguard_p, min_guard]
+                            } else {
+                                None
+                            }
+                        ]
                     ]
-                ]
-            )
+                )
+            }
         }
     }
 }

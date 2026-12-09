@@ -278,8 +278,79 @@
     (ql/qlora-model-free! sess m)
     (ql/qlora-check-clean! sess)))
 
+;; Absolute value of f64.
+(def- f64abs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Fills a mutable f32-vec from an f64 list.
+(def- fill-f32-ls ((xs (list f64)) (v !f32-vec) (i i64)) -> f32-vec
+  (if (null xs) v
+    (let (((v1 !f32-vec) (put v i (car xs))))
+      (fill-f32-ls (cdr xs) v1 (fx+ i 1)))))
+
+;; True when thunk raises an error.
+(def- raises-p ((thunk (fn () any))) -> bool !try
+  (eq (at (xa-try thunk) 0) 'err))
+
+;; Unconditional pure-host CPU tests for rl-grpo-advantages (overflow safety, NaN propagation, multi-group)
+;; and rl-dpo-pair-weights (f64 parity & fail-closed input validation).
+(def- test-pure-host-rl! () -> bool (!io !try)
+  (let* ((a-norm (rl/rl-grpo-advantages (list 1.0 0.25 -0.5 0.75) 4))
+         (a-huge (rl/rl-grpo-advantages (list 1e200 -1e200) 2))
+         (a-dmax (rl/rl-grpo-advantages (list 1e308 1e308) 2))
+         (a-dmix (rl/rl-grpo-advantages (list 1.7e308 -1.7e308 -1.7e308) 3))
+         (a-dovf (rl/rl-grpo-advantages (list 1e308 1e308 -1e308 5.0) 4))
+         (a-const (rl/rl-grpo-advantages (list 5.0 5.0 5.0) 3))
+         (a-multi (rl/rl-grpo-advantages (list 1.0 3.0 10.0 20.0) 2))
+         (a-nan (rl/rl-grpo-advantages (list 1.0 (f64/ 0.0 0.0) 2.0 3.0) 2))
+         (a-inf (rl/rl-grpo-advantages (list 1.0 (f64/ 1.0 0.0) 2.0 3.0) 2))
+         (v-pt (fill-f32-ls (list -9.0 -0.5 -0.3 -9.0 -1.2 -0.8) (f32-vec-make 6 0.0) 0))
+         (v-pr (fill-f32-ls (list -9.0 -0.9 -0.6 -9.0 -1.0 -0.7) (f32-vec-make 6 0.0) 0))
+         (tgts (list -100 5 6 -100 7 8))
+         (dpo-ok (rl/rl-dpo-pair-weights v-pt v-pr tgts 3 1 0.2))
+         (wv (nth 5 dpo-ok)))
+    (check! "grpo-adv normal group parity" (and (fx= (length a-norm) 4)
+                                                (f64= (nth 0 a-norm)
+                                                      (f64/ 0.625 (f64+ (f64sqrt 0.328125) 0.000001)))))
+    (check! "grpo-adv 1e200/-1e200 overflow-safe" (and (f64< (f64abs (f64- (nth 0 a-huge) 1.0)) 1e-9)
+                                                       (f64< (f64abs (f64+ (nth 1 a-huge) 1.0)) 1e-9)))
+    (check! "grpo-adv 1e308/1e308 sum-overflow-safe" (and (f64= (nth 0 a-dmax) 0.0) (f64= (nth 1 a-dmax) 0.0)))
+    (check! "grpo-adv 1.7e308/-1.7e308/-1.7e308 overflow-safe"
+            (and (f64< (f64abs (f64- (nth 0 a-dmix) (f64sqrt 2.0))) 1e-12)
+                 (f64< (f64abs (f64+ (nth 1 a-dmix) (f64/ 1.0 (f64sqrt 2.0)))) 1e-12)
+                 (f64< (f64abs (f64+ (nth 2 a-dmix) (f64/ 1.0 (f64sqrt 2.0)))) 1e-12)))
+    (check! "grpo-adv 1e308 sum-overflow mixed finite"
+            (and (num/f64-finite-p (nth 0 a-dovf)) (num/f64-finite-p (nth 2 a-dovf))
+                 (f64> (nth 0 a-dovf) 0.0) (f64< (nth 2 a-dovf) 0.0)))
+    (check! "grpo-adv constant group zero" (and (f64= (nth 0 a-const) 0.0) (f64= (nth 2 a-const) 0.0)))
+    (check! "grpo-adv multi-group order" (and (fx= (length a-multi) 4)
+                                              (f64< (nth 0 a-multi) 0.0) (f64> (nth 1 a-multi) 0.0)
+                                              (f64< (nth 2 a-multi) 0.0) (f64> (nth 3 a-multi) 0.0)))
+    (check! "grpo-adv NaN propagates" (and (not (num/f64-finite-p (nth 0 a-nan)))
+                                           (num/f64-finite-p (nth 2 a-nan))
+                                           (num/f64-finite-p (nth 3 a-nan))))
+    (check! "grpo-adv Inf propagates" (and (not (num/f64-finite-p (nth 0 a-inf)))
+                                           (num/f64-finite-p (nth 2 a-inf))
+                                           (num/f64-finite-p (nth 3 a-inf))))
+    (check! "dpo-pair-weights valid parity" (and (num/f64-finite-p (nth 0 dpo-ok))
+                                                 (f64= (f64 (at wv 0)) 0.0)
+                                                 (f64> (f64 (at wv 1)) 0.0)
+                                                 (f64< (f64 (at wv 4)) 0.0)))
+    (check! "dpo-pair-weights rejects n-pairs<=0"
+            (raises-p (lambda () (rl/rl-dpo-pair-weights v-pt v-pr tgts 3 0 0.2))))
+    (check! "dpo-pair-weights rejects seq<=0"
+            (raises-p (lambda () (rl/rl-dpo-pair-weights v-pt v-pr tgts 0 1 0.2))))
+    (check! "dpo-pair-weights rejects negative beta"
+            (raises-p (lambda () (rl/rl-dpo-pair-weights v-pt v-pr tgts 3 1 -0.1))))
+    (check! "dpo-pair-weights rejects NaN beta"
+            (raises-p (lambda () (rl/rl-dpo-pair-weights v-pt v-pr tgts 3 1 (f64/ 0.0 0.0)))))
+    (check! "dpo-pair-weights rejects short buffer"
+            (raises-p (lambda () (rl/rl-dpo-pair-weights v-pt v-pr tgts 3 2 0.2))))
+    t))
+
 ;; CLI entrypoint: runs unconditional DPO/GRPO parity + rollout tests plus optional --ckpt-dir 32L smoke.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (test-pure-host-rl!)
   (let* ((args (sys-argv))
          (rtbin (let ((c0 (arg-or args "--rt" "")))
              (if (fx> (len c0) 0) c0
