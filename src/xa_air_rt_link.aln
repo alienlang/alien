@@ -626,9 +626,23 @@
       ((equal op "h.clo.new")
        (let ((acc1 (if (fx> (xa-list-len args) 1) (cons "rt_alloc_clo" acc) acc)))
          (xa-air-rt-shake-add-clo-ref (xa-air-v-callee-name args) acc1)))
-      ((equal op "h.const")
-       (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
-         (cons (let ((a0 (xa-air-v-op-arg1 (car args)))) (if (stringp a0) a0 (str a0))) acc)
+      ((or (equal op "h.const") (equal op "l.const"))
+       (if (pairp args)
+         (let ((tg (xa-air-v-op-tag (car args)))
+               (v (xa-air-v-op-arg1 (car args))))
+           (cond
+             ((eq tg 'imm-sym) (cons (if (stringp v) v (str v)) acc))
+             ((and (eq tg 'imm-i) (numberp v) (not (f64p v)) (not (xa-air-rt-fixnum-fits-p v))
+                   (or (equal op "h.const")
+                       (let ((ds (xa-air-inst-dsts ins)))
+                         (and (pairp ds) (equal (nth 1 (car ds)) "val")))))
+              (cons "rt_cstr_to_num" acc))
+             ((eq tg 'imm-data)
+              (let ((ds (if (stringp v) v (str v))))
+                (if (and (fx>= (len ds) 3) (equal (sub ds 0 3) "bi_"))
+                  (cons "rt_cstr_to_num" acc)
+                  acc)))
+             (t acc)))
          acc))
       ((equal op "h.arena.enter") (cons "rt_arena_enter" acc))
       ((equal op "h.arena.exit") (cons "rt_arena_exit" (cons "rt_arena_exit_mv" acc)))
@@ -698,6 +712,184 @@
     (let ((blks (xa-air-fn-blocks (car fns))))
       (xa-air-rt-shake-scan-mod-fns (cdr fns)
         (xa-air-rt-shake-scan-blks blks 0 (xa-air-v-nblks blks) acc)))))
+
+;; True when integer `n` fits in a 61-bit tagged fixnum without needing a `xbig_*` / `rt_cstr_to_num` slot.
+(def- xa-air-rt-fixnum-fits-p (n)
+  (and (numberp n) (not (f64p n)) (>= n -1152921504606846976) (<= n 1152921504606846975)))
+
+;; True when float literal string `s` lowers to static IEEE-754 bits (hex or special inf/nan) rather than `rt_b_f64`.
+(def- xa-air-rt-f64-static-str-p (s)
+  (or (xa-air-hex-imm-p s)
+      (let ((low (string-downcase s)))
+        (or (equal low "inf") (equal low "+inf") (equal low "-inf") (equal low "nan")))))
+
+;; Push elements of vector `v` onto quote-root worklist `stk` at init-frame slot `slot`.
+(def- xa-air-rt-qval-push-vec (v i slot stk)
+  (if (fx< i 0)
+    stk
+    (xa-air-rt-qval-push-vec v (fx- i 1) slot (cons (cons slot (vec-ref v i)) stk))))
+
+;; Push every element of proper list `xs` onto quote-root worklist `stk` at `slot`.
+(def- xa-air-rt-qval-push-elems (xs slot stk)
+  (if (null xs)
+    stk
+    (xa-air-rt-qval-push-elems (cdr xs) slot (cons (cons slot (car xs)) stk))))
+
+;; Push every car and non-nil tail of proper or improper list `xs` onto quote-root worklist `stk` at `slot`,
+;; preserving dotted `__xa_vec_lit` / `__xa_map_lit` tails as single values (matching `xa-be-a64-q-list-split`).
+(def- xa-air-rt-qval-push-list (xs slot stk)
+  (cond
+    ((null xs) stk)
+    ((and (pairp xs) (symbolp (car xs))
+          (let ((hd (str (car xs)))) (or (equal hd "__xa_vec_lit") (equal hd "__xa_map_lit"))))
+     (cons (cons slot xs) stk))
+    ((pairp xs) (xa-air-rt-qval-push-list (cdr xs) slot (cons (cons slot (car xs)) stk)))
+    (t (cons (cons slot xs) stk))))
+
+;; Push every key and value of compile-time map `m` onto quote-root worklist `stk` at `slot`.
+(def- xa-air-rt-qval-push-map (ks m slot stk)
+  (if (null ks)
+    stk
+    (let ((k (car ks)))
+      (xa-air-rt-qval-push-map (cdr ks) m slot
+        (cons (cons slot k) (cons (cons slot (map-get m k)) stk))))))
+
+;; Walk quote-root worklist `stk` of `(slot . datum)` pairs, accumulating a 5-bit requirement bitmask:
+;; 1=f64 (`rt_b_f64`), 2=bigint (`rt_cstr_to_num`), 4=map (`rt_b_map_from_pairs`),
+;; 8=wide-vec (`rt_w2p_alloc_vec_nil`), 16=cons (`rt_b_cons`).
+(def- xa-air-rt-scan-qval-loop (stk flags)
+  (if (null stk)
+    flags
+    (let* ((it (car stk))
+           (rem (cdr stk))
+           (slot (car it))
+           (x (cdr it)))
+      (cond
+        ((null x) (xa-air-rt-scan-qval-loop rem flags))
+        ((f64p x) (xa-air-rt-scan-qval-loop rem (fxor flags 1)))
+        ((numberp x)
+         (xa-air-rt-scan-qval-loop rem (if (xa-air-rt-fixnum-fits-p x) flags (fxor flags 2))))
+        ((or (stringp x) (symbolp x)) (xa-air-rt-scan-qval-loop rem flags))
+        ((mapp x)
+         (xa-air-rt-scan-qval-loop (xa-air-rt-qval-push-map (map-keys x) x slot rem) (fxor flags 4)))
+        ((vecp x)
+         (let* ((n (vec-len x))
+                (staged (or (fx= n 0) (xa-init-qvec-staged-p slot n)))
+                (slot1
+                  (cond
+                    ((fx= n 0) slot)
+                    (staged (fx+ slot n))
+                    (t (fx+ slot 1))))
+                (f1 (if staged flags (fxor flags 8))))
+           (xa-air-rt-scan-qval-loop (xa-air-rt-qval-push-vec x (fx- n 1) slot1 rem) f1)))
+        ((pairp x)
+         (let ((hd (car x)))
+           (cond
+             ((and (symbolp hd) (equal (str hd) "__xa_map_lit"))
+              (xa-air-rt-scan-qval-loop (cons (cons slot (cdr x)) rem) (fxor flags 4)))
+             ((and (symbolp hd) (equal (str hd) "__xa_vec_lit"))
+              (let* ((elems (cdr x))
+                     (n (xa-list-len elems))
+                     (staged (or (fx= n 0) (xa-init-qvec-staged-p slot n)))
+                     (slot1
+                       (cond
+                         ((fx= n 0) slot)
+                         (staged (fx+ slot n))
+                         (t (fx+ slot 1))))
+                     (f1 (if staged flags (fxor flags 8))))
+                (xa-air-rt-scan-qval-loop (xa-air-rt-qval-push-elems elems slot1 rem) f1)))
+             (t
+              (let ((s1 (fx+ slot 1)))
+                (xa-air-rt-scan-qval-loop
+                  (xa-air-rt-qval-push-list (cdr x) s1 (cons (cons s1 (car x)) rem))
+                  (fxor flags 16)))))))
+        (t (xa-air-rt-scan-qval-loop rem flags))))))
+
+;; Convert a quote-requirement bitmask `flags` into exact runtime initializer roots onto `acc`.
+(def xa-air-rt-qflags-to-roots (flags f64-p acc)
+  (let* ((a0 (if (and f64-p (not (fx= (fxand flags 1) 0))) (cons "rt_b_f64" acc) acc))
+         (a1 (if (not (fx= (fxand flags 2) 0)) (cons "rt_cstr_to_num" a0) a0))
+         (a2 (if (not (fx= (fxand flags 4) 0)) (cons "rt_b_map_from_pairs" a1) a1))
+         (a3 (if (not (fx= (fxand flags 8) 0)) (cons "rt_w2p_alloc_vec_nil" a2) a2)))
+    (if (not (fx= (fxand flags 16) 0)) (cons "rt_b_cons" a3) a3)))
+
+;; Accumulate quote-requirement bitmask across `(qid . datum)` entries `quos`.
+(def- xa-air-rt-scan-quos-flags (quos flags)
+  (if (null quos)
+    flags
+    (xa-air-rt-scan-quos-flags (cdr quos)
+      (xa-air-rt-scan-qval-loop (list (cons 0 (cdr (car quos)))) flags))))
+
+;; Scan `(qid . datum)` quote entries `quos` and prepend only the runtime initializer helpers they actually need.
+(def xa-air-rt-scan-quos-roots (quos f64-p acc)
+  (if (null quos)
+    acc
+    (xa-air-rt-qflags-to-roots (xa-air-rt-scan-quos-flags quos 0) f64-p acc)))
+
+;; Accumulate quote-requirement bitmask across AIR module `(data name kind payload)` entries `ds`.
+(def- xa-air-rt-scan-mod-data-flags (ds flags)
+  (if (null ds)
+    flags
+    (let* ((d (car ds))
+           (kd (nth 1 d))
+           (pl (nth 2 d)))
+      (cond
+        ((equal kd "bigint") (xa-air-rt-scan-mod-data-flags (cdr ds) (fxor flags 2)))
+        ((equal kd "f64")
+         (let ((s (if (f64p pl) (f64->str pl) (str pl))))
+           (xa-air-rt-scan-mod-data-flags (cdr ds)
+             (if (xa-air-rt-f64-static-str-p s) flags (fxor flags 1)))))
+        ((equal kd "map")
+         (xa-air-rt-scan-mod-data-flags (cdr ds)
+           (xa-air-rt-scan-qval-loop (list (cons 0 pl)) (fxor flags 4))))
+        ((or (equal kd "pair") (equal kd "vec"))
+         (xa-air-rt-scan-mod-data-flags (cdr ds)
+           (xa-air-rt-scan-qval-loop (list (cons 0 pl)) flags)))
+        (t (xa-air-rt-scan-mod-data-flags (cdr ds) flags))))))
+
+;; Scan AIR module data `ds` and prepend only the runtime initializer helpers required by bigint/f64/quote entries.
+(def xa-air-rt-scan-mod-data-roots (ds f64-p acc)
+  (if (null ds)
+    acc
+    (xa-air-rt-qflags-to-roots (xa-air-rt-scan-mod-data-flags ds 0) f64-p acc)))
+
+;; True when any operand in `ops` is a non-static `imm-f` literal that x86-64 codegen lowers via `rt_b_f64`.
+(def- xa-air-rt-ops-has-immf-p (ops)
+  (cond
+    ((null ops) nil)
+    ((let ((op (car ops)))
+       (and (eq (xa-air-v-op-tag op) 'imm-f)
+            (not (xa-air-rt-f64-static-str-p (str (xa-air-v-op-arg1 op))))))
+     t)
+    (t (xa-air-rt-ops-has-immf-p (cdr ops)))))
+
+;; True when any instruction in block `insts[i..n)` holds a non-static `imm-f` operand.
+(def- xa-air-rt-insts-has-immf-p (insts i n)
+  (cond
+    ((fx>= i n) nil)
+    ((xa-air-rt-ops-has-immf-p (xa-air-inst-args (xa-air-v-inst-at insts i))) t)
+    (t (xa-air-rt-insts-has-immf-p insts (fx+ i 1) n))))
+
+;; True when any block in `blks[i..n)` holds a non-static `imm-f` operand.
+(def- xa-air-rt-blks-has-immf-p (blks i n)
+  (cond
+    ((fx>= i n) nil)
+    ((let* ((blk (xa-air-v-blk-at blks i))
+            (insts (xa-air-blk-insts blk))
+            (tm (xa-air-blk-term blk)))
+       (or (xa-air-rt-insts-has-immf-p insts 0 (xa-air-v-ninsts insts))
+           (and (not (null tm)) (xa-air-rt-ops-has-immf-p (xa-air-term-args tm)))))
+     t)
+    (t (xa-air-rt-blks-has-immf-p blks (fx+ i 1) n))))
+
+;; True when any AIR function in `fns` references a non-static inline `imm-f` operand (needing `rt_b_f64` on x86-64).
+(def xa-air-rt-scan-fns-immf-p (fns)
+  (cond
+    ((null fns) nil)
+    ((let ((blks (xa-air-fn-blocks (car fns))))
+       (xa-air-rt-blks-has-immf-p blks 0 (xa-air-v-nblks blks)))
+     t)
+    (t (xa-air-rt-scan-fns-immf-p (cdr fns)))))
 
 ;; Maps each (entry ...) alias label back to its canonical defining routine name.
 (def xa-air-rt-shake-collect-entry-names (names canon alias-m)
@@ -824,6 +1016,9 @@
              (xa-air-rt-raw-scan-body rem target bclo-tbl
                (if (null h) (cons form acc) (cons (car (cdr h)) (cons form acc)))))
            (xa-air-rt-raw-scan-body rem target bclo-tbl acc)))
+        ((f64p form)
+         (xa-air-rt-raw-scan-body rem target bclo-tbl
+           (if (equal target "x86-64") (cons "rt_b_f64" acc) acc)))
         ((not (pairp form))
          (xa-air-rt-raw-scan-body rem target bclo-tbl acc))
         ((not (xa-air-proper-list-p form))
@@ -893,6 +1088,9 @@
               (let ((nm (xa-air-rt-lbl-str (nth 1 form))))
                 (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr (cdr form)) rem) target bclo-tbl
                   (if (stringp nm) (cons nm acc) acc))))
+             ((equal hd "f")
+              (xa-air-rt-raw-scan-body rem target bclo-tbl
+                (if (equal target "x86-64") (cons "rt_b_f64" acc) acc)))
              ((equal hd "trap")
               (let ((kind (xa-air-rt-kw-str (nth 1 form))))
                 (xa-air-rt-raw-scan-body rem target bclo-tbl
@@ -1027,6 +1225,34 @@
     ("rt_lib_stop_threads" . "rt_lib_stop_threads_nopar")
     ("rt_lib_actor_detach" . "rt_lib_actor_detach_nopar")))
 
+;; Zero-stub standalone ELF aliases resolved directly to their alternative routine addresses on x86-64 (or via
+;; branch stubs on AArch64) when parallelism, compile-daemon hooks, or `apply` are unreachable.
+(def xa-air-rt-zero-stub-alts ()
+  '(("rt_sb_unlock_locks" . "rt_sb_unlock_locks_nopar")
+    ("rt_cli_run_comp_daemon" . "rt_cli_no_comp_daemon")
+    ("rt_apply_list" . "rt_apply_list_plain")))
+
+;; True when any runtime symbol reference can invoke variadic `apply` (`rt_b_apply` / `rt_apply_tp`).
+(def xa-air-rt-refs-use-apply-p (refs)
+  (cond
+    ((null refs) nil)
+    ((let ((nm (car refs)))
+       (and (stringp nm)
+            (or (equal nm "rt_b_apply") (equal nm "rt_apply_tp")
+                (equal nm "rt_clo_apply") (equal nm "rt_w1s_apply"))))
+     t)
+    (t (xa-air-rt-refs-use-apply-p (cdr refs)))))
+
+;; Build the compact standalone ELF alias list from user refs, extra roots, and compile-daemon export presence.
+(def xa-air-rt-compact-elf-alts (u-refs extra-roots daemon-p)
+  (let* ((a0 (xa-air-rt-standalone-jit-alts))
+         (par-p (or (xa-air-rt-refs-use-par-p u-refs) (xa-air-rt-refs-use-par-p extra-roots)))
+         (a1 (if par-p a0 (cons (cons "rt_sb_unlock_locks" "rt_sb_unlock_locks_nopar") a0)))
+         (a2 (if (or par-p (xa-air-rt-refs-use-apply-p u-refs) (xa-air-rt-refs-use-apply-p extra-roots))
+               a1
+               (cons (cons "rt_apply_list" "rt_apply_list_plain") a1))))
+    (if daemon-p a2 (cons (cons "rt_cli_run_comp_daemon" "rt_cli_no_comp_daemon") a2))))
+
 ;; Combined compact alternative list (JIT + no-par + no-closure-call arity stub) for stub emission in object backends.
 (def xa-air-rt-compact-all-alts ()
   (cons (cons "rt_err_arity_clo" "rt_err_arity")
@@ -1093,12 +1319,16 @@
                 (xa-rev-prepend core-roots (xa-rev-prepend extra-roots u-refs))
                 (xa-rev-prepend err-roots (xa-rev-prepend core-roots (xa-rev-prepend extra-roots u-refs)))))
          (alts (cond
+                 ((and (pairp link-mode) (eq (car link-mode) 'compact)) (cdr link-mode))
                  (cl-p
                   (let* ((a0 (if (or (xa-air-rt-refs-use-par-p u-refs) (xa-air-rt-refs-use-par-p extra-roots))
                                (xa-air-rt-standalone-jit-alts)
                                (xa-append-fast (xa-air-rt-standalone-jit-alts) (xa-air-rt-compact-nopar-alts)))))
                     (if cl-clo-p a0 (cons (cons "rt_err_arity_clo" "rt_err_arity") a0))))
-                 ((eq link-mode 'compact) (xa-air-rt-standalone-jit-alts))
+                 ((eq link-mode 'compact)
+                  (if (or (xa-air-rt-refs-use-par-p u-refs) (xa-air-rt-refs-use-par-p extra-roots))
+                    (xa-air-rt-standalone-jit-alts)
+                    (xa-append-fast (xa-air-rt-standalone-jit-alts) (xa-air-rt-compact-nopar-alts))))
                  (t nil)))
          (alias-m (if (null alts) alias-m0 (cdr (xa-air-rt-standalone-jit-aliases alts nil alias-m0))))
          (bclo-tbl (xa-air-rt-bclo-table))

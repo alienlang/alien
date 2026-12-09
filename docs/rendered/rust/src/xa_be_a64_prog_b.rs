@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 137 fns, 0 structs | 8 effectful]
+// [Alien pure view (rust) | 145 fns, 0 structs | 8 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -23,15 +23,20 @@ pub fn xa_be_a64_trampoline_ir() -> Val {
     xa_be_a64_trampoline_ir_opts(None)
 }
 
-/// Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher.
-pub fn xa_be_a64_trampoline_ir_opts(cli_main_p: Val) -> Val {
+/// Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher and optional HW leaves.
+pub fn xa_be_a64_trampoline_ir_shaken(cli_main_p: Val, shani_p: Val, crc32c_p: Val) -> Val {
     xa_append_fast(
         xa_be_a64_tramp_start_ir_opts(cli_main_p),
         xa_append_fast(
             xa_be_a64_tramp_core_ir(),
-            xa_append_fast(xa_be_a64_tramp_try_ir(), xa_be_a64_tramp_sb_ir())
+            xa_append_fast(xa_be_a64_tramp_try_ir(), xa_be_a64_tramp_sb_ir_opts(shani_p, crc32c_p))
         )
     )
+}
+
+/// Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher.
+pub fn xa_be_a64_trampoline_ir_opts(cli_main_p: Val) -> Val {
+    xa_be_a64_trampoline_ir_shaken(cli_main_p, true, true)
 }
 
 /// Pure AArch64 initializer helpers (syms, bigs, quotes) without x86 codegen
@@ -786,7 +791,6 @@ fn xa_be_a64_extra_roots_opts(cmod0c: Val, bclo_flbls: Val, uses_jit_p: Val, cli
         "rt_fatal_str",
         "rt_b_vec",
         "rt_rem_slot",
-        "rt_w2p_alloc_vec_nil",
         "rt_arena_unwind_to",
         "rt_arena_unwind_to_depth",
         "rt_sigaction_ign_pipe",
@@ -831,11 +835,7 @@ fn xa_be_a64_extra_roots_opts(cmod0c: Val, bclo_flbls: Val, uses_jit_p: Val, cli
     };
     let r0 = xa_rev_prepend(bclo_flbls, jit_roots);
     let r1 = (if xa_cmod_xcmbigord(cmod0c).is_none() { r0 } else { cons("rt_cstr_to_num", r0) });
-    let r2 = if xa_cmod_xcmquos(cmod0c).is_none() {
-        r1
-    } else {
-        cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_cstr_to_num", r1)))
-    };
+    let r2 = xa_air_rt_scan_quos_roots(xa_cmod_xcmquos(cmod0c), None, r1);
     r2
 }
 
@@ -866,7 +866,131 @@ pub fn xa_be_a64_unused_jit_cli_stubs(rt_mod: Val) -> Val {
     } else {
         s1
     };
-    xa_be_a64_standalone_jit_stubs(xa_air_rt_standalone_jit_alts(), fns, s2)
+    let alts = xa_append_fast(xa_air_rt_standalone_jit_alts(), xa_air_rt_zero_stub_alts());
+    xa_be_a64_standalone_jit_stubs(alts, fns, s2)
+}
+
+/// Collect all string relocation target labels from one AArch64 chunk relocation list `rels` into `m`.
+// local
+fn xa_be_a64_collect_rels_lbls(rels: Val, m: Val) -> Val {
+    if rels.is_none() {
+        m
+    } else {
+        let lbl = nth(2, head(rels));
+        xa_be_a64_collect_rels_lbls(tail(rels), (if stringp(lbl) { xa_sb_put(lbl, true, m) } else { m }))
+    }
+}
+
+/// Collect all string relocation target labels across packed AArch64 code chunks `chunks` into `m`.
+// local
+fn xa_be_a64_collect_chunks_rel_lbls(chunks: Val, m: Val) -> Val {
+    if chunks.is_none() {
+        m
+    } else {
+        xa_be_a64_collect_chunks_rel_lbls(tail(chunks), xa_be_a64_collect_rels_lbls(nth(2, head(chunks)), m))
+    }
+}
+
+/// Collect all string target labels referenced by `(addr lbl)` entries in AArch64 user data `udata` into `m`.
+// local
+fn xa_be_a64_collect_udata_lbls(udata: Val, m: Val) -> Val {
+    if udata.is_none() {
+        m
+    } else {
+        let it = head(udata);
+        if (pairp(it) && al_eq(head(it), sym("addr")) && stringp(nth(1, it))) {
+            xa_be_a64_collect_udata_lbls(tail(udata), xa_sb_put(nth(1, it), true, m))
+        } else {
+            xa_be_a64_collect_udata_lbls(tail(udata), m)
+        }
+    }
+}
+
+/// True when AArch64 runtime `.data` label `nm` must be retained for `live-lbls`.
+// local
+fn xa_be_a64_rt_data_keep_lbl_p(nm: Val, live_lbls: Val) -> Val {
+    al_or(
+        xa_sb_has_p(nm, live_lbls),
+        || al_or(
+            xa_rt_bss_buffer_p(nm),
+            || (
+                (nm == "rt_jit_symtab") ||
+                (
+                    (nm.len() >= 7) &&
+                    ((&nm[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_clo_")
+                )
+            )
+        )
+    )
+}
+
+/// Merge an incoming AArch64 alignment directive `it` onto `pend-align`, keeping `'align16` over `'align8`.
+// local
+fn xa_be_a64_merge_align(pend_align: Val, it: Val) -> Val {
+    if ((!pend_align.is_none()) && al_eq(head(pend_align), sym("align16"))) {
+        pend_align
+    } else {
+        it
+    }
+}
+
+/// Shake canonical AArch64 runtime `.data` directives `xs` against referenced label map `live-lbls`, always preserving
+/// the GC root range (`a64_static_roots_start`/`rt_static_roots_start..rt_static_roots_end`), the 416-byte `--gc-size`
+/// anchor block (`rt_cli_argc..rt_peer_lock`), `rt_clo_*` closures, and `rt_jit_symtab`.
+// local
+fn xa_be_a64_shake_rt_data_loop(xs: Val, live_lbls: Val, pin: Val, keep: Val, pend_align: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let it = head(xs);
+        let op = (if pairp(it) { head(it) } else { None });
+        if (al_eq(op, sym("align8")) || al_eq(op, sym("align16"))) {
+            if (!pin.is_none()) {
+                xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, pin, keep, None, cons(it, acc))
+            } else {
+                xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, None, keep, xa_be_a64_merge_align(pend_align, it), acc)
+            }
+        } else if al_eq(op, sym("lbl")) {
+            let nm = nth(1, it);
+            let acc_a = (if pend_align.is_none() { acc } else { cons(pend_align, acc) });
+            if al_eq(pin, sym("roots")) {
+                if (nm == "rt_static_roots_end") {
+                    xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, None, None, None, cons(it, acc_a))
+                } else {
+                    xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, sym("roots"), true, None, cons(it, acc_a))
+                }
+            } else if al_eq(pin, sym("semi")) {
+                if (nm == "rt_peer_lock") {
+                    xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, None, true, None, cons(it, acc_a))
+                } else {
+                    xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, sym("semi"), true, None, cons(it, acc_a))
+                }
+            } else if ((nm == "a64_static_roots_start") || (nm == "rt_static_roots_start")) {
+                xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, sym("roots"), true, None, cons(it, acc_a))
+            } else if (nm == "rt_cli_argc") {
+                xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, sym("semi"), true, None, cons(it, acc_a))
+            } else if al_truthy(&(xa_be_a64_rt_data_keep_lbl_p(nm, live_lbls))) {
+                xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, None, true, None, cons(it, acc_a))
+            } else {
+                xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, None, None, None, acc)
+            }
+        } else if al_truthy(&(keep)) {
+            xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, pin, true, pend_align, cons(it, acc))
+        } else {
+            xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, pin, None, pend_align, acc)
+        }
+    }
+}
+
+/// Assemble AArch64 static runtime `.data` shaken directly by referenced label map `live-lbls` (full layout for JIT hosts).
+// local
+fn xa_be_a64_rt_data_shaken(bclo_refs: Val, jit_syms: Val, live_lbls: Val) -> Val {
+    let base = xa_be_a64_rt_data_for_opts(bclo_refs, jit_syms);
+    if ((!jit_syms.is_none()) || live_lbls.is_none()) {
+        base
+    } else {
+        xa_be_a64_shake_rt_data_loop(base, live_lbls, None, None, None, None)
+    }
 }
 
 /// Route the original ABI entries to any standalone alternatives retained by the runtime walk.
@@ -933,7 +1057,19 @@ pub fn xa_be_a64_finish_elf_from_user_opts(u_chunks: Val, top_chunks: Val, cmod0
         xa_be_a64_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf))
     };
     let jit_stubs = (if al_truthy(&(uses_jit_p)) { None } else { xa_be_a64_unused_jit_cli_stubs(rt_mod) });
-    let pfx_ir = xa_append_fast(xa_be_a64_trampoline_ir_opts(xa_air_m4b_main_export_p(cmod0c)), jit_stubs);
+    let cli_main_p = (if (!al_truthy(&(uses_jit_p))) { xa_air_m4b_main_export_p(cmod0c) } else { None });
+    let rt_refs = if al_truthy(&(uses_jit_p)) {
+        None
+    } else {
+        xa_be_a64_collect_chunks_rel_lbls(rt_chunks, xa_be_a64_collect_chunks_rel_lbls(u_chunks, HashMap::new()))
+    };
+    let shani_p = if al_truthy(&(uses_jit_p)) {
+        uses_jit_p
+    } else {
+        xa_sb_has_p("rt_sha256_blocks_shani", rt_refs)
+    };
+    let crc32c_p = (if al_truthy(&(uses_jit_p)) { uses_jit_p } else { xa_sb_has_p("rt_crc32c_hw", rt_refs) });
+    let pfx_ir = xa_append_fast(xa_be_a64_trampoline_ir_shaken(cli_main_p, shani_p, crc32c_p), jit_stubs);
     let pfx_chunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(pfx_ir, 0, xa_be_a64_stream_new(0, None)));
     let init_chunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(init_ir, 0, xa_be_a64_stream_new(0, None)));
     let jit_syms = if al_truthy(&(uses_jit_p)) {
@@ -952,7 +1088,12 @@ pub fn xa_be_a64_finish_elf_from_user_opts(u_chunks: Val, top_chunks: Val, cmod0
     };
     let code_chunks = cons(pfx_chunk, xa_append_fast(rt_chunks, xa_append_fast(u_chunks, cons(init_chunk, top_chunks))));
     let udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_pooled(modf), None);
-    let rt_data = xa_be_a64_rt_data_for_opts(bclo_refs_f, jit_syms);
+    let live_lbls = if al_truthy(&(uses_jit_p)) {
+        None
+    } else {
+        xa_be_a64_collect_udata_lbls(udata, xa_be_a64_collect_chunks_rel_lbls(cons(pfx_chunk, cons(init_chunk, top_chunks)), rt_refs))
+    };
+    let rt_data = xa_be_a64_rt_data_shaken(bclo_refs_f, jit_syms, live_lbls);
     let jit_note_p = if al_truthy(&(uses_jit_p)) {
         xa_str_in_list_p("xa-jit-compile", xa_export_names_for(modf))
     } else {
@@ -1004,12 +1145,13 @@ pub fn xa_be_a64_merge_top_fused(top_res: Val, mpl: Val, new_id: Val) -> Val {
 /// Select the full raw runtime for JIT. Otherwise trim routines and data, preserving the diagnostics
 /// of unbacked JIT calls and adding a worker entry only if its launching routine is reachable.
 // local
-fn xa_be_a64_elf_rt_plan(uses_jit_p: Val, refs: Val, roots: Val, bclo_refs: Val) -> Val {
+fn xa_be_a64_elf_rt_plan(uses_jit_p: Val, refs: Val, roots: Val, bclo_refs: Val, daemon_p: Val) -> Val {
     if al_truthy(&(uses_jit_p)) {
         xa_air_rt_full_raw_and_lbl_map_for("aarch64")
     } else {
         let extra_roots = xa_air_m4b_unbacked_jit_roots(refs, bclo_refs, roots, true);
-        let raw = xa_air_rt_shaken_raw_from_refs_opts("aarch64", refs, extra_roots, sym("compact"), None);
+        let link_mode = cons(sym("compact"), xa_air_rt_compact_elf_alts(refs, extra_roots, daemon_p));
+        let raw = xa_air_rt_shaken_raw_from_refs_opts("aarch64", refs, extra_roots, link_mode, None);
         let names = xa_air_rt_rform_names_map(nth(1, raw), HashMap::new());
         let live = if (al_truthy(&(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", names))) &&
                 (!(al_truthy(&(xa_sb_has_p("rt_sandbox_worker_main", names)))))) {
@@ -1017,7 +1159,7 @@ fn xa_be_a64_elf_rt_plan(uses_jit_p: Val, refs: Val, roots: Val, bclo_refs: Val)
                 "aarch64",
                 refs,
                 cons("rt_sandbox_worker_main", extra_roots),
-                sym("compact"),
+                link_mode,
                 None
             )
         } else {
@@ -1162,7 +1304,7 @@ pub fn xa_be_a64_build_elf_from_cmod_tgt(cmod0: Val, prof: Val) -> Val {
             let uses_jit_p = nth(4, mpl);
             let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
             let extra_roots = xa_be_a64_extra_roots_opts(cmod0c, bclo_flbls, uses_jit_p, xa_air_m4b_main_export_p(cmod0c));
-            let rt_pr = xa_be_a64_elf_rt_plan(uses_jit_p, u_refs, extra_roots, bclo_refs0);
+            let rt_pr = xa_be_a64_elf_rt_plan(uses_jit_p, u_refs, extra_roots, bclo_refs0, xa_air_m4b_daemon_export_p(cmod0c));
             xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p, bclo_refs0, rt_pr, top_fn, fn_lbl_mapp)
         }
     } else {
@@ -1227,7 +1369,7 @@ pub fn xa_be_a64_build_elf_from_cmod_tgt(cmod0: Val, prof: Val) -> Val {
         );
         let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
         let extra_roots = xa_be_a64_extra_roots_opts(cmod0c, bclo_flbls, uses_jit_p, xa_air_m4b_main_export_p(cmod0c));
-        let rt_pr = xa_be_a64_elf_rt_plan(uses_jit_p, refs, extra_roots, bclo_refs0);
+        let rt_pr = xa_be_a64_elf_rt_plan(uses_jit_p, refs, extra_roots, bclo_refs0, xa_air_m4b_daemon_export_p(cmod0c));
         xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p, bclo_refs0, rt_pr, top_fn, fn_lbl_map)
     }
 }

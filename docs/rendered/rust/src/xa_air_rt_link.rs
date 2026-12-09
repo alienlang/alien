@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 143 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 162 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -14,6 +14,7 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Identifies runtime builtins using the variadic ABI (arity = -1) in the function-label table.
@@ -1186,19 +1187,33 @@ pub fn xa_air_rt_shake_fn_refs_inst(ins: Val, acc: Val) -> Val {
     } else if (op == "h.clo.new") {
         let acc1 = (if (xa_list_len(args) > 1) { cons("rt_alloc_clo", acc) } else { acc });
         xa_air_rt_shake_add_clo_ref(xa_air_v_callee_name(args), acc1)
-    } else if (op == "h.const") {
-        if (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
-            cons(
-                {
-                    let a0 = xa_air_v_op_arg1(head(args));
-                    if stringp(a0) {
-                        a0
-                    } else {
-                        a0.to_string()
-                    }
-                },
+    } else if ((op == "h.const") || (op == "l.const")) {
+        if pairp(args) {
+            let tg = xa_air_v_op_tag(head(args));
+            let v = xa_air_v_op_arg1(head(args));
+            if al_eq(tg, sym("imm-sym")) {
+                cons((if stringp(v) { v } else { v.to_string() }), acc)
+            } else if (al_eq(tg, sym("imm-i")) &&
+                numberp(v) &&
+                (!f64p(v)) &&
+                (!al_truthy(&(xa_air_rt_fixnum_fits_p(v)))) &&
+                ((op == "h.const") ||
+                    al_truthy(&({
+                        let ds = xa_air_inst_dsts(ins);
+                        (pairp(ds) && (nth(1, head(ds)) == "val"))
+                    })))) {
+                cons("rt_cstr_to_num", acc)
+            } else if al_eq(tg, sym("imm-data")) {
+                let ds = (if stringp(v) { v } else { v.to_string() });
+                if ((ds.len() >= 3) &&
+                    ((&ds[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "bi_")) {
+                    cons("rt_cstr_to_num", acc)
+                } else {
+                    acc
+                }
+            } else {
                 acc
-            )
+            }
         } else {
             acc
         }
@@ -1301,6 +1316,253 @@ pub fn xa_air_rt_shake_scan_mod_fns(fns: Val, acc: Val) -> Val {
     } else {
         let blks = xa_air_fn_blocks(head(fns));
         xa_air_rt_shake_scan_mod_fns(tail(fns), xa_air_rt_shake_scan_blks(blks, 0, xa_air_v_nblks(blks), acc))
+    }
+}
+
+/// True when integer `n` fits in a 61-bit tagged fixnum without needing a `xbig_*` / `rt_cstr_to_num` slot.
+// local
+fn xa_air_rt_fixnum_fits_p(n: Val) -> Val {
+    (numberp(n) && ((!f64p(n)) && ((n >= -1152921504606846976) && (n <= 1152921504606846975))))
+}
+
+/// True when float literal string `s` lowers to static IEEE-754 bits (hex or special inf/nan) rather than `rt_b_f64`.
+// local
+fn xa_air_rt_f64_static_str_p(s: Val) -> Val {
+    al_or(
+        xa_air_hex_imm_p(s),
+        || {
+            let low = string_downcase(s);
+            ((low == "inf") || ((low == "+inf") || ((low == "-inf") || (low == "nan"))))
+        }
+    )
+}
+
+/// Push elements of vector `v` onto quote-root worklist `stk` at init-frame slot `slot`.
+// local
+fn xa_air_rt_qval_push_vec(v: Val, i: Val, slot: Val, stk: Val) -> Val {
+    if (i < 0) {
+        stk
+    } else {
+        xa_air_rt_qval_push_vec(v, al_wrap((i - 1)), slot, cons(cons(slot, al_vec_ref(v, i)), stk))
+    }
+}
+
+/// Push every element of proper list `xs` onto quote-root worklist `stk` at `slot`.
+// local
+fn xa_air_rt_qval_push_elems(xs: Val, slot: Val, stk: Val) -> Val {
+    if xs.is_none() {
+        stk
+    } else {
+        xa_air_rt_qval_push_elems(tail(xs), slot, cons(cons(slot, head(xs)), stk))
+    }
+}
+
+/// Push every car and non-nil tail of proper or improper list `xs` onto quote-root worklist `stk` at `slot`,
+/// preserving dotted `__xa_vec_lit` / `__xa_map_lit` tails as single values (matching `xa-be-a64-q-list-split`).
+// local
+fn xa_air_rt_qval_push_list(xs: Val, slot: Val, stk: Val) -> Val {
+    if xs.is_none() {
+        stk
+    } else if (pairp(xs) &&
+        symbolp(head(xs)) &&
+        al_truthy(&({
+            let hd = head(xs).to_string();
+            ((hd == "__xa_vec_lit") || (hd == "__xa_map_lit"))
+        }))) {
+        cons(cons(slot, xs), stk)
+    } else if pairp(xs) {
+        xa_air_rt_qval_push_list(tail(xs), slot, cons(cons(slot, head(xs)), stk))
+    } else {
+        cons(cons(slot, xs), stk)
+    }
+}
+
+/// Push every key and value of compile-time map `m` onto quote-root worklist `stk` at `slot`.
+// local
+fn xa_air_rt_qval_push_map(ks: Val, m: Val, slot: Val, stk: Val) -> Val {
+    if ks.is_none() {
+        stk
+    } else {
+        let k = head(ks);
+        xa_air_rt_qval_push_map(tail(ks), m, slot, cons(cons(slot, k), cons(cons(slot, m.get(k)), stk)))
+    }
+}
+
+/// Walk quote-root worklist `stk` of `(slot . datum)` pairs, accumulating a 5-bit requirement bitmask:
+/// 1=f64 (`rt_b_f64`), 2=bigint (`rt_cstr_to_num`), 4=map (`rt_b_map_from_pairs`),
+/// 8=wide-vec (`rt_w2p_alloc_vec_nil`), 16=cons (`rt_b_cons`).
+// local
+fn xa_air_rt_scan_qval_loop(stk: Val, flags: Val) -> Val {
+    if stk.is_none() {
+        flags
+    } else {
+        let it = head(stk);
+        let rem = tail(stk);
+        let slot = head(it);
+        let x = tail(it);
+        if x.is_none() {
+            xa_air_rt_scan_qval_loop(rem, flags)
+        } else if f64p(x) {
+            xa_air_rt_scan_qval_loop(rem, (flags | 1))
+        } else if numberp(x) {
+            xa_air_rt_scan_qval_loop(rem, (if al_truthy(&(xa_air_rt_fixnum_fits_p(x))) { flags } else { (flags | 2) }))
+        } else if (stringp(x) || symbolp(x)) {
+            xa_air_rt_scan_qval_loop(rem, flags)
+        } else if mapp(x) {
+            xa_air_rt_scan_qval_loop(xa_air_rt_qval_push_map(map_keys(x), x, slot, rem), (flags | 4))
+        } else if vecp(x) {
+            let n = x.len();
+            let staged = (if (n == 0) { true } else { xa_init_qvec_staged_p(slot, n) });
+            let slot1 = (if (n == 0) { slot } else { (if al_truthy(&(staged)) { al_wrap((slot + n)) } else { al_wrap((slot + 1)) }) });
+            let f1 = (if al_truthy(&(staged)) { flags } else { (flags | 8) });
+            xa_air_rt_scan_qval_loop(xa_air_rt_qval_push_vec(x, al_wrap((n - 1)), slot1, rem), f1)
+        } else if pairp(x) {
+            let hd = head(x);
+            if (symbolp(hd) && (hd.to_string() == "__xa_map_lit")) {
+                xa_air_rt_scan_qval_loop(cons(cons(slot, tail(x)), rem), (flags | 4))
+            } else if (symbolp(hd) && (hd.to_string() == "__xa_vec_lit")) {
+                let elems = tail(x);
+                let n = xa_list_len(elems);
+                let staged = (if (n == 0) { true } else { xa_init_qvec_staged_p(slot, n) });
+                let slot1 = (if (n == 0) { slot } else { (if al_truthy(&(staged)) { al_wrap((slot + n)) } else { al_wrap((slot + 1)) }) });
+                let f1 = (if al_truthy(&(staged)) { flags } else { (flags | 8) });
+                xa_air_rt_scan_qval_loop(xa_air_rt_qval_push_elems(elems, slot1, rem), f1)
+            } else {
+                let s1 = al_wrap((slot + 1));
+                xa_air_rt_scan_qval_loop(xa_air_rt_qval_push_list(tail(x), s1, cons(cons(s1, head(x)), rem)), (flags | 16))
+            }
+        } else {
+            xa_air_rt_scan_qval_loop(rem, flags)
+        }
+    }
+}
+
+/// Convert a quote-requirement bitmask `flags` into exact runtime initializer roots onto `acc`.
+pub fn xa_air_rt_qflags_to_roots(flags: Val, f64_p: Val, acc: Val) -> Val {
+    let a0 = (if (al_truthy(&(f64_p)) && (!((flags & 1) == 0))) { cons("rt_b_f64", acc) } else { acc });
+    let a1 = (if (!((flags & 2) == 0)) { cons("rt_cstr_to_num", a0) } else { a0 });
+    let a2 = (if (!((flags & 4) == 0)) { cons("rt_b_map_from_pairs", a1) } else { a1 });
+    let a3 = (if (!((flags & 8) == 0)) { cons("rt_w2p_alloc_vec_nil", a2) } else { a2 });
+    if (!((flags & 16) == 0)) {
+        cons("rt_b_cons", a3)
+    } else {
+        a3
+    }
+}
+
+/// Accumulate quote-requirement bitmask across `(qid . datum)` entries `quos`.
+// local
+fn xa_air_rt_scan_quos_flags(quos: Val, flags: Val) -> Val {
+    if quos.is_none() {
+        flags
+    } else {
+        xa_air_rt_scan_quos_flags(tail(quos), xa_air_rt_scan_qval_loop(vec![cons(0, tail(head(quos)))], flags))
+    }
+}
+
+/// Scan `(qid . datum)` quote entries `quos` and prepend only the runtime initializer helpers they actually need.
+pub fn xa_air_rt_scan_quos_roots(quos: Val, f64_p: Val, acc: Val) -> Val {
+    if quos.is_none() {
+        acc
+    } else {
+        xa_air_rt_qflags_to_roots(xa_air_rt_scan_quos_flags(quos, 0), f64_p, acc)
+    }
+}
+
+/// Accumulate quote-requirement bitmask across AIR module `(data name kind payload)` entries `ds`.
+// local
+fn xa_air_rt_scan_mod_data_flags(ds: Val, flags: Val) -> Val {
+    if ds.is_none() {
+        flags
+    } else {
+        let d = head(ds);
+        let kd = nth(1, d);
+        let pl = nth(2, d);
+        if (kd == "bigint") {
+            xa_air_rt_scan_mod_data_flags(tail(ds), (flags | 2))
+        } else if (kd == "f64") {
+            let s = (if f64p(pl) { f64_to_str(pl) } else { pl.to_string() });
+            xa_air_rt_scan_mod_data_flags(tail(ds), (if al_truthy(&(xa_air_rt_f64_static_str_p(s))) { flags } else { (flags | 1) }))
+        } else if (kd == "map") {
+            xa_air_rt_scan_mod_data_flags(tail(ds), xa_air_rt_scan_qval_loop(vec![cons(0, pl)], (flags | 4)))
+        } else if ((kd == "pair") || (kd == "vec")) {
+            xa_air_rt_scan_mod_data_flags(tail(ds), xa_air_rt_scan_qval_loop(vec![cons(0, pl)], flags))
+        } else {
+            xa_air_rt_scan_mod_data_flags(tail(ds), flags)
+        }
+    }
+}
+
+/// Scan AIR module data `ds` and prepend only the runtime initializer helpers required by bigint/f64/quote entries.
+pub fn xa_air_rt_scan_mod_data_roots(ds: Val, f64_p: Val, acc: Val) -> Val {
+    if ds.is_none() {
+        acc
+    } else {
+        xa_air_rt_qflags_to_roots(xa_air_rt_scan_mod_data_flags(ds, 0), f64_p, acc)
+    }
+}
+
+/// True when any operand in `ops` is a non-static `imm-f` literal that x86-64 codegen lowers via `rt_b_f64`.
+// local
+fn xa_air_rt_ops_has_immf_p(ops: Val) -> Val {
+    if ops.is_none() {
+        None
+    } else if al_truthy(&({
+        let op = head(ops);
+        (
+            al_eq(xa_air_v_op_tag(op), sym("imm-f")) &&
+            (!al_truthy(&(xa_air_rt_f64_static_str_p(xa_air_v_op_arg1(op).to_string()))))
+        )
+    })) {
+        true
+    } else {
+        xa_air_rt_ops_has_immf_p(tail(ops))
+    }
+}
+
+/// True when any instruction in block `insts[i..n)` holds a non-static `imm-f` operand.
+// local
+fn xa_air_rt_insts_has_immf_p(insts: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else if al_truthy(&(xa_air_rt_ops_has_immf_p(xa_air_inst_args(xa_air_v_inst_at(insts, i))))) {
+        true
+    } else {
+        xa_air_rt_insts_has_immf_p(insts, al_wrap((i + 1)), n)
+    }
+}
+
+/// True when any block in `blks[i..n)` holds a non-static `imm-f` operand.
+// local
+fn xa_air_rt_blks_has_immf_p(blks: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else if al_truthy(&({
+        let blk = xa_air_v_blk_at(blks, i);
+        let insts = xa_air_blk_insts(blk);
+        let tm = xa_air_blk_term(blk);
+        al_or(
+            xa_air_rt_insts_has_immf_p(insts, 0, xa_air_v_ninsts(insts)),
+            || (if (!tm.is_none()) { xa_air_rt_ops_has_immf_p(xa_air_term_args(tm)) } else { None })
+        )
+    })) {
+        true
+    } else {
+        xa_air_rt_blks_has_immf_p(blks, al_wrap((i + 1)), n)
+    }
+}
+
+/// True when any AIR function in `fns` references a non-static inline `imm-f` operand (needing `rt_b_f64` on x86-64).
+pub fn xa_air_rt_scan_fns_immf_p(fns: Val) -> Val {
+    if fns.is_none() {
+        None
+    } else if al_truthy(&({
+        let blks = xa_air_fn_blocks(head(fns));
+        xa_air_rt_blks_has_immf_p(blks, 0, xa_air_v_nblks(blks))
+    })) {
+        true
+    } else {
+        xa_air_rt_scan_fns_immf_p(tail(fns))
     }
 }
 
@@ -1485,6 +1747,8 @@ pub fn xa_air_rt_raw_scan_body(stk: Val, target: Val, bclo_tbl: Val, acc: Val) -
             } else {
                 xa_air_rt_raw_scan_body(rem, target, bclo_tbl, acc)
             }
+        } else if f64p(form) {
+            xa_air_rt_raw_scan_body(rem, target, bclo_tbl, (if (target == "x86-64") { cons("rt_b_f64", acc) } else { acc }))
         } else if (!pairp(form)) {
             xa_air_rt_raw_scan_body(rem, target, bclo_tbl, acc)
         } else if (!al_truthy(&(xa_air_proper_list_p(form)))) {
@@ -1550,6 +1814,8 @@ pub fn xa_air_rt_raw_scan_body(stk: Val, target: Val, bclo_tbl: Val, acc: Val) -
             } else if ((hd == "xa-s-call-leaf") || (hd == "xa-s-call-leaf-sync")) {
                 let nm = xa_air_rt_lbl_str(nth(1, form));
                 xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(form)), rem), target, bclo_tbl, (if stringp(nm) { cons(nm, acc_2) } else { acc_2 }))
+            } else if (hd == "f") {
+                xa_air_rt_raw_scan_body(rem, target, bclo_tbl, (if (target == "x86-64") { cons("rt_b_f64", acc_2) } else { acc_2 }))
             } else if (hd == "trap") {
                 let kind = xa_air_rt_kw_str(nth(1, form));
                 xa_air_rt_raw_scan_body(rem, target, bclo_tbl, cons((if (kind == "user") { "rt_b_error" } else { xa_air_rt_trap_label(kind) }), acc_2))
@@ -1775,6 +2041,59 @@ pub fn xa_air_rt_compact_nopar_alts() -> Val {
     ]
 }
 
+/// Zero-stub standalone ELF aliases resolved directly to their alternative routine addresses on x86-64 (or via
+/// branch stubs on AArch64) when parallelism, compile-daemon hooks, or `apply` are unreachable.
+pub fn xa_air_rt_zero_stub_alts() -> Val {
+    vec![
+        cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"),
+        cons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"),
+        cons("rt_apply_list", "rt_apply_list_plain")
+    ]
+}
+
+/// True when any runtime symbol reference can invoke variadic `apply` (`rt_b_apply` / `rt_apply_tp`).
+pub fn xa_air_rt_refs_use_apply_p(refs: Val) -> Val {
+    if refs.is_none() {
+        None
+    } else if al_truthy(&({
+        let nm = head(refs);
+        (
+            stringp(nm) &&
+            (
+                (nm == "rt_b_apply") ||
+                ((nm == "rt_apply_tp") || ((nm == "rt_clo_apply") || (nm == "rt_w1s_apply")))
+            )
+        )
+    })) {
+        true
+    } else {
+        xa_air_rt_refs_use_apply_p(tail(refs))
+    }
+}
+
+/// Build the compact standalone ELF alias list from user refs, extra roots, and compile-daemon export presence.
+pub fn xa_air_rt_compact_elf_alts(u_refs: Val, extra_roots: Val, daemon_p: Val) -> Val {
+    let a0 = xa_air_rt_standalone_jit_alts();
+    let par_p = al_or(xa_air_rt_refs_use_par_p(u_refs), || xa_air_rt_refs_use_par_p(extra_roots));
+    let a1 = if al_truthy(&(par_p)) {
+        a0
+    } else {
+        cons(cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"), a0)
+    };
+    let a2 = if (al_truthy(&(par_p)) ||
+            al_truthy(&(xa_air_rt_refs_use_apply_p(u_refs))) ||
+            al_truthy(&(xa_air_rt_refs_use_apply_p(extra_roots)))) {
+        a1
+    } else {
+        cons(cons("rt_apply_list", "rt_apply_list_plain"), a1)
+    };
+    if al_truthy(&(daemon_p)) {
+        a2
+    } else {
+        cons(cons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"), a2)
+    }
+}
+
 /// Combined compact alternative list (JIT + no-par + no-closure-call arity stub) for stub emission in object backends.
 pub fn xa_air_rt_compact_all_alts() -> Val {
     cons(
@@ -1934,7 +2253,7 @@ pub fn xa_air_rt_shaken_raw_from_refs_opts(target: Val, u_refs: Val, extra_roots
     } else {
         xa_rev_prepend(err_roots, xa_rev_prepend(core_roots, xa_rev_prepend(extra_roots, u_refs)))
     };
-    let alts = (if al_truthy(&(cl_p)) { {
+    let alts = (if (pairp(link_mode) && al_eq(head(link_mode), sym("compact"))) { tail(link_mode) } else { (if al_truthy(&(cl_p)) { {
         let a0 = if (al_truthy(&(xa_air_rt_refs_use_par_p(u_refs))) ||
                 al_truthy(&(xa_air_rt_refs_use_par_p(extra_roots)))) {
             xa_air_rt_standalone_jit_alts()
@@ -1946,7 +2265,12 @@ pub fn xa_air_rt_shaken_raw_from_refs_opts(target: Val, u_refs: Val, extra_roots
         } else {
             cons(cons("rt_err_arity_clo", "rt_err_arity"), a0)
         }
-    } } else { (if al_eq(link_mode, sym("compact")) { xa_air_rt_standalone_jit_alts() } else { None }) });
+    } } else { (if al_eq(link_mode, sym("compact")) { if (al_truthy(&(xa_air_rt_refs_use_par_p(u_refs))) ||
+            al_truthy(&(xa_air_rt_refs_use_par_p(extra_roots)))) {
+        xa_air_rt_standalone_jit_alts()
+    } else {
+        xa_append_fast(xa_air_rt_standalone_jit_alts(), xa_air_rt_compact_nopar_alts())
+    } } else { None }) }) });
     let alias_m = if alts.is_none() {
         alias_m0
     } else {

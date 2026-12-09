@@ -9,11 +9,12 @@
 ;;;   3. Direct ARM64 AlienPic 2.2 objects within stripped size ceilings
 ;;;      (ios-arm64.o <= 86 KiB, android-arm64.o <= 100 KiB).
 ;;;   4. Bundled AlienPic 2.2 static Web cold shell (build_web.aln) enforces:
-;;;      - core+app AOT Wasm <= 50 KiB gz9, IP_HITS = 0 on all emitted .wasm files
+;;;      - core+app AOT Wasm <= 48 KiB gz9, IP_HITS = 0 on all emitted .wasm files
 ;;;      - consolidated alien_touch_web.mjs <= 22 KiB gz9 (single module, 0 split files)
 ;;;      - shell glue <= 6 KiB gz9
-;;;      - total cold UI shell <= 80 KiB gz9
-;;;      - release alien_touch_vm.wasm <= 100 KiB raw & <= 46 KiB gz9 (when clang+wasm-ld present)
+;;;      - total cold UI shell <= 76 KiB gz9
+;;;      - release alien_touch_vm.wasm <= 94 KiB raw & <= 43 KiB gz9
+;;;      - AOT-only alien_touch_core.wasm <= 74 KiB raw & <= 33 KiB gz9
 
 (import sh :as sh)
 (import str :as s)
@@ -113,13 +114,13 @@
     (audit-wasm-ip app-path)
     (audit-wasm-ip db-path)
     (need (not (sh/file-p (cat v-dir "/am_web_host.mjs"))) "split core JS files leaked into bundle")
-    (need (<= vm-raw 102400) (cat "alien_touch_vm.wasm raw > 100 KiB: " (str vm-raw)))
-    (need (<= vm-gz 47104) (cat "alien_touch_vm.wasm gz9 > 46 KiB: " (str vm-gz)))
-    (need (<= core-raw 81920) (cat "alien_touch_core.wasm raw > 80 KiB: " (str core-raw)))
-    (need (<= core-gz 35840) (cat "alien_touch_core.wasm gz9 > 35 KiB: " (str core-gz)))
+    (need (<= vm-raw 96256) (cat "alien_touch_vm.wasm raw > 94 KiB: " (str vm-raw)))
+    (need (<= vm-gz 44032) (cat "alien_touch_vm.wasm gz9 > 43 KiB: " (str vm-gz)))
+    (need (<= core-raw 75776) (cat "alien_touch_core.wasm raw > 74 KiB: " (str core-raw)))
+    (need (<= core-gz 33792) (cat "alien_touch_core.wasm gz9 > 33 KiB: " (str core-gz)))
     (need (<= js-gz 22528) (cat "alien_touch_web.mjs gz9 > 22 KiB: " (str js-gz)))
-    (print (cat "  vm.wasm=" (str vm-raw) "B raw / " (str vm-gz) "B gz9 (<=46 KiB) | core.wasm="
-                (str core-raw) "B raw / " (str core-gz) "B gz9 (<=35 KiB) | app.wasm="
+    (print (cat "  vm.wasm=" (str vm-raw) "B raw / " (str vm-gz) "B gz9 (<=43 KiB) | core.wasm="
+                (str core-raw) "B raw / " (str core-gz) "B gz9 (<=33 KiB) | app.wasm="
                 (str app-gz) "B gz9 | core-js=" (str js-gz) "B gz9 (<=22 KiB) | IP_HITS=0"))
     0))
 

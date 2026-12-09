@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 61 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 62 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -654,14 +654,13 @@ function xaAirM4bTmplHaveJitAltsP(alts: unknown, recs: unknown): unknown {
   );
 }
 
-/** Return (routine-names aliases records), optionally binding the compact static alternatives. */
-export function xaAirM4bTmplStandaloneLinkInfo(index: unknown, compactP: unknown): unknown {
+/** Return (routine-names aliases records), binding the given alias list `alts` when non-nil and present in shards. */
+export function xaAirM4bTmplStandaloneLinkInfoAlts(index: unknown, alts: unknown): unknown {
   const li = xaAirM4bTmplLinkInfo(index, 0n, null, new Map());
   const recs = al_at(index, 3n);
-  const alts = xaAirRtStandaloneJitAlts();
   if ((li === null)) {
     return null;
-  } else if ((!al_truthy(compactP))) {
+  } else if ((alts === null)) {
     return [head(li), tail(li), recs];
   } else if (al_truthy(xaAirM4bTmplHaveJitAltsP(alts, recs))) {
     const link = xaAirRtStandaloneJitAliases(alts, recs, tail(li));
@@ -669,6 +668,11 @@ export function xaAirM4bTmplStandaloneLinkInfo(index: unknown, compactP: unknown
   } else {
     return null;
   }
+}
+
+/** Return (routine-names aliases records), optionally binding the compact static alternatives. */
+export function xaAirM4bTmplStandaloneLinkInfo(index: unknown, compactP: unknown): unknown {
+  return xaAirM4bTmplStandaloneLinkInfoAlts(index, (al_truthy(compactP) ? xaAirRtStandaloneJitAlts() : null));
 }
 
 /** Emit original runtime entry labels for the alternatives reached by the standalone dependency walk. */

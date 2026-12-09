@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 61 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 62 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -845,14 +845,13 @@ func xaAirM4bTmplHaveJitAltsP(alts any, recs any) any {
 	)
 }
 
-// Return (routine-names aliases records), optionally binding the compact static alternatives.
-func xaAirM4bTmplStandaloneLinkInfo(index any, compactP any) any {
+// Return (routine-names aliases records), binding the given alias list `alts` when non-nil and present in shards.
+func xaAirM4bTmplStandaloneLinkInfoAlts(index any, alts any) any {
 	li := xaAirM4bTmplLinkInfo(index, 0, nil, map[any]any{})
 	recs := alAt(index, 3)
-	alts := xaAirRtStandaloneJitAlts()
 	if (li == nil) {
 		return nil
-	} else if (!alTruthy(compactP)) {
+	} else if (alts == nil) {
 		return []any{alHead(li), alTail(li), recs}
 	} else if alTruthy(xaAirM4bTmplHaveJitAltsP(alts, recs)) {
 		link := xaAirRtStandaloneJitAliases(alts, recs, alTail(li))
@@ -860,6 +859,14 @@ func xaAirM4bTmplStandaloneLinkInfo(index any, compactP any) any {
 	} else {
 		return nil
 	}
+}
+
+// Return (routine-names aliases records), optionally binding the compact static alternatives.
+func xaAirM4bTmplStandaloneLinkInfo(index any, compactP any) any {
+	return xaAirM4bTmplStandaloneLinkInfoAlts(
+		index,
+		func() any { if alTruthy(compactP) { return xaAirRtStandaloneJitAlts() }; return nil }(),
+	)
 }
 
 // Emit original runtime entry labels for the alternatives reached by the standalone dependency walk.
