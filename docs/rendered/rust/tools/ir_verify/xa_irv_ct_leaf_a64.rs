@@ -282,8 +282,18 @@ pub fn xcl_a64_dpr2(w: i64, rd: i64, rn: i64, rm: i64) -> Val {
                 4,
                 (if (o == 2) { "udiv (variable-latency divide)" } else { "sdiv (variable-latency divide)" })
             )
-        } else if (((o >= 8) && (o <= 11)) || ((o >= 16) && (o <= 23))) {
-            xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), xcl_az(rm)), "shiftv/crc32")
+        } else if ((o >= 8) && (o <= 11)) {
+            if (rm == 31) {
+                xcl_a4(xcl_az(rd), xcl_az(rn), "shiftv")
+            } else {
+                vec_set(
+                    xcl_ins(4, 17, xcl_az(rd), xav_append_fast(xcl_az(rn), vec![rm]), None, -1, "shiftv"),
+                    9,
+                    rm
+                )
+            }
+        } else if ((o >= 16) && (o <= 23)) {
+            xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), xcl_az(rm)), "crc32")
         } else {
             xcl_bad(4, "unmodeled 2-source")
         }
@@ -442,10 +452,12 @@ pub fn xcl_a64_simd(w: i64) -> Val {
     let rm = xcl_avk(xcl_ab(w, 16, 5));
     if (((w & 4294904832) == 1311246336) && (xcl_ab(w, 12, 5) >= 4) && (xcl_ab(w, 12, 5) <= 7)) {
         xcl_a4(vec![rd], (if (xcl_ab(w, 12, 5) < 6) { vec![rd, rn] } else { vec![rn] }), "aes")
-    } else if ((w & 4280323072) == 1577058304) {
-        xcl_a4(vec![rd], vec![rd, rn, rm], "sha256 3-reg")
-    } else if ((w & 4294839296) == 1579681792) {
-        xcl_a4(vec![rd], vec![rd, rn], "sha256su0")
+    } else if (((w & 4292905984) == 1577058304) && (xcl_ab(w, 12, 3) <= 6)) {
+        xcl_a4(vec![rd], vec![rd, rn, rm], "sha 3-reg")
+    } else if ((w & 4294966272) == 1579681792) {
+        xcl_a4(vec![rd], vec![rn], "sha1h")
+    } else if (((w & 4294966272) == 1579685888) || ((w & 4294966272) == 1579689984)) {
+        xcl_a4(vec![rd], vec![rd, rn], "sha1su1/sha256su0")
     } else if ((w & 4292934656) == 3462433792) {
         xcl_a4(vec![rd], vec![rn, rm], "rax1")
     } else if (((w & 4292931584) == 3462430720) && (xcl_ab(w, 10, 2) <= 2)) {
@@ -878,7 +890,11 @@ pub fn xcl_unit_cases() -> Val {
         vec!["x86-64", "66eb00 c3", None, "operand-size prefixed"],
         vec!["x86-64", "66c3", None, "operand-size prefixed"],
         vec!["x86-64", "f3c3", true, ""],
-        vec!["x86-64", "31c9 480f8500000000 c3", true, ""]
+        vec!["x86-64", "31c9 480f8500000000 c3", true, ""],
+        vec!["x86-64", "488b0f 48d3e0 c3", None, "secret variable shift count"],
+        vec!["x86-64", "b903000000 488b07 48d3e0 c3", true, ""],
+        vec!["aarch64", "020040f9 2020c29a c0035fd6", None, "secret variable shift count"],
+        vec!["aarch64", "010040f9 620080d2 2020c29a c0035fd6", true, ""]
     ]
 }
 

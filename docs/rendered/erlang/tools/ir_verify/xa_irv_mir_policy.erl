@@ -403,7 +403,7 @@ xav_amir_jtbl_bounds_err(Ins, St, Tlbl, Span, FnName, Idx) ->
 %% Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
 %% Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
 %% raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
-%% rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
+%% rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_sha1_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
 % local
 % -spec xav_amir_rt_core_allow_p(string()) -> boolean().
 xav_amir_rt_core_allow_p(Lbl) ->
@@ -1058,7 +1058,13 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                 true -> 2;
                 false -> case (Nm =:= "rt_b_at") of
                     true -> 2;
-                    false -> -1
+                    false -> case (Nm =:= "rt_b_adler32_combine") of
+                        true -> 3;
+                        false -> case (Nm =:= "rt_b_adler32_update") of
+                            true -> 4;
+                            false -> -1
+                        end
+                    end
                 end
             end
         end;
@@ -1073,6 +1079,7 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
             (Nm =:= "rt_b_bytes_sha512") orelse
             (Nm =:= "rt_b_bytes_sha384") orelse
             (Nm =:= "rt_b_bytes_sha1") orelse
+            (Nm =:= "rt_b_bytes_hmac_sha256_init") orelse
             (Nm =:= "rt_b_bytes_keccak_f1600_4x")) of
             true -> 1;
             false -> case ((Nm =:= "rt_b_bytes_u32_at") orelse
@@ -1090,7 +1097,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                 (Nm =:= "rt_b_bytes_scan_atom") orelse
                 (Nm =:= "rt_b_bytes_find_html_special") orelse
                 (Nm =:= "rt_b_bytes_aes128_ecb_block") orelse
-                (Nm =:= "rt_b_bytes_hmac_sha1")) of
+                (Nm =:= "rt_b_bytes_hmac_sha1") orelse
+                (Nm =:= "rt_b_bytes_hmac_sha256_mac")) of
                 true -> 2;
                 false -> case ((Nm =:= "rt_b_bytes_patch_u32") orelse
                     (Nm =:= "rt_b_bytes_write_file") orelse
@@ -1104,7 +1112,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                     (Nm =:= "rt_b_bytes_to_f32_vec") orelse
                     (Nm =:= "rt_b_bytes_crc32c") orelse
                     (Nm =:= "rt_b_bytes_keccak_absorb") orelse
-                    (Nm =:= "rt_b_bytes_blake2b")) of
+                    (Nm =:= "rt_b_bytes_blake2b") orelse
+                    (Nm =:= "rt_b_bytes_modexp_ct")) of
                     true -> 3;
                     false -> case ((Nm =:= "rt_b_bytes_find_byte_in") orelse
                         (Nm =:= "rt_b_bytes_xxh32") orelse
@@ -1120,6 +1129,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                         (Nm =:= "rt_b_bytes_aes256_gcm_open_iv") orelse
                         (Nm =:= "rt_b_bytes_chacha20_poly1305_seal") orelse
                         (Nm =:= "rt_b_bytes_chacha20_poly1305_open") orelse
+                        (Nm =:= "rt_b_bytes_aes256_gcm_siv_seal") orelse
+                        (Nm =:= "rt_b_bytes_aes256_gcm_siv_open") orelse
                         (Nm =:= "rt_b_bytes_keccak_sponge") orelse
                         (Nm =:= "rt_b_bytes_keccak_xof4x")) of
                         true -> 4;
@@ -1145,7 +1156,10 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                         (Nm =:= "rt_b_cdar") orelse
                         (Nm =:= "rt_b_char_code")) of
                         true -> 1;
-                        false -> case ((Nm =:= "rt_b_crc32c_str") orelse (Nm =:= "rt_b_crc32c_u8_vec")) of
+                        false -> case ((Nm =:= "rt_b_crc32c_str") orelse
+                            (Nm =:= "rt_b_crc32c_u8_vec") orelse
+                            (Nm =:= "rt_b_crc32_ieee_str") orelse
+                            (Nm =:= "rt_b_crc32_ieee_u8_vec")) of
                             true -> 4;
                             false -> -1
                         end
@@ -1412,61 +1426,72 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
             (Nm =:= "rt_b_sys_getcwd") orelse
             (Nm =:= "rt_b_self")) of
             true -> 0;
-            false -> case (Nm =:= "rt_b_sys_fd_write_bytes") of
-                true -> 4;
-                false -> case (Nm =:= "rt_b_strbuf_push_slice") of
+            false -> case ((Nm =:= "rt_b_secret_slot_aead_seal") orelse (Nm =:= "rt_b_secret_slot_aead_open")) of
+                true -> 5;
+                false -> case ((Nm =:= "rt_b_sys_fd_write_bytes") orelse (Nm =:= "rt_b_secret_slot_hkdf_expand")) of
                     true -> 4;
-                    false -> case ((Nm =:= "rt_b_substring") orelse
-                        (Nm =:= "rt_b_string_eq_at") orelse
-                        (Nm =:= "rt_b_string_find") orelse
-                        (Nm =:= "rt_b_slice") orelse
-                        (Nm =:= "rt_b_shm_ring_call") orelse
-                        (Nm =:= "rt_b_sys_fd_read_ptr") orelse
-                        (Nm =:= "rt_b_sys_fd_read_exact_ptr") orelse
-                        (Nm =:= "rt_b_sys_fd_write_ptr") orelse
-                        (Nm =:= "rt_b_strbuf_push_backref")) of
-                        true -> 3;
-                        false -> case ((Nm =:= "rt_b_string_ref") orelse
-                            (Nm =:= "rt_b_string_join") orelse
-                            (Nm =:= "rt_b_spawn") orelse
-                            (Nm =:= "rt_b_send") orelse
-                            (Nm =:= "rt_b_sys_rename") orelse
-                            (Nm =:= "rt_b_sys_exec") orelse
-                            (Nm =:= "rt_b_sys_fd_read_bytes") orelse
-                            (Nm =:= "rt_b_slice_ref") orelse
-                            (Nm =:= "rt_b_slice_eq") orelse
-                            al_truthy(xav_str_starts_with_p(Nm, "rt_b_strbuf_push_"))) of
-                            true -> 2;
-                            false -> case ((Nm =:= "rt_b_symbolp") orelse
-                                (Nm =:= "rt_b_stringp") orelse
-                                (Nm =:= "rt_b_slicep") orelse
-                                (Nm =:= "rt_b_strbufp") orelse
-                                (Nm =:= "rt_b_string_length") orelse
-                                (Nm =:= "rt_b_slice_len") orelse
-                                (Nm =:= "rt_b_str") orelse
-                                (Nm =:= "rt_b_sym") orelse
-                                (Nm =:= "rt_b_string_downcase") orelse
-                                (Nm =:= "rt_b_string_to_symbol") orelse
-                                (Nm =:= "rt_b_symbol_to_string") orelse
-                                (Nm =:= "rt_b_string_to_number") orelse
-                                (Nm =:= "rt_b_sha256") orelse
-                                (Nm =:= "rt_b_sys_stat") orelse
-                                (Nm =:= "rt_b_sys_lstat") orelse
-                                (Nm =:= "rt_b_sys_readlink") orelse
-                                (Nm =:= "rt_b_sys_mkdir") orelse
-                                (Nm =:= "rt_b_sys_unlink") orelse
-                                (Nm =:= "rt_b_sys_readdir") orelse
-                                (Nm =:= "rt_b_slice_to_string") orelse
-                                (Nm =:= "rt_b_slice_to_symbol") orelse
-                                (Nm =:= "rt_b_shm_ring_attach") orelse
-                                (Nm =:= "rt_b_shm_ring_close") orelse
-                                (Nm =:= "rt_b_strbuf_new") orelse
-                                (Nm =:= "rt_b_sys_random_bytes") orelse
-                                (Nm =:= "rt_b_strbuf_len") orelse
-                                (Nm =:= "rt_b_strbuf_to_str") orelse
-                                (Nm =:= "rt_b_strbuf_clear")) of
-                                true -> 1;
-                                false -> -1
+                    false -> case (Nm =:= "rt_b_strbuf_push_slice") of
+                        true -> 4;
+                        false -> case ((Nm =:= "rt_b_substring") orelse
+                            (Nm =:= "rt_b_string_eq_at") orelse
+                            (Nm =:= "rt_b_string_find") orelse
+                            (Nm =:= "rt_b_slice") orelse
+                            (Nm =:= "rt_b_shm_ring_call") orelse
+                            (Nm =:= "rt_b_sys_fd_read_ptr") orelse
+                            (Nm =:= "rt_b_sys_fd_read_exact_ptr") orelse
+                            (Nm =:= "rt_b_sys_fd_write_ptr") orelse
+                            (Nm =:= "rt_b_strbuf_push_backref") orelse
+                            (Nm =:= "rt_b_secret_slot_hmac_into") orelse
+                            (Nm =:= "rt_b_secret_slot_hkdf_iv12")) of
+                            true -> 3;
+                            false -> case ((Nm =:= "rt_b_string_ref") orelse
+                                (Nm =:= "rt_b_string_join") orelse
+                                (Nm =:= "rt_b_spawn") orelse
+                                (Nm =:= "rt_b_send") orelse
+                                (Nm =:= "rt_b_sys_rename") orelse
+                                (Nm =:= "rt_b_sys_exec") orelse
+                                (Nm =:= "rt_b_sys_fd_read_bytes") orelse
+                                (Nm =:= "rt_b_slice_ref") orelse
+                                (Nm =:= "rt_b_slice_eq") orelse
+                                (Nm =:= "rt_b_secret_slot_aes128_ecb") orelse
+                                (Nm =:= "rt_b_secret_slot_ct_eq") orelse
+                                al_truthy(xav_str_starts_with_p(Nm, "rt_b_strbuf_push_"))) of
+                                true -> 2;
+                                false -> case ((Nm =:= "rt_b_symbolp") orelse
+                                    (Nm =:= "rt_b_stringp") orelse
+                                    (Nm =:= "rt_b_slicep") orelse
+                                    (Nm =:= "rt_b_strbufp") orelse
+                                    (Nm =:= "rt_b_string_length") orelse
+                                    (Nm =:= "rt_b_slice_len") orelse
+                                    (Nm =:= "rt_b_str") orelse
+                                    (Nm =:= "rt_b_sym") orelse
+                                    (Nm =:= "rt_b_string_downcase") orelse
+                                    (Nm =:= "rt_b_string_to_symbol") orelse
+                                    (Nm =:= "rt_b_symbol_to_string") orelse
+                                    (Nm =:= "rt_b_string_to_number") orelse
+                                    (Nm =:= "rt_b_sha256") orelse
+                                    (Nm =:= "rt_b_sys_stat") orelse
+                                    (Nm =:= "rt_b_sys_lstat") orelse
+                                    (Nm =:= "rt_b_sys_readlink") orelse
+                                    (Nm =:= "rt_b_sys_mkdir") orelse
+                                    (Nm =:= "rt_b_sys_unlink") orelse
+                                    (Nm =:= "rt_b_sys_readdir") orelse
+                                    (Nm =:= "rt_b_slice_to_string") orelse
+                                    (Nm =:= "rt_b_slice_to_symbol") orelse
+                                    (Nm =:= "rt_b_shm_ring_attach") orelse
+                                    (Nm =:= "rt_b_shm_ring_close") orelse
+                                    (Nm =:= "rt_b_strbuf_new") orelse
+                                    (Nm =:= "rt_b_sys_random_bytes") orelse
+                                    (Nm =:= "rt_b_secret_slot_from_bytes") orelse
+                                    (Nm =:= "rt_b_secret_slot_random") orelse
+                                    (Nm =:= "rt_b_secret_slot_len") orelse
+                                    (Nm =:= "rt_b_secret_slot_wipe") orelse
+                                    (Nm =:= "rt_b_strbuf_len") orelse
+                                    (Nm =:= "rt_b_strbuf_to_str") orelse
+                                    (Nm =:= "rt_b_strbuf_clear")) of
+                                    true -> 1;
+                                    false -> -1
+                                end
                             end
                         end
                     end
@@ -1961,7 +1986,8 @@ xav_amir_rt_arity(Tgt) ->
                                         (Tgt =:= "rt_str_range_to_str") orelse
                                         (Tgt =:= "rt_str_range_to_sym") orelse
                                         (Tgt =:= "rt_crc32c_hw") orelse
-                                        (Tgt =:= "rt_sha256_blocks_shani")) of
+                                        (Tgt =:= "rt_sha256_blocks_shani") orelse
+                                        (Tgt =:= "rt_sha1_blocks_shani")) of
                                         true -> 3;
                                         false -> case ((Tgt =:= "rt_map_get_str_range") orelse
                                             (Tgt =:= "rt_str_range_eq") orelse

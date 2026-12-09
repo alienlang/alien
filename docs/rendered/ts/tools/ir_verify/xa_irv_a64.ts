@@ -531,6 +531,10 @@ function xavA64ChkInstG1(ins: readonly unknown[], fnName: string, idx: bigint, o
     case sym("crc32ch"):
     case sym("crc32cw"):
     case sym("crc32cx"):
+    case sym("v-sha1c"):
+    case sym("v-sha1p"):
+    case sym("v-sha1m"):
+    case sym("v-sha1su0"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
     case sym("v-sha256su1"):
@@ -1120,6 +1124,8 @@ function xavA64ChkInstG2(ins: readonly unknown[], fnName: string, idx: bigint, o
     case sym("v-addp-d"):
     case sym("v-faddp-d"):
     case sym("v-rev32"):
+    case sym("v-sha1h"):
+    case sym("v-sha1su1"):
     case sym("v-sha256su0"):
     case sym("v-saddlp-s4"):
     {
@@ -1674,6 +1680,12 @@ function xavA64GprWriteMask(ins: readonly unknown[]): bigint {
     case sym("v-fcvtn-h"):
     case sym("v-fcvtn2-h"):
     case sym("v-rev32"):
+    case sym("v-sha1c"):
+    case sym("v-sha1p"):
+    case sym("v-sha1m"):
+    case sym("v-sha1su0"):
+    case sym("v-sha1h"):
+    case sym("v-sha1su1"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
     case sym("v-sha256su0"):
@@ -1973,6 +1985,12 @@ function xavA64GprValReadMask(ins: readonly unknown[]): bigint {
     case sym("v-fcvtn-h"):
     case sym("v-fcvtn2-h"):
     case sym("v-rev32"):
+    case sym("v-sha1c"):
+    case sym("v-sha1p"):
+    case sym("v-sha1m"):
+    case sym("v-sha1su0"):
+    case sym("v-sha1h"):
+    case sym("v-sha1su1"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
     case sym("v-sha256su0"):
@@ -3514,6 +3532,10 @@ export function xavA64FpDestMask(ins: readonly unknown[]): bigint {
     case sym("fsub-s"):
     case sym("fmul-s"):
     case sym("fdiv-s"):
+    case sym("v-sha1c"):
+    case sym("v-sha1p"):
+    case sym("v-sha1m"):
+    case sym("v-sha1su0"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
     case sym("v-sha256su1"):
@@ -3538,6 +3560,8 @@ export function xavA64FpDestMask(ins: readonly unknown[]): bigint {
     case sym("v-addp-d"):
     case sym("v-faddp-d"):
     case sym("v-rev32"):
+    case sym("v-sha1h"):
+    case sym("v-sha1su1"):
     case sym("v-sha256su0"):
     case sym("v-dup-s"):
     case sym("v-dup-d"):
@@ -3635,6 +3659,7 @@ function xavA64FpSrcMask(ins: readonly unknown[]): bigint {
     case sym("v-addp-d"):
     case sym("v-faddp-d"):
     case sym("v-rev32"):
+    case sym("v-sha1h"):
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("fmov-xd"):
@@ -3668,12 +3693,17 @@ function xavA64FpSrcMask(ins: readonly unknown[]): bigint {
     {
       return (xavA64Vbit(xavI2(ins)) | xavA64Vbit(xavI3(ins)));
     }
+    case sym("v-sha1c"):
+    case sym("v-sha1p"):
+    case sym("v-sha1m"):
+    case sym("v-sha1su0"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
     case sym("v-sha256su1"):
     {
       return (xavA64Vbit(xavI1(ins)) | (xavA64Vbit(xavI2(ins)) | xavA64Vbit(xavI3(ins))));
     }
+    case sym("v-sha1su1"):
     case sym("v-sha256su0"):
     case sym("v-fcvtn2-h"):
     {

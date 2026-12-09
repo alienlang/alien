@@ -224,9 +224,18 @@ private fun xaAirRtW1dSha1CompressRoutine(): Any? {
     )
 }
 
-// SHA-1 block-zero helper, raw driver and `bytes-sha1` builtin entrypoint.
+// SHA-1 block-zero helper, HW leaf stub, raw driver and `bytes-sha1` builtin entrypoint.
 private fun xaAirRtW1dSha1HashRoutines(): Any? {
     return listOf(
+        listOf(
+            "routine",
+            "rt_sha1_blocks_shani",
+            listOf(listOf("st", "ptr"), listOf("blk", "i64"), listOf("nblks", "i64")),
+            "->",
+            null,
+            listOf("attrs", "noguard", "noinline", "hw-sha1"),
+            listOf("ret")
+        ),
         listOf(
             "routine",
             "rt_w1d_sha1_zero64",
@@ -254,6 +263,11 @@ private fun xaAirRtW1dSha1HashRoutines(): Any? {
                 "let*",
                 listOf(
                     listOf("iv", "ptr", listOf("i64->ptr", listOf("val->i64", listOf("data", "rt_d_sha1_iv")))),
+                    listOf(
+                        "shani",
+                        "i64",
+                        listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_sha_ni")), 0L)
+                    ),
                     listOf("scr", "ptr", listOf("alloca", 224L)),
                     listOf("st", "ptr", "scr"),
                     listOf("wp", "ptr", listOf("ptr+", "scr", 24L)),
@@ -261,14 +275,25 @@ private fun xaAirRtW1dSha1HashRoutines(): Any? {
                     listOf("nfull", "i64", listOf("shr", "mlen", 6L)),
                     listOf("rem", "i64", listOf("and", "mlen", 63L))
                 ),
-                listOf("memcpy", "st", "iv", 20L),
+                listOf("store", "i64", "st", 0L, listOf("load", "i64", "iv", 0L)),
+                listOf("store", "i64", "st", 8L, listOf("load", "i64", "iv", 8L)),
+                listOf("store", "i32", "st", 16L, listOf("load", "i32", "iv", 16L)),
                 listOf(
                     "if",
                     listOf(">", "nfull", 0L),
-                    listOf("call-void", "rt_w1d_sha1_compress", "st", "mp", "nfull", "wp")
+                    listOf(
+                        "if",
+                        listOf("==", "shani", 1L),
+                        listOf("call-void", "rt_sha1_blocks_shani", "st", "mp", "nfull"),
+                        listOf("call-void", "rt_w1d_sha1_compress", "st", "mp", "nfull", "wp")
+                    )
                 ),
                 listOf("call-void", "rt_w1d_sha1_zero64", "blk"),
-                listOf("call-void", "rt_w1d_sha1_zero64", listOf("ptr+", "blk", 64L)),
+                listOf(
+                    "if",
+                    listOf(">=", "rem", 56L),
+                    listOf("call-void", "rt_w1d_sha1_zero64", listOf("ptr+", "blk", 64L))
+                ),
                 listOf(
                     "if",
                     listOf(">", "rem", 0L),
@@ -290,7 +315,12 @@ private fun xaAirRtW1dSha1HashRoutines(): Any? {
                         listOf("-", listOf("shl", "nb", 6L), 8L),
                         listOf("bswap64", listOf("shl", "mlen", 3L))
                     ),
-                    listOf("call-void", "rt_w1d_sha1_compress", "st", listOf("ptr->i64", "blk"), "nb", "wp")
+                    listOf(
+                        "if",
+                        listOf("==", "shani", 1L),
+                        listOf("call-void", "rt_sha1_blocks_shani", "st", listOf("ptr->i64", "blk"), "nb"),
+                        listOf("call-void", "rt_w1d_sha1_compress", "st", listOf("ptr->i64", "blk"), "nb", "wp")
+                    )
                 ),
                 listOf(
                     "let",
@@ -301,7 +331,23 @@ private fun xaAirRtW1dSha1HashRoutines(): Any? {
                     listOf("store", "i32", "o", 12L, listOf("bswap32", listOf("load", "i32", "st", 12L))),
                     listOf("store", "i32", "o", 16L, listOf("bswap32", listOf("load", "i32", "st", 16L)))
                 ),
-                listOf("call-void", "rt_w1d_aead_zero_buf", "scr", 224L)
+                listOf(
+                    "if",
+                    listOf("==", "shani", 1L),
+                    listOf(
+                        "progn",
+                        listOf("store", "i64", "st", 0L, 0L),
+                        listOf("store", "i64", "st", 8L, 0L),
+                        listOf("store", "i64", "st", 16L, 0L),
+                        listOf("call-void", "rt_w1d_sha1_zero64", "blk"),
+                        listOf(
+                            "if",
+                            listOf(">=", "rem", 56L),
+                            listOf("call-void", "rt_w1d_sha1_zero64", listOf("ptr+", "blk", 64L))
+                        )
+                    ),
+                    listOf("call-void", "rt_w1d_aead_zero_buf", "scr", 224L)
+                )
             )
         ),
         listOf(
@@ -373,14 +419,20 @@ private fun xaAirRtW1dHmacSha1Routines(): Any? {
                 listOf(
                     listOf("iv", "ptr", listOf("i64->ptr", listOf("val->i64", listOf("data", "rt_d_sha1_iv")))),
                     listOf("hcp", "ptr", listOf("i64->ptr", listOf("val->i64", listOf("data", "rt_d_hmac_consts")))),
+                    listOf(
+                        "shani",
+                        "i64",
+                        listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_sha_ni")), 0L)
+                    ),
                     listOf("ip_c", "i64", listOf("load", "i64", "hcp", 0L)),
                     listOf("op_c", "i64", listOf("load", "i64", "hcp", 16L)),
-                    listOf("scr", "ptr", listOf("alloca", 352L)),
+                    listOf("scr", "ptr", listOf("alloca", 408L)),
                     listOf("st", "ptr", "scr"),
                     listOf("wp", "ptr", listOf("ptr+", "scr", 24L)),
                     listOf("ipad", "ptr", listOf("ptr+", "scr", 88L)),
-                    listOf("opad", "ptr", listOf("ptr+", "scr", 152L)),
-                    listOf("blk", "ptr", listOf("ptr+", "scr", 216L)),
+                    listOf("blk", "ptr", listOf("ptr+", "scr", 152L)),
+                    listOf("opad", "ptr", listOf("ptr+", "scr", 280L)),
+                    listOf("oblk", "ptr", listOf("ptr+", "scr", 344L)),
                     listOf("nfull", "i64", listOf("shr", "mlen", 6L)),
                     listOf("rem", "i64", listOf("and", "mlen", 63L)),
                     listOf("j", "i64", 0L)
@@ -407,15 +459,15 @@ private fun xaAirRtW1dHmacSha1Routines(): Any? {
                     ),
                     listOf("set!", "j", listOf("+", "j", 8L))
                 ),
-                listOf("memcpy", "st", "iv", 20L),
-                listOf("call-void", "rt_w1d_sha1_compress", "st", listOf("ptr->i64", "ipad"), 1L, "wp"),
+                listOf("store", "i64", "st", 0L, listOf("load", "i64", "iv", 0L)),
+                listOf("store", "i64", "st", 8L, listOf("load", "i64", "iv", 8L)),
+                listOf("store", "i32", "st", 16L, listOf("load", "i32", "iv", 16L)),
+                listOf("call-void", "rt_w1d_sha1_zero64", "blk"),
                 listOf(
                     "if",
-                    listOf(">", "nfull", 0L),
-                    listOf("call-void", "rt_w1d_sha1_compress", "st", "mp", "nfull", "wp")
+                    listOf(">=", "rem", 56L),
+                    listOf("call-void", "rt_w1d_sha1_zero64", listOf("ptr+", "blk", 64L))
                 ),
-                listOf("call-void", "rt_w1d_sha1_zero64", "blk"),
-                listOf("call-void", "rt_w1d_sha1_zero64", listOf("ptr+", "blk", 64L)),
                 listOf(
                     "if",
                     listOf(">", "rem", 0L),
@@ -437,19 +489,55 @@ private fun xaAirRtW1dHmacSha1Routines(): Any? {
                         listOf("-", listOf("shl", "nb", 6L), 8L),
                         listOf("bswap64", listOf("shl", listOf("+", "mlen", 64L), 3L))
                     ),
-                    listOf("call-void", "rt_w1d_sha1_compress", "st", listOf("ptr->i64", "blk"), "nb", "wp")
+                    listOf(
+                        "if",
+                        listOf("==", "shani", 1L),
+                        listOf(
+                            "if",
+                            listOf("==", "nfull", 0L),
+                            listOf(
+                                "call-void",
+                                "rt_sha1_blocks_shani",
+                                "st",
+                                listOf("ptr->i64", "ipad"),
+                                listOf("+", "nb", 1L)
+                            ),
+                            listOf(
+                                "progn",
+                                listOf("call-void", "rt_sha1_blocks_shani", "st", listOf("ptr->i64", "ipad"), 1L),
+                                listOf("call-void", "rt_sha1_blocks_shani", "st", "mp", "nfull"),
+                                listOf("call-void", "rt_sha1_blocks_shani", "st", listOf("ptr->i64", "blk"), "nb")
+                            )
+                        ),
+                        listOf(
+                            "progn",
+                            listOf("call-void", "rt_w1d_sha1_compress", "st", listOf("ptr->i64", "ipad"), 1L, "wp"),
+                            listOf(
+                                "if",
+                                listOf(">", "nfull", 0L),
+                                listOf("call-void", "rt_w1d_sha1_compress", "st", "mp", "nfull", "wp")
+                            ),
+                            listOf("call-void", "rt_w1d_sha1_compress", "st", listOf("ptr->i64", "blk"), "nb", "wp")
+                        )
+                    )
                 ),
-                listOf("call-void", "rt_w1d_sha1_zero64", "blk"),
-                listOf("store", "i32", "blk", 0L, listOf("bswap32", listOf("load", "i32", "st", 0L))),
-                listOf("store", "i32", "blk", 4L, listOf("bswap32", listOf("load", "i32", "st", 4L))),
-                listOf("store", "i32", "blk", 8L, listOf("bswap32", listOf("load", "i32", "st", 8L))),
-                listOf("store", "i32", "blk", 12L, listOf("bswap32", listOf("load", "i32", "st", 12L))),
-                listOf("store", "i32", "blk", 16L, listOf("bswap32", listOf("load", "i32", "st", 16L))),
-                listOf("store", "i8", "blk", 20L, listOf("trunc", "i8", 128L)),
-                listOf("store", "i64", "blk", 56L, listOf("bswap64", 672L)),
-                listOf("memcpy", "st", "iv", 20L),
-                listOf("call-void", "rt_w1d_sha1_compress", "st", listOf("ptr->i64", "opad"), 1L, "wp"),
-                listOf("call-void", "rt_w1d_sha1_compress", "st", listOf("ptr->i64", "blk"), 1L, "wp"),
+                listOf("call-void", "rt_w1d_sha1_zero64", "oblk"),
+                listOf("store", "i32", "oblk", 0L, listOf("bswap32", listOf("load", "i32", "st", 0L))),
+                listOf("store", "i32", "oblk", 4L, listOf("bswap32", listOf("load", "i32", "st", 4L))),
+                listOf("store", "i32", "oblk", 8L, listOf("bswap32", listOf("load", "i32", "st", 8L))),
+                listOf("store", "i32", "oblk", 12L, listOf("bswap32", listOf("load", "i32", "st", 12L))),
+                listOf("store", "i32", "oblk", 16L, listOf("bswap32", listOf("load", "i32", "st", 16L))),
+                listOf("store", "i8", "oblk", 20L, listOf("trunc", "i8", 128L)),
+                listOf("store", "i64", "oblk", 56L, listOf("bswap64", 672L)),
+                listOf("store", "i64", "st", 0L, listOf("load", "i64", "iv", 0L)),
+                listOf("store", "i64", "st", 8L, listOf("load", "i64", "iv", 8L)),
+                listOf("store", "i32", "st", 16L, listOf("load", "i32", "iv", 16L)),
+                listOf(
+                    "if",
+                    listOf("==", "shani", 1L),
+                    listOf("call-void", "rt_sha1_blocks_shani", "st", listOf("ptr->i64", "opad"), 2L),
+                    listOf("call-void", "rt_w1d_sha1_compress", "st", listOf("ptr->i64", "opad"), 2L, "wp")
+                ),
                 listOf(
                     "let",
                     listOf(listOf("o", "ptr", listOf("i64->ptr", "op"))),
@@ -459,7 +547,26 @@ private fun xaAirRtW1dHmacSha1Routines(): Any? {
                     listOf("store", "i32", "o", 12L, listOf("bswap32", listOf("load", "i32", "st", 12L))),
                     listOf("store", "i32", "o", 16L, listOf("bswap32", listOf("load", "i32", "st", 16L)))
                 ),
-                listOf("call-void", "rt_w1d_aead_zero_buf", "scr", 352L)
+                listOf(
+                    "if",
+                    listOf("==", "shani", 1L),
+                    listOf(
+                        "progn",
+                        listOf("store", "i64", "st", 0L, 0L),
+                        listOf("store", "i64", "st", 8L, 0L),
+                        listOf("store", "i64", "st", 16L, 0L),
+                        listOf("call-void", "rt_w1d_sha1_zero64", "ipad"),
+                        listOf("call-void", "rt_w1d_sha1_zero64", "blk"),
+                        listOf(
+                            "if",
+                            listOf(">=", "rem", 56L),
+                            listOf("call-void", "rt_w1d_sha1_zero64", listOf("ptr+", "blk", 64L))
+                        ),
+                        listOf("call-void", "rt_w1d_sha1_zero64", "opad"),
+                        listOf("call-void", "rt_w1d_sha1_zero64", "oblk")
+                    ),
+                    listOf("call-void", "rt_w1d_aead_zero_buf", "scr", 408L)
+                )
             )
         ),
         listOf(
