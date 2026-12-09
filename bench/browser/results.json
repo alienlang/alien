@@ -1,5 +1,5 @@
 {
-  "suite": "alien_browser_v13",
+  "suite": "alien_browser_v14",
   "corpus": "200-card / ~1000-node interactive page, 1280x720 RGBA",
   "rounds": 5,
   "host": "192-vCPU AMD EPYC Genoa (Linux x86-64, pinned core)",
@@ -50,6 +50,18 @@
       "legacy_js_ast": 210000
     }
   },
+  "perf_wave8_matched_ab": {
+    "protocol": "5-round interleaved pinned-core A/B (V13 baseline vs V14 Perf Wave 8 on AMD EPYC Genoa)",
+    "tab_recycle_loaded_before_us": 184,
+    "tab_recycle_loaded_after_us": 91,
+    "tab_recycle_loaded_speedup": 2.02,
+    "legacy_parse_audit_before_us": 572,
+    "legacy_parse_audit_after_us": 494,
+    "legacy_parse_audit_speedup": 1.16,
+    "cold_legacy_e2e_before_us": 787,
+    "cold_legacy_e2e_after_us": 732,
+    "cold_legacy_e2e_speedup": 1.08
+  },
   "transport_wave14b_h3_us": {
     "amlb_5760b_fetch_us": 3083,
     "amlp1_30b_fetch_us": 2974,
@@ -57,30 +69,30 @@
   },
   "wasm32_bytes": {
     "gzip_method": "gzip -9",
-    "lean_web_raw": 2741889,
-    "lean_web_gzip": 1081765,
-    "lazy_media_raw": 2288749,
-    "lazy_media_gzip": 907948,
-    "full_raw": 5782181,
-    "full_gzip": 2275557,
-    "full_exports": 46,
-    "slim_raw": 1079858,
-    "slim_gzip": 428895,
-    "core_raw": 538051,
-    "core_gzip": 223917,
+    "lean_web_raw": 2336738,
+    "lean_web_gzip": 908413,
+    "lazy_js_raw": 1464726,
+    "lazy_js_gzip": 559537,
+    "lazy_media_raw": 2351825,
+    "lazy_media_gzip": 919263,
+    "full_raw": 5539708,
+    "full_gzip": 2146216,
+    "full_exports": 47,
+    "slim_raw": 953807,
+    "slim_gzip": 371844,
+    "core_raw": 450124,
+    "core_gzip": 184046,
     "fonts_ofl_ttf_gzip": 52224,
     "boot_3ttf_ms": 8.5,
-    "ios_safari_warm_boot_ms": 15,
-    "ios_safari_cold_boot_ms": 36,
-    "ios_safari_render_ms": 23,
+    "ios_safari_warm_boot_ms": 3,
+    "ios_safari_cold_boot_ms": 42,
+    "ios_safari_lazy_js_boot_ms": 19,
+    "ios_safari_render_ms": 27,
+    "ios_safari_cold_js_fetches": 0,
     "ios_safari_cold_media_fetches": 0,
-    "ios_safari_protocol": "iOS Simulator Mobile Safari localhost smoke run (http://127.0.0.1, ?v=13.0)",
+    "ios_safari_protocol": "iOS 27.0 iPhone 18 Pro Simulator Mobile Safari localhost smoke run (http://127.0.0.1, ?v=14.0)",
     "soak_drift_mb": 0.0,
-    "soak_peak_mb": 48.69,
-    "lazy_js_raw": 1541450,
-    "lazy_js_gzip": 597899,
-    "ios_safari_lazy_js_boot_ms": 13,
-    "ios_safari_cold_js_fetches": 0
+    "soak_peak_mb": 54.0
   },
   "engines": {
     "paint_full_720p_us": {
@@ -112,7 +124,7 @@
       "node_v8": 509
     },
     "tab_recycle_loaded_us": {
-      "alien": 165
+      "alien": 91
     },
     "reactive_ns": {
       "alien_amlv1": 57,
@@ -123,28 +135,28 @@
     }
   },
   "verification": {
-    "lean_public_theorems": 490,
-    "lean_extracted_theorems": 52,
-    "lean_audited_theorems": 438,
-    "lean_total_theorems": 511,
-    "security_assertions": 816,
-    "fuzz_trials": 7500000,
-    "corpus_pages": 74,
-    "verification_gates": 18
+    "lean_public_theorems": 543,
+    "lean_extracted_theorems": 57,
+    "lean_audited_theorems": 486,
+    "lean_total_theorems": 564,
+    "security_assertions": 934,
+    "fuzz_trials": 8000000,
+    "corpus_pages": 82,
+    "verification_gates": 19
   },
-  "mobile_touch_w19e_bytes": {
-    "ambc_raw": 11283,
-    "ambc_gzip": 5576,
-    "aot_c11_raw": 172259,
-    "aot_c11_gzip": 17180,
-    "aot_c11_apple_clang_o2": 45528,
-    "aot_c11_compiler": "Apple Clang -O2 (iPhoneOS/iPhoneSimulator SDK)",
-    "ios_arm64_macho_raw": 34514,
-    "ios_arm64_macho_gzip": 13587,
-    "android_aarch64_elf64_raw": 40128,
-    "android_aarch64_elf64_gzip": 14102,
-    "wasm32_aot_raw": 21639,
-    "wasm32_aot_gzip": 7351,
+  "mobile_touch_w21c_bytes": {
+    "ambc_raw": 11675,
+    "ambc_gzip": 5753,
+    "aot_c11_raw": 178286,
+    "aot_c11_gzip": 17689,
+    "aot_c11_apple_clang_o2": 46464,
+    "aot_c11_compiler": "Apple Clang -O2 (Xcode 27.1 iPhoneOS/iPhoneSimulator SDK)",
+    "ios_arm64_macho_raw": 35922,
+    "ios_arm64_macho_gzip": 14290,
+    "android_aarch64_elf64_raw": 41704,
+    "android_aarch64_elf64_gzip": 14619,
+    "wasm32_aot_raw": 20418,
+    "wasm32_aot_gzip": 7637,
     "lint_a11y_errors": 0
   }
 }

@@ -26,7 +26,7 @@
   (import browser.reader :as rdr)
   (import browser.web_style :as ws)
   (import browser.web_media :as wm)
-  (import browser.web_engine :as we)
+  (import browser.web_engine_core :as we)
 
   ;; --- Pure-Alien Zero-Cap PDF Viewer (`web-load-pdf-page-v10`) ---
 

@@ -26,6 +26,7 @@
   (import browser.legacy_html :as lh)
   (import browser.css_parse :as css)
   (import browser.web_v13 :as w13)
+  (import browser.web_v14 :as w14)
 
   ;; Computed style: hot inherited/layout properties as unboxed struct fields, optional box-model map (`has-box`),
   ;; inherited custom properties, link/click targets, 56-bit ancestor bloom mask and exact ancestor depth maps.
@@ -325,6 +326,8 @@
             ((= b0 115) (or (equal tg "select") (equal tg "svg")))
             ((= b0 111) (equal tg "option"))
             ((= b0 99) (or (equal tg "caption") (equal tg "col") (equal tg "colgroup")))
+            ((= b0 112) (equal tg "progress"))
+            ((= b0 109) (equal tg "meter"))
             ((= b0 119) (equal tg "wbr"))
             ((= b0 35) (equal tg "#anon"))
             (t nil)))))
@@ -364,7 +367,7 @@
       ((= (len tg) 0) 1)
       ((equal tg "li") 6)
       ((equal tg "table") 7)
-      ((or (equal tg "button") (equal tg "input") (equal tg "img") (equal tg "svg") (equal tg "select") (equal tg "textarea")) 5)
+      ((or (equal tg "button") (equal tg "input") (equal tg "img") (equal tg "svg") (equal tg "select") (equal tg "textarea") (equal tg "progress") (equal tg "meter")) 5)
       ((or (equal tg "body") (equal tg "html") (equal tg "hr") (equal tg "#anon") (block-tag? tg)) 0)
       ((skip-tag? tg) 2)
       (t 1)))
@@ -509,9 +512,18 @@
       (strbuf-to-str sb)
       (let ((b (byte v i))) (str-map-go v (+ i 1) n (strbuf-push-byte! sb (if (or (= b 44) (= b 40) (= b 41)) 32 b))))))
 
-  ;; Length of one CSS token in px against font size fs and percentage base rel, or -1 for auto/unknown.
+  ;; Length of one CSS token in px against font size fs, percentage base rel, and real viewport width vw;
+  ;; returns -999999 on unparsed/invalid syntax so valid negative offsets (e.g. calc(-10px)) survive intact.
+  (def- len-px-vp ((v str) (fs i64) (rel i64) (vw i64)) -> i64
+    (let ((x (css/css-len-px v fs rel)))
+      (if (not (= x (css/css-len-none)))
+        x
+        (if (fx< (bytes-find-byte v 0 40) 0)
+          -999999
+          (w14/v14-eval-math-px v fs rel 16 (imax 1 vw) 720 -999999)))))
+
   (def len-px ((v str) (fs i64) (rel i64)) -> i64
-    (let ((x (css/css-len-px v fs rel))) (if (= x (css/css-len-none)) -1 x)))
+    (let ((x (len-px-vp v fs rel (imax 320 rel)))) (if (= x -999999) -1 x)))
 
   ;; Value in thousandths of a unitless CSS number (`1.5` -> 1500), or -1 (shared with browser.css_parse).
   (def- milli ((v str)) -> i64 (css/css-milli v))
@@ -748,7 +760,16 @@
                      (s1 (sp-bit st 4 (if (fx= td 1) 1 0))))
                 (if (or (not (fx= td 0)) (sty-has-box s1)) (sp s1 "tdec" td) s1)))
              ((equal p "text-transform") (sp-bit st 16 (if (equal v "uppercase") 1 0)))
-             ((equal p "top") (if (equal v "auto") st (sp st "top" (clampi (len-px v fs vw) 0 2048))))
+             ((equal p "text-overflow") (sp st "tovf" (w14/v14-parse-text-overflow v)))
+             ((equal p "transform")
+              (let ((tr (w14/v14-parse-transform v vw 600)))
+                (if (or (w14/v14-transform-active? tr) (sty-has-box st))
+                  (sp (sp (sp (sp (sp (sp st "tr_x" (w14/transform2d-tx tr)) "tr_y" (w14/transform2d-ty tr))
+                                  "tr_xp" (w14/transform2d-tx-pct tr)) "tr_yp" (w14/transform2d-ty-pct tr))
+                          "tr_sx" (w14/transform2d-sx-pct tr)) "tr_sy" (w14/transform2d-sy-pct tr))
+                  st)))
+             ((equal p "top")
+              (if (equal v "auto") st (let ((lx (len-px-vp v fs vw vw))) (if (= lx -999999) st (sp st "top" (clampi lx 0 2048))))))
              (t st)))
           ((= b0 108)
            (cond
@@ -759,6 +780,7 @@
           ((= b0 111)
            (cond
              ((equal p "opacity") (let ((q (opacity-q8 v))) (if (< q 0) st (sp st "op" q))))
+             ((equal p "overflow-wrap") (sp st "wbrk" (w14/v14-parse-word-break v)))
              ((or (equal p "overflow") (equal p "overflow-x") (equal p "overflow-y"))
               (let* ((ws (words-go v 0 (len v) nil))
                      (fw (if (null ws) "" (car ws)))
@@ -777,11 +799,13 @@
              (t st)))
           ((= b0 118) (if (and (equal p "visibility") (or (equal v "hidden") (equal v "collapse"))) (sp st "disp" 2) st))
           ((= b0 119)
-           (if (equal p "white-space")
-             (let* ((wsc (w13/v13-parse-white-space v))
-                    (s1 (sp-bit st 8 (if (fx= wsc 2) 1 0))))
-               (if (or (not (fx= wsc 0)) (sty-has-box s1)) (sp s1 "ws" wsc) s1))
-             (apply-layout st p v vw)))
+           (cond
+             ((equal p "white-space")
+              (let* ((wsc (w13/v13-parse-white-space v))
+                     (s1 (sp-bit st 8 (if (fx= wsc 2) 1 0))))
+                (if (or (not (fx= wsc 0)) (sty-has-box s1)) (sp s1 "ws" wsc) s1)))
+             ((equal p "word-break") (sp st "wbrk" (w14/v14-parse-word-break v)))
+             (t (apply-layout st p v vw))))
           ((= b0 122)
            (if (equal p "z-index")
              (let ((zp (w13/v13-parse-zindex v))) (if (car zp) (sp st "z" (cdr zp)) st))

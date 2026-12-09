@@ -1,0 +1,407 @@
+;;; lib/browser/js_dom_v14.aln -- Sandboxed JS-DOM V14 Helpers for AlienBrowser:
+;;; Bounded `insertBefore(newChild, refChild)` (cycle-free + depth <= 32), `removeAttribute(name)`,
+;;; strict `el.style.*` property allowlist, deterministic fuel-capped `Promise.resolve`/`reject`/`.then`/`.catch`,
+;;; `Object.values`/`entries`/`assign`, and bounded `Map` / `Set` (<= 256 entries per collection).
+;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
+
+(module browser.js_dom_v14
+  (export V14-MAX-CREATED-NODES V14-MAX-TREE-DEPTH V14-MAX-STYLE-PROPS V14-MAX-TEXT-BYTES
+          V14-MAX-PROMISES V14-MAX-COLL-ENTRIES
+          v14-dom-mut-guard? v14-promise-coll-guard? v14-style-prop-allowed?
+          core-dom-insert-before core-dom-remove-attr
+          v14-obj-values-p v14-obj-entries-p v14-obj-assign-p
+          v14-map-op-p v14-set-op-p v14-promise-make-p v14-coll-key-ok?
+          v14-val-bytes-deep-p v14-object-keys-p v14-object-method-p v14-coll-init-p)
+
+  (import result :as res)
+  (import browser.limits :as lim)
+  (import browser.js_builtins :as bi)
+  (import browser.js_dom_v11 :as d11)
+  (import browser.verify_sec :as vs)
+
+  ;; --- V14 Verified Hard Security & Resource Caps ---
+  (def V14-MAX-CREATED-NODES () -> i64 256)
+  (def V14-MAX-TREE-DEPTH () -> i64 32)
+  (def V14-MAX-STYLE-PROPS () -> i64 64)
+  (def V14-MAX-TEXT-BYTES () -> i64 8192)
+  (def V14-MAX-PROMISES () -> i64 64)
+  (def V14-MAX-COLL-ENTRIES () -> i64 256)
+
+  ;; Pre-guarded wrapper over Lean-verified `sec-js-dom-mut-v14-ok` (fails closed without trapping).
+  (def v14-dom-mut-guard? ((created-nodes i64) (tree-depth i64) (style-props i64) (text-bytes i64)) -> bool
+    (if (or (fx< created-nodes -1000000) (fx> created-nodes 1000000)
+            (fx< tree-depth -1000000) (fx> tree-depth 1000000)
+            (fx< style-props -1000000) (fx> style-props 1000000)
+            (fx< text-bytes -1000000) (fx> text-bytes 1000000))
+      nil
+      (fx= (vs/sec-js-dom-mut-v14-ok created-nodes tree-depth style-props text-bytes) 1)))
+
+  ;; Pre-guarded wrapper over Lean-verified `sec-promise-coll-ok` (fails closed without trapping).
+  (def v14-promise-coll-guard? ((promises i64) (microtasks i64) (coll-entries i64) (ticks i64)) -> bool
+    (if (or (fx< promises -1000000) (fx> promises 1000000)
+            (fx< microtasks -1000000) (fx> microtasks 1000000)
+            (fx< coll-entries -1000000) (fx> coll-entries 1000000)
+            (fx< ticks -1000000) (fx> ticks 1000000))
+      nil
+      (fx= (vs/sec-promise-coll-ok promises microtasks coll-entries ticks) 1)))
+
+  ;; Closed allowlist of safe `el.style.<prop>` CSS properties mutable from untrusted JS.
+  (def v14-style-prop-allowed? ((prop str)) -> bool
+    (or (equal prop "color") (equal prop "background") (equal prop "backgroundColor")
+        (equal prop "display") (equal prop "opacity") (equal prop "visibility")
+        (equal prop "width") (equal prop "height") (equal prop "padding") (equal prop "margin")
+        (equal prop "borderRadius") (equal prop "transform") (equal prop "fontWeight")
+        (equal prop "fontSize") (equal prop "textDecoration") (equal prop "zIndex")
+        (equal prop "textOverflow") (equal prop "wordBreak") (equal prop "borderColor")))
+
+  ;; True when a Map/Set key string is safe (non-prototype-polluting and <= 256 B).
+  (def v14-coll-key-ok? ((k str)) -> bool
+    (and (fx<= (len k) 256) (not (bi/js-prop-forbidden? k))
+         (not (equal k " __map")) (not (equal k " __set")) (not (equal k " __promise"))))
+
+  ;; --- Bounded DOM Mutation V14: `insertBefore` & `removeAttribute` ---
+
+  ;; Check whether `needle` is reachable in `dom` starting from `cur` within `rem` steps with visited-set DAG protection.
+  (def- dom-contains-go ((dom (map str d11/JsDomNode)) (cur str) (needle str) (rem i64) (vis (map str bool))) -> bool
+    (cond
+      ((fx<= rem 0) t)
+      ((equal cur needle) t)
+      ((or (has vis cur) (not (has dom cur))) nil)
+      (t (dom-contains-kids dom (d11/jsdomnode-children (get dom cur)) needle (fx- rem 1) (put vis cur t)))))
+
+  (def- dom-contains-kids ((dom (map str d11/JsDomNode)) (ks (list str)) (needle str) (rem i64) (vis (map str bool))) -> bool
+    (cond
+      ((null ks) nil)
+      ((dom-contains-go dom (car ks) needle rem vis) t)
+      (t (dom-contains-kids dom (cdr ks) needle rem vis))))
+
+  ;; Subtree height of `cur` in `dom` with visited-set guard, capped at V14-MAX-TREE-DEPTH + 1.
+  (def- dom-depth-go ((dom (map str d11/JsDomNode)) (cur str) (d i64) (vis (map str bool))) -> i64
+    (if (or (fx> d (V14-MAX-TREE-DEPTH)) (has vis cur) (not (has dom cur)))
+      d
+      (dom-depth-kids dom (d11/jsdomnode-children (get dom cur)) (fx+ d 1) d (put vis cur t))))
+
+  (def- dom-depth-kids ((dom (map str d11/JsDomNode)) (ks (list str)) (nd i64) (best i64) (vis (map str bool))) -> i64
+    (if (null ks)
+      best
+      (let ((cd (dom-depth-go dom (car ks) nd vis)))
+        (dom-depth-kids dom (cdr ks) nd (if (fx> cd best) cd best) vis))))
+
+  ;; True when `cid` appears in `xs`.
+  (def- list-has-id? ((xs (list str)) (cid str)) -> bool
+    (cond ((null xs) nil) ((equal (car xs) cid) t) (t (list-has-id? (cdr xs) cid))))
+
+  ;; Find parent id of `target` in `dom` (or `""` if root/detached).
+  (def- find-parent-go ((dom (map str d11/JsDomNode)) (ks (list str)) (target str)) -> str
+    (if (null ks) ""
+      (let ((k (car ks)))
+        (if (list-has-id? (d11/jsdomnode-children (get dom k)) target) k (find-parent-go dom (cdr ks) target)))))
+
+  ;; Compute ancestor depth of `cur` upward to the root (bounded at V14-MAX-TREE-DEPTH + 1).
+  (def- dom-anc-depth ((dom (map str d11/JsDomNode)) (ks (list str)) (cur str) (d i64) (vis (map str bool))) -> i64
+    (if (or (fx> d (V14-MAX-TREE-DEPTH)) (has vis cur))
+      d
+      (let ((par (find-parent-go dom ks cur)))
+        (if (fx= (len par) 0) d (dom-anc-depth dom ks par (fx+ d 1) (put vis cur t))))))
+
+  ;; Remove all occurrences of `cid` from list `xs`.
+  (def- remove-id ((xs (list str)) (cid str) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (remove-id (cdr xs) cid (if (equal (car xs) cid) acc (cons (car xs) acc)))))
+
+  ;; Detach `cid` from every parent node in `dom` (excluding `skip-pid`) to preserve strict single-parent tree invariant.
+  (def- detach-from-all-parents ((dom (map str d11/JsDomNode)) (ks (list str)) (cid str) (skip-pid str)) -> (map str d11/JsDomNode)
+    (if (null ks)
+      dom
+      (let* ((k (car ks))
+             (nd (get dom k))
+             (ch (d11/jsdomnode-children nd)))
+        (if (and (not (equal k skip-pid)) (list-has-id? ch cid))
+          (let ((nd1 (d11/make-jsdomnode k (d11/jsdomnode-tag nd) (d11/jsdomnode-text nd)
+                                         (d11/jsdomnode-attrs nd) (remove-id ch cid nil))))
+            (detach-from-all-parents (put dom k nd1) (cdr ks) cid skip-pid))
+          (detach-from-all-parents dom (cdr ks) cid skip-pid)))))
+
+  ;; Insert `cid` immediately before `ref-id` in `xs` (or append to end of `xs` when `ref-id == ""`).
+  (def- insert-before-list ((xs (list str)) (cid str) (ref-id str) (acc (list str))) -> (pair bool (list str))
+    (cond
+      ((equal ref-id "") (cons t (append (reverse acc) (append xs (list cid)))))
+      ((null xs) (cons nil (reverse acc)))
+      ((equal (car xs) ref-id) (cons t (append (reverse (cons cid acc)) xs)))
+      (t (insert-before-list (cdr xs) cid ref-id (cons (car xs) acc)))))
+
+  ;; Execute `parent.insertBefore(newChild, refChild)` on RealmCore (`ref-id == ""` appends).
+  ;; Preserves single-parent tree invariant (detaches from any prior parent), handles `insertBefore(c, c)` no-op,
+  ;; enforces cycle-freedom, and checks absolute root-to-leaf tree depth <= 32 via `v14-dom-mut-guard?`.
+  (def core-dom-insert-before ((c d11/RealmCore) (pid str) (cid str) (ref-id str) (lims lim/BrowserLimits))
+      -> (res/Result d11/RealmCore (pair bool str))
+    (let ((dom (d11/realmcore-dom c)))
+      (cond
+        ((or (not (has dom pid)) (not (has dom cid)))
+         (res/Err (cons nil "NotFoundError: insertBefore requires existing DOM nodes")))
+        ((or (equal pid cid) (dom-contains-go dom cid pid (V14-MAX-TREE-DEPTH) (map)))
+         (res/Err (cons nil "HierarchyRequestError: insertBefore would create a DOM cycle")))
+        ((and (fx> (len ref-id) 0) (not (has dom ref-id)))
+         (res/Err (cons nil "NotFoundError: insertBefore reference node does not exist")))
+        (t
+         (let* ((pnd (get dom pid))
+                (orig-kids (d11/jsdomnode-children pnd))
+                (self-noop? (and (equal cid ref-id) (list-has-id? orig-kids cid))))
+           (if self-noop?
+             (match (d11/core-charge c 2 0 lims)
+               ((res/Err e) (res/Err (cons t e)))
+               ((res/Ok c1) (res/Ok c1)))
+             (let* ((kids0 (remove-id orig-kids cid nil))
+                    (ins (insert-before-list kids0 cid ref-id nil)))
+               (if (not (car ins))
+                 (res/Err (cons nil "NotFoundError: insertBefore reference node is not a child of parent"))
+                 (let* ((dks (map-keys dom))
+                        (dom0 (detach-from-all-parents dom dks cid pid))
+                        (pnd1 (d11/make-jsdomnode pid (d11/jsdomnode-tag pnd) (d11/jsdomnode-text pnd)
+                                                  (d11/jsdomnode-attrs pnd) (cdr ins)))
+                        (dom1 (put dom0 pid pnd1))
+                        (anc-d (dom-anc-depth dom1 dks pid 0 (map)))
+                        (sub-d (dom-depth-go dom1 cid 1 (map)))
+                        (abs-d (fx+ anc-d sub-d)))
+                   (if (not (v14-dom-mut-guard? 0 abs-d 0 0))
+                     (res/Err (cons t "ERR_LIMIT: insertBefore exceeded DOM depth cap (32)"))
+                     (match (d11/core-charge c 4 32 lims)
+                       ((res/Err e) (res/Err (cons t e)))
+                       ((res/Ok c1)
+                        (let ((muts (fx+ (d11/realmcore-muts c1) 1)))
+                          (if (fx> muts (lim/browserlimits-max-dom-mutations lims))
+                            (res/Err (cons t "ERR_LIMIT: DOM mutation budget exceeded"))
+                            (res/Ok (d11/make-realmcore dom1 (d11/realmcore-logs c1) (d11/realmcore-effects c1)
+                                                        (d11/realmcore-fuel c1) (d11/realmcore-heap c1) muts
+                                                        (d11/realmcore-listeners c1)))))))))))))))))
+
+  ;; Execute `el.removeAttribute(name)` on RealmCore, rejecting forbidden/non-allowlisted attributes.
+  (def core-dom-remove-attr ((c d11/RealmCore) (nid str) (raw-name str) (lims lim/BrowserLimits))
+      -> (res/Result d11/RealmCore str)
+    (let ((k (bytes-ascii-downcase raw-name)) (dom (d11/realmcore-dom c)))
+      (cond
+        ((not (has dom nid)) (res/Err (cat "TypeError: removeAttribute on missing node " nid)))
+        ((not (bi/dom-attr-allowed? k)) (res/Err (cat "SecurityError: blocked DOM attribute " k)))
+        (t
+         (match (d11/core-charge c 2 16 lims)
+           ((res/Err e) (res/Err e))
+           ((res/Ok c1)
+            (let* ((nd (get dom nid))
+                   (muts (fx+ (d11/realmcore-muts c1) 1)))
+              (if (fx> muts (lim/browserlimits-max-dom-mutations lims))
+                (res/Err "ERR_LIMIT: DOM mutation budget exceeded")
+                (let ((nd1 (d11/make-jsdomnode nid (d11/jsdomnode-tag nd) (d11/jsdomnode-text nd)
+                                               (del (d11/jsdomnode-attrs nd) k) (d11/jsdomnode-children nd))))
+                  (res/Ok (d11/make-realmcore (put dom nid nd1) (d11/realmcore-logs c1) (d11/realmcore-effects c1)
+                                              (d11/realmcore-fuel c1) (d11/realmcore-heap c1) muts
+                                              (d11/realmcore-listeners c1))))))))))))
+
+  ;; --- Polymorphic `Object.values`, `Object.entries`, `Object.assign` ---
+
+  (def- (obj-vals-go v) ((m (map str v)) (ks (list str)) (acc (list v))) -> (list v)
+    (if (null ks)
+      (reverse acc)
+      (let ((k (car ks)))
+        (obj-vals-go m (cdr ks) (if (or (bi/js-prop-forbidden? k) (and (fx> (len k) 0) (fx= (byte k 0) 32))) acc (cons (get m k) acc))))))
+
+  ;; Extract own enumerable non-internal values of `m` as `(vec v)` (capped at 4096).
+  (def (v14-obj-values-p v) ((m (map str v))) -> (res/Result (vec v) str)
+    (if (fx> (len m) 4096)
+      (res/Err "ERR_LIMIT: Object.values exceeds 4096 entries")
+      (res/Ok (apply vec (obj-vals-go m (map-keys m) nil)))))
+
+  (def- (obj-ents-go v) ((m (map str v)) (ks (list str)) (mk-pair (fn (str v) v)) (acc (list v))) -> (list v)
+    (if (null ks)
+      (reverse acc)
+      (let ((k (car ks)))
+        (obj-ents-go m (cdr ks) mk-pair
+          (if (or (bi/js-prop-forbidden? k) (and (fx> (len k) 0) (fx= (byte k 0) 32))) acc (cons (funcall mk-pair k (get m k)) acc))))))
+
+  ;; Extract own `[key, val]` entries of `m` as `(vec v)` (capped at 4096).
+  (def (v14-obj-entries-p v) ((m (map str v)) (mk-pair (fn (str v) v))) -> (res/Result (vec v) str)
+    (if (fx> (len m) 4096)
+      (res/Err "ERR_LIMIT: Object.entries exceeds 4096 entries")
+      (res/Ok (apply vec (obj-ents-go m (map-keys m) mk-pair nil)))))
+
+  (def- (obj-assign-go v) ((dst (map str v)) (src (map str v)) (ks (list str))) -> (res/Result (map str v) str)
+    (if (null ks)
+      (res/Ok dst)
+      (let ((k (car ks)))
+        (cond
+          ((bi/js-prop-forbidden? k) (res/Err (cat "SecurityError: Object.assign forbidden key " k)))
+          ((and (fx> (len k) 0) (fx= (byte k 0) 32)) (obj-assign-go dst src (cdr ks)))
+          ((and (not (has dst k)) (fx>= (len dst) 4096)) (res/Err "ERR_LIMIT: Object.assign exceeds 4096 entries"))
+          (t (obj-assign-go (put dst k (get src k)) src (cdr ks)))))))
+
+  ;; Copy safe own enumerable properties from `src` into `dst` (forbids prototype keys, caps at 4096).
+  (def (v14-obj-assign-p v) ((dst (map str v)) (src (map str v))) -> (res/Result (map str v) str)
+    (obj-assign-go dst src (map-keys src)))
+
+  ;; --- Bounded `Map` & `Set` Operations (<= 256 entries via `v14-promise-coll-guard?`) ---
+
+  ;; Execute a `Map` method (`set`, `get`, `has`, `delete`, `clear`) on entry map `em`.
+  ;; Returns `(Ok (tuple mutated? new-map result-kind opt-val bool-res))`:
+  ;;   result-kind: 0=val/undef, 1=bool, 2=self-map, 3=undef.
+  (def (v14-map-op-p v) ((em (map str v)) (meth str) (k str) (val v))
+      -> (res/Result (tuple bool (map str v) i64 (? v) bool) str)
+    (cond
+      ((equal meth "clear") (res/Ok (vec t (map) 3 nil nil)))
+      ((not (v14-coll-key-ok? k)) (res/Err (cat "SecurityError: forbidden Map key " k)))
+      ((equal meth "get") (res/Ok (vec nil em 0 (if (has em k) (get em k) nil) nil)))
+      ((equal meth "has") (res/Ok (vec nil em 1 nil (has em k))))
+      ((equal meth "delete")
+       (let ((ex (has em k))) (res/Ok (vec ex (if ex (del em k) em) 1 nil ex))))
+      ((equal meth "set")
+       (let ((sz1 (if (has em k) (len em) (fx+ (len em) 1))))
+         (if (not (v14-promise-coll-guard? 0 0 sz1 0))
+           (res/Err "ERR_LIMIT: Map capacity (256) exceeded")
+           (res/Ok (vec t (put em k val) 2 nil t)))))
+      (t (res/Err (cat "TypeError: unsupported Map method " meth)))))
+
+  ;; Execute a `Set` method (`add`, `has`, `delete`, `clear`) on entry map `em`.
+  ;; Returns `(Ok (tuple mutated? new-map result-kind bool-res))`:
+  ;;   result-kind: 1=bool, 2=self-set, 3=undef.
+  (def (v14-set-op-p v) ((em (map str v)) (meth str) (k str) (marker v))
+      -> (res/Result (tuple bool (map str v) i64 bool) str)
+    (cond
+      ((equal meth "clear") (res/Ok (vec t (map) 3 nil)))
+      ((not (v14-coll-key-ok? k)) (res/Err (cat "SecurityError: forbidden Set key " k)))
+      ((equal meth "has") (res/Ok (vec nil em 1 (has em k))))
+      ((equal meth "delete")
+       (let ((ex (has em k))) (res/Ok (vec ex (if ex (del em k) em) 1 ex))))
+      ((equal meth "add")
+       (let ((sz1 (if (has em k) (len em) (fx+ (len em) 1))))
+         (if (not (v14-promise-coll-guard? 0 0 sz1 0))
+           (res/Err "ERR_LIMIT: Set capacity (256) exceeded")
+           (res/Ok (vec t (put em k marker) 2 t)))))
+      (t (res/Err (cat "TypeError: unsupported Set method " meth)))))
+
+  ;; Construct a settled Promise internal map (`status`: `"fulfilled"` or `"rejected"`), gated by `v14-promise-coll-guard?`.
+  (def (v14-promise-make-p v) ((count i64) (status str) (val v) (mk-str (fn (str) v)) (mk-bool (fn (bool) v)))
+      -> (res/Result (map str v) str)
+    (if (not (v14-promise-coll-guard? count 0 0 0))
+      (res/Err "ERR_LIMIT: Promise allocation cap (64) exceeded")
+      (res/Ok (map " __promise" (funcall mk-bool t) " __pstatus" (funcall mk-str status) " __pval" val))))
+
+  ;; Polymorphic deep approximate heap bytes of a freshly allocated JS value (depth <= 16, saturated at 16 MiB).
+  (def- (vb-arr-p v) ((xs (vec v)) (i i64) (n i64) (d i64) (acc i64)
+                      (kind-of (fn (v) i64)) (str-len (fn (v) i64))
+                      (as-arr (fn (v) (? (vec v)))) (as-obj (fn (v) (? (map str v))))) -> i64
+    (if (or (fx>= i n) (fx>= acc 16777216)) acc
+      (vb-arr-p xs (fx+ i 1) n d (fx+ acc (vb-d-p (at xs i) (fx+ d 1) kind-of str-len as-arr as-obj))
+                kind-of str-len as-arr as-obj)))
+
+  (def- (vb-obj-p v) ((m (map str v)) (ks (list str)) (d i64) (acc i64)
+                      (kind-of (fn (v) i64)) (str-len (fn (v) i64))
+                      (as-arr (fn (v) (? (vec v)))) (as-obj (fn (v) (? (map str v))))) -> i64
+    (if (or (null ks) (fx>= acc 16777216)) acc
+      (vb-obj-p m (cdr ks) d
+        (fx+ acc (fx+ 16 (fx+ (len (car ks)) (vb-d-p (get m (car ks)) (fx+ d 1) kind-of str-len as-arr as-obj))))
+        kind-of str-len as-arr as-obj)))
+
+  (def- (vb-d-p v) ((x v) (d i64) (kind-of (fn (v) i64)) (str-len (fn (v) i64))
+                    (as-arr (fn (v) (? (vec v)))) (as-obj (fn (v) (? (map str v))))) -> i64
+    (if (fx> d 16) 16
+      (let ((kd (funcall kind-of x)))
+        (cond
+          ((fx= kd 1) (fx+ 8 (funcall str-len x)))
+          ((fx= kd 2)
+           (let ((xs (funcall as-arr x)))
+             (if (null xs) 16 (vb-arr-p xs 0 (len xs) d (fx+ 16 (fx* 8 (len xs))) kind-of str-len as-arr as-obj))))
+          ((fx= kd 3)
+           (let ((m (funcall as-obj x)))
+             (if (null m) 16 (vb-obj-p m (map-keys m) d 16 kind-of str-len as-arr as-obj))))
+          (t 8)))))
+
+  (def (v14-val-bytes-deep-p v) ((x v) (kind-of (fn (v) i64)) (str-len (fn (v) i64))
+                                 (as-arr (fn (v) (? (vec v)))) (as-obj (fn (v) (? (map str v))))) -> i64
+    (vb-d-p x 0 kind-of str-len as-arr as-obj))
+
+  ;; Filter forbidden prototype keys and space-prefixed internal VM sentinel keys out of object key list.
+  (def- (obj-key-list-p v) ((ks (list str)) (mk-str (fn (str) v)) (acc (list v))) -> (list v)
+    (if (null ks) (reverse acc)
+      (let ((k (car ks)))
+        (obj-key-list-p (cdr ks) mk-str
+          (if (or (bi/js-prop-forbidden? k) (and (fx> (len k) 0) (fx= (byte k 0) 32))) acc (cons (funcall mk-str k) acc))))))
+
+  ;; Fold `v14-obj-assign-p` across all source arguments in `srcs`.
+  (def- (obj-assign-all-p v) ((dst (map str v)) (srcs (list v)) (as-obj (fn (v) (? (map str v)))))
+      -> (res/Result (map str v) str)
+    (if (null srcs)
+      (res/Ok dst)
+      (let ((sm (funcall as-obj (car srcs))))
+        (if (null sm)
+          (obj-assign-all-p dst (cdr srcs) as-obj)
+          (match (v14-obj-assign-p dst sm)
+            ((res/Err e) (res/Err e))
+            ((res/Ok m1) (obj-assign-all-p m1 (cdr srcs) as-obj)))))))
+
+  ;; Polymorphic `Object.keys(v)` implementation.
+  (def (v14-object-keys-p v) ((args (list v)) (dflt v) (is-nullish (fn (v) bool))
+                              (as-obj (fn (v) (? (map str v)))) (as-arr (fn (v) (? (vec v))))
+                              (str-len-opt (fn (v) i64)) (mk-str (fn (str) v)) (mk-arr (fn ((vec v)) v)))
+      -> (res/Result v str)
+    (let* ((x (if (null args) dflt (car args)))
+           (mo (funcall as-obj x)) (ao (funcall as-arr x)) (sl (funcall str-len-opt x))
+           (n (cond ((not (null mo)) (len mo)) ((not (null ao)) (len ao)) ((fx>= sl 0) sl) (t 0))))
+      (cond
+        ((funcall is-nullish x) (res/Err "TypeError: Object.keys requires a non-null value"))
+        ((fx> n 4096) (res/Err "ERR_LIMIT: JS array length exceeds 4096"))
+        ((not (null mo)) (res/Ok (funcall mk-arr (apply vec (obj-key-list-p (map-keys mo) mk-str nil)))))
+        (t (res/Ok (funcall mk-arr (apply vec (bi/list-wrap mk-str (d11/indexed-str-keys n) nil))))))))
+
+  ;; Polymorphic `Object.values` (mode 0), `Object.entries` (mode 1), `Object.assign` (mode 2, multi-source).
+  (def (v14-object-method-p v) ((mode i64) (args (list v)) (dflt v)
+                                (as-obj (fn (v) (? (map str v)))) (as-arr (fn (v) (? (vec v))))
+                                (mk-str (fn (str) v)) (mk-arr (fn ((vec v)) v)) (mk-obj (fn ((map str v)) v)))
+      -> (res/Result v str)
+    (let ((x (if (null args) dflt (car args))))
+      (cond
+        ((fx= mode 0)
+         (let ((mo (funcall as-obj x)) (ao (funcall as-arr x)))
+           (cond
+             ((not (null mo)) (match (v14-obj-values-p mo) ((res/Err e) (res/Err e)) ((res/Ok vs) (res/Ok (funcall mk-arr vs)))))
+             ((not (null ao)) (res/Ok (funcall mk-arr ao)))
+             (t (res/Err "TypeError: Object.values requires an object")))))
+        ((fx= mode 1)
+         (let ((mo (funcall as-obj x)) (ao (funcall as-arr x)))
+           (cond
+             ((not (null mo))
+              (match (v14-obj-entries-p mo (lambda ((k str) (val v)) -> v (funcall mk-arr (vec (funcall mk-str k) val))))
+                ((res/Err e) (res/Err e)) ((res/Ok vs) (res/Ok (funcall mk-arr vs)))))
+             ((not (null ao))
+              (res/Ok (funcall mk-arr (arr-entries-go ao 0 (len ao) mk-str mk-arr nil))))
+             (t (res/Err "TypeError: Object.entries requires an object")))))
+        (t
+         (if (null args) (res/Err "TypeError: Object.assign requires target")
+           (let ((dm (funcall as-obj x)))
+             (if (null dm) (res/Err "TypeError: Object.assign target must be object")
+               (match (obj-assign-all-p dm (cdr args) as-obj)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok m1) (res/Ok (funcall mk-obj m1)))))))))))
+
+  (def- (arr-entries-go v) ((xs (vec v)) (i i64) (n i64) (mk-str (fn (str) v)) (mk-arr (fn ((vec v)) v)) (acc (list v))) -> (vec v)
+    (if (fx>= i n) (apply vec (reverse acc))
+      (arr-entries-go xs (fx+ i 1) n mk-str mk-arr (cons (funcall mk-arr (vec (funcall mk-str (str i)) (at xs i))) acc))))
+
+  ;; Populate a Map (`is-map = t`, strict `[k, v]` pairs) or Set (`is-map = nil`) from an array initializer under the 256-entry cap.
+  (def- (coll-init-go-p v) ((is-map bool) (xs (vec v)) (i i64) (n i64) (em (map str v))
+                            (as-arr (fn (v) (? (vec v)))) (to-key (fn (v) str)) (marker v)) -> (res/Result (map str v) str)
+    (if (fx>= i n)
+      (res/Ok em)
+      (let ((it (at xs i)))
+        (if is-map
+          (let ((kv (funcall as-arr it)))
+            (if (or (null kv) (fx< (len kv) 2))
+              (res/Err "TypeError: Map initializer entry must be a [key, value] pair")
+              (match (v14-map-op-p em "set" (funcall to-key (at kv 0)) (at kv 1))
+                ((res/Err e) (res/Err e))
+                ((res/Ok t5) (coll-init-go-p t xs (fx+ i 1) n (at t5 1) as-arr to-key marker)))))
+          (match (v14-set-op-p em "add" (funcall to-key it) marker)
+            ((res/Err e) (res/Err e))
+            ((res/Ok t4) (coll-init-go-p nil xs (fx+ i 1) n (at t4 1) as-arr to-key marker)))))))
+
+  (def (v14-coll-init-p v) ((is-map bool) (xs (vec v)) (as-arr (fn (v) (? (vec v)))) (to-key (fn (v) str)) (marker v))
+      -> (res/Result (map str v) str)
+    (coll-init-go-p is-map xs 0 (len xs) (map) as-arr to-key marker)))

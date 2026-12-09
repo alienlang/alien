@@ -7,11 +7,11 @@
   <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#16181d" media="(prefers-color-scheme: dark)" />
   <title>AlienBrowser V13 (3-Tier Lazy WebAssembly)</title>
-  <link rel="preload" href="./alien_browser_web.wasm?v=13.0" as="fetch" type="application/wasm" crossorigin />
-  <link rel="preload" href="./fonts/sans.ttf?v=13.0" as="fetch" crossorigin />
-  <link rel="preload" href="./fonts/bold.ttf?v=13.0" as="fetch" crossorigin />
-  <link rel="preload" href="./fonts/mono.ttf?v=13.0" as="fetch" crossorigin />
-  <link rel="stylesheet" href="browser_demo.css?v=13.0" />
+  <link rel="preload" href="./alien_browser_web.wasm?v=14.0" as="fetch" type="application/wasm" crossorigin />
+  <link rel="preload" href="./fonts/sans.ttf?v=14.0" as="fetch" crossorigin />
+  <link rel="preload" href="./fonts/bold.ttf?v=14.0" as="fetch" crossorigin />
+  <link rel="preload" href="./fonts/mono.ttf?v=14.0" as="fetch" crossorigin />
+  <link rel="stylesheet" href="browser_demo.css?v=14.0" />
 </head>
 <body>
   <nav id="tabbar" class="tabbar" aria-label="Tabs">
@@ -43,13 +43,17 @@
       <div id="omni-drop" class="omni-drop" role="listbox" aria-label="Omnibox suggestions" hidden></div>
     </form>
 
-    <button id="shield-badge" class="shield" type="button" title="AlienOS V13 Shield: 490 Lean 4 Proofs, 816 Security Assertions, ANET-5, ADMC v1 Sync, BM25 Omnibox, 3-Tier Lazy Wasm32">V13 &middot; 490 Proofs</button>
-    <span id="speed-badge" class="speed" title="Last frame time inside 3-Tier Lazy Wasm32">3-Tier Wasm32</span>
+    <button id="shield-badge" class="shield" type="button" title="AlienOS V14 Shield: 543 Lean 4 Proofs, 934 Security Assertions, AlienFS OPFS A/B, ANET-v2 Manifest, BM25 Omnibox, Sub-900 KiB Cold Wasm32">V14 &middot; 543 Proofs</button>
+    <span id="speed-badge" class="speed" title="Last frame time inside Sub-900 KiB 3-Tier Lazy Wasm32">Sub-900 KiB Wasm32</span>
 
     <div class="tools">
       <button id="btn-reader" class="icon-btn toggle" type="button" title="Toggle Reader Mode"
               aria-label="Toggle Reader Mode" aria-pressed="false">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h14M5 10h14M5 14h10M5 18h12" /></svg>
+      </button>
+      <button id="btn-reader-ai" class="icon-btn toggle" type="button" title="On-Device Reader AI Summarize (Opt-In Lazy)"
+              aria-label="On-Device Reader AI Summarize" aria-pressed="false">
+        <span class="glyph">AI</span>
       </button>
       <button id="btn-star" class="icon-btn toggle" type="button" title="Bookmark this page (ADML v1 WAL)"
               aria-label="Bookmark this page" aria-pressed="false">
@@ -161,6 +165,6 @@
     </aside>
   </main>
 
-  <script type="module" src="browser_demo.mjs?v=13.0"></script>
+  <script type="module" src="browser_demo.mjs?v=14.0"></script>
 </body>
 </html>

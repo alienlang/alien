@@ -42,7 +42,7 @@ It runs **two document tiers** over one shared, formally verified security core 
   - **Multi-Tab Isolation & Storage:** Pure multi-tab `BrowserShell` with chrome, BM25 Omnibox, and isolated crash `DRAIN_SLOT`, strict `(top-site, origin)`-partitioned persistent `storage.aln`, `ADML` v1 WAL + 4-peer Merkle sync, and `ALST1` CRC-32 snapshots over `os_vfs`.
   - **HTTP Cache & Live Transports:** Origin-partitioned HTTP Cache (`ETag`/`304`), 1P Cookie Jar, DNS-rebind IP-pinned TLS 1.3 pooled HTTPS/H2 (`acr_http_pool`), streaming-capped H3 QUIC (`acr-h3-request-cap`), SSE + WS, and 20-domain AlienOS isolation.
 
-All 62 pure browser modules in `lib/browser/` (63 modules total) compile strictly under `--caps none` with zero `!dyn` dynamic closures. Only `net_live.aln` (and the `--acr` demos) opt into live network capabilities, consuming `acr_http`, `acr_h2`, `acr_h3`, `acr_http_pool`, `acr_ws`, and `acr_tls` strictly read-only.
+All 65 pure browser modules in `lib/browser/` (66 modules total) compile strictly under `--caps none` with zero `!dyn` dynamic closures. Only `net_live.aln` (and the `--acr` demos) opt into live network capabilities, consuming `acr_http`, `acr_h2`, `acr_h3`, `acr_http_pool`, `acr_ws`, and `acr_tls` strictly read-only.
 
 ---
 
@@ -159,7 +159,7 @@ build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/mvc_browser_de
 
 ## Verification & Quality Gates
 
-Run the complete **18-gate** AlienBrowser verification suite (**490** public / **511** total Lean 4.36.0 `0 sorry` proofs: `52` extracted from `verify_sec.aln` + `438` public / `459` total in `verify_sec_theorems.lean`, **816/816** adversarial security assertions under both `-O2` and `-O1 --check-contracts`, **7,500,000**-trial hostile + differential fuzzing, **74-page** offline corpus covering authored fixtures and real-world captures, **6 stripped zero-import Wasm32 profiles** E2E, AlienTouch `--a11y-strict` + AlienOS + Multi-Tab Shell/VFS + AlienNet `anet-5` mock bridge + BM25 Omnibox + 4-peer Merkle sync E2E, and `--acr` live pinned TLS 1.3 + HTTP/1.1 + HTTP/2 + HTTP/3 QUIC + WS `AMLP1` E2E):
+Run the complete **19-gate** AlienBrowser verification suite (**543** public / **564** total Lean 4.36.0 `0 sorry` proofs: `57` extracted from `verify_sec.aln` + `486` public / `507` total in `verify_sec_theorems.lean`, **934/934** adversarial security assertions under both `-O2` and `-O1 --check-contracts`, **8,000,000**-trial hostile + differential fuzzing, **82-page** offline corpus covering authored fixtures and real-world captures, **6 stripped zero-import Wasm32 profiles** with sub-900 KiB cold gz E2E, AlienFS `AOSOPFS1` A/B persistence + opt-in Reader AI, AlienTouch `--a11y-strict` + AlienOS + Multi-Tab Shell/VFS + AlienNet `anet-5` mock bridge + BM25 Omnibox + 4-peer Merkle sync E2E, and `--acr` live pinned TLS 1.3 + HTTP/1.1 + HTTP/2 + HTTP/3 QUIC + WS `AMLP1` E2E):
 
 ```bash
 ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln
