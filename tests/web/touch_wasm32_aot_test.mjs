@@ -329,7 +329,7 @@ async function runAdversarial() {
     fs.writeFileSync(`${prefix}.aln`, adversarialSrc(c));
     for (const [script, out] of [["examples/touch/emit_bytecode.aln", `${prefix}.ambc`],
                                  ["examples/touch/emit_wasm.aln", `${prefix}.aot.wasm`]]) {
-      const r = spawnSync(alienRun, [script, `${prefix}.aln`, out],
+      const r = spawnSync(alienRun, ["--no-cache", "--lib-dir", "lib", script, `${prefix}.aln`, out],
         { cwd: repo, encoding: "utf8", timeout: 30000 });
       assert.equal(r.status, 0,
         `${c.name}: ${script} failed (${r.status}): ${r.stdout || ""}${r.stderr || ""}${r.error || ""}`);
@@ -357,7 +357,7 @@ async function runAdversarial() {
     const huge = path.join(dir, "oversize");
     fs.writeFileSync(`${huge}.aln`, adversarialSrc({ a: 7, b: 0,
       expr: intLabel(`(vec-len (vec${" a".repeat(4096)}))`) }));
-    const rejected = spawnSync(alienRun, ["examples/touch/emit_wasm.aln", `${huge}.aln`, `${huge}.aot.wasm`],
+    const rejected = spawnSync(alienRun, ["--no-cache", "--lib-dir", "lib", "examples/touch/emit_wasm.aln", `${huge}.aln`, `${huge}.aot.wasm`],
       { cwd: repo, encoding: "utf8", timeout: 30000 });
     assert.equal(rejected.status, 1, "oversized scratch array must fail closed");
     assert.match(rejected.stdout, /scratch capacity/);
@@ -468,7 +468,29 @@ async function runAdversarial() {
     assert.deepEqual(cfAot.p1, cfVm.p1, "w16d_cfold: Direct Wasm32 AOT boot matches VM byte-for-byte");
     assert.deepEqual(cfAot.p2, cfVm.p2, "w16d_cfold: Direct Wasm32 AOT tap matches VM byte-for-byte");
 
-    return count + 4;
+    // Wave 17A: constant str-byte-len folding & spaces[0]-peeled obj-ptr parity.
+    const w17Pfx = path.join(dir, "w17a_cfold");
+    fs.writeFileSync(`${w17Pfx}.aln`, [
+      "(struct State (n i64) (tag str))",
+      "(def init () -> State (make-State (+ (str-byte-len \"AlienTouch\") (- 0 -15)) \"ok\"))",
+      "(def update ((s State) (ev Event))",
+      "  (let* ((k (+ (str-byte-len \"\") (str-byte-len \"Kepler-442b\")))",
+      "         (d (- 0 3)))",
+      "    (cons (make-State (+ (State-n s) (+ k d)) (str-cat (State-tag s) \"!\")) nil)))",
+      "(def view ((s State))",
+      "  (v-node 5 1 (vec (make-prop 100 (str-cat (State-tag s) (int->str (State-n s))))) (vec (make-bind 2 1)) nil (default-style) nil))",
+    ].join("\n"));
+    for (const [tool, ext] of [["examples/touch/emit_bytecode.aln", "ambc"], ["examples/touch/emit_wasm.aln", "aot.wasm"]]) {
+      const r = spawnSync("build/alien-run", ["--no-cache", "--lib-dir", "lib", tool, `${w17Pfx}.aln`, `${w17Pfx}.${ext}`], { encoding: "utf8" });
+      assert.equal(r.status, 0, `${tool} w17a_cfold failed: ${r.stderr}`);
+    }
+    const w17Vm = await runVm(w17Pfx, AM_PROFILE_UI_V1);
+    const w17Aot = await runAot(w17Pfx, AM_PROFILE_UI_V1);
+    assert.equal(w17Vm.p1.status, AM_STATUS_PATCH_PENDING, "w17a_cfold: VM boot succeeds");
+    assert.deepEqual(w17Aot.p1, w17Vm.p1, "w17a_cfold: Direct Wasm32 AOT boot matches VM byte-for-byte");
+    assert.deepEqual(w17Aot.p2, w17Vm.p2, "w17a_cfold: Direct Wasm32 AOT tap matches VM byte-for-byte");
+
+    return count + 5;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
