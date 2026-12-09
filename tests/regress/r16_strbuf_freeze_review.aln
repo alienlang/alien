@@ -84,6 +84,65 @@
          (_u2 (if (fx= (car r) 0) (sys-unlink o) nil)))
     (and (fx>= (string-find txt "rt_fbip_strbuf_to_str" 0) 0) (fx< (string-find txt "rt_b_strbuf_to_str" 0) 0))))
 
+;; Outer-arena and sibling-escaped 512 KiB builders laundered through id so the compiler selects rt_fbip_*: the
+;; runtime epoch stamp must force a copy on both cases (ALLOC_BYTES >= 2 MiB on a 64 KiB heap).
+(def- epoch-pin-src () -> str
+  (cat "(def- push-n ((sb !strbuf) (i i64) (n i64)) -> !strbuf\n"
+       "  (if (fx>= i n) sb (push-n (strbuf-push-byte! sb 65) (fx+ i 1) n)))\n"
+       "(def- id ((x !strbuf)) -> !strbuf x)\n"
+       "(def- inner ((sb !strbuf)) -> i64\n"
+       "  (with-arena (len (strbuf-to-str (strbuf-push-byte! (id sb) 66)))))\n"
+       "(def- outer-case () -> i64\n"
+       "  (with-arena (let (((b !strbuf) (push-n (strbuf-new 524288) 0 1000))) (inner b))))\n"
+       "(def- sibling-case () -> i64\n"
+       "  (let (((x !strbuf) (with-arena (push-n (strbuf-new 524288) 0 1000)))) (inner x)))\n"
+       "(def main () -> list (list (outer-case) (sibling-case)))\n"))
+
+;; Outer-arena builder grown across 10,000 appends with a tiny nested helper with-arena per step: restoring the outer
+;; epoch on nested exit keeps old-gen appends in place (O(N) bytes instead of O(N^2) > 1 GB).
+(def- nested-arena-src () -> str
+  (cat "(def- tiny ((i i64)) -> i64 (with-arena (len (cat \"x\" (str (fxand i 7))))))\n"
+       "(def- grow ((sb !strbuf) (i i64) (n i64) (acc i64)) -> !strbuf\n"
+       "  (if (fx>= i n) sb\n"
+       "    (let* (((s1 !strbuf) (strbuf-push-str! sb \"0123456789abcdef\")) (t (tiny i)))\n"
+       "      (grow s1 (fx+ i 1) n (fx+ acc t)))))\n"
+       "(def main () -> i64 (with-arena (len (strbuf-to-str (grow (strbuf-new 64) 0 10000 0)))))\n"))
+
+;; Lazy-mint variant of the epoch pin: the consuming arena allocates its own builder first (so its epoch is minted when
+;; the writability check runs) and a warm-up arena consumes the seeding mint. A generator that stops advancing gives
+;; every later arena the same epoch and appends the outer/sibling container in place (allocated once, not twice).
+(def- epoch-pin-lazy-src () -> str
+  (cat "(def- push-n ((sb !strbuf) (i i64) (n i64)) -> !strbuf\n"
+       "  (if (fx>= i n) sb (push-n (strbuf-push-byte! sb 65) (fx+ i 1) n)))\n"
+       "(def- id ((x !strbuf)) -> !strbuf x)\n"
+       "(def- inner ((sb !strbuf)) -> i64\n"
+       "  (with-arena (let* ((own (len (strbuf-to-str (strbuf-push-byte! (strbuf-new 8) 67)))))\n"
+       "    (fx+ own (len (strbuf-to-str (strbuf-push-byte! (id sb) 66)))))))\n"
+       "(def- outer-case () -> i64\n"
+       "  (with-arena (let (((b !strbuf) (push-n (strbuf-new 524288) 0 1000))) (inner b))))\n"
+       "(def- sibling-case () -> i64\n"
+       "  (let (((x !strbuf) (with-arena (push-n (strbuf-new 524288) 0 1000)))) (inner x)))\n"
+       "(def- warm () -> i64 (with-arena (len (strbuf-to-str (strbuf-push-byte! (strbuf-new 8) 87)))))\n"
+       "(def main () -> list (let* ((w (warm)) (o (outer-case)) (s (sibling-case))) (list w o s)))\n"))
+
+;; Outer-arena builder grown across 10,000 appends while a future (inline fresh-arena task) runs every 16th step and a
+;; pmap (work-steal scratch heap) every 64th: both task paths must restore the caller's epoch (O(N) bytes).
+(def- task-arena-src () -> str
+  (cat "(def- fut ((i i64)) -> i64 (force (future (with-arena (len (strbuf-to-str (strbuf-push-byte! (strbuf-new 8) 70)))))))\n"
+       "(def- pm ((i i64)) -> i64 (!actors)\n"
+       "  (len (pmap (lambda (k) (with-arena (len (strbuf-to-str (strbuf-push-byte! (strbuf-new 8) (fx+ 64 k)))))) (list 1 2))))\n"
+       "(def- grow ((sb !strbuf) (i i64) (n i64) (acc i64)) -> !strbuf (!actors)\n"
+       "  (if (fx>= i n) sb\n"
+       "    (let* (((s1 !strbuf) (strbuf-push-str! sb \"0123456789abcdef\"))\n"
+       "           (t (cond ((fx= (fxand i 15) 0) (fut i)) ((fx= (fxand i 63) 1) (pm i)) (t 0))))\n"
+       "      (grow s1 (fx+ i 1) n (fx+ acc t)))))\n"
+       "(def main () -> i64 (!actors) (with-arena (len (strbuf-to-str (grow (strbuf-new 64) 0 10000 0)))))\n"))
+
+;; Output of one program and whether it allocated at most `max` bytes (proves in-place growth).
+(def- bounded ((tag str) (src str) (max i64)) -> list (!io !fs !exec)
+  (let ((x (run-prog tag src)))
+    (list (car x) (and (fx> (cadr x) 0) (fx<= (cadr x) max)))))
+
 ;; Output of one program and whether it allocated at least `min` bytes (a 512 KiB container appended in place inside
 ;; the arena allocates only the container itself).
 (def- copied ((tag str) (src str) (min i64)) -> list (!io !fs !exec)
@@ -101,4 +160,8 @@
         (copied "vec" (swap-src "vec") 1048576)
         (copied "inner" (inner-src) 2097152)
         (same-alloc "old" (oldgen-src nil) (oldgen-src t))
-        (cap-live-frozen-p)))
+        (cap-live-frozen-p)
+        (copied "eppin" (epoch-pin-src) 2097152)
+        (bounded "nest" (nested-arena-src) 4194304)
+        (copied "eplazy" (epoch-pin-lazy-src) 2097152)
+        (bounded "tasks" (task-arena-src) 4194304)))
