@@ -4,6 +4,10 @@
 #include "ampk_internal.h"
 #include "ampk_plan.h"
 
+#if defined(__clang__)
+#pragma clang attribute push (__attribute__((minsize)), apply_to = function)
+#endif
+
 enum { ACC_R = 1, ACC_W = 2, ACC_RW = 3 };
 enum { SRC_BUF = 0, SRC_TEN = 1, SRC_TEN_SLICE = 2 };
 
@@ -1217,3 +1221,7 @@ int ampk_validate_plan_full(const uint8_t *plan, uint64_t plan_len, const uint8_
     if (rc != AMPK_OK) return rc;
     return ampk_validate_plan_ops(plan, memplan, tensors, pi, work, work_bytes, d);
 }
+
+#if defined(__clang__)
+#pragma clang attribute pop
+#endif

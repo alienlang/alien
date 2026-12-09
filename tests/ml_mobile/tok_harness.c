@@ -13,6 +13,7 @@ uint64_t ampk_interpose_total(uint64_t *out_alloc, uint64_t *out_map, uint64_t *
 static uint8_t g_meta[AMPK_META_PREFIX_BYTES];
 static uint8_t g_rank_bmp[16384u];
 static ampk_trie_node g_trie[32768u];
+static uint32_t g_vocab_idx[8192u];
 static _Alignas(16) uint8_t g_scratch[AMPK_TOKENIZER_SCRATCH_BYTES];
 static int32_t g_out[AMPK_TOKENIZER_INPUT_CAP];
 static uint8_t g_big[AMPK_TOKENIZER_INPUT_CAP + 2u];
@@ -51,6 +52,11 @@ static int setup_model(ampk_model *m, uint32_t fam, uint32_t vocab, uint32_t mer
         hx_puts(2, "[FAIL] tok_harness validate_tokenizer failed: ");
         hx_puts(2, err.message ? err.message : "");
         hx_puts(2, "\n");
+        return 0;
+    }
+    ampk_tok_build_vocab_idx(&m->tok, (uint8_t *)(void *)g_vocab_idx, sizeof(g_vocab_idx));
+    if (fam == 1u && merges > 0u && !m->tok.vocab_idx) {
+        hx_puts(2, "[FAIL] tok_harness Family 1 vocab_idx not built (increase g_vocab_idx)\n");
         return 0;
     }
     m->has_tok = 1u;
