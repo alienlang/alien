@@ -77,6 +77,19 @@ static int run_tier(const ampk_tier *t) {
     }
     if (ampk_f32_bits(t->dot_q8_0(w8, qs, 2)) != ampk_f32_bits(ref->dot_q8_0(w8, qs, 2))) bad++;
     if (ampk_f32_bits(t->dot_q4_0(w4, qs, 2)) != ampk_f32_bits(ref->dot_q4_0(w4, qs, 2))) bad++;
+    static uint8_t l1q8[8 * 32], l1q4[8 * 16], l1s[8 * 2];
+    for (int i = 0; i < 8 * 32; i++) l1q8[i] = (uint8_t)(i * 19 + 5);
+    for (int i = 0; i < 8 * 16; i++) l1q4[i] = (uint8_t)(i * 31 + 11);
+    for (int i = 0; i < 8; i++) { l1s[2 * i] = 0x00; l1s[2 * i + 1] = 0x38; }
+    float o8t[4], o8r[4], o4t[4], o4r[4];
+    t->dot_q8_0_l1(l1q8, l1s, qs, 2, o8t);
+    ref->dot_q8_0_l1(l1q8, l1s, qs, 2, o8r);
+    t->dot_q4_0_l1(l1q4, l1s, qs, 2, o4t);
+    ref->dot_q4_0_l1(l1q4, l1s, qs, 2, o4r);
+    for (int i = 0; i < 4; i++) {
+        if (ampk_f32_bits(o8t[i]) != ampk_f32_bits(o8r[i])) bad++;
+        if (ampk_f32_bits(o4t[i]) != ampk_f32_bits(o4r[i])) bad++;
+    }
     if (ampk_f32_bits(t->dot_f32(x, y, 64)) != ampk_f32_bits(ref->dot_f32(x, y, 64))) bad++;
     if (ampk_f32_bits(t->dot_f32(x, y, 61)) != ampk_f32_bits(ref->dot_f32(x, y, 61))) bad++;
     if (bad != 0) {
