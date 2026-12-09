@@ -1,0 +1,119 @@
+;;; examples/alien_os/unified_a64/a64_hal_leaves.aln -- Typed Alien-S HW-HAL AArch64 leaves for
+;;; AlienOS Unified AArch64 (CAPSTONE-A64-V1): 8 --strict-unpriv GICv3/VirtIO-MMIO register and
+;;; policy leaves plus 4 privileged D4a GICv3 CPU-interface (ICC_* / DSB / ISB) leaves.
+
+;; Unprivileged GICv3 Distributor/Redistributor and VirtIO-MMIO v2 register and policy leaves.
+;; Zero privileged ops; passes build/alien-ir-verify --strict-unpriv on both AArch64 and x86-64.
+(def xa-a64-hal-unpriv-src ()
+  '(;; Wakes GICv3 Redistributor: clears GICR_WAKER.ProcessorSleep (bit 1) at 0x0014 and polls
+    ;; ChildrenAsleep (bit 2) == 0 up to 1,000,000 spins. Returns 0 if awake, -1 short slice, -2 timeout.
+    (def hal_a64_gic_redist_wake ((gicr (slice u8 mut))) -> i64
+      (if (< (len gicr) 24) (return -1))
+      (let ((waker i64 (mmio-load-u32 gicr 20)))
+        (mmio-put-u32! gicr 20 (bit-and waker 4294967293))
+        (let ((spins i64 0))
+          (while (< spins 1000000)
+            (if (= (bit-and (mmio-load-u32 gicr 20) 4) 0)
+              (return 0))
+            (set! spins (+ spins 1)))
+          (return -2))))
+
+    ;; Enables GICv3 Distributor Group 1 NS with Affinity Routing (ARE_NS | EnableGrp1NS = 18).
+    ;; Returns 0 on success or -1 if gicd slice is shorter than 4 bytes.
+    (def hal_a64_gic_dist_enable ((gicd (slice u8 mut))) -> i64
+      (if (< (len gicd) 4) (return -1))
+      (mmio-put-u32! gicd 0 18)
+      (return 0))
+
+    ;; Enables SPI INTID (32..95) in GICD_IGROUPR (0x0080 + 4*reg) and GICD_ISENABLER (0x0100 + 4*reg).
+    ;; Returns 0 on success or -1 on invalid INTID or short gicd slice.
+    (def hal_a64_gic_spi_enable ((gicd (slice u8 mut)) (intid i64)) -> i64
+      (if (or (< intid 32) (>= intid 96)) (return -1))
+      (let* ((reg_idx i64 (shr intid 5))
+             (bit i64 (shl 1 (bit-and intid 31)))
+             (igroupr i64 (+ 128 (* reg_idx 4)))
+             (isenabler i64 (+ 256 (* reg_idx 4))))
+        (if (< (len gicd) (+ isenabler 4)) (return -1))
+        (let ((cur i64 (mmio-load-u32 gicd igroupr)))
+          (mmio-put-u32! gicd igroupr (bit-or cur bit))
+          (mmio-put-u32! gicd isenabler bit)
+          (return 0))))
+
+    ;; Checks whether EL0 domain caller_slot owns INTID (0..95) in the 96 x int32 owner table.
+    ;; Negative signed int32 owners (kernel -1, unowned -2) always fail closed with 0.
+    (def hal_a64_gic_intid_allowed ((owners (slice u8)) (caller_slot i64) (intid i64)) -> i64
+      (if (or (< intid 0) (>= intid 96) (< caller_slot 0) (< (len owners) 384))
+        (return 0))
+      (let ((owner i64 (load-u32 owners (* intid 4))))
+        (if (>= owner 2147483648) (return 0))
+        (if (= owner caller_slot) (return 1))
+        (return 0)))
+
+    ;; Probes one VirtIO-MMIO slot: verifies magic 0x74726976, filters to net (1) or blk (2),
+    ;; and fails closed (-2) on legacy v1. Returns 1 or 2 on match, 0 non-target, -1 short slice.
+    (def hal_a64_virtio_probe_slot ((mmio (slice u8))) -> i64
+      (if (< (len mmio) 16) (return -1))
+      (if (!= (mmio-load-u32 mmio 0) 1953655158) (return 0))
+      (let ((dev_id i64 (mmio-load-u32 mmio 8)))
+        (if (and (!= dev_id 1) (!= dev_id 2)) (return 0))
+        (if (!= (mmio-load-u32 mmio 4) 2) (return -2))
+        (return dev_id)))
+
+    ;; Classifies block candidate role by sector-0 LE magic: "AOSC" -> 0 (blk_drv),
+    ;; "AOSFLR1\0" -> 2 (kernel floor_blk), otherwise -2 (unknown/swapped role).
+    (def hal_a64_virtio_role_classify ((sector0_magic_le i64)) -> i64
+      (if (= (bit-and sector0_magic_le 4294967295) 1129533249) (return 0))
+      (if (= sector0_magic_le 13846273992281921) (return 2))
+      (return -2))
+
+    ;; Resets VirtIO-MMIO slot by writing 0 to STATUS (0x070), issuing fence-seq, and polling
+    ;; STATUS == 0 up to 1,000,000 spins. Returns 0 on reset, -1 short slice, -2 timeout.
+    (def hal_a64_virtio_reset_slot ((mmio (slice u8 mut))) -> i64
+      (if (< (len mmio) 116) (return -1))
+      (mmio-put-u32! mmio 112 0)
+      (fence-seq)
+      (let ((spins i64 0))
+        (while (< spins 1000000)
+          (if (= (mmio-load-u32 mmio 112) 0) (return 0))
+          (set! spins (+ spins 1)))
+        (return -2)))
+
+    ;; Admits EL1-mediated SYS_BLK_IO: op in 1..5 or 7..8 (-22 AOS_EINVAL), bound and unquarantined
+    ;; (-116 AOS_ESTALE), and caller_slot == owner_slot >= 0 (-1 AOS_EPERM). Returns 0 (AOS_OK).
+    (def hal_a64_virtio_io_admit ((caller_slot i64) (op i64) (mmio_base i64) (owner_slot i64) (dma_quarantined i64)) -> i64
+      (if (not (or (and (>= op 1) (<= op 5)) (= op 7) (= op 8))) (return -22))
+      (if (or (= mmio_base 0) (!= dma_quarantined 0)) (return -116))
+      (if (or (< owner_slot 0) (!= owner_slot caller_slot)) (return -1))
+      (return 0))))
+
+;; Privileged D4a AArch64 GICv3 CPU-interface leaves (ICC_* MSR/MRS, DSB ISHST, ISB).
+;; Passes build/alien-ir-verify on AArch64 and is rejected by --strict-unpriv.
+(def xa-a64-hal-priv-src ()
+  '(;; Enables GICv3 CPU interface Group 1 NS interrupts (ICC_PMR_EL1 = 0xFF, ICC_IGRPEN1_EL1 = 1, ISB).
+    (def hal_a64_gic_cpu_init () -> i64
+      (a64-msr! ICC_PMR_EL1 255)
+      (a64-msr! ICC_IGRPEN1_EL1 1)
+      (a64-isb)
+      (return 0))
+
+    ;; Sends SGI 0 (TLB-sync kick) to target_mask[15:0] via DSB ISHST, ICC_SGI1R_EL1, and ISB.
+    (def hal_a64_gic_send_sgi0 ((target_mask i64)) -> i64
+      (a64-dsb-ishst)
+      (a64-msr! ICC_SGI1R_EL1 (bit-and target_mask 65535))
+      (a64-isb)
+      (return 0))
+
+    ;; Acknowledges the highest-priority pending Group 1 interrupt via ICC_IAR1_EL1[23:0].
+    (def hal_a64_gic_ack () -> i64
+      (return (bit-and (a64-mrs ICC_IAR1_EL1) 16777215)))
+
+    ;; Completes interrupt intid via ICC_EOIR1_EL1 and ISB; filters spurious INTID 1023 as a no-op.
+    (def hal_a64_gic_eoi ((intid i64)) -> i64
+      (if (= intid 1023) (return 0))
+      (a64-msr! ICC_EOIR1_EL1 intid)
+      (a64-isb)
+      (return 0))))
+
+;; Combined 12-leaf AArch64 HW-HAL module (8 unprivileged + 4 privileged D4a leaves).
+(def xa-a64-hal-all-src ()
+  (append (xa-a64-hal-unpriv-src) (xa-a64-hal-priv-src)))

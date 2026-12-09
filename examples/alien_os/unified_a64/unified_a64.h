@@ -190,6 +190,22 @@ uint32_t a64_gicv3_ack(void);
 void a64_gicv3_eoi(uint32_t intid);
 int  a64_gicv3_intid_allowed(uint32_t caller_slot, uint32_t intid);
 
+/* Compiled Typed Alien-S HW-HAL AArch64 leaves (a64_hal_leaves.aln -> a64_hal_leaves.o) */
+extern int64_t hal_a64_gic_redist_wake(uint8_t *gicr_ptr, uint64_t gicr_len);
+extern int64_t hal_a64_gic_dist_enable(uint8_t *gicd_ptr, uint64_t gicd_len);
+extern int64_t hal_a64_gic_spi_enable(uint8_t *gicd_ptr, uint64_t gicd_len, int64_t intid);
+extern int64_t hal_a64_gic_intid_allowed(const uint8_t *owners_ptr, uint64_t owners_len,
+                                         int64_t caller_slot, int64_t intid);
+extern int64_t hal_a64_gic_cpu_init(void);
+extern int64_t hal_a64_gic_send_sgi0(int64_t target_mask);
+extern int64_t hal_a64_gic_ack(void);
+extern int64_t hal_a64_gic_eoi(int64_t intid);
+extern int64_t hal_a64_virtio_probe_slot(const uint8_t *mmio_ptr, uint64_t mmio_len);
+extern int64_t hal_a64_virtio_role_classify(int64_t sector0_magic_le);
+extern int64_t hal_a64_virtio_reset_slot(uint8_t *mmio_ptr, uint64_t mmio_len);
+extern int64_t hal_a64_virtio_io_admit(int64_t caller_slot, int64_t op, int64_t mmio_base,
+                                       int64_t owner_slot, int64_t dma_quarantined);
+
 /* VirtIO-MMIO (virtio_mmio_a64.c) */
 int  a64_virtio_probe_all(void);
 int  a64_virtio_bind_blk_role(uint32_t cand_idx, uint64_t sector0_magic_le);
