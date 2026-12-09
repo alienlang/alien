@@ -288,6 +288,16 @@ export function createNetBridge(callbacks = {}, options = {}) {
         return { ok: false, result: "NetErrIndeterminate", code: "ERR_ARG" };
       }
 
+      // Re-check controller abort and guest bridge liveness immediately before fetchImpl
+      // so a synchronous close/quarantine during env checks or Request construction never fires fetch.
+      if (
+        rec.state !== BRIDGE_ACTIVE ||
+        controller.signal.aborted ||
+        (callbacks.isBridgeActive && !callbacks.isBridgeActive(cmd.bridgeId))
+      ) {
+        return { ok: false, result: "NetErrIndeterminate", code: "cancelled" };
+      }
+
       try {
         response = await fetchImpl(request);
       } catch (_err) {
@@ -407,6 +417,10 @@ export function createNetBridge(callbacks = {}, options = {}) {
         let viewLen = probe ? 1 : Math.min(LIVE_BYOB_VIEW_MAX, remaining);
         if (hasByobPlan) {
           viewLen = callbacks.onByobPlan(cmd.bridgeId);
+          if (viewLen < 0) {
+            abortBridge(cmd.bridgeId);
+            break;
+          }
           while (viewLen === 0 && rec.state === BRIDGE_ACTIVE && !controller.signal.aborted) {
             if (waitCb) {
               await awaitWithAbort(waitCb(cmd.bridgeId), controller.signal);
@@ -417,15 +431,23 @@ export function createNetBridge(callbacks = {}, options = {}) {
               break;
             }
             viewLen = callbacks.onByobPlan(cmd.bridgeId);
+            if (viewLen < 0) {
+              abortBridge(cmd.bridgeId);
+              break;
+            }
             if (viewLen === 0 && waitCb && rec.state === BRIDGE_ACTIVE && !controller.signal.aborted) {
               await yieldMacrotaskWithAbort(controller.signal);
               if (rec.state !== BRIDGE_ACTIVE || controller.signal.aborted) {
                 break;
               }
               viewLen = callbacks.onByobPlan(cmd.bridgeId);
+              if (viewLen < 0) {
+                abortBridge(cmd.bridgeId);
+                break;
+              }
             }
           }
-          if (rec.state !== BRIDGE_ACTIVE || controller.signal.aborted) {
+          if (viewLen < 0 || rec.state !== BRIDGE_ACTIVE || controller.signal.aborted) {
             break;
           }
         }
@@ -529,5 +551,402 @@ export function createNetBridge(callbacks = {}, options = {}) {
     executeFetchCmd,
     abortBridge,
     settleBridge,
+  };
+}
+
+/**
+ * Connect a compiled net_wasm.wasm guest instance directly to createNetBridge (Sections 8.1, 8.2).
+ * Handles linear-memory allocation, resize-retry output marshalling, B1 dispatch, B9 streaming
+ * callbacks, recv/poll/close/abort/settle/quarantine, and AbortController propagation.
+ */
+export function createWasmNetHost(wasmExports, options = {}) {
+  if (!wasmExports || !(wasmExports.memory instanceof WebAssembly.Memory)) {
+    throw new TypeError("createWasmNetHost requires compiled net_wasm.wasm exports with memory");
+  }
+  if (typeof wasmExports.net_wasm_bridge_active !== "function") {
+    throw new TypeError("createWasmNetHost requires net_wasm_bridge_active export");
+  }
+  const TE = new TextEncoder();
+  const TD = new TextDecoder();
+  const alloc = wasmExports.alien_wasm_alloc;
+  const free = wasmExports.alien_wasm_free;
+  const pendingCmds = new Map();
+  let booted = false;
+
+  function toByteSnapshot(bytes) {
+    if (bytes instanceof ArrayBuffer) {
+      return new Uint8Array(bytes.slice(0));
+    }
+    if (ArrayBuffer.isView(bytes)) {
+      return new Uint8Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+    }
+    if (bytes === null || bytes === undefined) {
+      return new Uint8Array(0);
+    }
+    return TE.encode(String(bytes));
+  }
+
+  function freeBuf(buf) {
+    if (buf && buf.ptr && buf.len > 0) {
+      free(buf.ptr, buf.len);
+    }
+  }
+
+  function allocTracked(ptrs, bytes) {
+    const u8 = toByteSnapshot(bytes);
+    if (u8.byteLength === 0) {
+      return { ptr: 0, len: 0, bytes: u8 };
+    }
+    const ptr = alloc(u8.byteLength);
+    if (!ptr) {
+      throw new Error("alien_wasm_alloc failed");
+    }
+    const rec = { ptr, len: u8.byteLength, bytes: u8 };
+    ptrs.push(rec);
+    new Uint8Array(wasmExports.memory.buffer, ptr, u8.byteLength).set(u8);
+    return rec;
+  }
+
+  function freeAll(ptrs) {
+    for (let i = ptrs.length - 1; i >= 0; i--) {
+      freeBuf(ptrs[i]);
+    }
+    ptrs.length = 0;
+  }
+
+  function callOutRaw(invokeFn, initCap = 4096) {
+    let cap = Math.max(64, initCap);
+    let outPtr = alloc(cap);
+    if (!outPtr) {
+      throw new Error("alien_wasm_alloc failed");
+    }
+    try {
+      let rc = Number(invokeFn(outPtr, BigInt(cap)));
+      if (rc <= -1000) {
+        const needed = -(rc + 1000);
+        free(outPtr, cap);
+        outPtr = 0;
+        cap = 0;
+        outPtr = alloc(needed);
+        if (!outPtr) {
+          throw new Error("alien_wasm_alloc resize failed");
+        }
+        cap = needed;
+        rc = Number(invokeFn(outPtr, BigInt(cap)));
+      }
+      const bytes = rc > 0 ? new Uint8Array(wasmExports.memory.buffer, outPtr, rc).slice() : new Uint8Array(0);
+      return { rc, bytes };
+    } finally {
+      if (outPtr && cap > 0) {
+        free(outPtr, cap);
+      }
+    }
+  }
+
+  function callOutBytes(invokeFn, initCap = 4096) {
+    const { rc, bytes } = callOutRaw(invokeFn, initCap);
+    if (rc < 0) {
+      throw new Error(`net_wasm call failed rc=${rc}`);
+    }
+    return bytes;
+  }
+
+  function callOutJson(invokeFn, initCap = 4096) {
+    return JSON.parse(TD.decode(callOutBytes(invokeFn, initCap)));
+  }
+
+  const bridge = createNetBridge(
+    {
+      isBridgeActive(bridgeId) {
+        return Number(wasmExports.net_wasm_bridge_active(BigInt(bridgeId))) === 1;
+      },
+      onHeadBegin(bridgeId, status) {
+        return callOutJson((p, c) => wasmExports.net_wasm_b9_head_begin(BigInt(bridgeId), BigInt(status), p, c));
+      },
+      onHeadField(bridgeId, name, val) {
+        const ptrs = [];
+        try {
+          const nb = allocTracked(ptrs, name);
+          const vb = allocTracked(ptrs, val);
+          return callOutJson((p, c) =>
+            wasmExports.net_wasm_b9_head_field(
+              BigInt(bridgeId),
+              nb.ptr,
+              BigInt(nb.len),
+              vb.ptr,
+              BigInt(vb.len),
+              p,
+              c,
+            ),
+          );
+        } finally {
+          freeAll(ptrs);
+        }
+      },
+      onHeadCommit(bridgeId, contentLen) {
+        return callOutJson((p, c) =>
+          wasmExports.net_wasm_b9_head_commit(BigInt(bridgeId), BigInt(contentLen), p, c),
+        );
+      },
+      onByobPlan(bridgeId) {
+        const v = Number(wasmExports.net_wasm_b9_byob_plan(BigInt(bridgeId)));
+        if (v === 0 && options.onBackpressure) {
+          options.onBackpressure(bridgeId);
+        }
+        return v;
+      },
+      onChunk(bridgeId, u8, done) {
+        const ptrs = [];
+        try {
+          const cb = allocTracked(ptrs, u8);
+          return callOutJson((p, c) =>
+            wasmExports.net_wasm_b9_byob_chunk(
+              BigInt(bridgeId),
+              cb.ptr,
+              BigInt(cb.len),
+              BigInt(done ? 1 : 0),
+              0n,
+              p,
+              c,
+            ),
+          );
+        } finally {
+          freeAll(ptrs);
+        }
+      },
+      onFetchRejected(bridgeId) {
+        return callOutJson((p, c) => wasmExports.net_wasm_b9_fetch_rejected(BigInt(bridgeId), p, c));
+      },
+      onError(bridgeId, code) {
+        if (code === "read_failed") {
+          callOutJson((p, c) => wasmExports.net_wasm_b9_byob_chunk(BigInt(bridgeId), 0, 0n, 0n, 1n, p, c));
+        } else {
+          wasmExports.net_wasm_abort(BigInt(bridgeId));
+        }
+      },
+      onSettle(bridgeId) {
+        wasmExports.net_wasm_settle(BigInt(bridgeId));
+        if (options.onSettle) {
+          options.onSettle(bridgeId);
+        }
+      },
+      onWaitBackpressure: options.onWaitBackpressure,
+    },
+    options,
+  );
+
+  function boot(bootId = 1, nowMs = 1000, byobSupported = bridge.byobEnabled) {
+    if (booted) {
+      return Number(wasmExports.net_wasm_boot(BigInt(bootId), BigInt(nowMs), BigInt(byobSupported ? 1 : 0)));
+    }
+    if (typeof wasmExports.alien_lib_init === "function") {
+      const initRc = Number(wasmExports.alien_lib_init());
+      if (initRc !== 0) {
+        throw new Error(`alien_lib_init failed rc=${initRc}`);
+      }
+    }
+    const rc = Number(wasmExports.net_wasm_boot(BigInt(bootId), BigInt(nowMs), BigInt(byobSupported ? 1 : 0)));
+    if (rc === 0) {
+      booted = true;
+    }
+    return rc;
+  }
+
+  function setNow(nowMs) {
+    return Number(wasmExports.net_wasm_set_now(BigInt(nowMs)));
+  }
+
+  function b1Dispatch(domId, domGen, slotId, rawUrl, method = "GET", body = null, nav = typeof navigator !== "undefined" ? navigator : null) {
+    const env = buildBrowserEnv(rawUrl, nav);
+    const hasBody = body !== null && body !== undefined;
+    const bodySnap = hasBody ? toByteSnapshot(body) : new Uint8Array(0);
+    const ptrs = [];
+    try {
+      const ub = allocTracked(ptrs, rawUrl);
+      const mb = allocTracked(ptrs, method);
+      const bb = hasBody ? allocTracked(ptrs, bodySnap) : { ptr: 0, len: 0 };
+      const rb = allocTracked(ptrs, env.urlRoundtripHref);
+      const res = callOutJson((p, c) =>
+        wasmExports.net_wasm_b1_dispatch(
+          BigInt(domId),
+          BigInt(domGen),
+          BigInt(slotId),
+          ub.ptr,
+          BigInt(ub.len),
+          mb.ptr,
+          BigInt(mb.len),
+          bb.ptr,
+          BigInt(bb.len),
+          BigInt(hasBody ? 1 : 0),
+          BigInt(env.swControllerNull ? 1 : 0),
+          rb.ptr,
+          BigInt(rb.len),
+          p,
+          c,
+        ),
+      );
+      if (res.ok && res.bridgeId > 0) {
+        pendingCmds.set(res.bridgeId, {
+          bridgeId: res.bridgeId,
+          url: res.url,
+          method: res.method,
+          hasBody: Boolean(res.hasBody),
+          body: bodySnap,
+          maxRespBytes: res.maxRespBytes,
+          redirect: res.redirect,
+          credentials: res.credentials,
+          mode: res.mode,
+          cache: res.cache,
+          referrerPolicy: res.referrerPolicy,
+          keepalive: Boolean(res.keepalive),
+          consumed: false,
+          aborted: false,
+        });
+        if (hasBody) {
+          res.body = bodySnap.slice();
+        }
+      }
+      return res;
+    } finally {
+      freeAll(ptrs);
+    }
+  }
+
+  async function executeFetchCmd(cmd, maxRespBytes, fetchImpl = globalThis.fetch, nav = typeof navigator !== "undefined" ? navigator : null) {
+    const bid = cmd ? cmd.bridgeId : null;
+    if (typeof bid !== "number") {
+      return { ok: false, result: "NetErrIndeterminate", code: "cancelled" };
+    }
+    const pending = pendingCmds.get(bid);
+    if (!pending || pending.consumed || pending.aborted) {
+      return { ok: false, result: "NetErrIndeterminate", code: "cancelled" };
+    }
+    pending.consumed = true;
+    pendingCmds.delete(bid);
+    if (Number(wasmExports.net_wasm_bridge_active(BigInt(pending.bridgeId))) !== 1) {
+      wasmExports.net_wasm_settle(BigInt(pending.bridgeId));
+      return { ok: false, result: "NetErrIndeterminate", code: "cancelled" };
+    }
+    const effMax =
+      typeof maxRespBytes === "number" && maxRespBytes >= 0 && maxRespBytes < pending.maxRespBytes
+        ? maxRespBytes
+        : pending.maxRespBytes;
+    const trustedCmd = {
+      bridgeId: pending.bridgeId,
+      url: pending.url,
+      method: pending.method,
+      hasBody: pending.hasBody,
+      body: pending.hasBody ? pending.body.slice() : undefined,
+      redirect: pending.redirect,
+      credentials: pending.credentials,
+      mode: pending.mode,
+      cache: pending.cache,
+      referrerPolicy: pending.referrerPolicy,
+      keepalive: pending.keepalive,
+    };
+    return bridge.executeFetchCmd(trustedCmd, effMax, fetchImpl, nav);
+  }
+
+  function poll(domId, domGen, handle, handleGen) {
+    return callOutJson((p, c) =>
+      wasmExports.net_wasm_poll(BigInt(domId), BigInt(domGen), BigInt(handle), BigInt(handleGen), p, c),
+    );
+  }
+
+  function recv(domId, domGen, handle, handleGen, maxBytes = 65536) {
+    const { rc, bytes } = callOutRaw(
+      (p, c) =>
+        wasmExports.net_wasm_recv(
+          BigInt(domId),
+          BigInt(domGen),
+          BigInt(handle),
+          BigInt(handleGen),
+          BigInt(maxBytes),
+          p,
+          c,
+        ),
+      Math.min(65536, Math.max(64, maxBytes)),
+    );
+    if (rc > 0) {
+      return { ok: true, eof: false, code: "", bytes };
+    }
+    if (rc === 0) {
+      return { ok: true, eof: false, code: "pending", bytes };
+    }
+    if (rc === -8) {
+      return { ok: true, eof: true, code: "eof", bytes };
+    }
+    if (rc === -7) {
+      return { ok: false, eof: false, code: "ERR_RECV", bytes };
+    }
+    if (rc === -5) {
+      return { ok: false, eof: false, code: "ERR_NOT_BOOTED", bytes };
+    }
+    return { ok: false, eof: false, code: "ERR_ARG", bytes };
+  }
+
+  function close(domId, domGen, handle, handleGen) {
+    const res = callOutJson((p, c) =>
+      wasmExports.net_wasm_close(BigInt(domId), BigInt(domGen), BigInt(handle), BigInt(handleGen), p, c),
+    );
+    if (res.abortBridgeId && res.abortBridgeId > 0) {
+      const bid = res.abortBridgeId;
+      const pending = pendingCmds.get(bid);
+      if (pending) {
+        pending.aborted = true;
+        pendingCmds.delete(bid);
+        wasmExports.net_wasm_settle(BigInt(bid));
+      } else {
+        bridge.abortBridge(bid);
+      }
+    }
+    return res;
+  }
+
+  function quarantine(reason = "host_quarantine") {
+    const ptrs = [];
+    try {
+      let truncBytes;
+      if (typeof reason === "string") {
+        const buf = new Uint8Array(256);
+        const { written } = TE.encodeInto(reason, buf);
+        truncBytes = buf.subarray(0, written);
+      } else {
+        const rawBytes = toByteSnapshot(reason);
+        truncBytes = rawBytes.byteLength > 256 ? rawBytes.subarray(0, 256) : rawBytes;
+      }
+      const rb = allocTracked(ptrs, truncBytes);
+      const rc = Number(wasmExports.net_wasm_quarantine(rb.ptr, BigInt(rb.len)));
+      if (rc === 0) {
+        for (const [bid, pending] of pendingCmds.entries()) {
+          pending.aborted = true;
+          wasmExports.net_wasm_settle(BigInt(bid));
+        }
+        pendingCmds.clear();
+        for (const bid of Array.from(bridge.bridges.keys())) {
+          bridge.abortBridge(bid);
+        }
+      }
+      return rc;
+    } finally {
+      freeAll(ptrs);
+    }
+  }
+
+  function stats(domId, domGen) {
+    return callOutJson((p, c) => wasmExports.net_wasm_stats(BigInt(domId), BigInt(domGen), p, c));
+  }
+
+  return {
+    activeBridgeCount: () => bridge.bridges.size,
+    boot,
+    setNow,
+    b1Dispatch,
+    executeFetchCmd,
+    poll,
+    recv,
+    close,
+    quarantine,
+    stats,
   };
 }
