@@ -2298,6 +2298,7 @@ fn xa_rt_sha512_probe_onto(acc: Val) -> Val {
     xa_asm(
         acc,
         label("rt_sha512_hw_probe"),
+        xor_rr(11, 11),
         mov_rrip(8, "rt_cli_envp"),
         cmp_ri(8, 0),
         jcc("e", ".Lshap_cpuid"),
@@ -2331,14 +2332,24 @@ fn xa_rt_sha512_probe_onto(acc: Val) -> Val {
         label(".Lshap_env_hit"),
         movzx_rm8(0, 9, 0),
         cmp_ri(0, 49),
-        jcc("ne", ".Lshap_env_lp"),
+        jcc("ne", ".Lshap_env_chk2"),
         movzx_rm8(0, 9, 1),
         cmp_ri(0, 0),
         jcc("ne", ".Lshap_env_lp"),
         add_ri(4, 24),
         mov_ri(0, 1),
         ret(),
+        label(".Lshap_env_chk2"),
+        cmp_ri(0, 50),
+        jcc("ne", ".Lshap_env_lp"),
+        movzx_rm8(0, 9, 1),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lshap_env_lp"),
+        mov_ri(11, 1),
+        jmp(".Lshap_env_done"),
         label(".Lshap_env_none"),
+        xor_rr(11, 11),
+        label(".Lshap_env_done"),
         add_ri(4, 24),
         label(".Lshap_cpuid"),
         push(3),
@@ -2351,6 +2362,7 @@ fn xa_rt_sha512_probe_onto(acc: Val) -> Val {
         jcc("ne", ".Lshap_done"),
         xor_rr(1, 1),
         xgetbv(),
+        mov_rr(10, 0),
         and_ri(0, 6),
         cmp_ri(0, 6),
         jcc("ne", ".Lshap_done"),
@@ -2362,10 +2374,21 @@ fn xa_rt_sha512_probe_onto(acc: Val) -> Val {
         mov_ri(0, 7),
         xor_rr(1, 1),
         cpuid(),
+        mov_rr(9, 3),
         and_ri(3, 264),
         cmp_ri(3, 264),
         jcc("ne", ".Lshap_done"),
         mov_ri(8, 3),
+        test_rr(11, 11),
+        jcc("ne", ".Lshap_done"),
+        and_ri(10, 230),
+        cmp_ri(10, 230),
+        jcc("ne", ".Lshap_done"),
+        mov_ri(0, 3221291040),
+        and_rr(9, 0),
+        cmp_rr(9, 0),
+        jcc("ne", ".Lshap_done"),
+        mov_ri(8, 7),
         label(".Lshap_done"),
         pop(3),
         mov_rr(0, 8),
@@ -3090,10 +3113,31 @@ pub fn xa_rt_aead_needed_p(rt_names: Val) -> Val {
                                             (
                                                 (!(xa_sb_has_p("rt_b_bytes_chacha20_poly1305_open", rt_names)).is_none()) ||
                                                 (
-                                                    (!(xa_sb_has_p("rt_b_bytes_sha512", rt_names)).is_none()) ||
+                                                    (!(xa_sb_has_p("rt_b_bytes_aes256_gcm_siv_seal", rt_names)).is_none()) ||
                                                     (
-                                                        (!(xa_sb_has_p("rt_b_bytes_sha384", rt_names)).is_none()) ||
-                                                        (!(xa_sb_has_p("rt_w1d_pqc_hw_flags", rt_names)).is_none())
+                                                        (!(xa_sb_has_p("rt_b_bytes_aes256_gcm_siv_open", rt_names)).is_none()) ||
+                                                        (
+                                                            (!(xa_sb_has_p("rt_b_secret_slot_aead_seal", rt_names)).is_none()) ||
+                                                            (
+                                                                (!(xa_sb_has_p("rt_b_secret_slot_aead_open", rt_names)).is_none()) ||
+                                                                (
+                                                                    (!(xa_sb_has_p("rt_b_secret_slot_aes128_ecb", rt_names)).is_none()) ||
+                                                                    (
+                                                                        (!(xa_sb_has_p("rt_b_secret_slot_hmac_into", rt_names)).is_none()) ||
+                                                                        (
+                                                                            (!(xa_sb_has_p("rt_b_secret_slot_hkdf_expand", rt_names)).is_none()) ||
+                                                                            (
+                                                                                (!(xa_sb_has_p("rt_b_bytes_sha512", rt_names)).is_none()) ||
+                                                                                (
+                                                                                    (!(xa_sb_has_p("rt_b_bytes_sha384", rt_names)).is_none()) ||
+                                                                                    (!(xa_sb_has_p("rt_w1d_pqc_hw_flags", rt_names)).is_none())
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
                                                     )
                                                 )
                                             )
@@ -3111,22 +3155,25 @@ pub fn xa_rt_aead_needed_p(rt_names: Val) -> Val {
 
 /// Emit all x86-64 hardware AEAD leaves as an xa-asm IR list (constants materialized via instructions).
 pub fn xa_rt_aead_x64_ir() -> Val {
-    reverse(
-        {
-            let __th_1 = None;
-            let __th_2 = xa_rt_aead_probe_onto(__th_1);
-            let __th_3 = xa_rt_aead_ecb_onto(__th_2);
-            let __th_4 = xa_rt_aead_gcm128_onto(__th_3);
-            let __th_5 = xa_rt_aead_gcm256_onto(__th_4);
-            let __th_6 = xa_rt_aead_chacha20_onto(__th_5);
-            let __th_7 = xa_rt_sha512_probe_onto(__th_6);
-            let __th_8 = xa_rt_sha512_blocks_onto(__th_7);
-            let __th_9 = xa_rt_pqc_probe_onto(__th_8);
-            let __th_10 = xa_rt_keccak1x_onto(__th_9);
-            let __th_11 = xa_rt_keccak4x_onto(__th_10);
-            let __th_12 = xa_rt_ntt_avx2_onto(__th_11);
-            xa_rt_pqmul_avx2_onto(__th_12)
-        }
+    xa_append_fast(
+        reverse(
+            {
+                let __th_1 = None;
+                let __th_2 = xa_rt_aead_probe_onto(__th_1);
+                let __th_3 = xa_rt_aead_ecb_onto(__th_2);
+                let __th_4 = xa_rt_aead_gcm128_onto(__th_3);
+                let __th_5 = xa_rt_aead_gcm256_onto(__th_4);
+                let __th_6 = xa_rt_aead_chacha20_onto(__th_5);
+                let __th_7 = xa_rt_sha512_probe_onto(__th_6);
+                let __th_8 = xa_rt_sha512_blocks_onto(__th_7);
+                let __th_9 = xa_rt_pqc_probe_onto(__th_8);
+                let __th_10 = xa_rt_keccak1x_onto(__th_9);
+                let __th_11 = xa_rt_keccak4x_onto(__th_10);
+                let __th_12 = xa_rt_ntt_avx2_onto(__th_11);
+                xa_rt_pqmul_avx2_onto(__th_12)
+            }
+        ),
+        xa_rt_aead_simd_x64_ir()
     )
 }
 
