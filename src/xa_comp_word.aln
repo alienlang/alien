@@ -65,6 +65,10 @@
     ((equal name "i64-popcnt") (list 1 "rt_b_i64_popcnt" "rt_clo_i64_popcnt"))
     ((equal name "i64-ctz") (list 1 "rt_b_i64_ctz" "rt_clo_i64_ctz"))
     ((equal name "i64-clz") (list 1 "rt_b_i64_clz" "rt_clo_i64_clz"))
+    ((equal name "crc32-ieee-str") (list 4 "rt_b_crc32_ieee_str" "rt_clo_crc32_ieee_str"))
+    ((equal name "crc32-ieee-u8-vec") (list 4 "rt_b_crc32_ieee_u8_vec" "rt_clo_crc32_ieee_u8_vec"))
+    ((equal name "adler32-update") (list 4 "rt_b_adler32_update" "rt_clo_adler32_update"))
+    ((equal name "adler32-combine") (list 3 "rt_b_adler32_combine" "rt_clo_adler32_combine"))
     (t nil)))
 
 ;; The strbuf integer appends: two arguments, builder first, returning the builder (an affine update for FBIP).
@@ -154,6 +158,8 @@
     ((xa-word-blake2b-p hn argc) "str")
     ((xa-word-sha1-p hn argc) "str")
     ((and (equal argc 4) (xa-str-in hn "i64-vec-ntt" "i64-vec-pqmul" "i64-vec-ecc")) "i64-vec")
+    ((or (and (equal argc 4) (xa-str-in hn "crc32-ieee-str" "crc32-ieee-u8-vec" "adler32-update"))
+         (and (equal argc 3) (equal hn "adler32-combine"))) 1)
     (t 0)))
 
 ;; Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
@@ -176,6 +182,10 @@
     ((and (equal argc 4) (equal hn "i64-vec-ntt")) (if (equal idx 0) "i64-vec" 1))
     ((and (equal argc 4) (equal hn "i64-vec-pqmul")) (if (fx< idx 3) "i64-vec" 1))
     ((and (equal argc 4) (equal hn "i64-vec-ecc")) (cond ((equal idx 0) "i64-vec") ((equal idx 1) "str") (t 1)))
+    ((and (equal argc 4) (equal hn "crc32-ieee-str")) (if (equal idx 1) "str" 1))
+    ((and (equal argc 4) (equal hn "crc32-ieee-u8-vec")) (if (equal idx 1) "u8-vec" 1))
+    ((and (equal argc 4) (equal hn "adler32-update")) (if (equal idx 1) 0 1))
+    ((and (equal argc 3) (equal hn "adler32-combine")) 1)
     (t 0)))
 
 ;; Runtime labels of the float string loads: each returns a boxed f64 that the inline lowering keeps unboxed.
@@ -215,7 +225,10 @@
                     "rt_b_bytes_blake2b" "rt_b_bytes_blake2b_param"
                     "rt_b_bytes_keccak_f1600_4x" "rt_b_bytes_keccak_xof4x")
      "string")
-    ((or (xa-word-rt-bitop-p rtn) (xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64_low")) "fix")
+    ((or (xa-word-rt-bitop-p rtn)
+         (xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64_low"
+                    "rt_b_crc32_ieee_str" "rt_b_crc32_ieee_u8_vec"
+                    "rt_b_adler32_update" "rt_b_adler32_combine")) "fix")
     ((xa-word-strbuf-rt-p rtn) "strbuf")
     (t nil)))
 
@@ -247,7 +260,10 @@
 (def xa-word-rt-nogc-p (rtn)
   (or (xa-word-rt-fix-p rtn) (xa-word-rt-bitop-p rtn) (equal rtn "rt_b_i64_bit_raw")
       (xa-str-in rtn "rt_w1d_strbuf_writable" "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
-                     "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2")))
+                     "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2"
+                     "rt_media_hw_probe" "rt_crc32_ieee_hw" "rt_adler32_hw"
+                     "rt_b_crc32_ieee_str" "rt_b_crc32_ieee_u8_vec"
+                     "rt_b_adler32_update" "rt_b_adler32_combine")))
 
 ;; Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make, vec-make and
 ;; AES-ECB, all of fixed arity two (backend ABI descriptors).
@@ -266,7 +282,7 @@
                  "rt_w1d_vec_writable" "rt_w1d_in_nursery" "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
                  "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_b_bytes_keccak_f1600"
                  "rt_b_bytes_sha512" "rt_b_bytes_sha384" "rt_b_bytes_sha1" "rt_sha512_hw_probe" "rt_b_bytes_keccak_f1600_4x"
-                 "rt_pqc_hw_probe")))
+                 "rt_pqc_hw_probe" "rt_media_hw_probe")))
 
 ;; The `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
 ;; forms, each returning an i64-vec or raising.
@@ -274,16 +290,17 @@
   (xa-str-in rtn "rt_b_i64_vec_ntt" "rt_fbip_i64_vec_ntt" "rt_b_i64_vec_pqmul" "rt_fbip_i64_vec_pqmul"
              "rt_b_i64_vec_ecc" "rt_fbip_i64_vec_ecc"))
 
-;; Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb and BLAKE2b.
+;; Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b,
+;; Adler-32 combine, and the IEEE CRC-32 HW leaf.
 (def xa-word-rt-arity3-p (rtn)
-  (xa-str-in rtn "rt_b_bytes_keccak_absorb" "rt_b_bytes_blake2b"))
+  (xa-str-in rtn "rt_b_bytes_keccak_absorb" "rt_b_bytes_blake2b" "rt_b_adler32_combine" "rt_crc32_ieee_hw"))
 
 ;; Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b.
 (def xa-word-rt-arity5-p (rtn)
   (equal rtn "rt_b_bytes_blake2b_param"))
 
 ;; Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
-;; Keccak sponge, the NTT and the SHA-512 hardware compressor.
+;; Keccak sponge, the NTT, the SHA-512 hardware compressor, and the IEEE CRC-32 / Adler-32 checksum routines.
 (def xa-word-rt-arity4-p (rtn)
   (xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64" "rt_b_bytes_xxh64_low"
              "rt_b_bytes_aes128_gcm_seal" "rt_b_bytes_aes128_gcm_open"
@@ -292,7 +309,8 @@
              "rt_b_bytes_aes256_gcm_seal_iv" "rt_b_bytes_aes256_gcm_open_iv"
              "rt_b_bytes_chacha20_poly1305_seal" "rt_b_bytes_chacha20_poly1305_open" "rt_b_bytes_keccak_sponge"
              "rt_b_i64_vec_ntt" "rt_fbip_i64_vec_ntt" "rt_sha512_blocks_hw" "rt_b_bytes_keccak_xof4x" "rt_ntt_avx2"
-             "rt_b_i64_vec_pqmul" "rt_fbip_i64_vec_pqmul" "rt_b_i64_vec_ecc" "rt_fbip_i64_vec_ecc"))
+             "rt_b_i64_vec_pqmul" "rt_fbip_i64_vec_pqmul" "rt_b_i64_vec_ecc" "rt_fbip_i64_vec_ecc"
+             "rt_b_crc32_ieee_str" "rt_b_crc32_ieee_u8_vec" "rt_b_adler32_update" "rt_adler32_hw"))
 
 ;; True when both backend kits give runtime label `rtn` the fixed arity `n`.
 (def xa-word-abi-arity-ok-p (rtn n)
@@ -312,7 +330,11 @@
            (xa-word-abi-arity-ok-p "rt_b_bytes_blake2b" 3)
            (xa-word-abi-arity-ok-p "rt_b_bytes_blake2b_param" 5)
            (xa-word-abi-arity-ok-p "rt_b_bytes_sha1" 1)
-           (xa-word-abi-arity-ok-p "rt_b_bytes_hmac_sha1" 2))
+           (xa-word-abi-arity-ok-p "rt_b_bytes_hmac_sha1" 2)
+           (xa-word-abi-arity-ok-p "rt_b_crc32_ieee_str" 4)
+           (xa-word-abi-arity-ok-p "rt_b_crc32_ieee_u8_vec" 4)
+           (xa-word-abi-arity-ok-p "rt_b_adler32_update" 4)
+           (xa-word-abi-arity-ok-p "rt_b_adler32_combine" 3))
     t
     (error "x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")))
 

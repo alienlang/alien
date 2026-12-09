@@ -1858,6 +1858,10 @@
     ("rt_b_i64_popcnt" (cons 1 i64-popcnt))
     ("rt_b_i64_ctz" (cons 1 i64-ctz))
     ("rt_b_i64_clz" (cons 1 i64-clz))
+    ("rt_b_crc32_ieee_str" (cons 4 crc32-ieee-str))
+    ("rt_b_crc32_ieee_u8_vec" (cons 4 crc32-ieee-u8-vec))
+    ("rt_b_adler32_update" (cons 4 adler32-update))
+    ("rt_b_adler32_combine" (cons 3 adler32-combine))
     (else nil)))
 
 ;; Check arena liveness before reifying a tag-1 heap cell or boxed lane from AIR-L memory.
