@@ -112,6 +112,23 @@ int main(void) {
     need(am_prim_state_kind(sw) == 3 && am_prim_state_offset(sw) == 400, "swipe full-commit");
     need(am_prim_swipe_step(sw, AM_PRIM_RESET, 0, 400, 100) == 0, "swipe reset -> idle");
 
+    /* 10. Red-team regression: am_prim_focus_order must reject work_cap < cumulative start without underflow OOB. */
+    AmPrimNode kids[2] = {
+        { .id = 10, .w = 800, .h = 800, .role = AM_PRIM_CONTROL, .flags = AM_PRIM_FOCUSABLE, .has_label = true },
+        { .id = 11, .w = 800, .h = 800, .role = AM_PRIM_CONTROL, .flags = AM_PRIM_FOCUSABLE, .has_label = true }
+    };
+    AmPrimNode mid[2] = {
+        { .id = 2, .w = 800, .h = 800, .role = AM_PRIM_GROUP, .children = kids, .child_count = 2 },
+        { .id = 3, .w = 800, .h = 800, .role = AM_PRIM_GROUP, .children = kids, .child_count = 2 }
+    };
+    AmPrimNode root_rt = { .id = 1, .w = 800, .h = 800, .role = AM_PRIM_GROUP, .children = mid, .child_count = 2 };
+    const AmPrimNode *work_small[3];
+    const AmPrimNode *scratch_small[3];
+    int64_t ids_out[8];
+    size_t out_n = 99;
+    need(!am_prim_focus_order(&root_rt, work_small, scratch_small, 3U, ids_out, 8U, &out_n),
+         "focus_order rejects work_cap smaller than recursive start without underflow");
+
     am_ios_host_destroy(h);
     printf("[PASS] test_varlist_prim_e2e: 0B slab growth, VarList anchor/window, sticky headers & gesture reducers PASS\n");
     return 0;
