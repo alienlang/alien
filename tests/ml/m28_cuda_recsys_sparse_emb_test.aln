@@ -1,0 +1,347 @@
+;;; tests/ml/m28_cuda_recsys_sparse_emb_test.aln -- Live CUDA certification suite for
+;;; ml.cuda_recsys_sparse_emb (Fused Multi-Table Jagged EmbeddingBag + Deterministic CSC Adagrad):
+;;;   Gate 1: Config validation & 45-kernel catalog checks.
+;;;   Gate 2: Exact FP64 oracle parity (f32/bf16/f16, sum/mean, d=32/64/128, empty bags, collisions).
+;;;   Gate 3: Bit-exact A/B/A CUDA-Graph replay (cgraph=1, B != A1, raw-bit A2 == A1).
+;;;   Gate 4: Live CUDA 719 traps on OOB row index, negative index, and inverted/OOB offsets.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.math_pure :as mp)
+(import ml.runtime :as rt)
+(import ml.bin_codec :as bc)
+(import ml.cuda_recsys_sparse_emb :as rse)
+
+(def- unwrap ((lbl str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat lbl ": " (format-sexp r)))))
+
+(def- assert-true ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "ASSERT_FAIL: " msg))))
+
+(def- param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (let* ((kl (rt/rt-kernel-list sess))
+         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
+    (if (fx> dhit 0) (cons 'ok dhit)
+      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
+        (if (eq (car ra) 'err) ra
+          (let* ((sra (str (cdr ra))) (sp (s/index-of sra " "))
+                 (bid (sub sra 0 sp)) (path (sub sra (fx+ sp 1) (len sra)))
+                 (_w (write-file path ptx)))
+            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
+
+(def- up-dt! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
+  (let ((hf (unwrap "up" (rt/rt-upload-f32 sess v))))
+    (if (eq dt 'f32) hf
+      (let ((hc (unwrap "cast" (rt/rt-rpc-i64 sess (cat "CAST " (str dt) " " (str hf)) "cast"))))
+        (unwrap "f" (rt/rt-free sess hf)) hc))))
+
+(def- dl-f32! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs !net !try)
+  (if (eq dt 'f32)
+    (unwrap "dl" (rt/rt-download-f32 sess h))
+    (let* ((hf (unwrap "cf32" (rt/rt-rpc-i64 sess (cat "CAST f32 " (str h)) "cf32")))
+           (v (unwrap "dl" (rt/rt-download-f32 sess hf))))
+      (unwrap "f" (rt/rt-free sess hf)) v)))
+
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (progn (unwrap "f" (rt/rt-free sess (car hs))) (free-hs! sess (cdr hs)))))
+
+(def- fill-det-f32 ((dst !f32-vec) (i i64) (n i64) (seed i64)) -> f32-vec
+  (if (fx>= i n) dst
+    (let* ((h (fxmod (fx+ (fx* i 1103515245) seed) 2003))
+           (v (f64* (f64- (f64/ (f64 h) 1001.5) 1.0) 0.5)))
+      (fill-det-f32 (f32-vec-set dst i v) (fx+ i 1) n seed))))
+
+(def- fill-pos-f32 ((dst !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) dst
+    (fill-pos-f32 (f32-vec-set dst i (f64+ 0.1 (f64* 0.01 (f64 (fxmod i 37))))) (fx+ i 1) n)))
+
+(def- make-i32-list ((xs (list i64)) (dst !i32-vec) (i i64)) -> i32-vec
+  (if (null xs) dst (make-i32-list (cdr xs) (i32-vec-set dst i (car xs)) (fx+ i 1))))
+
+(def- make-f32-list ((xs (list f64)) (dst !f32-vec) (i i64)) -> f32-vec
+  (if (null xs) dst (make-f32-list (cdr xs) (f32-vec-set dst i (car xs)) (fx+ i 1))))
+
+(def- max-abs-diff ((a f32-vec) (b f64-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx
+    (let* ((d (f64- (f32-vec-ref a i) (f64-vec-ref b i)))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (max-abs-diff a b (fx+ i 1) n (if (f64> ad mx) ad mx)))))
+
+(def- vec-bits-eq ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (bc/f32-to-bits (f32-vec-ref a i)) (bc/f32-to-bits (f32-vec-ref b i)))
+     (vec-bits-eq a b (fx+ i 1) n))
+    (t nil)))
+
+;; CPU FP64 Oracle for Forward EmbeddingBag (exact sum/mean over offsets & indices).
+(def- oracle-fwd-bag ((w f32-vec) (idxs i32-vec) (st i64) (en i64) (d i64) (col i64) (k i64) (acc f64)) -> f64
+  (if (fx>= k en) acc
+    (let ((rid (i32-vec-ref idxs k)))
+      (oracle-fwd-bag w idxs st en d col (fx+ k 1) (f64+ acc (f32-vec-ref w (fx+ (fx* rid d) col)))))))
+
+(def- oracle-fwd-loop ((w f32-vec) (idxs i32-vec) (offs i32-vec) (nb i64) (d i64) (is-mean bool)
+                       (b i64) (c i64) (dst !f64-vec)) -> f64-vec
+  (cond
+    ((fx>= b nb) dst)
+    ((fx>= c d) (oracle-fwd-loop w idxs offs nb d is-mean (fx+ b 1) 0 dst))
+    (t
+     (let* ((st (i32-vec-ref offs b)) (en (i32-vec-ref offs (fx+ b 1))) (blen (fx- en st))
+            (sm (oracle-fwd-bag w idxs st en d c st 0.0))
+            (val (if (and is-mean (fx> blen 0)) (f64/ sm (f64 blen)) sm)))
+       (oracle-fwd-loop w idxs offs nb d is-mean b (fx+ c 1) (f64-vec-set dst (fx+ (fx* b d) c) val))))))
+
+;; CPU FP64 Oracle for Scatter Backward d_weights.
+(def- oracle-bwd-bag ((dout f32-vec) (idxs i32-vec) (b i64) (sc f64) (d i64) (st i64) (en i64) (k i64) (c i64) (dst !f64-vec)) -> !f64-vec
+  (cond
+    ((fx>= k en) dst)
+    ((fx>= c d) (oracle-bwd-bag dout idxs b sc d st en (fx+ k 1) 0 dst))
+    (t
+     (let* ((rid (i32-vec-ref idxs k))
+            (idx (fx+ (fx* rid d) c))
+            (v (f64+ (f64-vec-ref dst idx) (f64* (f32-vec-ref dout (fx+ (fx* b d) c)) sc))))
+       (oracle-bwd-bag dout idxs b sc d st en k (fx+ c 1) (f64-vec-set dst idx v))))))
+
+(def- oracle-bwd-loop ((dout f32-vec) (idxs i32-vec) (offs i32-vec) (nb i64) (d i64) (is-mean bool)
+                       (b i64) (dst !f64-vec)) -> f64-vec
+  (if (fx>= b nb) dst
+    (let* ((st (i32-vec-ref offs b)) (en (i32-vec-ref offs (fx+ b 1))) (blen (fx- en st)))
+      (if (fx<= blen 0) (oracle-bwd-loop dout idxs offs nb d is-mean (fx+ b 1) dst)
+        (let ((sc (if is-mean (f64/ 1.0 (f64 blen)) 1.0)))
+          (oracle-bwd-loop dout idxs offs nb d is-mean (fx+ b 1)
+                           (oracle-bwd-bag dout idxs b sc d st en st 0 dst)))))))
+
+;; CPU FP64 Oracle for Deterministic CSC Row-Sparse Adagrad (row_g, row_w, row_m).
+(def- oracle-ada-row ((dout f32-vec) (bsc f32-vec) (rbids i32-vec) (st i64) (en i64) (d i64) (c i64) (k i64) (acc f64)) -> f64
+  (if (fx>= k en) acc
+    (let* ((bid (i32-vec-ref rbids k))
+           (v (f64* (f32-vec-ref dout (fx+ (fx* bid d) c)) (f32-vec-ref bsc bid))))
+      (oracle-ada-row dout bsc rbids st en d c (fx+ k 1) (f64+ acc v)))))
+
+(def- oracle-ada-loop ((dout f32-vec) (bsc f32-vec) (urows i32-vec) (rboff i32-vec) (rbids i32-vec)
+                       (win f32-vec) (minv f32-vec) (nu i64) (d i64) (lr f64) (eps f64)
+                       (u i64) (c i64) (dg !f64-vec) (dw !f64-vec) (dm !f64-vec)) -> (list f64-vec)
+  (cond
+    ((fx>= u nu) (list dg dw dm))
+    ((fx>= c d)
+     (oracle-ada-loop dout bsc urows rboff rbids win minv nu d lr eps (fx+ u 1) 0 dg dw dm))
+    (t
+     (let* ((rid (i32-vec-ref urows u))
+            (st (i32-vec-ref rboff u)) (en (i32-vec-ref rboff (fx+ u 1)))
+            (g (oracle-ada-row dout bsc rbids st en d c st 0.0))
+            (m0 (f32-vec-ref minv (fx+ (fx* rid d) c)))
+            (w0 (f32-vec-ref win (fx+ (fx* rid d) c)))
+            (m1 (f64+ m0 (f64* g g)))
+            (w1 (f64- w0 (f64/ (f64* lr g) (f64+ (mp/pow m1 0.5) eps))))
+            (oi (fx+ (fx* u d) c)))
+       (oracle-ada-loop dout bsc urows rboff rbids win minv nu d lr eps u (fx+ c 1)
+                        (f64-vec-set dg oi g) (f64-vec-set dw oi w1) (f64-vec-set dm oi m1))))))
+
+;; Test one (dt, mode, dim) configuration end-to-end against FP64 oracles!
+;; Bags (nb=6, nrows=10, nnz=11):
+;;   bag 0: [2, 5, 2]  (duplicate hot ID 2!)
+;;   bag 1: []         (empty bag -> exact 0.0!)
+;;   bag 2: [0, 9]     (boundary rows 0 and nrows-1)
+;;   bag 3: [2, 7, 1, 5] (collides with bag 0 on rows 2 and 5!)
+;;   bag 4: [4]
+;;   bag 5: [2]        (hot ID 2 again!)
+(def- test-parity-cell! ((sess rt/RtSession) (dt sym) (mode sym) (d i64)) -> bool (!io !fs !net !try)
+  (let* ((nb 6)
+         (nr 10)
+         (nnz 11)
+         (nu 4)
+         (is-mean (eq mode 'mean))
+         (tol
+           (cond
+             ((eq dt 'f32) 1.0e-5)
+             ((eq dt 'f16) 4.0e-3)
+             (t 1.5e-2)))
+         (w-raw (let (((v !f32-vec) (f32-vec-make (fx* nr d) 0.0))) (fill-det-f32 v 0 (fx* nr d) 123)))
+         (do-raw (let (((v !f32-vec) (f32-vec-make (fx* nb d) 0.0))) (fill-det-f32 v 0 (fx* nb d) 777)))
+         (m-raw (let (((v !f32-vec) (f32-vec-make (fx* nr d) 0.0))) (fill-pos-f32 v 0 (fx* nr d))))
+         (hw (up-dt! sess dt w-raw))
+         (hdo (up-dt! sess dt do-raw))
+         (hm (unwrap "upm" (rt/rt-upload-f32 sess m-raw)))
+         ;; Read back quantized w and dout for exact dt-quantized oracle inputs!
+         (w-q (dl-f32! sess dt hw))
+         (do-q (dl-f32! sess dt hdo))
+         (idxs (let (((v !i32-vec) (i32-vec-make nnz 0))) (make-i32-list '(2 5 2 0 9 2 7 1 5 4 2) v 0)))
+         (offs (let (((v !i32-vec) (i32-vec-make (fx+ nb 1) 0))) (make-i32-list '(0 3 3 5 9 10 11) v 0)))
+         (hidx (unwrap "ui" (rt/rt-upload-i32 sess idxs)))
+         (hoff (unwrap "uo" (rt/rt-upload-i32 sess offs)))
+         (cfg (rse/make-rsecfg dt mode nb nr nnz d nu (rse/rse-f32-bits-lr-default) (rse/rse-f32-bits-eps-default)))
+         ;; 1. Forward test
+         (pf (unwrap "cf" (rse/rse-fwd-plan-compile!
+               (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+               (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+               cfg (param-refs (rse/rse-fwd-input-keys) 0 (map)) 3)))
+         (fo (unwrap "rf" (rt/rt-plan-run sess (rse/rsehandle-pid pf) (list hw hidx hoff) nil)))
+         (gpu-f (dl-f32! sess dt (car fo)))
+         (ref-f (let (((v !f64-vec) (f64-vec-make (fx* nb d) 0.0)))
+                  (oracle-fwd-loop w-q idxs offs nb d is-mean 0 0 v)))
+         (err-f (max-abs-diff gpu-f ref-f 0 (fx* nb d) 0.0))
+         (_af (assert-true (cat "fwd err " (str dt) "/" (str mode) "/d" (str d) " = " (str err-f)) (not (f64> err-f tol))))
+         ;; Verify empty bag 1 is exact 0.0!
+         (_ae (assert-true "empty bag exact 0" (f64= (f32-vec-ref gpu-f d) 0.0)))
+         ;; 2. Scatter backward test
+         (pb (unwrap "cb" (rse/rse-bwd-scatter-plan-compile!
+               (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+               (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+               cfg (param-refs (rse/rse-bwd-scatter-input-keys) 0 (map)) 3)))
+         (bo (unwrap "rb" (rt/rt-plan-run sess (rse/rsehandle-pid pb) (list hdo hidx hoff) nil)))
+         (gpu-b (dl-f32! sess 'f32 (car bo)))
+         (ref-b (let (((v !f64-vec) (f64-vec-make (fx* nr d) 0.0)))
+                  (oracle-bwd-loop do-q idxs offs nb d is-mean 0 v)))
+         (err-b (max-abs-diff gpu-b ref-b 0 (fx* nr d) 0.0))
+         (_ab (assert-true (cat "bwd_scatter err " (str dt) "/" (str mode) "/d" (str d) " = " (str err-b)) (not (f64> err-b 1.0e-5))))
+         ;; 3. Zero-atomic CSC row-sparse Adagrad backward (on 4 unique rows: 2, 5, 0, 9 -> bags [0,0,3,5], [0,3], [2], [2])
+         (bsc-list (if is-mean '(0.33333334 0.0 0.5 0.25 1.0 1.0) '(1.0 0.0 1.0 1.0 1.0 1.0)))
+         (bsc (let (((v !f32-vec) (f32-vec-make nb 0.0))) (make-f32-list bsc-list v 0)))
+         (urows (let (((v !i32-vec) (i32-vec-make nu 0))) (make-i32-list '(2 5 0 9) v 0)))
+         (rboff (let (((v !i32-vec) (i32-vec-make (fx+ nu 1) 0))) (make-i32-list '(0 4 6 7 8) v 0)))
+         (rbids (let (((v !i32-vec) (i32-vec-make 8 0))) (make-i32-list '(0 0 3 5 0 3 2 2) v 0)))
+         (hbsc (unwrap "ub" (rt/rt-upload-f32 sess bsc)))
+         (hur (unwrap "uu" (rt/rt-upload-i32 sess urows)))
+         (hrbo (unwrap "uo2" (rt/rt-upload-i32 sess rboff)))
+         (hrbi (unwrap "ui2" (rt/rt-upload-i32 sess rbids)))
+         (pa (unwrap "ca" (rse/rse-bwd-adagrad-plan-compile!
+               (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+               (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+               cfg (param-refs (rse/rse-bwd-adagrad-input-keys) 0 (map)) 7)))
+         (ao (unwrap "ra" (rt/rt-plan-run sess (rse/rsehandle-pid pa) (list hdo hbsc hur hrbo hrbi hw hm) nil)))
+         (gpu-rg (dl-f32! sess 'f32 (at ao 0)))
+         (gpu-rw (dl-f32! sess dt (at ao 1)))
+         (gpu-rm (dl-f32! sess 'f32 (at ao 2)))
+         (refs-a (let (((dg !f64-vec) (f64-vec-make (fx* nu d) 0.0))
+                       ((dw !f64-vec) (f64-vec-make (fx* nu d) 0.0))
+                       ((dm !f64-vec) (f64-vec-make (fx* nu d) 0.0)))
+                   (oracle-ada-loop do-q bsc urows rboff rbids w-q m-raw nu d 0.01 1.0e-8 0 0 dg dw dm)))
+         (err-ag (max-abs-diff gpu-rg (at refs-a 0) 0 (fx* nu d) 0.0))
+         (err-aw (max-abs-diff gpu-rw (at refs-a 1) 0 (fx* nu d) 0.0))
+         (err-am (max-abs-diff gpu-rm (at refs-a 2) 0 (fx* nu d) 0.0))
+         (_aag (assert-true (cat "ada_g err = " (str err-ag)) (not (f64> err-ag 1.0e-5))))
+         (_aaw (assert-true (cat "ada_w err = " (str err-aw)) (not (f64> err-aw tol))))
+         (_aam (assert-true (cat "ada_m err = " (str err-am)) (not (f64> err-am 1.0e-5)))))
+    (free-hs! sess (append (list hw hdo hm hidx hoff hbsc hur hrbo hrbi) (append fo (append bo ao))))
+    (unwrap "f1" (rse/rse-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) pf))
+    (unwrap "f2" (rse/rse-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) pb))
+    (unwrap "f3" (rse/rse-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) pa))
+    t))
+
+;; Gate 3: Bit-exact A/B/A CUDA-Graph replay on forward + zero-atomic CSC Adagrad!
+(def- test-aba-cgraph! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((nb 6) (nr 10) (nnz 11) (nu 4) (d 64)
+         (wa (let (((v !f32-vec) (f32-vec-make (fx* nr d) 0.0))) (fill-det-f32 v 0 (fx* nr d) 11)))
+         (wb (let (((v !f32-vec) (f32-vec-make (fx* nr d) 0.0))) (fill-det-f32 v 0 (fx* nr d) 99)))
+         (doa (let (((v !f32-vec) (f32-vec-make (fx* nb d) 0.0))) (fill-det-f32 v 0 (fx* nb d) 22)))
+         (dob (let (((v !f32-vec) (f32-vec-make (fx* nb d) 0.0))) (fill-det-f32 v 0 (fx* nb d) 88)))
+         (ma (let (((v !f32-vec) (f32-vec-make (fx* nr d) 0.0))) (fill-pos-f32 v 0 (fx* nr d))))
+         (hwa (up-dt! sess 'bf16 wa)) (hwb (up-dt! sess 'bf16 wb))
+         (hdoa (up-dt! sess 'bf16 doa)) (hdob (up-dt! sess 'bf16 dob))
+         (hma (unwrap "um" (rt/rt-upload-f32 sess ma)))
+         (idxs (let (((v !i32-vec) (i32-vec-make nnz 0))) (make-i32-list '(2 5 2 0 9 2 7 1 5 4 2) v 0)))
+         (offs (let (((v !i32-vec) (i32-vec-make (fx+ nb 1) 0))) (make-i32-list '(0 3 3 5 9 10 11) v 0)))
+         (bsc (let (((v !f32-vec) (f32-vec-make nb 0.0))) (make-f32-list '(0.33333334 0.0 0.5 0.25 1.0 1.0) v 0)))
+         (urows (let (((v !i32-vec) (i32-vec-make nu 0))) (make-i32-list '(2 5 0 9) v 0)))
+         (rboff (let (((v !i32-vec) (i32-vec-make (fx+ nu 1) 0))) (make-i32-list '(0 4 6 7 8) v 0)))
+         (rbids (let (((v !i32-vec) (i32-vec-make 8 0))) (make-i32-list '(0 0 3 5 0 3 2 2) v 0)))
+         (hidx (unwrap "ui" (rt/rt-upload-i32 sess idxs)))
+         (hoff (unwrap "uo" (rt/rt-upload-i32 sess offs)))
+         (hbsc (unwrap "ub" (rt/rt-upload-f32 sess bsc)))
+         (hur (unwrap "uu" (rt/rt-upload-i32 sess urows)))
+         (hrbo (unwrap "uo2" (rt/rt-upload-i32 sess rboff)))
+         (hrbi (unwrap "ui2" (rt/rt-upload-i32 sess rbids)))
+         (cfg (rse/make-rsecfg 'bf16 'mean nb nr nnz d nu (rse/rse-f32-bits-lr-default) (rse/rse-f32-bits-eps-default)))
+         (pf (unwrap "cf" (rse/rse-fwd-plan-compile!
+               (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+               (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+               cfg (param-refs (rse/rse-fwd-input-keys) 0 (map)) 3)))
+         (pa (unwrap "ca" (rse/rse-bwd-adagrad-plan-compile!
+               (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+               (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+               cfg (param-refs (rse/rse-bwd-adagrad-input-keys) 0 (map)) 7)))
+         ;; Forward A / B / A
+         (fa1 (unwrap "fa1" (rt/rt-plan-run sess (rse/rsehandle-pid pf) (list hwa hidx hoff) nil)))
+         (va1 (dl-f32! sess 'bf16 (car fa1)))
+         (fb  (unwrap "fb"  (rt/rt-plan-run sess (rse/rsehandle-pid pf) (list hwb hidx hoff) fa1)))
+         (vb  (dl-f32! sess 'bf16 (car fb)))
+         (fa2 (unwrap "fa2" (rt/rt-plan-run sess (rse/rsehandle-pid pf) (list hwa hidx hoff) fb)))
+         (va2 (dl-f32! sess 'bf16 (car fa2)))
+         (pi-f (str (unwrap "pif" (rt/rt-plan-info sess (rse/rsehandle-pid pf)))))
+         (_1 (assert-true (cat "fwd cgraph=1: " pi-f) (fx>= (s/index-of pi-f "cgraph=1") 0)))
+         (_2 (assert-true "fwd B != A1" (not (vec-bits-eq va1 vb 0 (fx* nb d)))))
+         (_3 (assert-true "fwd A2 == A1 bit-exact" (vec-bits-eq va1 va2 0 (fx* nb d))))
+         ;; Deterministic CSC Adagrad A / B / A
+         (aa1 (unwrap "aa1" (rt/rt-plan-run sess (rse/rsehandle-pid pa) (list hdoa hbsc hur hrbo hrbi hwa hma) nil)))
+         (ga1 (dl-f32! sess 'f32 (at aa1 0))) (wa1 (dl-f32! sess 'bf16 (at aa1 1)))
+         (ab  (unwrap "ab"  (rt/rt-plan-run sess (rse/rsehandle-pid pa) (list hdob hbsc hur hrbo hrbi hwb hma) aa1)))
+         (gb  (dl-f32! sess 'f32 (at ab 0)))
+         (aa2 (unwrap "aa2" (rt/rt-plan-run sess (rse/rsehandle-pid pa) (list hdoa hbsc hur hrbo hrbi hwa hma) ab)))
+         (ga2 (dl-f32! sess 'f32 (at aa2 0))) (wa2 (dl-f32! sess 'bf16 (at aa2 1)))
+         (pi-a (str (unwrap "pia" (rt/rt-plan-info sess (rse/rsehandle-pid pa)))))
+         (_4 (assert-true (cat "ada cgraph=1: " pi-a) (fx>= (s/index-of pi-a "cgraph=1") 0)))
+         (_5 (assert-true "ada B != A1" (not (vec-bits-eq ga1 gb 0 (fx* nu d)))))
+         (_6 (assert-true "ada grad A2 == A1 bit-exact" (vec-bits-eq ga1 ga2 0 (fx* nu d))))
+         (_7 (assert-true "ada w_new A2 == A1 bit-exact" (vec-bits-eq wa1 wa2 0 (fx* nu d)))))
+    (free-hs! sess (append (list hwa hwb hdoa hdob hma hidx hoff hbsc hur hrbo hrbi) (append fa2 aa2)))
+    (unwrap "f1" (rse/rse-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) pf))
+    (unwrap "f2" (rse/rse-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) pa))
+    t))
+
+;; Gate 4: Live CUDA 719 Trap test on a fresh isolated session (OOB index >= total_rows -> trap 719!).
+(def- test-trap-719! ((bin str) (bad-idxs (list i64)) (bad-offs (list i64)) (lbl str)) -> bool (!io !fs !net !exec !try)
+  (let* ((sess (unwrap "rt-trap" (rt/rt-start bin "cuda")))
+         (hw (unwrap "fw" (rt/rt-fill sess 'f32 (fx* 10 32) 0.5)))
+         (hidx (unwrap "ui" (rt/rt-upload-i32 sess (let (((v !i32-vec) (i32-vec-make 3 0))) (make-i32-list bad-idxs v 0)))))
+         (hoff (unwrap "uo" (rt/rt-upload-i32 sess (let (((v !i32-vec) (i32-vec-make 3 0))) (make-i32-list bad-offs v 0)))))
+         (cfg (rse/make-rsecfg 'f32 'sum 2 10 3 32 0 (rse/rse-f32-bits-lr-default) (rse/rse-f32-bits-eps-default)))
+         (pf (unwrap "cf" (rse/rse-fwd-plan-compile!
+               (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+               (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+               cfg (param-refs (rse/rse-fwd-input-keys) 0 (map)) 3)))
+         (r1 (rt/rt-plan-run sess (rse/rsehandle-pid pf) (list hw hidx hoff) nil))
+         (r2 (if (eq (car r1) 'err) r1 (rt/rt-sync sess)))
+         (is-err (eq (car r2) 'err))
+         (msg (if is-err (str (cdr r2)) "NO_ERROR")))
+    (rt/rt-stop sess)
+    (assert-true (cat "trap 719 (" lbl ") got: " msg)
+      (and is-err
+        (or (fx>= (s/index-of msg "719") 0)
+          (fx>= (s/index-of msg "illegal") 0)
+          (fx>= (s/index-of msg "device-side") 0)
+          (fx>= (s/index-of msg "ERR_SESSION_POISONED") 0))))))
+
+(def main () -> i64 (!io !fs !net !exec !try)
+  (let* ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt"))
+         (skip-trap (equal (sh/getenv-or "M28_SKIP_TRAP" "0") "1"))
+         ;; Gate 1: Pure catalog & validation checks
+         (_g1a (assert-true "catalog=45" (fx= (length (rse/rse-all-kernels-for "sm_80")) 45)))
+         (_g1b (assert-true "reject bad dim" (not (rse/rse-dim-ok-p 48))))
+         (_g1c (assert-true "reject bad dt" (not (rse/rse-dt-ok-p 'i32))))
+         (sess (unwrap "rt" (rt/rt-start bin "cuda")))
+         (_fi (rt/rt-enable-fast-ipc! sess))
+         (_cg (unwrap "cg" (rt/rt-set-plan-cgraph sess t))))
+    ;; Gate 2: FP64 parity across all dtypes, modes, dims
+    (test-parity-cell! sess 'f32  'sum  32)
+    (test-parity-cell! sess 'f32  'mean 64)
+    (test-parity-cell! sess 'f32  'sum  128)
+    (test-parity-cell! sess 'bf16 'sum  32)
+    (test-parity-cell! sess 'bf16 'mean 64)
+    (test-parity-cell! sess 'bf16 'mean 128)
+    (test-parity-cell! sess 'f16  'sum  64)
+    (test-parity-cell! sess 'f16  'mean 128)
+    ;; Gate 3: Bit-exact A/B/A CUDA-Graph replay
+    (test-aba-cgraph! sess)
+    (rt/rt-stop sess)
+    ;; Gate 4: Live 719 traps (skip under compute-sanitizer since intentional trap is a fatal fault)
+    (if (not skip-trap)
+      (progn
+        (test-trap-719! bin '(0 10 2) '(0 2 3) "idx==total_rows")
+        (test-trap-719! bin '(0 -1 2) '(0 2 3) "negative_idx")
+        (test-trap-719! bin '(0 1 2)  '(0 3 2) "inverted_offsets"))
+      t)
+    (print "M28_CUDA_RECSYS_SPARSE_EMB_PASS")
+    0))
