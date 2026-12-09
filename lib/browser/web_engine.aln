@@ -12,15 +12,15 @@
           webbox-underline webbox-shadow webbox-opacity
           WebImgBox make-webimgbox webimgbox-p webimgbox-x webimgbox-y webimgbox-w webimgbox-h webimgbox-bm
           WebControl make-webcontrol webcontrol-p
-          webcontrol-id webcontrol-kind webcontrol-name webcontrol-form-action
+          webcontrol-id webcontrol-kind webcontrol-name webcontrol-form-action webcontrol-form-id
           webcontrol-placeholder webcontrol-value webcontrol-x webcontrol-y webcontrol-w webcontrol-h
           WebSticky make-websticky websticky-p websticky-b0 websticky-b1 websticky-orig-y websticky-top-px websticky-h
           WebPage make-webpage make-webpage-v9 webpage-p
           webpage-url webpage-title webpage-bg-rgba webpage-content-h webpage-vw webpage-vh
           webpage-boxes webpage-scripts-ran webpage-scripts-skipped webpage-ignored-tags
           webpage-console-logs webpage-js-state webpage-raw-html webpage-imgs webpage-controls
-          webpage-img-cache webpage-stickies webpage-fixeds web-page-with-strip-offset
-          web-load-page web-load-page-v9 web-click-page web-click-page-v9 web-relayout-page web-relayout-page-v9 web-hover-url web-paint-page!
+          webpage-img-cache webpage-stickies webpage-fixeds webpage-parse-gen web-page-with-strip-offset
+          web-load-page web-load-page-v9 web-load-page-gen web-click-page web-click-page-v9 web-relayout-page web-relayout-page-v9 web-hover-url web-paint-page!
           web-click-info-json web-click-info-json-vp web-find-text-json web-focus-next-control-json web-page-img-count web-page-control-count)
 
   (import result :as res)
@@ -50,34 +50,34 @@
   (struct WebImgBox (x i64) (y i64) (w i64) (h i64) (bm pt/BitmapAsset))
 
   ;; Laid-out interactive form control (`input`, `textarea`, `checkbox`, `submit`, `button`, `select`, `summary`).
-  (struct WebControl (id str) (kind str) (name str) (form-action str) (placeholder str) (value str)
+  (struct WebControl (id str) (kind str) (name str) (form-action str) (form-id i64) (placeholder str) (value str)
     (x i64) (y i64) (w i64) (h i64))
 
   ;; Sticky-positioned header box range [b0, b1) pinned at top-px once scroll-y + top-px > orig-y.
   (struct WebSticky (b0 i64) (b1 i64) (orig-y i64) (top-px i64) (h i64))
 
-  ;; Internal laid-out page record holding V8 display boxes, V9 images/controls, V10 cache & stickies, and V11 fixed layers.
+  ;; Internal laid-out page record holding V8 display boxes, V9 images/controls, V10 cache & stickies, V11 fixed layers, and parse-gen.
   (struct WebPageData (url str) (title str) (bg-rgba i64) (content-h i64) (vw i64) (vh i64) (boxes (vec WebBox))
     (scripts-ran i64) (scripts-skipped i64) (ignored-tags i64) (console-logs (list str)) (js-state (map str str))
     (raw-html str) (imgs (vec WebImgBox)) (controls (vec WebControl))
-    (img-cache (map str pt/BitmapAsset)) (stickies (vec WebSticky)) (fixeds (vec wp/PaintFixed)))
+    (img-cache (map str pt/BitmapAsset)) (stickies (vec WebSticky)) (fixeds (vec wp/PaintFixed)) (parse-gen i64))
 
   ;; Public WebPage type alias preserving 100% compatibility with V8 callers while carrying V9/V10/V11 fields.
   (type WebPage WebPageData)
 
-  ;; V8-compatible 13-arg WebPage constructor (defaults imgs, controls, img-cache, stickies, and fixeds to empty).
+  ;; V8-compatible 13-arg WebPage constructor (defaults imgs, controls, img-cache, stickies, fixeds, and parse-gen to empty/0).
   (def make-webpage ((url str) (title str) (bg-rgba i64) (content-h i64) (vw i64) (vh i64) (boxes (vec WebBox))
                      (scripts-ran i64) (scripts-skipped i64) (ignored-tags i64) (console-logs (list str))
                      (js-state (map str str)) (raw-html str)) -> WebPage
     (make-webpagedata url title bg-rgba content-h vw vh boxes scripts-ran scripts-skipped ignored-tags
-                      console-logs js-state raw-html (vec) (vec) (map) (vec) (vec)))
+                      console-logs js-state raw-html (vec) (vec) (map) (vec) (vec) 0))
 
   ;; V9 15-arg WebPage constructor including laid-out images and interactive controls.
   (def make-webpage-v9 ((url str) (title str) (bg-rgba i64) (content-h i64) (vw i64) (vh i64) (boxes (vec WebBox))
                         (scripts-ran i64) (scripts-skipped i64) (ignored-tags i64) (console-logs (list str))
                         (js-state (map str str)) (raw-html str) (imgs (vec WebImgBox)) (controls (vec WebControl))) -> WebPage
     (make-webpagedata url title bg-rgba content-h vw vh boxes scripts-ran scripts-skipped ignored-tags
-                      console-logs js-state raw-html imgs controls (map) (vec) (vec)))
+                      console-logs js-state raw-html imgs controls (map) (vec) (vec) 0))
 
   ;; WebPage predicate and field accessors.
   (def webpage-p ((x WebPage)) -> bool (webpagedata-p x))
@@ -99,6 +99,7 @@
   (def webpage-img-cache ((pg WebPage)) -> (map str pt/BitmapAsset) (webpagedata-img-cache pg))
   (def webpage-stickies ((pg WebPage)) -> (vec WebSticky) (webpagedata-stickies pg))
   (def webpage-fixeds ((pg WebPage)) -> (vec wp/PaintFixed) (webpagedata-fixeds pg))
+  (def webpage-parse-gen ((pg WebPage)) -> i64 (webpagedata-parse-gen pg))
 
   ;; Number of laid-out decoded image/SVG boxes on pg.
 
@@ -130,7 +131,8 @@
                           (webpagedata-console-logs pg) (webpagedata-js-state pg) (webpagedata-raw-html pg)
                           (webpagedata-imgs pg) (webpagedata-controls pg) (webpagedata-img-cache pg)
                           (shift-sticky-top ss 0 (len ss) strip-css-y nil)
-                          (shift-fixed-top fs 0 (len fs) strip-css-y nil)))))
+                          (shift-fixed-top fs 0 (len fs) strip-css-y nil)
+                          (webpagedata-parse-gen pg)))))
 
   (def web-page-img-count ((pg WebPage)) -> i64 (len (webpage-imgs pg)))
 
@@ -143,14 +145,14 @@
     (hdoc (? h5/HtmlDoc)) (sheet css/CssSheet) (buckets ws/RuleBuckets) (has-rules bool) (keys (map i64 str))
     (has-keys bool) (over (map str str)) (has-over bool) (sov (map str (list css/CssDecl))) (clickable (map str bool))
     (has-clk bool) (lims lim/BrowserLimits) (vw i64)
-    (imgs (map str pt/BitmapAsset)) (form-vals (map str str)) (focus-ctl str) (form-action str))
+    (imgs (map str pt/BitmapAsset)) (form-vals (map str str)) (focus-ctl str) (form-action str) (form-id i64) (parse-gen i64))
 
-  ;; Copy of env with updated ancestor `<form action="...">` URL.
-  (def- env-with-form ((e Env) (act str)) -> Env
+  ;; Copy of env with updated ancestor `<form action="...">` URL and unique `<form>` DOM id.
+  (def- env-with-form ((e Env) (act str) (fid i64)) -> Env
     (make-env (env-fonts e) (env-dark e) (env-base e) (env-base-orig e) (env-base-nofrag e) (env-upol e)
               (env-hdoc e) (env-sheet e) (env-buckets e) (env-has-rules e) (env-keys e) (env-has-keys e)
               (env-over e) (env-has-over e) (env-sov e) (env-clickable e) (env-has-clk e) (env-lims e) (env-vw e)
-              (env-imgs e) (env-form-vals e) (env-focus-ctl e) act))
+              (env-imgs e) (env-form-vals e) (env-focus-ctl e) act fid (env-parse-gen e)))
 
   ;; Layout accumulator: boxes (reversed), box count, deepest y, ignored-tag count, images, controls, stickies, fixeds.
   (struct Acc (boxes (list WebBox)) (n i64) (maxy i64) (ignored i64) (imgs (list WebImgBox)) (ctls (list WebControl))
@@ -301,6 +303,11 @@
                                 (linestate-y ls1) (linestate-acc ls1))
                 ls1)))))))
 
+  ;; Back up byte index i in s so a prefix slice s[0, i) never splits a multi-byte UTF-8 codepoint.
+  (def- utf8-cut-lo ((s str) (i i64)) -> i64
+    (if (and (fx> i 0) (fx= (fxand (byte s i) 192) 128))
+      (utf8-cut-lo s (fx- i 1))
+      i))
   ;; Look up a pre-decoded `<img>` bitmap from `env-imgs` (already capped by `vs/sec-subresource-img-ok`).
   (def- decode-img-bitmap ((env Env) (raw-src str)) -> (? pt/BitmapAsset)
     (let ((src (ws/trim raw-src)) (m (env-imgs env)))
@@ -332,7 +339,7 @@
          (let ((alt (ws/trim (get-or attrs "alt" ""))))
            (if (or (= (len alt) 0) (and (>= rw 0) (<= rw 2)) (and (>= rh 0) (<= rh 2)))
              nil
-             (let* ((chip (cat "[img: " (if (> (len alt) 36) (cat (sub alt 0 36) "...") alt) "]"))
+             (let* ((chip (cat "[img: " (if (> (len alt) 36) (cat (sub alt 0 (utf8-cut-lo alt 36)) "...") alt) "]"))
                     (cpx (ws/imin (ws/sty-fs st) 13))
                     (tw (wp/measure (env-fonts env) 0 cpx chip)))
                (make-atom 6 chip (ws/clampi (+ tw 16) 48 320) (ws/imax 22 (+ cpx 8)) 0 cpx
@@ -366,22 +373,24 @@
                                    (btn? "button")
                                    (t "input")))
                    (name (get-or attrs "name" ""))
-                   (id0 (ws/trim (get-or attrs "id" "")))
-                   (ctl-id (cond ((> (len id0) 0) id0) ((> (len name) 0) name) (t (cat "ctl_" (str (lh/legacynode-dom-id nd))))))
+                   (nid (lh/legacynode-dom-id nd))
+                   (gstr (cat (str (env-parse-gen env)) ":" (str nid)))
+                   (ctl-id (cat "n:" gstr))
+                   (val-key (if pwd? (cat "p:" gstr) ctl-id))
                    (ph (get-or attrs "placeholder" ""))
                    (fvs (env-form-vals env))
+                   (fid (env-form-id env))
                    (sel-k (cat "sel:" ctl-id))
                    (chk-k (cat "chk:" ctl-id))
                    (rad-g (if (> (len name) 0) name ctl-id))
                    (rad-k (cat "rad:" rad-g))
                    (rad-v (let ((rv (get-or attrs "value" ""))) (if (> (len rv) 0) rv ctl-id)))
                    (ov (env-over env))
-                   (has-fv (or (has fvs ctl-id) (and (> (len name) 0) (has fvs name))
+                   (has-fv (or (has fvs val-key)
                                (and sel? (has ov sel-k)) (and is-chk? (has ov chk-k)) (and is-rad? (has ov rad-k))))
                    (fv (cond ((and is-chk? (has ov chk-k)) (get ov chk-k))
                              ((and is-rad? (has ov rad-k)) (if (equal (get ov rad-k) rad-v) "1" "0"))
-                             ((has fvs ctl-id) (get fvs ctl-id))
-                             ((and (> (len name) 0) (has fvs name)) (get fvs name))
+                             ((has fvs val-key) (get fvs val-key))
                              ((and sel? (has ov sel-k)) (get ov sel-k))
                              (t "")))
                    (def-val (cond (sel? (ws/select-default-val nd opts))
@@ -395,7 +404,7 @@
                                   (t (get-or attrs "value" ""))))
                    (live-val (if has-fv fv def-val))
                    (fc (env-focus-ctl env))
-                   (focused? (and (> (len fc) 0) (or (equal ctl-id fc) (and (> (len name) 0) (equal name fc)))))
+                   (focused? (and (> (len fc) 0) (equal ctl-id fc)))
                    (bdr (if focused? 627297279 (ws/sg st "bc" 0)))
                    (is-on? (or (equal live-val "1") (equal live-val "true") (equal live-val "on")))
                    (disp-txt (cond (is-rad? (if is-on? "o" ""))
@@ -414,7 +423,7 @@
                    (w (cond (chk? 18) ((> (ws/sg st "w" -1) 0) (+ (ws/sg st "w" -1) padh))
                             (btn? (+ tw padh)) (t (ws/imax (+ tw padh) 200))))
                    (h (if chk? 18 (+ (/ (* px 13) 10) padv (if (equal tg "textarea") (* px 3) 0))))
-                   (ctl (make-webcontrol ctl-id ctl-kind name (env-form-action env) ph live-val 0 0 w h)))
+                   (ctl (make-webcontrol ctl-id ctl-kind name (env-form-action env) fid ph live-val 0 0 w h)))
               (make-atom (if btn? 3 4) disp-txt w h 0 px fg (ws/sg st "bg" 0) nil (ws/sty-href st) clk-id
                          bdr (if is-rad? 9 (if is-chk? 4 (ws/sg st "rad" 0))) nil ctl)))))))
 
@@ -479,7 +488,8 @@
   (def- push-ctl ((acc Acc) (c WebControl) (x i64) (y i64)) -> Acc
     (make-acc (acc-boxes acc) (acc-n acc) (acc-maxy acc) (acc-ignored acc) (acc-imgs acc)
               (cons (make-webcontrol (webcontrol-id c) (webcontrol-kind c) (webcontrol-name c)
-                                     (webcontrol-form-action c) (webcontrol-placeholder c) (webcontrol-value c)
+                                     (webcontrol-form-action c) (webcontrol-form-id c)
+                                     (webcontrol-placeholder c) (webcontrol-value c)
                                      x y (webcontrol-w c) (webcontrol-h c))
                     (acc-ctls acc)) (acc-stickies acc) (acc-fixeds acc)))
 
@@ -670,8 +680,8 @@
 
   ;; Lay out a `<details>` block: clickable `<summary>` toggle (`>`/`v`) plus body children when open.
   (def- lay-details ((env Env) (nd lh/LegacyNode) (st ws/Sty) (ix i64) (iy i64) (cw i64) (acc Acc)) -> (pair Acc i64)
-    (let* ((attrs (lh/legacynode-attrs nd)) (id0 (ws/trim (get-or attrs "id" "")))
-           (det-id (cat "det:" (if (> (len id0) 0) id0 (cat "_" (str (lh/legacynode-dom-id nd))))))
+    (let* ((attrs (lh/legacynode-attrs nd))
+           (det-id (cat "det:n:" (str (env-parse-gen env)) ":" (str (lh/legacynode-dom-id nd))))
            (open? (cond ((has (env-form-vals env) det-id) (equal (get (env-form-vals env) det-id) "1"))
                         ((has (env-over env) det-id) (equal (get (env-over env) det-id) "1"))
                         (t (has attrs "open"))))
@@ -680,7 +690,7 @@
            (sum-txt (cat (if open? "v " "> ") (if (> (len sum-t0) 0) sum-t0 "Details")))
            (fs (ws/sty-fs st)) (lh (ws/imax 24 (+ (ws/line-h st) 4)))
            (clk (cat det-id (bytes-byte 1) (if open? "0" "1")))
-           (ctl (make-webcontrol det-id "summary" det-id "" "" (if open? "1" "0") ix iy cw lh))
+           (ctl (make-webcontrol det-id "summary" "" "" -1 "" (if open? "1" "0") ix iy cw lh))
            (a1 (push-ctl (push-box acc 3 ix iy cw lh (ws/c-code (env-dark env)) (ws/sty-fg st) (ws/c-bdr (env-dark env))
                                    1 4 1 fs sum-txt "" clk nil nil (ws/sty-op st))
                          ctl ix iy))
@@ -745,7 +755,7 @@
                       (is-get? (or (= (len meth) 0) (equal meth "get")))
                       (a0 (ws/trim (get-or fattrs "action" "")))
                       (act (cond ((not is-get?) "") ((= (len a0) 0) (env-base-nofrag env)) (t (resolve-href env a0)))))
-                 (env-with-form env act))
+                 (env-with-form env act (lh/legacynode-dom-id nd)))
                env))
            (cr (cond
                  ((equal tg "hr") (cons acc iy))
@@ -1123,7 +1133,7 @@
   ;; DOM overrides, merged external + inline CSS cascade, layout into WebBoxes, WebImgBoxes and WebControls.
   (def- build ((base-url str) (raw str) (ext-css str) (imgs (map str pt/BitmapAsset)) (form-vals (map str str))
                (focus-ctl str) (vw0 i64) (vh i64) (dark bool) (fonts wp/PaintFonts) (limits lim/BrowserLimits)
-               (prev (? WebPage)) (click-key str)) -> WebPage
+               (prev (? WebPage)) (click-key str) (pgen i64)) -> WebPage
     (let* ((lims (lim/browser-clamp-limits limits))
            (vw (ws/clampi vw0 200 4096))
            (ldoc (lh/legacy-parse-html-forgiving raw lims))
@@ -1169,9 +1179,9 @@
            (sov (if has-ov (ws/style-index over (map-keys over) (map)) (map)))
            (imgs0 (if (null prev) imgs (merge-imgs imgs (webpage-img-cache prev) (map-keys (webpage-img-cache prev)))))
            (imgs1 (wp/predecode-inline-imgs root hdoc lims imgs0))
-           (env (make-env fonts dark base base-orig base-nofrag pol hdoc sheet buckets has-rs (walk-keys w) need-js over has-ov sov clk has-clk lims vw imgs1 form-vals focus-ctl base-nofrag))
+           (env (make-env fonts dark base base-orig base-nofrag pol hdoc sheet buckets has-rs (walk-keys w) need-js over has-ov sov clk has-clk lims vw imgs1 form-vals focus-ctl "" -1 pgen))
            (light? (and dark (author-light? env root)))
-           (env (if light? (make-env fonts nil base base-orig base-nofrag pol hdoc sheet buckets has-rs (walk-keys w) need-js over has-ov sov clk has-clk lims vw imgs1 form-vals focus-ctl base-nofrag) env))
+           (env (if light? (make-env fonts nil base base-orig base-nofrag pol hdoc sheet buckets has-rs (walk-keys w) need-js over has-ov sov clk has-clk lims vw imgs1 form-vals focus-ctl "" -1 pgen) env))
            (bg (canvas-bg env root))
            (rs (ws/root-style (env-dark env)))
            (lf (lay-flow env (child-items env (lh/legacynode-children root) rs nil 0) rs 0 0 vw (empty-acc) nil 0))
@@ -1184,7 +1194,7 @@
                         (put pstate "t:dark" (if dark "1" "0")) raw
                         (apply vec (reverse (acc-imgs acc))) (apply vec (reverse (acc-ctls acc)))
                         imgs1 (apply vec (reverse (acc-stickies acc)))
-                        (wp/sort-fixed-by-z (reverse (acc-fixeds acc))))))
+                        (wp/sort-fixed-by-z (reverse (acc-fixeds acc))) pgen)))
 
   ;; Load a real web page from raw HTML: forgiving HTML/CSS parsing, inline scripts through the forgiving JS runner
   ;; with a live DOM bridge (unsupported syntax is skipped and counted), and proportional TrueType layout at
@@ -1195,7 +1205,7 @@
                       (font-mono (? ttf/TtfFont)) (atlas-mono (? ga/GlyphAtlas))
                       (limits lim/BrowserLimits)) -> WebPage
     (build base-url raw-html "" (map) (map) "" vw vh dark
-           (wp/make-paintfonts-adv font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits nil ""))
+           (wp/make-paintfonts-adv font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits nil "" 0))
 
   ;; V9 page loader: merges external stylesheets, decodes/lays out real `<img>` & inline `<svg>` bitmaps,
   ;; and binds live interactive form values & focused control styling.
@@ -1207,7 +1217,19 @@
                          (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))
                          (lims lim/BrowserLimits)) -> WebPage
     (build base-url raw-html ext-css imgs form-vals focus-ctl vw vh dark
-           (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) lims nil ""))
+           (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) lims nil "" 0))
+
+  ;; Generation-scoped page loader: binds all control handles (`n:<gen>:<nid>`) and password storage (`p:<gen>:<nid>`)
+  ;; to parse generation `parse-gen` so stale handles from an earlier streamed partial parse can never match.
+  (def web-load-page-gen ((base-url str) (raw-html str) (ext-css str)
+                          (imgs (map str pt/BitmapAsset)) (form-vals (map str str)) (focus-ctl str)
+                          (vw i64) (vh i64) (dark bool)
+                          (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas))
+                          (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
+                          (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))
+                          (lims lim/BrowserLimits) (parse-gen i64)) -> WebPage
+    (build base-url raw-html ext-css imgs form-vals focus-ctl vw vh dark
+           (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) lims nil "" parse-gen))
 
   ;; True when (x, y) lies inside box b.
   (def- inside? ((b WebBox) (x i64) (y i64)) -> bool
@@ -1299,7 +1321,7 @@
                           (font-mono (? ttf/TtfFont)) (atlas-mono (? ga/GlyphAtlas))
                           (limits lim/BrowserLimits)) -> WebPage
     (build (webpage-url pg) (webpage-raw-html pg) "" (map) (map) "" vw vh dark
-           (wp/make-paintfonts-adv font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits pg ""))
+           (wp/make-paintfonts-adv font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits pg "" (webpage-parse-gen pg)))
 
   ;; V9 click handler preserving external CSS, decoded images, form values, and focus control across script-driven rebuilds.
   (def web-click-page-v9 ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64)
@@ -1316,7 +1338,7 @@
             ((not (equal (webbox-href b) "")) (vec pg (webbox-href b) did nil))
             ((or (wgt/ui-toggle-key? did) (and (not (equal did "")) (has (webpage-js-state pg) (cat "c:" did))))
              (vec (build (webpage-url pg) (webpage-raw-html pg) ext-css imgs form-vals focus-ctl (webpage-vw pg) (webpage-vh pg) (= (webpage-bg-dark-flag pg) 1)
-                         (wp/make-paintfonts-adv font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits pg did)
+                         (wp/make-paintfonts-adv font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits pg did (webpage-parse-gen pg))
                   "" (if (wgt/ui-toggle-key? did) (sub did 0 (bytes-find-byte did 0 1)) did) t))
             (t (vec pg "" did nil)))))))
 
@@ -1328,7 +1350,7 @@
                              (font-mono (? ttf/TtfFont)) (atlas-mono (? ga/GlyphAtlas))
                              (limits lim/BrowserLimits)) -> WebPage
     (build (webpage-url pg) (webpage-raw-html pg) ext-css imgs form-vals focus-ctl vw vh dark
-           (wp/make-paintfonts-adv font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits pg ""))
+           (wp/make-paintfonts-adv font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits pg "" (webpage-parse-gen pg)))
 
   ;; Index of topmost WebControl containing page coordinate (x, y), or -1.
   (def- hit-ctl ((cs (vec WebControl)) (i i64) (x i64) (y i64)) -> i64
@@ -1400,28 +1422,30 @@
   (def web-click-info-json ((pg WebPage) (x-px i64) (y-px i64)) -> str
     (web-click-info-json-vp pg x-px y-px 0))
 
-  ;; Scan text WebBoxes for case-insensitive matches of qlo (up to 64), returning (count . json-entries-str).
-  (def- find-text-go ((bs (vec WebBox)) (i i64) (n i64) (qlo str) (cnt i64) (sb !strbuf)) -> (pair i64 str)
-    (if (or (>= i n) (>= cnt 64))
+  ;; Scan text WebBoxes for case-insensitive matches of qlo (up to 64, <= 4 MiB scanned), returning (count . json-entries-str).
+  (def- find-text-go ((bs (vec WebBox)) (i i64) (n i64) (qlo str) (qlen i64) (cnt i64) (scanned i64) (sb !strbuf)) -> (pair i64 str)
+    (if (or (>= i n) (>= cnt 64) (>= scanned 4194304))
       (cons cnt (strbuf-to-str sb))
-      (let* ((b (at bs i)) (txt (webbox-text b)))
-        (if (or (= (len txt) 0) (< (string-find (bytes-ascii-downcase txt) qlo 0) 0))
-          (find-text-go bs (+ i 1) n qlo cnt sb)
-          (let* ((snip (if (> (len txt) 120) (sub txt 0 120) txt))
+      (let* ((b (at bs i)) (txt (webbox-text b)) (tlen (len txt)) (sc1 (+ scanned tlen)))
+        (if (or (< tlen qlen) (< (string-find (bytes-ascii-downcase txt) qlo 0) 0))
+          (find-text-go bs (+ i 1) n qlo qlen cnt sc1 sb)
+          (let* ((snip (if (> tlen 120) (sub txt 0 (utf8-cut-lo txt 120)) txt))
                  ((s1 !strbuf) (if (= cnt 0) sb (strbuf-push-byte! sb 44)))
                  ((s2 !strbuf) (strbuf-push-str! s1 (cat "{\"x\":" (str (webbox-x b)) ",\"y\":" (str (webbox-y b))
                                                          ",\"w\":" (str (webbox-w b)) ",\"h\":" (str (webbox-h b))
                                                          ",\"snippet\":\"" (wm/web-json-escape snip) "\"}"))))
-            (find-text-go bs (+ i 1) n qlo (+ cnt 1) s2))))))
+            (find-text-go bs (+ i 1) n qlo qlen (+ cnt 1) sc1 s2))))))
 
-  ;; Case-insensitive substring search across WebPage text boxes (up to 64 matches), returning JSON.
+  ;; Case-insensitive substring search across WebPage text boxes (query <= 256 B, <= 64 matches), returning JSON.
   (def web-find-text-json ((pg WebPage) (query str)) -> str
-    (let ((qlo (bytes-ascii-downcase (ws/trim query))))
-      (if (= (len qlo) 0)
-        "{\"ok\":true,\"count\":0,\"matches\":[]}"
-        (let* ((bs (webpage-boxes pg))
-               (res (find-text-go bs 0 (len bs) qlo 0 (strbuf-new 256))))
-          (cat "{\"ok\":true,\"count\":" (str (car res)) ",\"matches\":[" (cdr res) "]}")))))
+    (let* ((qlo (bytes-ascii-downcase (ws/trim query))) (qlen (len qlo)))
+      (cond
+        ((= qlen 0) "{\"ok\":true,\"count\":0,\"matches\":[]}")
+        ((> qlen 256) "{\"ok\":false,\"count\":0,\"matches\":[]}")
+        (t
+         (let* ((bs (webpage-boxes pg))
+                (res (find-text-go bs 0 (len bs) qlo qlen 0 0 (strbuf-new 256))))
+           (cat "{\"ok\":true,\"count\":" (str (car res)) ",\"matches\":[" (cdr res) "]}"))))))
 
   ;; Find index of control with id == cur-ctl in cs, or -1 if absent.
   (def- find-ctl-idx ((cs (vec WebControl)) (i i64) (n i64) (cur-ctl str)) -> i64
