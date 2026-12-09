@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 161 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 162 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1316,6 +1316,8 @@ def xa_air_opt_lv_map_leaf(a, ety, kind, sc: int, tag_p, lp, iv, fx):
         bo = xa_air_opt_lv_byte_op(a, kind, 11, lp, iv, fx)
         if ((not (bo is None)) and al_equal(tail(bo), tag_p)):
             return [sym("vec"), head(bo)]
+        elif al_truthy(xa_air_opt_loop_inv_i64_p(a, lp, fx)):
+            return [sym("sc"), a, tag_p]
         else:
             return None
     elif al_equal(ety, "f32"):
@@ -1377,6 +1379,39 @@ def xa_air_opt_lv_f32_fused_root(a, lp, fx):
     else:
         return None
 
+# Matches a masked wrapping byte add `((a + b) & 255)` (or tagged `& 2040`) for `u8-vec` maps: returns `('bin "v.add" l0 l1)` or nil.
+# local
+def xa_air_opt_lv_match_u8_add(op, args, tag_p, lp, iv, fx):
+    mask = (2040 if al_truthy(tag_p) else 255)
+    m1 = (
+        al_equal(op, "l.and") and
+        (al_bool(al_num_eq(xa_list_len(args), 2)) and al_equal(xa_air_opt_loop_imm(nth(1, args)), mask))
+    )
+    m0 = (
+        al_bool((not al_truthy(m1))) and
+        (
+            al_equal(op, "l.and") and
+            (al_bool(al_num_eq(xa_list_len(args), 2)) and al_equal(xa_air_opt_loop_imm(nth(0, args)), mask))
+        )
+    )
+    in_ = (nth(0, args) if al_truthy(m1) else (nth(1, args) if al_truthy(m0) else None))
+    ia = (
+        xa_air_opt_loop_def_args(in_, fx)
+        if ((not (in_ is None)) and al_equal(xa_air_opt_loop_def_op(in_, fx), "l.add"))
+        else None
+    )
+    if (not al_num_eq(xa_list_len(ia), 2)):
+        return None
+    else:
+        l0 = xa_air_opt_lv_map_leaf(nth(0, ia), "i8", "u8-vec", 1, tag_p, lp, iv, fx)
+        l1 = xa_air_opt_lv_map_leaf(nth(1, ia), "i8", "u8-vec", 1, tag_p, lp, iv, fx)
+        if ((not (l0 is None)) and
+            (not (l1 is None)) and
+            (al_eq(head(l0), sym("vec")) or al_eq(head(l1), sym("vec")))):
+            return [sym("bin"), "v.add", l0, l1]
+        else:
+            return None
+
 # Matches an elementwise map expression tree: a binary op, unfused axpy, or an already fused ternary op.
 # A fused op comes from an explicit builtin or fast H2L contraction, never from an unfused vector expression.
 def xa_air_opt_lv_map_expr(val, ety, kind, sc: int, lp, iv, fx):
@@ -1411,6 +1446,11 @@ def xa_air_opt_lv_map_expr(val, ety, kind, sc: int, lp, iv, fx):
         al_truthy(xa_air_opt_licm_var_p(v0)) and
         al_equal(xa_air_opt_licm_type_of(nth(1, v0), fx[2]), ety)):
         return xa_air_opt_lv_map_fused(op, args, ety, kind, sc, lp, iv, fx)
+    elif (al_equal(ety, "i8") and
+        al_truthy(tr_p) and
+        al_equal(op, "l.and") and
+        (not (xa_air_opt_lv_match_u8_add(op, args, tag_p, lp, iv, fx) is None))):
+        return xa_air_opt_lv_match_u8_add(op, args, tag_p, lp, iv, fx)
     elif ((vop is None) or (not al_num_eq(xa_list_len(args), 2))):
         return None
     elif (al_equal(ety, "i32") and al_equal(op, "l.mul") and al_truthy(tag_p)):
@@ -1629,7 +1669,7 @@ def xa_air_opt_lv_match_map(lp, iv, fx):
                     (al_truthy(pwf_ok) or (al_truthy(inv_ok) and al_num_eq(head(st), lp[3]))))
                 else e3
             )
-            if (expr is None):
+            if ((expr is None) or al_truthy(xa_air_opt_list_has_eq_p(xa_air_opt_lv_expr_vecs(expr), dstop))):
                 return None
             else:
                 return [ety, kind, sc, lanes, dstop, didx, pwf_idx, expr]
@@ -2104,6 +2144,30 @@ def xa_air_opt_lv_map_sc_val(ety, expr, lp, fx, am, conds, ms):
         cge = xa_air_opt_loop_emit(tail(su), "lv_s1", "b1", "l.ge", [head(su), [sym("imm-i"), lo]], fx)
         cle = xa_air_opt_loop_emit(tail(cge), "lv_s2", "b1", "l.le", [head(su), [sym("imm-i"), hi]], fx)
         return [head(su), cons(head(cge), cons(head(cle), conds)), tail(cle)]
+    elif al_equal(ety, "i8"):
+        tag_p = nth(1, sc_info)
+        tl = (
+            xa_air_opt_loop_emit(tail(msc), "lv_tl", "i64", "l.and", [head(msc), [sym("imm-i"), 7]], fx)
+            if al_truthy(tag_p)
+            else None
+        )
+        ct = (
+            xa_air_opt_loop_emit(tail(tl), "lv_tf", "b1", "l.eq", [head(tl), [sym("imm-i"), 0]], fx)
+            if al_truthy(tag_p)
+            else None
+        )
+        su = (
+            xa_air_opt_loop_emit(tail(ct), "lv_su", "i64", "l.sar", [head(msc), [sym("imm-i"), 3]], fx)
+            if al_truthy(tag_p)
+            else msc
+        )
+        cs0 = (cons(head(ct), conds) if al_truthy(tag_p) else conds)
+        wrap_p = (al_eq(head(expr), sym("bin")) and al_equal(nth(1, expr), "v.add"))
+        if al_truthy(wrap_p):
+            return [head(su), cs0, tail(su)]
+        else:
+            cu = xa_air_opt_loop_emit(tail(su), "lv_s8", "b1", "l.ult", [head(su), [sym("imm-i"), 256]], fx)
+            return [head(su), cons(head(cu), cs0), tail(cu)]
     else:
         return [head(msc), conds, tail(msc)]
 
