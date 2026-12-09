@@ -368,12 +368,18 @@
                           (not (null cp1)) (status-at-p s2 1 1)
                           (ae-resp-p r2 t 2) (status-at-p s3 2 2)
                           (not (null cp2)) (status-at-p s4 2 2))))
+         ;; Truncating raft_log.bin below persisted applied-idx (2) must fail closed on restart.
+         (trunc-log (overwrite-raw (cat ndir "/raft_log.bin") ""))
+         (cp-trunc (spawn-node exe 0 pstr dir))
+         (_kt (kill-node cp-trunc))
+         (trunc-ok (chk "raft_log.bin truncated below applied-idx fails closed on restart"
+                        (and trunc-log (null cp-trunc))))
          (corrupt (overwrite-raw (cat ndir "/raft_meta.bin") "CORRUPTMET"))
          (cp3 (spawn-node exe 0 pstr dir))
          (_k3 (kill-node cp3))
          (m6-ok (chk "M6 corrupt raft_meta.bin fails closed (node refuses to start)"
                      (and corrupt (null cp3)))))
-    (and h2-ok m6-ok)))
+    (and h2-ok trunc-ok m6-ok)))
 
 ;; Non-linearizable local read of pk on port p returning status code (-1 on transport error).
 (def- local-get-status ((p i64) (pk i64)) -> i64 !io
@@ -408,6 +414,31 @@
                   (and (fx= rc2 (rtcp/RAFT-ST-ERR)) (not (null st2)) (fx= (rtcp/rafttcpnodestatus-row-count st2) 0)))))
     (and m0 m1 m2 m3 m4 m5)))
 
+;; Phase 7: mid-batch apply error ([valid PUT pk 800 @1, corrupt PUT @2]) must preserve the committed prefix
+;; DiskDb handle (rows=1, local-get(800)=OK) while failing closed on entry 2 and subsequent ClientPut(900).
+(def- run-midbatch-apply-phase ((p0 i64)) -> bool (!io !actors)
+  (let* ((good0 (enc-row 800 (vec (dbt/DbInt 800) (dbt/DbText "r800") (dbt/DbInt 8000))))
+         (good-rec (rtcp/make-raftlogrec 10 1 (rtcp/RAFT-OP-PUT) 1 800 good0))
+         (bad-rec (rtcp/make-raftlogrec 10 2 (rtcp/RAFT-OP-PUT) 1 99 "corrupt-row-bytes"))
+         (inj (call p0 (rtcp/AEReq 10 1 0 0 0 0 (list good-rec bad-rec))))
+         (mb0 (chk "MB-0 inject [valid PUT pk 800 @1, corrupt PUT @2] uncommitted" (ae-resp-p inj t 2)))
+         (mb1 (chk "MB-1 node 0 wins election via fake follower"
+                   (wait-leader p0 10 (fx+ (net/acr-monotonic-ns) 8000000000))))
+         (good1 (enc-row 900 (vec (dbt/DbInt 900) (dbt/DbText "r900") (dbt/DbInt 9000))))
+         (rc1 (raw-put-status p0 900 good1))
+         (mb2 (chk (cat "MB-2 ClientPut(900) fails closed with RAFT-ST-ERR after mid-batch corrupt @2 (status="
+                        (str rc1) ")")
+                   (fx= rc1 (rtcp/RAFT-ST-ERR))))
+         (st1 (status p0))
+         (mb3 (chk (cat "MB-3 committed prefix @1 preserved in DiskDb handle (" (status-text st1) ")")
+                   (and (not (null st1)) (fx>= (rtcp/rafttcpnodestatus-commit-idx st1) 4)
+                        (fx= (rtcp/rafttcpnodestatus-row-count st1) 1))))
+         (mb4 (chk "MB-4 committed prefix pk 800 is readable via local-get (RAFT-ST-OK)"
+                   (fx= (local-get-status p0 800) (rtcp/RAFT-ST-OK))))
+         (mb5 (chk "MB-5 unapplied tail pk 900 is absent (RAFT-ST-NOT-FOUND)"
+                   (fx= (local-get-status p0 900) (rtcp/RAFT-ST-NOT-FOUND)))))
+    (and mb0 mb1 mb2 mb3 mb4 mb5)))
+
 ;; Create a unique temporary directory via mktemp -d, falling back to a PID-tagged path.
 (def- make-temp-dir ((tpl str)) -> str (!io !fs-ro !exec !try)
   (let ((mk (xa-try (lambda () (sys-exec (list "mktemp" "-d" "-t" tpl) "")))))
@@ -421,7 +452,7 @@
 ;; node 0 or the fake could not bind its port (the caller retries on a new triple).
 (def- with-node ((exe str) (ports (vec i64)) (dir str) (phase i64)) -> i64 (!io !fs !exec !try !actors)
   (let* ((pstr (cat (str (vec-ref ports 0)) "," (str (vec-ref ports 1)) "," (str (vec-ref ports 2))))
-         (need-fake (or (fx= phase 0) (fx= phase 6)))
+         (need-fake (or (fx= phase 0) (fx= phase 6) (fx= phase 7)))
          (lf (if need-fake (net/acr-tcp-listen-opt (vec-ref ports 2)) nil))
          (fst (if (fx= phase 0) (make-fakest 2 10 1 0 1) (make-fakest 2 10 0 0 -1)))
          (fake (if (null lf) nil (spawn fake-peer-loop (list (car lf) fst (self)))))
@@ -434,7 +465,8 @@
                ((fx= phase 3) (if (run-durable-term-phase (vec-ref ports 0) (cat dir "/node_0")) 0 1))
                ((fx= phase 4) (if (run-snapshot-safety-phase (vec-ref ports 0)) 0 1))
                ((fx= phase 5) (if (run-recovery-hardening-phase exe (vec-ref ports 0) pstr dir cp) 0 1))
-               (t (if (run-apply-error-phase (vec-ref ports 0)) 0 1))))
+               ((fx= phase 6) (if (run-apply-error-phase (vec-ref ports 0)) 0 1))
+               (t (if (run-midbatch-apply-phase (vec-ref ports 0)) 0 1))))
          (_k (if (fx= phase 5) t (kill-node cp)))
          (_f (if (null fake) nil (progn (send fake 'stop) (recv-match ('fake-stopped t) ((:after 5000) nil)))))
          (_r (run-cmd (list "/bin/chmod" "-R" "u+w" dir)))
@@ -466,8 +498,9 @@
          (re (run-phase exe win seed 3 0))
          (rf (run-phase exe win seed 4 0))
          (rg (run-phase exe win seed 5 0))
-         (rh (run-phase exe win seed 6 0)))
-    (if (and ra rc rd re rf rg rh)
+         (rh (run-phase exe win seed 6 0))
+         (ri (run-phase exe win seed 7 0)))
+    (if (and ra rc rd re rf rg rh ri)
       (progn (print "[PASS] ALL raft_tcp_r55 scenarios passed") 0)
       (progn (print "[FAIL] raft_tcp_r55 scenarios failed") 1))))
 

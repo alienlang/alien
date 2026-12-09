@@ -1516,13 +1516,15 @@ xct_rt_kind(Name) ->
                                                             (Name =:= "rt_b_bytes_aes256_gcm_seal") orelse
                                                             (Name =:= "rt_b_bytes_aes128_gcm_seal_iv") orelse
                                                             (Name =:= "rt_b_bytes_aes256_gcm_seal_iv") orelse
-                                                            (Name =:= "rt_b_bytes_chacha20_poly1305_seal")) of
+                                                            (Name =:= "rt_b_bytes_chacha20_poly1305_seal") orelse
+                                                            (Name =:= "rt_b_bytes_aes256_gcm_siv_seal")) of
                                                             true -> "aead-seal";
                                                             false -> case ((Name =:= "rt_b_bytes_aes128_gcm_open") orelse
                                                                 (Name =:= "rt_b_bytes_aes256_gcm_open") orelse
                                                                 (Name =:= "rt_b_bytes_aes128_gcm_open_iv") orelse
                                                                 (Name =:= "rt_b_bytes_aes256_gcm_open_iv") orelse
-                                                                (Name =:= "rt_b_bytes_chacha20_poly1305_open")) of
+                                                                (Name =:= "rt_b_bytes_chacha20_poly1305_open") orelse
+                                                                (Name =:= "rt_b_bytes_aes256_gcm_siv_open")) of
                                                                 true -> "aead-open";
                                                                 false -> case (Name =:= "rt_b_bytes_modexp_ct") of
                                                                     true -> "modexp";

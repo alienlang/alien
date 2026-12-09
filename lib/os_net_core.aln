@@ -45,15 +45,9 @@
   ;; Convert boolean to 0/1 scalar for os_net_access roots.
   (def- b01 ((b bool)) -> i64 (if b 1 0))
 
-
-
-
-
-
   ;; ---------------------------------------------------------------------------
   ;; 2. Ancestor Chain (K9), K14 Continuation, K3 Burn, K7 Ledgers & source-live
   ;; ---------------------------------------------------------------------------
-
 
   ;; Build up to 8 ancestor hop words nearest-first, zero-filled past depth (K9, Section 3.1).
   (def- anc-hops-loop ((st cs/NetBrokerState) (pid i64) (pep i64) (rem i64)
@@ -75,7 +69,6 @@
          (anc-hops-loop st (cs/netcaprecord-parent-slot-id par)
                         (cs/netcaprecord-parent-slot-epoch par) (fx- rem 1) (cons w acc-words))))))
 
-
   ;; Return the 8 canonical ancestor hop words for slot (K9, Section 3.1).
   (def net-slot-anc-hops ((st cs/NetBrokerState) (slot cs/NetCapRecord)) -> (list i64)
     (let* ((d (cs/netcaprecord-depth slot))
@@ -86,15 +79,20 @@
 
   ;; Evaluate os-net-chain-alive over the 8 canonical hop words of slot (K9).
   (def net-slot-anc-alive ((st cs/NetBrokerState) (slot cs/NetCapRecord)) -> i64
-    (let* ((hs (net-slot-anc-hops st slot))
-           (h0 (car hs)) (r1 (cdr hs))
-           (h1 (car r1)) (r2 (cdr r1))
-           (h2 (car r2)) (r3 (cdr r2))
-           (h3 (car r3)) (r4 (cdr r3))
-           (h4 (car r4)) (r5 (cdr r4))
-           (h5 (car r5)) (r6 (cdr r5))
-           (h6 (car r6)) (h7 (car (cdr r6))))
-      (b01 (acc/os-net-chain-alive (cs/netcaprecord-depth slot) h0 h1 h2 h3 h4 h5 h6 h7))))
+    (let ((d (cs/netcaprecord-depth slot)))
+      (cond
+        ((fx= d 0) 1)
+        ((or (fx< d 0) (fx> d 8)) 0)
+        (t
+         (let* ((hs (net-slot-anc-hops st slot))
+                (h0 (car hs)) (r1 (cdr hs))
+                (h1 (car r1)) (r2 (cdr r1))
+                (h2 (car r2)) (r3 (cdr r2))
+                (h3 (car r3)) (r4 (cdr r3))
+                (h4 (car r4)) (r5 (cdr r4))
+                (h5 (car r5)) (r6 (cdr r5))
+                (h6 (car r6)) (h7 (car (cdr r6))))
+           (b01 (acc/os-net-chain-alive d h0 h1 h2 h3 h4 h5 h6 h7)))))))
 
   ;; K14 continuation projection for AlienFS cap-active: 1 iff slot is non-saturated and active or
   ;; burned by (conn-id, conn-gen) with slot_epoch unchanged (Section 1.3 K14, Section 4.1).
@@ -148,55 +146,57 @@
   (def net-source-live-p ((st cs/NetBrokerState) (op-id i64) (slot-id i64) (expected-slot-ep i64)
                           (conn-id i64) (conn-gen i64) (ifc-id i64) (expected-ifc-ep i64)
                           (req-conn-state i64)) -> bool
-    (cond
-      ((net-quarantined-p st) nil)
-      ((fx>= expected-slot-ep (cs/NET-MAX-ID)) nil)
-      ((and (fx> op-id 0)
-            (or (not (has (cs/netbrokerstate-ops st) op-id))
-                (let ((o (get (cs/netbrokerstate-ops st) op-id)))
-                  (or (cs/oprecord-cancelled o)
-                      (not (fx= (cs/oprecord-boot-id o) (cs/netbrokerstate-boot-id st)))
-                      (not (fx= (cs/oprecord-slot-id o) slot-id))
-                      (not (fx= (cs/oprecord-slot-epoch o) expected-slot-ep))
-                      (and (fx> conn-id 0)
-                           (or (not (fx= (cs/oprecord-conn-id o) conn-id))
-                               (not (fx= (cs/oprecord-conn-gen o) conn-gen))))))))
-       nil)
-      ((not (has (cs/netbrokerstate-slots st) slot-id)) nil)
-      ((and (fx>= ifc-id 0)
-            (or (not (has (cs/netbrokerstate-ifcs st) ifc-id))
-                (not (cs/netinterfacestate-ifc-up (get (cs/netbrokerstate-ifcs st) ifc-id)))
-                (not (fx= (cs/netinterfacestate-ifc-epoch (get (cs/netbrokerstate-ifcs st) ifc-id))
-                          expected-ifc-ep))))
-       nil)
-      (t
-       (let* ((slot (get (cs/netbrokerstate-slots st) slot-id))
-              (odom (cs/netcaprecord-owner-dom slot))
-              (ogen (cs/netcaprecord-owner-gen slot))
-              (caller-dom (if (fx> op-id 0)
-                            (cs/oprecord-owner-dom (get (cs/netbrokerstate-ops st) op-id))
-                            odom))
-              (caller-gen (if (fx> op-id 0)
-                            (cs/oprecord-owner-gen (get (cs/netbrokerstate-ops st) op-id))
-                            ogen))
-              (conn-ok (if (fx<= conn-id 0)
-                         t
-                         (and (has (cs/netbrokerstate-conns st) conn-id)
-                              (conn-k6-ok-p st (get (cs/netbrokerstate-conns st) conn-id) op-id
-                                            slot-id expected-slot-ep conn-gen caller-dom caller-gen
-                                            ifc-id expected-ifc-ep req-conn-state))))
-              (plive (cs/net-owner-gen-live-p st caller-dom caller-gen))
-              (cap-act (net-k14-cap-active slot conn-id conn-gen expected-slot-ep))
-              (anc-ok (net-slot-anc-alive st slot)))
-         (and conn-ok plive
-              (fx< (cs/netcaprecord-slot-epoch slot) (cs/NET-MAX-ID))
-              (acc/os-net-cap-live-p
-                cap-act anc-ok (cs/netcaprecord-boot-id slot) (cs/netbrokerstate-boot-id st)
-                odom caller-dom ogen caller-gen
-                (cs/netcaprecord-net-epoch slot) (cs/netbrokerstate-net-epoch st)
-                expected-slot-ep (cs/netcaprecord-slot-epoch slot)
-                (cs/netbrokerstate-now-ms st) (cs/netcaprecord-lease-exp slot)
-                (b01 (net-quarantined-p st))))))))
+    (if (or (net-quarantined-p st) (fx>= expected-slot-ep (cs/NET-MAX-ID)))
+      nil
+      (let* ((op (if (fx> op-id 0) (get-or (cs/netbrokerstate-ops st) op-id nil) nil))
+             (op-ok
+               (cond
+                 ((fx<= op-id 0) t)
+                 ((null op) nil)
+                 (t
+                  (and (not (cs/oprecord-cancelled op))
+                       (fx= (cs/oprecord-boot-id op) (cs/netbrokerstate-boot-id st))
+                       (fx= (cs/oprecord-slot-id op) slot-id)
+                       (fx= (cs/oprecord-slot-epoch op) expected-slot-ep)
+                       (or (fx<= conn-id 0)
+                           (and (fx= (cs/oprecord-conn-id op) conn-id)
+                                (fx= (cs/oprecord-conn-gen op) conn-gen))))))))
+        (if (not op-ok)
+          nil
+          (let ((slot (get-or (cs/netbrokerstate-slots st) slot-id nil)))
+            (if (null slot)
+              nil
+              (let ((ifc-ok (if (fx< ifc-id 0)
+                              t
+                              (let ((is (get-or (cs/netbrokerstate-ifcs st) ifc-id nil)))
+                                (and (not (null is))
+                                     (cs/netinterfacestate-ifc-up is)
+                                     (fx= (cs/netinterfacestate-ifc-epoch is) expected-ifc-ep))))))
+                (if (not ifc-ok)
+                  nil
+                  (let* ((odom (cs/netcaprecord-owner-dom slot))
+                         (ogen (cs/netcaprecord-owner-gen slot))
+                         (caller-dom (if (null op) odom (cs/oprecord-owner-dom op)))
+                         (caller-gen (if (null op) ogen (cs/oprecord-owner-gen op)))
+                         (conn-ok (if (fx<= conn-id 0)
+                                    t
+                                    (let ((c (get-or (cs/netbrokerstate-conns st) conn-id nil)))
+                                      (and (not (null c))
+                                           (conn-k6-ok-p st c op-id slot-id expected-slot-ep
+                                                         conn-gen caller-dom caller-gen
+                                                         ifc-id expected-ifc-ep req-conn-state))))))
+                    (and conn-ok
+                         (cs/net-owner-gen-live-p st caller-dom caller-gen)
+                         (fx< (cs/netcaprecord-slot-epoch slot) (cs/NET-MAX-ID))
+                         (acc/os-net-cap-live-p
+                           (net-k14-cap-active slot conn-id conn-gen expected-slot-ep)
+                           (net-slot-anc-alive st slot)
+                           (cs/netcaprecord-boot-id slot) (cs/netbrokerstate-boot-id st)
+                           odom caller-dom ogen caller-gen
+                           (cs/netcaprecord-net-epoch slot) (cs/netbrokerstate-net-epoch st)
+                           expected-slot-ep (cs/netcaprecord-slot-epoch slot)
+                           (cs/netbrokerstate-now-ms st) (cs/netcaprecord-lease-exp slot)
+                           0)))))))))))
 
   ;; Classify the specific invalidation cause when source-live fails (Section 4.1, 11).
   (def net-source-invalidation-reason ((st cs/NetBrokerState) (op-id i64) (slot-id i64)
@@ -247,17 +247,12 @@
                                   (cs/netbrokerstate-next-slot-id st)
                                   (cs/netbrokerstate-total-slots st))))))))))
 
-
   ;; Return the K7 hierarchical connection headroom across slot and its ancestors.
   (def net-ledger-conn-room ((st cs/NetBrokerState) (slot-id i64)) -> i64
     (if (not (has (cs/netbrokerstate-slots st) slot-id))
       0
       (let* ((r (cs/net-conn-room-loop (cs/netbrokerstate-slots st) slot-id 9 (cs/NET-MAX-ID))))
         (if (fx< r 0) 0 r))))
-
-
-
-
 
   ;; Atomically charge +1 connection across slot and every ancestor if all admit it (K7, Section 4.6).
   (def net-ledger-charge ((st cs/NetBrokerState) (slot-id i64)) -> (res/Result cs/NetBrokerState str)
@@ -920,7 +915,6 @@
   ;; 5. S0 Admission & Speculative Staging (Sections 4.3, 4.6, 4.8, 4.9)
   ;; ---------------------------------------------------------------------------
 
-
   ;; Step 1 of S0 for net-request: ownership-first slot lookup, URL/special-use/method/header/body
   ;; validation, and speculative staging bound to caller principal (confers no authority, Section 4.3).
   (def net-s0-stage-request ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64)
@@ -1380,9 +1374,6 @@
                        (st3 (cs/net-close-op-records st2 oid)))
                   (cs/net-call-res st3 out))))))))))
 
-
-
-
   ;; Live-source publication transaction (Section 4.1, K17): validates pub-class preconditions, derives
   ;; authority from OpRecord's own bound (slot, conn, ifc), auto-labels PEER contact, derives clean-end
   ;; strictly from NetOk, maintains monotonic published progress, and falls back to sanitized terminal.
@@ -1623,7 +1614,6 @@
                                   (cs/netbrokerstate-next-handle-id st1) (cs/netbrokerstate-next-gen st1)
                                   (cs/netbrokerstate-total-ops st1))))
                       (cs/net-call-res st2 outcome))))))))))))
-
 
   ;; Evaluate os-net-rx-chunk-ok on a bound READY ConnRecord and its source slot (Section 3.3, 4.1, K10).
   (def- rx-chunk-root-ok-p ((st cs/NetBrokerState) (op cs/OpRecord) (slot cs/NetCapRecord)

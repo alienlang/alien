@@ -650,101 +650,116 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     _x_th_17
   );
   [[maybe_unused]] const auto _x_th_19 = xa_sb_put(
-    "rt_sha512_hw_probe",
-    al_list("rt_sha512_hw_probe", nullptr, int64_t{1}),
+    "rt_aead_chacha20_avx512",
+    al_list("rt_aead_chacha20_avx512", nullptr, int64_t{1}),
     _x_th_18
   );
   [[maybe_unused]] const auto _x_th_20 = xa_sb_put(
-    "rt_sha512_blocks_hw",
-    al_list("rt_sha512_blocks_hw", nullptr, int64_t{4}),
+    "rt_aead_aes256_gcm_siv_hw",
+    al_list("rt_aead_aes256_gcm_siv_hw", nullptr, int64_t{1}),
     _x_th_19
   );
-  [[maybe_unused]] const auto _x_th_21 = xa_sb_put("rt_pqc_hw_probe", al_list("rt_pqc_hw_probe", nullptr, int64_t{1}), _x_th_20);
-  [[maybe_unused]] const auto _x_th_22 = xa_sb_put("rt_keccak4x_hw", al_list("rt_keccak4x_hw", nullptr, int64_t{2}), _x_th_21);
-  [[maybe_unused]] const auto _x_th_23 = xa_sb_put("rt_keccak1x_hw", al_list("rt_keccak1x_hw", nullptr, int64_t{2}), _x_th_22);
-  [[maybe_unused]] const auto _x_th_24 = xa_sb_put("rt_pqmul_avx2", al_list("rt_pqmul_avx2", nullptr, int64_t{6}), _x_th_23);
-  [[maybe_unused]] const auto _x_th_25 = xa_sb_put("rt_ntt_avx2", al_list("rt_ntt_avx2", nullptr, int64_t{4}), _x_th_24);
-  [[maybe_unused]] const auto _x_th_26 = xa_sb_put("rt_ecc_hw_probe", al_list("rt_ecc_hw_probe", nullptr, int64_t{1}), _x_th_25);
-  [[maybe_unused]] const auto _x_th_27 = xa_sb_put(
+  [[maybe_unused]] const auto _x_th_21 = xa_sb_put(
+    "rt_sha512_hw_probe",
+    al_list("rt_sha512_hw_probe", nullptr, int64_t{1}),
+    _x_th_20
+  );
+  [[maybe_unused]] const auto _x_th_22 = xa_sb_put(
+    "rt_sha512_blocks_hw",
+    al_list("rt_sha512_blocks_hw", nullptr, int64_t{4}),
+    _x_th_21
+  );
+  [[maybe_unused]] const auto _x_th_23 = xa_sb_put(
+    "rt_sha512_blocks_avx512",
+    al_list("rt_sha512_blocks_avx512", nullptr, int64_t{4}),
+    _x_th_22
+  );
+  [[maybe_unused]] const auto _x_th_24 = xa_sb_put("rt_pqc_hw_probe", al_list("rt_pqc_hw_probe", nullptr, int64_t{1}), _x_th_23);
+  [[maybe_unused]] const auto _x_th_25 = xa_sb_put("rt_keccak4x_hw", al_list("rt_keccak4x_hw", nullptr, int64_t{2}), _x_th_24);
+  [[maybe_unused]] const auto _x_th_26 = xa_sb_put("rt_keccak1x_hw", al_list("rt_keccak1x_hw", nullptr, int64_t{2}), _x_th_25);
+  [[maybe_unused]] const auto _x_th_27 = xa_sb_put("rt_pqmul_avx2", al_list("rt_pqmul_avx2", nullptr, int64_t{6}), _x_th_26);
+  [[maybe_unused]] const auto _x_th_28 = xa_sb_put("rt_ntt_avx2", al_list("rt_ntt_avx2", nullptr, int64_t{4}), _x_th_27);
+  [[maybe_unused]] const auto _x_th_29 = xa_sb_put("rt_ecc_hw_probe", al_list("rt_ecc_hw_probe", nullptr, int64_t{1}), _x_th_28);
+  [[maybe_unused]] const auto _x_th_30 = xa_sb_put(
     "rt_fe25519_mul_hw",
     al_list("rt_fe25519_mul_hw", nullptr, int64_t{3}),
-    _x_th_26
-  );
-  [[maybe_unused]] const auto _x_th_28 = xa_sb_put(
-    "rt_fe25519_sq_hw",
-    al_list("rt_fe25519_sq_hw", nullptr, int64_t{3}),
-    _x_th_27
-  );
-  [[maybe_unused]] const auto _x_th_29 = xa_sb_put(
-    "rt_p256_mont_mul_hw",
-    al_list("rt_p256_mont_mul_hw", nullptr, int64_t{3}),
-    _x_th_28
-  );
-  [[maybe_unused]] const auto _x_th_30 = xa_sb_put(
-    "rt_p256_mont_sq_hw",
-    al_list("rt_p256_mont_sq_hw", nullptr, int64_t{3}),
     _x_th_29
   );
   [[maybe_unused]] const auto _x_th_31 = xa_sb_put(
-    "rt_fe25519_add_hw",
-    al_list("rt_fe25519_add_hw", nullptr, int64_t{3}),
+    "rt_fe25519_sq_hw",
+    al_list("rt_fe25519_sq_hw", nullptr, int64_t{3}),
     _x_th_30
   );
   [[maybe_unused]] const auto _x_th_32 = xa_sb_put(
-    "rt_fe25519_sub_hw",
-    al_list("rt_fe25519_sub_hw", nullptr, int64_t{3}),
+    "rt_p256_mont_mul_hw",
+    al_list("rt_p256_mont_mul_hw", nullptr, int64_t{3}),
     _x_th_31
   );
-  [[maybe_unused]] const auto _x_th_33 = xa_sb_put("rt_p256_add_hw", al_list("rt_p256_add_hw", nullptr, int64_t{3}), _x_th_32);
-  [[maybe_unused]] const auto _x_th_34 = xa_sb_put("rt_p256_sub_hw", al_list("rt_p256_sub_hw", nullptr, int64_t{3}), _x_th_33);
-  [[maybe_unused]] const auto _x_th_35 = xa_sb_put("rt_p256_dbl_hw", al_list("rt_p256_dbl_hw", nullptr, int64_t{2}), _x_th_34);
-  [[maybe_unused]] const auto _x_th_36 = xa_sb_put("rt_p256_madd_hw", al_list("rt_p256_madd_hw", nullptr, int64_t{4}), _x_th_35);
-  [[maybe_unused]] const auto _x_th_37 = xa_sb_put(
+  [[maybe_unused]] const auto _x_th_33 = xa_sb_put(
+    "rt_p256_mont_sq_hw",
+    al_list("rt_p256_mont_sq_hw", nullptr, int64_t{3}),
+    _x_th_32
+  );
+  [[maybe_unused]] const auto _x_th_34 = xa_sb_put(
+    "rt_fe25519_add_hw",
+    al_list("rt_fe25519_add_hw", nullptr, int64_t{3}),
+    _x_th_33
+  );
+  [[maybe_unused]] const auto _x_th_35 = xa_sb_put(
+    "rt_fe25519_sub_hw",
+    al_list("rt_fe25519_sub_hw", nullptr, int64_t{3}),
+    _x_th_34
+  );
+  [[maybe_unused]] const auto _x_th_36 = xa_sb_put("rt_p256_add_hw", al_list("rt_p256_add_hw", nullptr, int64_t{3}), _x_th_35);
+  [[maybe_unused]] const auto _x_th_37 = xa_sb_put("rt_p256_sub_hw", al_list("rt_p256_sub_hw", nullptr, int64_t{3}), _x_th_36);
+  [[maybe_unused]] const auto _x_th_38 = xa_sb_put("rt_p256_dbl_hw", al_list("rt_p256_dbl_hw", nullptr, int64_t{2}), _x_th_37);
+  [[maybe_unused]] const auto _x_th_39 = xa_sb_put("rt_p256_madd_hw", al_list("rt_p256_madd_hw", nullptr, int64_t{4}), _x_th_38);
+  [[maybe_unused]] const auto _x_th_40 = xa_sb_put(
     "rt_fe25519_ed_dbl_hw",
     al_list("rt_fe25519_ed_dbl_hw", nullptr, int64_t{3}),
-    _x_th_36
-  );
-  [[maybe_unused]] const auto _x_th_38 = xa_sb_put(
-    "rt_fe25519_ed_add_hw",
-    al_list("rt_fe25519_ed_add_hw", nullptr, int64_t{4}),
-    _x_th_37
-  );
-  [[maybe_unused]] const auto _x_th_39 = xa_sb_put(
-    "rt_ecc_lookup_hw",
-    al_list("rt_ecc_lookup_hw", nullptr, int64_t{5}),
-    _x_th_38
-  );
-  [[maybe_unused]] const auto _x_th_40 = xa_sb_put(
-    "rt_modexp_hw_probe",
-    al_list("rt_modexp_hw_probe", nullptr, int64_t{1}),
     _x_th_39
   );
-  [[maybe_unused]] const auto _x_th_41 = xa_sb_put("rt_mont_mul_hw", al_list("rt_mont_mul_hw", nullptr, int64_t{6}), _x_th_40);
-  [[maybe_unused]] const auto _x_th_42 = xa_sb_put("rt_mont_sqr_hw", al_list("rt_mont_sqr_hw", nullptr, int64_t{6}), _x_th_41);
+  [[maybe_unused]] const auto _x_th_41 = xa_sb_put(
+    "rt_fe25519_ed_add_hw",
+    al_list("rt_fe25519_ed_add_hw", nullptr, int64_t{4}),
+    _x_th_40
+  );
+  [[maybe_unused]] const auto _x_th_42 = xa_sb_put(
+    "rt_ecc_lookup_hw",
+    al_list("rt_ecc_lookup_hw", nullptr, int64_t{5}),
+    _x_th_41
+  );
   [[maybe_unused]] const auto _x_th_43 = xa_sb_put(
-    "rt_mont_gather_hw",
-    al_list("rt_mont_gather_hw", nullptr, int64_t{4}),
+    "rt_modexp_hw_probe",
+    al_list("rt_modexp_hw_probe", nullptr, int64_t{1}),
     _x_th_42
   );
-  [[maybe_unused]] const auto _x_th_44 = xa_sb_put(
+  [[maybe_unused]] const auto _x_th_44 = xa_sb_put("rt_mont_mul_hw", al_list("rt_mont_mul_hw", nullptr, int64_t{6}), _x_th_43);
+  [[maybe_unused]] const auto _x_th_45 = xa_sb_put("rt_mont_sqr_hw", al_list("rt_mont_sqr_hw", nullptr, int64_t{6}), _x_th_44);
+  [[maybe_unused]] const auto _x_th_46 = xa_sb_put(
+    "rt_mont_gather_hw",
+    al_list("rt_mont_gather_hw", nullptr, int64_t{4}),
+    _x_th_45
+  );
+  [[maybe_unused]] const auto _x_th_47 = xa_sb_put(
     "rt_mont_rmodn_hw",
     al_list("rt_mont_rmodn_hw", nullptr, int64_t{4}),
-    _x_th_43
+    _x_th_46
   );
-  [[maybe_unused]] const auto _x_th_45 = xa_sb_put(
+  [[maybe_unused]] const auto _x_th_48 = xa_sb_put(
     "rt_ffi_bmi2_probe",
     al_list("rt_ffi_bmi2_probe", nullptr, int64_t{1}),
-    _x_th_44
+    _x_th_47
   );
-  [[maybe_unused]] const auto _x_th_46 = xa_sb_put(
+  [[maybe_unused]] const auto _x_th_49 = xa_sb_put(
     "rt_ffi_leb128_dec_bmi2",
     al_list("rt_ffi_leb128_dec_bmi2", nullptr, int64_t{5}),
-    _x_th_45
+    _x_th_48
   );
   return xa_sb_put(
     "rt_ffi_leb128_enc_bmi2",
     al_list("rt_ffi_leb128_enc_bmi2", nullptr, int64_t{5}),
-    _x_th_46
+    _x_th_49
   );
 }
 
@@ -3229,8 +3244,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_aead_aes128_gcm_hw",
     "rt_aead_aes256_gcm_hw",
     "rt_aead_chacha20_avx2",
+    "rt_aead_chacha20_avx512",
+    "rt_aead_aes256_gcm_siv_hw",
     "rt_sha512_hw_probe",
     "rt_sha512_blocks_hw",
+    "rt_sha512_blocks_avx512",
     "rt_pqc_hw_probe",
     "rt_keccak4x_hw",
     "rt_keccak1x_hw",

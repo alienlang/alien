@@ -153,9 +153,13 @@
     (let* ((l (sc/program-layout p))
            (ca (lay/layout-const-align l))
            (sa (lay/layout-slab-align l))
+           (cbase (wasmmemlayout-const-base wml))
+           (cbytes (wasmmemlayout-const-bytes wml))
+           (aux-end (wasmmemlayout-aux-end wml))
            (sb (wasmmemlayout-slab-base wml))
            (sbytes (wasmmemlayout-slab-bytes wml))
            (mb (wasmmemlayout-mailbox-off wml))
+           (mbytes (wasmmemlayout-mailbox-bytes wml))
            (tot (wasmmemlayout-total-bytes wml))
            (pgs (wasmmemlayout-pages wml))
            (ds (wasm-const-datas p wml)))
@@ -163,19 +167,35 @@
         (if (and (pow2-p ca) (fx>= ca (WASM-GUARD-BYTES)) (fx<= ca (WASM-MAX-ALIGN))) nil
           (list "wasm32 const_align must be a power of two in 16 .. 4096"))
         (append
-          (if (and (pow2-p sa) (fx>= sa (lay/SLAB-MIN-ALIGN)) (fx<= sa (WASM-MAX-ALIGN))) nil
-            (list "wasm32 slab_align must be a power of two in 128 .. 4096"))
+          (if (and (fx>= (lay/layout-const-bytes l) 0) (fx>= cbytes 0)
+                   (fx>= cbase (WASM-GUARD-BYTES))
+                   (or (fx= cbytes 0) (not (pow2-p ca)) (fx= (fxmod cbase ca) 0))
+                   (fx>= aux-end (fx+ cbase cbytes)))
+            nil
+            (list "wasm32 const_base/const_bytes/aux_end invalid or misaligned"))
           (append
-            (if (and (fx>= sb (lay/SLAB-MIN-ALIGN)) (fx= (fxmod sb sa) 0) (fx>= sb (wasmmemlayout-aux-end wml))) nil
-              (list "wasm32 slab_base misaligned or overlaps constant/metadata area"))
+            (if (and (pow2-p sa) (fx>= sa (lay/SLAB-MIN-ALIGN)) (fx<= sa (WASM-MAX-ALIGN))) nil
+              (list "wasm32 slab_align must be a power of two in 128 .. 4096"))
             (append
-              (if (and (fx>= mb (fx+ sb sbytes)) (fx= (fxmod mb 16) 0)
-                       (fx< tot (WASM-MAX-ADDR)) (fx>= pgs 1) (fx<= pgs (WASM-MAX-PAGES))
-                       (fx<= tot (fx* pgs (WASM-PAGE-BYTES))))
-                nil
-                (list "wasm32 memory layout exceeds 2^27 byte address ceiling or page limit"))
-              (if (datas-valid ds sb) nil
-                (list "wasm32 active data segments overlap or extend outside [16, slab_base)"))))))))
+              (if (and (fx>= (lay/layout-slab-bytes l) 0) (fx>= sbytes 0)) nil
+                (list "wasm32 slab_bytes must be non-negative"))
+              (append
+                (if (and (fx>= sb (lay/SLAB-MIN-ALIGN)) (or (not (pow2-p sa)) (fx= (fxmod sb sa) 0))
+                         (fx>= sb aux-end))
+                  nil
+                  (list "wasm32 slab_base misaligned or overlaps constant/metadata area"))
+                (append
+                  (if (and (fx>= mb (fx+ sb sbytes)) (fx= (fxmod mb 16) 0) (fx>= mbytes 0)
+                           (fx>= tot (fx+ mb mbytes)))
+                    nil
+                    (list "wasm32 mailbox or total_bytes layout inconsistent"))
+                  (append
+                    (if (and (fx< tot (WASM-MAX-ADDR)) (fx>= pgs 1) (fx<= pgs (WASM-MAX-PAGES))
+                             (fx<= tot (fx* pgs (WASM-PAGE-BYTES))))
+                      nil
+                      (list "wasm32 memory layout exceeds 2^27 byte address ceiling or page limit"))
+                    (if (datas-valid ds sb) nil
+                      (list "wasm32 active data segments overlap or extend outside [16, slab_base)")))))))))))
 
   ;; Lookup an id -> byte-offset association list, returning -1 when absent.
   (def- assoc-off ((xs (list (pair i64 i64))) (id i64)) -> i64

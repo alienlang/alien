@@ -750,6 +750,78 @@ RT_FFI_API int32_t alien_ml_ffi_wgmma_jagged_attn_fwd(RtFfiState *st,
 RT_FFI_API int32_t alien_ml_ffi_wgmma_grouped_gemm(RtFfiState *st,
                                                    const RtFfiWgmmaGroupedGemmDesc *desc);
 
+/* -------------------------------------------------------------------------
+ * Production cuBLASLt FP8 GEMM + Epilogues + Scaling + Amax (CUDA-Graph Safe)
+ * ------------------------------------------------------------------------- */
+
+/* FP8 GEMM element dtypes (match RtFp8Dtype in rt_cublaslt_fp8.h). */
+#define RT_FFI_FP8_DT_E4M3 0u /* OFP8 E4M3FN (stored in RT_FFI_U8 tensor) */
+#define RT_FFI_FP8_DT_E5M2 1u /* OFP8 E5M2   (stored in RT_FFI_U8 tensor) */
+#define RT_FFI_FP8_DT_BF16 2u /* RT_FFI_BF16 */
+#define RT_FFI_FP8_DT_FP16 3u /* RT_FFI_F16  */
+#define RT_FFI_FP8_DT_F32  4u /* RT_FFI_F32  */
+
+/* FP8 GEMM epilogues (match RtFp8Epilogue in rt_cublaslt_fp8.h). */
+#define RT_FFI_FP8_EPI_NONE      0u
+#define RT_FFI_FP8_EPI_BIAS      1u
+#define RT_FFI_FP8_EPI_RELU      2u
+#define RT_FFI_FP8_EPI_RELU_BIAS 3u
+#define RT_FFI_FP8_EPI_GELU      4u
+#define RT_FFI_FP8_EPI_GELU_BIAS 5u
+#define RT_FFI_FP8_EPI_SILU      6u
+#define RT_FFI_FP8_EPI_SILU_BIAS 7u
+
+/* FP8 GEMM scaling modes (match RtFp8ScaleMode in rt_cublaslt_fp8.h). */
+#define RT_FFI_FP8_SCALE_NONE    0u
+#define RT_FFI_FP8_SCALE_TENSOR  1u
+#define RT_FFI_FP8_SCALE_ROWWISE 2u
+
+/* FP8 GEMM descriptor (fixed 160-byte ABI, 8-byte aligned, no padding holes).
+ * Computes:
+ *   D[M, N] = act(alpha * scale(op(A) @ op(B)) + beta * C + bias[N]) * d_scale_inv
+ * plus optional scalar amax_d[1] and per-row row_amax_d[M] over pre-quantized D.
+ * Optional handles are 0 when omitted. Writable outputs (d_h, amax_d_h, row_amax_d_h)
+ * must be pairwise disjoint from all other operands, except c_h may identically alias d_h
+ * for in-place residual accumulation (beta != 0). */
+typedef struct {
+    uint64_t a_h;          /* required: [M, K] (trans_a=0) or [K, M] (trans_a=1), U8 */
+    uint64_t b_h;          /* required: [N, K] (trans_b=1) or [K, N] (trans_b=0), U8 */
+    uint64_t c_h;          /* required if beta != 0 (0 otherwise): [M, N], same dtype as d_h */
+    uint64_t d_h;          /* required: [M, N], dtype matching d_dtype */
+    uint64_t bias_h;       /* required if epilogue has BIAS (0 otherwise): [N], dtype matching bias_dtype */
+    uint64_t scale_a_h;    /* 0 for NONE; optional F32 [1] for TENSOR; required F32 [M] for ROWWISE */
+    uint64_t scale_b_h;    /* 0 for NONE; optional F32 [1] for TENSOR; required F32 [N] for ROWWISE */
+    uint64_t scale_c_h;    /* optional (0 = 1.0, FP8 D only): F32 [1] scale for residual C */
+    uint64_t scale_d_h;    /* optional (0 = 1.0, FP8 D only): F32 [1] inverse scale for FP8 output D */
+    uint64_t amax_d_h;     /* optional (0 = none): F32 [1] global max(|D_pre_quant|), overwritten */
+    uint64_t row_amax_d_h; /* optional (0 = none): F32 [M] per-row max(|D_pre_quant[m,:]|), overwritten */
+    int64_t M;             /* rows in [1, INT_MAX] */
+    int64_t N;             /* cols in [1, INT_MAX] */
+    int64_t K;             /* reduction dim in [1, INT_MAX] */
+    float alpha;           /* finite scalar multiplier */
+    float beta;            /* finite residual multiplier (0.0f disables C) */
+    uint32_t a_dtype;      /* RT_FFI_FP8_DT_E4M3 or RT_FFI_FP8_DT_E5M2 */
+    uint32_t b_dtype;      /* RT_FFI_FP8_DT_E4M3 or RT_FFI_FP8_DT_E5M2 (E5M2 x E5M2 invalid) */
+    uint32_t d_dtype;      /* RT_FFI_FP8_DT_{E4M3,E5M2,BF16,FP16,F32} */
+    uint32_t bias_dtype;   /* RT_FFI_FP8_DT_{BF16,FP16,F32} when epilogue has BIAS */
+    uint32_t epilogue;     /* RT_FFI_FP8_EPI_* (0..7) */
+    uint32_t scale_mode;   /* RT_FFI_FP8_SCALE_* (0..2) */
+    uint32_t trans_a;      /* 0: A[M,K] row-major; 1: A[K,M] row-major */
+    uint32_t trans_b;      /* 1: B[N,K] row-major (standard NT); 0: B[K,N] row-major */
+    uint32_t fast_accum;   /* 1: Hopper fast_accum; 0: full FP32 accumulation */
+    uint32_t reserved;     /* must be 0 */
+} RtFfiFp8LtGemmDesc;
+
+/* Pre-initializes the cuBLASLt FP8 engine, auxiliary PTX module, 32 MiB per-stream workspace,
+ * spare per-CUDA-Graph 32 MiB workspace pool, and optional eager + plan + per-graph spare
+ * scratch pools (scratch_bytes >= 0) before CUDA Graph capture. Validated no-op on CPU sessions. */
+RT_FFI_API int32_t alien_ml_ffi_fp8_lt_prepare(RtFfiState *st, int64_t scratch_bytes);
+
+/* Executes FP8 GEMM with epilogues, tensorwise/rowwise scaling, and optional amax/row_amax on
+ * CPU (exact double-precision reference) or CUDA (cuBLASLt FP8 + 32 MiB workspace + fused PTX).
+ * Strictly CUDA-Graph capture safe once prepared (zero host syncs, zero allocs/frees during capture). */
+RT_FFI_API int32_t alien_ml_ffi_fp8_lt_gemm_ex(RtFfiState *st, const RtFfiFp8LtGemmDesc *desc);
+
 #ifdef __cplusplus
 }
 #endif

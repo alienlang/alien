@@ -1353,8 +1353,12 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
     return al_list(int64_t{2}, "rt_b_assoc", "rt_clo_assoc");
   } else if (al_equal(name, "apply")) {
     return al_list(int64_t{-1}, "rt_b_apply", "rt_clo_apply");
+  } else if (al_equal(name, "adler32-update")) {
+    return al_list(int64_t{4}, "rt_b_adler32_update", "rt_clo_adler32_update");
+  } else if (al_equal(name, "adler32-combine")) {
+    return al_list(int64_t{3}, "rt_b_adler32_combine", "rt_clo_adler32_combine");
   } else {
-    return nullptr;
+    return xa_word_builtin_info(name);
   }
 }
 
@@ -1443,8 +1447,12 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
     return al_list(int64_t{4}, "rt_b_crc32c_u8_vec", "rt_clo_crc32c_u8_vec");
   } else if (al_equal(name, "crc32c-str")) {
     return al_list(int64_t{4}, "rt_b_crc32c_str", "rt_clo_crc32c_str");
+  } else if (al_equal(name, "crc32-ieee-u8-vec")) {
+    return al_list(int64_t{4}, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec");
+  } else if (al_equal(name, "crc32-ieee-str")) {
+    return al_list(int64_t{4}, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str");
   } else {
-    return nullptr;
+    return xa_word_builtin_info(name);
   }
 }
 
@@ -2147,7 +2155,7 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
           } else if (al_equal(name, "send")) {
             return al_list(int64_t{2}, "rt_b_send", "rt_clo_send");
           } else {
-            return nullptr;
+            return xa_word_builtin_info(name);
           }
         }
         default: break;
@@ -4810,6 +4818,7 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
       "bytes-crc32c",
       "u8-vec-find",
       "ffi-write-bytes",
+      "adler32-combine",
       "bytes-find-json-special",
       "bytes-skip-json-ws",
       "ffi-find-json-special",
@@ -4833,6 +4842,9 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
       "sys-fd-write-bytes",
       "crc32c-u8-vec",
       "crc32c-str",
+      "crc32-ieee-u8-vec",
+      "crc32-ieee-str",
+      "adler32-update",
       "ffi-write-leb128",
       "ffi-write-zigzag",
       "ffi-write-i64-dec"

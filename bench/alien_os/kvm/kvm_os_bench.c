@@ -1088,7 +1088,7 @@ static void k1_watchdog_start(uint64_t secs) {
 }
 
 static void k1_watchdog_stop(void) {
-    if (!g_wd.started) return;
+    if (!g_wd.started || pthread_equal(pthread_self(), g_wd.thread)) return;
     pthread_mutex_lock(&g_wd.mu);
     g_wd.stop = 1;
     g_wd.run = NULL;

@@ -2670,6 +2670,14 @@ def xaire_packed_rt_spec(rname: str):
             return cons(1, i64_ctz)
         case "rt_b_i64_clz":
             return cons(1, i64_clz)
+        case "rt_b_crc32_ieee_str":
+            return cons(4, crc32_ieee_str)
+        case "rt_b_crc32_ieee_u8_vec":
+            return cons(4, crc32_ieee_u8_vec)
+        case "rt_b_adler32_update":
+            return cons(4, adler32_update)
+        case "rt_b_adler32_combine":
+            return cons(3, adler32_combine)
         case _:
             return None
 

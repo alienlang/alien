@@ -2363,10 +2363,20 @@ def xa_air_rt_w1d_aead_cc_builtins():
             ],
             [sym("store"), sym("i64"), sym("ctx"), 64, sym("isdec")],
             [sym("store"), sym("i64"), sym("ctx"), 72, [sym("ptr->i64"), sym("otk")]],
-            [sym("store"), sym("i64"), sym("ctx"), 80, [sym("call"), "rt_w1d_aead_hw_flags"]],
             [
                 sym("let"),
-                [[sym("rc"), sym("i64"), [sym("call"), "rt_aead_chacha20_avx2", [sym("ptr->i64"), sym("ctx")]]]],
+                [[sym("fl"), sym("i64"), [sym("call"), "rt_w1d_aead_hw_flags"]], [sym("rc"), sym("i64"), -1]],
+                [sym("store"), sym("i64"), sym("ctx"), 80, sym("fl")],
+                [
+                    sym("if"),
+                    [sym("!="), [sym("and"), sym("fl"), 16], 0],
+                    [sym("set!"), sym("rc"), [sym("call"), "rt_aead_chacha20_avx512", [sym("ptr->i64"), sym("ctx")]]]
+                ],
+                [
+                    sym("if"),
+                    [sym("<"), sym("rc"), 0],
+                    [sym("set!"), sym("rc"), [sym("call"), "rt_aead_chacha20_avx2", [sym("ptr->i64"), sym("ctx")]]]
+                ],
                 [sym("store"), sym("i64"), sym("otk"), 0, 0],
                 [sym("store"), sym("i64"), sym("otk"), 8, 0],
                 [sym("store"), sym("i64"), sym("otk"), 16, 0],
@@ -6058,15 +6068,32 @@ def xa_air_rt_w1d_sha512_drivers():
                 sym("let"),
                 [
                     [sym("kp"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_sha512_k"]]]],
+                    [sym("fl"), sym("i64"), [sym("call"), "rt_w1d_sha512_hw_flags"]],
                     [sym("i"), sym("i64"), 0]
                 ],
                 [
                     sym("if"),
+                    [sym("and"), [sym(">"), sym("n"), 0], [sym("!="), [sym("and"), sym("fl"), 4], 0]],
                     [
-                        sym("and"),
-                        [sym(">"), sym("n"), 0],
-                        [sym("!="), [sym("and"), [sym("call"), "rt_w1d_sha512_hw_flags"], 2], 0]
-                    ],
+                        sym("if"),
+                        [
+                            sym("=="),
+                            [
+                                sym("call"),
+                                "rt_sha512_blocks_avx512",
+                                [sym("ptr->i64"), sym("st")],
+                                sym("blk"),
+                                sym("n"),
+                                [sym("ptr->i64"), sym("kp")]
+                            ],
+                            1
+                        ],
+                        [sym("set!"), sym("i"), sym("n")]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("and"), [sym("<"), sym("i"), sym("n")], [sym("!="), [sym("and"), sym("fl"), 2], 0]],
                     [
                         sym("if"),
                         [
@@ -9897,541 +9924,547 @@ def xa_air_rt_w1d_ecc_routines():
         )
     )
 
-# Portable stubs for the 21 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
+# Portable stubs for the 24 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
 def xa_air_rt_w1d_aead_nonx64_stubs():
-    return [
+    return xa_append_fast(
+        xa_air_rt_w1d_simd_x64_stubs(),
         [
-            sym("routine"),
-            "rt_sha512_hw_probe",
-            [[sym("dummy"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 1]
-        ],
-        [
-            sym("routine"),
-            "rt_sha512_blocks_hw",
-            [[sym("st"), sym("i64")], [sym("blk"), sym("i64")], [sym("n"), sym("i64")], [sym("kp"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_aead_hw_probe",
-            [[sym("dummy"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 1]
-        ],
-        [
-            sym("routine"),
-            "rt_aead_aes128_ecb_hw",
-            [[sym("ctx"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_aead_aes128_gcm_hw",
-            [[sym("ctx"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_aead_aes256_gcm_hw",
-            [[sym("ctx"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_aead_chacha20_avx2",
-            [[sym("ctx"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_pqc_hw_probe",
-            [[sym("dummy"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 1]
-        ],
-        [
-            sym("routine"),
-            "rt_keccak4x_hw",
-            [[sym("stp"), sym("i64")], [sym("rcp"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_keccak1x_hw",
-            [[sym("stp"), sym("i64")], [sym("rcp"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_ntt_avx2",
             [
-                [sym("vp"), sym("i64")],
-                [sym("mode"), sym("i64")],
-                [sym("zt"), sym("i64")],
-                [sym("aux"), sym("i64")]
+                sym("routine"),
+                "rt_sha512_hw_probe",
+                [[sym("dummy"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 1]
             ],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_pqmul_avx2",
             [
-                [sym("dp"), sym("i64")],
-                [sym("ap"), sym("i64")],
-                [sym("bp"), sym("i64")],
-                [sym("ctl"), sym("i64")],
-                [sym("asb"), sym("i64")],
-                [sym("zt"), sym("i64")]
+                sym("routine"),
+                "rt_sha512_blocks_hw",
+                [[sym("st"), sym("i64")], [sym("blk"), sym("i64")], [sym("n"), sym("i64")], [sym("kp"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
             ],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_ecc_hw_probe",
-            [[sym("dummy"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 1]
-        ],
-        [
-            sym("routine"),
-            "rt_fe25519_mul_hw",
-            [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_fe25519_sq_hw",
-            [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("n"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_p256_mont_mul_hw",
-            [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_p256_mont_sq_hw",
-            [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("n"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_fe25519_add_hw",
-            [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_fe25519_sub_hw",
-            [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_p256_add_hw",
-            [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_p256_sub_hw",
-            [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_p256_dbl_hw",
-            [[sym("pp"), sym("i64")], [sym("cnt"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_p256_madd_hw",
             [
-                [sym("pp"), sym("i64")],
-                [sym("qp"), sym("i64")],
-                [sym("neg"), sym("i64")],
-                [sym("rp"), sym("i64")]
+                sym("routine"),
+                "rt_aead_hw_probe",
+                [[sym("dummy"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 1]
             ],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_fe25519_ed_dbl_hw",
-            [[sym("pp"), sym("i64")], [sym("cnt"), sym("i64")], [sym("wt"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_fe25519_ed_add_hw",
             [
-                [sym("pp"), sym("i64")],
-                [sym("qp"), sym("i64")],
-                [sym("neg"), sym("i64")],
-                [sym("fl"), sym("i64")]
+                sym("routine"),
+                "rt_aead_aes128_ecb_hw",
+                [[sym("ctx"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
             ],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_ecc_lookup_hw",
             [
-                [sym("dp"), sym("i64")],
-                [sym("tp"), sym("i64")],
-                [sym("c"), sym("i64")],
-                [sym("e"), sym("i64")],
-                [sym("k"), sym("i64")]
+                sym("routine"),
+                "rt_aead_aes128_gcm_hw",
+                [[sym("ctx"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
             ],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
+            [
+                sym("routine"),
+                "rt_aead_aes256_gcm_hw",
+                [[sym("ctx"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_aead_chacha20_avx2",
+                [[sym("ctx"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_pqc_hw_probe",
+                [[sym("dummy"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 1]
+            ],
+            [
+                sym("routine"),
+                "rt_keccak4x_hw",
+                [[sym("stp"), sym("i64")], [sym("rcp"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_keccak1x_hw",
+                [[sym("stp"), sym("i64")], [sym("rcp"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_ntt_avx2",
+                [
+                    [sym("vp"), sym("i64")],
+                    [sym("mode"), sym("i64")],
+                    [sym("zt"), sym("i64")],
+                    [sym("aux"), sym("i64")]
+                ],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_pqmul_avx2",
+                [
+                    [sym("dp"), sym("i64")],
+                    [sym("ap"), sym("i64")],
+                    [sym("bp"), sym("i64")],
+                    [sym("ctl"), sym("i64")],
+                    [sym("asb"), sym("i64")],
+                    [sym("zt"), sym("i64")]
+                ],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_ecc_hw_probe",
+                [[sym("dummy"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 1]
+            ],
+            [
+                sym("routine"),
+                "rt_fe25519_mul_hw",
+                [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_fe25519_sq_hw",
+                [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("n"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_p256_mont_mul_hw",
+                [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_p256_mont_sq_hw",
+                [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("n"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_fe25519_add_hw",
+                [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_fe25519_sub_hw",
+                [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_p256_add_hw",
+                [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_p256_sub_hw",
+                [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_p256_dbl_hw",
+                [[sym("pp"), sym("i64")], [sym("cnt"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_p256_madd_hw",
+                [
+                    [sym("pp"), sym("i64")],
+                    [sym("qp"), sym("i64")],
+                    [sym("neg"), sym("i64")],
+                    [sym("rp"), sym("i64")]
+                ],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_fe25519_ed_dbl_hw",
+                [[sym("pp"), sym("i64")], [sym("cnt"), sym("i64")], [sym("wt"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_fe25519_ed_add_hw",
+                [
+                    [sym("pp"), sym("i64")],
+                    [sym("qp"), sym("i64")],
+                    [sym("neg"), sym("i64")],
+                    [sym("fl"), sym("i64")]
+                ],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_ecc_lookup_hw",
+                [
+                    [sym("dp"), sym("i64")],
+                    [sym("tp"), sym("i64")],
+                    [sym("c"), sym("i64")],
+                    [sym("e"), sym("i64")],
+                    [sym("k"), sym("i64")]
+                ],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ]
         ]
-    ]
+    )
 
 # Linux AArch64 HW leaf stubs: the `a64-aead-hw` attribute makes the AArch64 backend replace each body with the
 # hand-written AESE/AESMC + PMULL/PMULL2, NEON ChaCha20 or SHA512H leaf from `xa_comp_aead_a64.aln` (tree-shaken
 # with the builtins that call them).
 def xa_air_rt_w1d_aead_a64_stubs():
-    return [
+    return xa_append_fast(
+        xa_air_rt_w1d_simd_x64_stubs(),
         [
-            sym("routine"),
-            "rt_sha512_hw_probe",
-            [[sym("dummy"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            [sym("ret"), 1]
-        ],
-        [
-            sym("routine"),
-            "rt_sha512_blocks_hw",
-            [[sym("st"), sym("i64")], [sym("blk"), sym("i64")], [sym("n"), sym("i64")], [sym("kp"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_aead_hw_probe",
-            [[sym("dummy"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            [sym("ret"), 1]
-        ],
-        [
-            sym("routine"),
-            "rt_aead_aes128_ecb_hw",
-            [[sym("ctx"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_aead_aes128_gcm_hw",
-            [[sym("ctx"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_aead_aes256_gcm_hw",
-            [[sym("ctx"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_aead_chacha20_avx2",
-            [[sym("ctx"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_pqc_hw_probe",
-            [[sym("dummy"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            [sym("ret"), 1]
-        ],
-        [
-            sym("routine"),
-            "rt_keccak4x_hw",
-            [[sym("stp"), sym("i64")], [sym("rcp"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_keccak1x_hw",
-            [[sym("stp"), sym("i64")], [sym("rcp"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_ntt_avx2",
             [
-                [sym("vp"), sym("i64")],
-                [sym("mode"), sym("i64")],
-                [sym("zt"), sym("i64")],
-                [sym("aux"), sym("i64")]
+                sym("routine"),
+                "rt_sha512_hw_probe",
+                [[sym("dummy"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                [sym("ret"), 1]
             ],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_pqmul_avx2",
             [
-                [sym("dp"), sym("i64")],
-                [sym("ap"), sym("i64")],
-                [sym("bp"), sym("i64")],
-                [sym("ctl"), sym("i64")],
-                [sym("asb"), sym("i64")],
-                [sym("zt"), sym("i64")]
+                sym("routine"),
+                "rt_sha512_blocks_hw",
+                [[sym("st"), sym("i64")], [sym("blk"), sym("i64")], [sym("n"), sym("i64")], [sym("kp"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                [sym("ret"), 0]
             ],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_ecc_hw_probe",
-            [[sym("dummy"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 1]
-        ],
-        [
-            sym("routine"),
-            "rt_fe25519_mul_hw",
-            [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_fe25519_sq_hw",
-            [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("n"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_p256_mont_mul_hw",
-            [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_p256_mont_sq_hw",
-            [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("n"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_fe25519_add_hw",
-            [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_fe25519_sub_hw",
-            [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_p256_add_hw",
-            [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_p256_sub_hw",
-            [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_p256_dbl_hw",
-            [[sym("pp"), sym("i64")], [sym("cnt"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_p256_madd_hw",
             [
-                [sym("pp"), sym("i64")],
-                [sym("qp"), sym("i64")],
-                [sym("neg"), sym("i64")],
-                [sym("rp"), sym("i64")]
+                sym("routine"),
+                "rt_aead_hw_probe",
+                [[sym("dummy"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                [sym("ret"), 1]
             ],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_fe25519_ed_dbl_hw",
-            [[sym("pp"), sym("i64")], [sym("cnt"), sym("i64")], [sym("wt"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_fe25519_ed_add_hw",
             [
-                [sym("pp"), sym("i64")],
-                [sym("qp"), sym("i64")],
-                [sym("neg"), sym("i64")],
-                [sym("fl"), sym("i64")]
+                sym("routine"),
+                "rt_aead_aes128_ecb_hw",
+                [[sym("ctx"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                [sym("ret"), 0]
             ],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
-        ],
-        [
-            sym("routine"),
-            "rt_ecc_lookup_hw",
             [
-                [sym("dp"), sym("i64")],
-                [sym("tp"), sym("i64")],
-                [sym("c"), sym("i64")],
-                [sym("e"), sym("i64")],
-                [sym("k"), sym("i64")]
+                sym("routine"),
+                "rt_aead_aes128_gcm_hw",
+                [[sym("ctx"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                [sym("ret"), 0]
             ],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [sym("ret"), 0]
+            [
+                sym("routine"),
+                "rt_aead_aes256_gcm_hw",
+                [[sym("ctx"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_aead_chacha20_avx2",
+                [[sym("ctx"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_pqc_hw_probe",
+                [[sym("dummy"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                [sym("ret"), 1]
+            ],
+            [
+                sym("routine"),
+                "rt_keccak4x_hw",
+                [[sym("stp"), sym("i64")], [sym("rcp"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_keccak1x_hw",
+                [[sym("stp"), sym("i64")], [sym("rcp"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_ntt_avx2",
+                [
+                    [sym("vp"), sym("i64")],
+                    [sym("mode"), sym("i64")],
+                    [sym("zt"), sym("i64")],
+                    [sym("aux"), sym("i64")]
+                ],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_pqmul_avx2",
+                [
+                    [sym("dp"), sym("i64")],
+                    [sym("ap"), sym("i64")],
+                    [sym("bp"), sym("i64")],
+                    [sym("ctl"), sym("i64")],
+                    [sym("asb"), sym("i64")],
+                    [sym("zt"), sym("i64")]
+                ],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_ecc_hw_probe",
+                [[sym("dummy"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 1]
+            ],
+            [
+                sym("routine"),
+                "rt_fe25519_mul_hw",
+                [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_fe25519_sq_hw",
+                [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("n"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_p256_mont_mul_hw",
+                [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_p256_mont_sq_hw",
+                [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("n"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_fe25519_add_hw",
+                [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_fe25519_sub_hw",
+                [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_p256_add_hw",
+                [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_p256_sub_hw",
+                [[sym("dp"), sym("i64")], [sym("ap"), sym("i64")], [sym("bp"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_p256_dbl_hw",
+                [[sym("pp"), sym("i64")], [sym("cnt"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_p256_madd_hw",
+                [
+                    [sym("pp"), sym("i64")],
+                    [sym("qp"), sym("i64")],
+                    [sym("neg"), sym("i64")],
+                    [sym("rp"), sym("i64")]
+                ],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_fe25519_ed_dbl_hw",
+                [[sym("pp"), sym("i64")], [sym("cnt"), sym("i64")], [sym("wt"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_fe25519_ed_add_hw",
+                [
+                    [sym("pp"), sym("i64")],
+                    [sym("qp"), sym("i64")],
+                    [sym("neg"), sym("i64")],
+                    [sym("fl"), sym("i64")]
+                ],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("routine"),
+                "rt_ecc_lookup_hw",
+                [
+                    [sym("dp"), sym("i64")],
+                    [sym("tp"), sym("i64")],
+                    [sym("c"), sym("i64")],
+                    [sym("e"), sym("i64")],
+                    [sym("k"), sym("i64")]
+                ],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), 0]
+            ]
         ]
-    ]
+    )
 
 # Complete AEAD routine list merged into `xa-air-rt-w1d-routines`.
 def xa_air_rt_w1d_aead_routines():

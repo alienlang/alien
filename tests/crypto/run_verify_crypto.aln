@@ -73,20 +73,21 @@
         "bench/verify/crypto/QuicTlsStateProofs.lean"
         "bench/verify/crypto/Scalar25519Extracted.lean"
         "bench/verify/crypto/Scalar25519ExtractedProof.lean"
+        "bench/verify/crypto/SlhDsaProofs.lean"
         "bench/verify/crypto/TlsAndAsn1Proofs.lean"
         "bench/verify/crypto/TlsQuicKeyScheduleExtracted.lean"
         "bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean"))
 
-;; All 7 required OpenSSL differential drivers under tests/crypto/.
+;; All 8 required OpenSSL differential drivers under tests/crypto/.
 (def- required-fuzzers () -> (list str)
   (list "diff_aes_gcm_any_iv_openssl.py" "diff_gcm_siv_openssl.py" "diff_hpke_xwing.py" "diff_mldsa_openssl.py"
-        "diff_openssl_fuzz.py" "diff_pqc_openssl.py" "diff_webauth_jwks_openssl.py"))
+        "diff_openssl_fuzz.py" "diff_pqc_openssl.py" "diff_slhdsa_openssl.py" "diff_webauth_jwks_openssl.py"))
 
 ;; Suites already run by `tests/run_pkg_test.aln crypto` or step 6, excluded from the step 3 sweep.
 (def- covered-suites () -> (list str)
   (list "scalar25519_test.aln" "pqc_mlkem_test.aln" "pqc_mldsa_test.aln" "pqc_slhdsa_hpke_test.aln"
         "webauth_jwks_test.aln" "wycheproof_acvp_test.aln" "wycheproof_corpus_test.aln" "acvp_pqc_kat_test.aln"
-        "sha256_hw_parity_test.aln" "sha512_hw_parity_test.aln" "blake2b_test.aln" "sha1_test.aln" "hmac_sha256_keyed_test.aln" "modexp_ct_test.aln" "pqc_simd_parity_test.aln" "ct_taint_test.aln"
+        "sha256_hw_parity_test.aln" "sha512_hw_parity_test.aln" "blake2b_test.aln" "sha1_test.aln" "hmac_sha256_keyed_test.aln" "modexp_ct_test.aln" "secret_slot_residue_test.aln" "pqc_simd_parity_test.aln" "ct_taint_test.aln"
         "ct_leaf_audit_test.aln" "p256_fast_test.aln" "crypto_safe_test.aln"))
 
 ;; Adds a skip line to the gate unless already recorded.
@@ -326,6 +327,10 @@
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "WASM32_CRYPTO_OK"))
       ((equal name "a64_simd_crypto_test.aln")
        (step g "AArch64 SIMD crypto parity and dispatch" (list runner "--lib-dir" "lib" f) "A64_SIMD_CRYPTO PASS"))
+      ((equal name "slhdsa_test.aln")
+       (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "ALL_SLHDSA_TESTS_PASSED"))
+      ((equal name "slhdsa_ct_taint_test.aln")
+       (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "SLHDSA_CT_TAINT_PASSED"))
       ((s/starts-with (sh/read-file-or f "") "#!")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) ""))
       (t
@@ -359,6 +364,7 @@
     ((equal name "diff_hpke_xwing.py") "ALL_HPKE_XWING_DIFF_OK")
     ((equal name "diff_aes_gcm_any_iv_openssl.py") "ALL_AES_GCM_ANY_IV_OPENSSL_DIFF_OK")
     ((equal name "diff_gcm_siv_openssl.py") "ALL_GCM_SIV_OPENSSL_DIFF_OK")
+    ((equal name "diff_slhdsa_openssl.py") "ALL_SLHDSA_OPENSSL_DIFF_OK")
     (t "")))
 
 ;; Python interpreter for the OpenSSL oracles: $PYTHON3 when set, else /usr/bin/python3, else nil.

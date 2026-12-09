@@ -2417,6 +2417,7 @@ function xaRtSha512ProbeOnto(acc: unknown): unknown {
   return xaAsm(
     acc,
     label("rt_sha512_hw_probe"),
+    xorRr(11n, 11n),
     movRrip(8n, "rt_cli_envp"),
     cmpRi(8n, 0n),
     jcc("e", ".Lshap_cpuid"),
@@ -2450,14 +2451,24 @@ function xaRtSha512ProbeOnto(acc: unknown): unknown {
     label(".Lshap_env_hit"),
     movzxRm8(0n, 9n, 0n),
     cmpRi(0n, 49n),
-    jcc("ne", ".Lshap_env_lp"),
+    jcc("ne", ".Lshap_env_chk2"),
     movzxRm8(0n, 9n, 1n),
     cmpRi(0n, 0n),
     jcc("ne", ".Lshap_env_lp"),
     addRi(4n, 24n),
     movRi(0n, 1n),
     ret(),
+    label(".Lshap_env_chk2"),
+    cmpRi(0n, 50n),
+    jcc("ne", ".Lshap_env_lp"),
+    movzxRm8(0n, 9n, 1n),
+    cmpRi(0n, 0n),
+    jcc("ne", ".Lshap_env_lp"),
+    movRi(11n, 1n),
+    jmp(".Lshap_env_done"),
     label(".Lshap_env_none"),
+    xorRr(11n, 11n),
+    label(".Lshap_env_done"),
     addRi(4n, 24n),
     label(".Lshap_cpuid"),
     push(3n),
@@ -2470,6 +2481,7 @@ function xaRtSha512ProbeOnto(acc: unknown): unknown {
     jcc("ne", ".Lshap_done"),
     xorRr(1n, 1n),
     xgetbv(),
+    movRr(10n, 0n),
     andRi(0n, 6n),
     cmpRi(0n, 6n),
     jcc("ne", ".Lshap_done"),
@@ -2481,10 +2493,21 @@ function xaRtSha512ProbeOnto(acc: unknown): unknown {
     movRi(0n, 7n),
     xorRr(1n, 1n),
     cpuid(),
+    movRr(9n, 3n),
     andRi(3n, 264n),
     cmpRi(3n, 264n),
     jcc("ne", ".Lshap_done"),
     movRi(8n, 3n),
+    testRr(11n, 11n),
+    jcc("ne", ".Lshap_done"),
+    andRi(10n, 230n),
+    cmpRi(10n, 230n),
+    jcc("ne", ".Lshap_done"),
+    movRi(0n, 3221291040n),
+    andRr(9n, 0n),
+    cmpRr(9n, 0n),
+    jcc("ne", ".Lshap_done"),
+    movRi(8n, 7n),
     label(".Lshap_done"),
     pop(3n),
     movRr(0n, 8n),
@@ -3271,10 +3294,31 @@ export function xaRtAeadNeededP(rtNames: unknown): unknown {
                       (
                         al_bool((!(xaSbHasP("rt_b_bytes_chacha20_poly1305_open", rtNames) === null))) ||
                         (
-                          al_bool((!(xaSbHasP("rt_b_bytes_sha512", rtNames) === null))) ||
+                          al_bool((!(xaSbHasP("rt_b_bytes_aes256_gcm_siv_seal", rtNames) === null))) ||
                           (
-                            al_bool((!(xaSbHasP("rt_b_bytes_sha384", rtNames) === null))) ||
-                            al_bool((!(xaSbHasP("rt_w1d_pqc_hw_flags", rtNames) === null)))
+                            al_bool((!(xaSbHasP("rt_b_bytes_aes256_gcm_siv_open", rtNames) === null))) ||
+                            (
+                              al_bool((!(xaSbHasP("rt_b_secret_slot_aead_seal", rtNames) === null))) ||
+                              (
+                                al_bool((!(xaSbHasP("rt_b_secret_slot_aead_open", rtNames) === null))) ||
+                                (
+                                  al_bool((!(xaSbHasP("rt_b_secret_slot_aes128_ecb", rtNames) === null))) ||
+                                  (
+                                    al_bool((!(xaSbHasP("rt_b_secret_slot_hmac_into", rtNames) === null))) ||
+                                    (
+                                      al_bool((!(xaSbHasP("rt_b_secret_slot_hkdf_expand", rtNames) === null))) ||
+                                      (
+                                        al_bool((!(xaSbHasP("rt_b_bytes_sha512", rtNames) === null))) ||
+                                        (
+                                          al_bool((!(xaSbHasP("rt_b_bytes_sha384", rtNames) === null))) ||
+                                          al_bool((!(xaSbHasP("rt_w1d_pqc_hw_flags", rtNames) === null)))
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
                           )
                         )
                       )
@@ -3292,22 +3336,25 @@ export function xaRtAeadNeededP(rtNames: unknown): unknown {
 
 /** Emit all x86-64 hardware AEAD leaves as an xa-asm IR list (constants materialized via instructions). */
 export function xaRtAeadX64Ir(): unknown {
-  return reverse(
-    (() => {
-      const __th_1 = null;
-      const __th_2 = xaRtAeadProbeOnto(__th_1);
-      const __th_3 = xaRtAeadEcbOnto(__th_2);
-      const __th_4 = xaRtAeadGcm128Onto(__th_3);
-      const __th_5 = xaRtAeadGcm256Onto(__th_4);
-      const __th_6 = xaRtAeadChacha20Onto(__th_5);
-      const __th_7 = xaRtSha512ProbeOnto(__th_6);
-      const __th_8 = xaRtSha512BlocksOnto(__th_7);
-      const __th_9 = xaRtPqcProbeOnto(__th_8);
-      const __th_10 = xaRtKeccak1xOnto(__th_9);
-      const __th_11 = xaRtKeccak4xOnto(__th_10);
-      const __th_12 = xaRtNttAvx2Onto(__th_11);
-      return xaRtPqmulAvx2Onto(__th_12);
-    })()
+  return xaAppendFast(
+    reverse(
+      (() => {
+        const __th_1 = null;
+        const __th_2 = xaRtAeadProbeOnto(__th_1);
+        const __th_3 = xaRtAeadEcbOnto(__th_2);
+        const __th_4 = xaRtAeadGcm128Onto(__th_3);
+        const __th_5 = xaRtAeadGcm256Onto(__th_4);
+        const __th_6 = xaRtAeadChacha20Onto(__th_5);
+        const __th_7 = xaRtSha512ProbeOnto(__th_6);
+        const __th_8 = xaRtSha512BlocksOnto(__th_7);
+        const __th_9 = xaRtPqcProbeOnto(__th_8);
+        const __th_10 = xaRtKeccak1xOnto(__th_9);
+        const __th_11 = xaRtKeccak4xOnto(__th_10);
+        const __th_12 = xaRtNttAvx2Onto(__th_11);
+        return xaRtPqmulAvx2Onto(__th_12);
+      })()
+    ),
+    xaRtAeadSimdX64Ir()
   );
 }
 

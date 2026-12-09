@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 12 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 20 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -40,7 +40,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_tls_pqc
 
-# export: tls-record-seal, tls-record-open, tls-next-traffic, tls-mldsa-level, tls-mldsa-scheme-kind, tls-mldsa-sign, tls-mldsa-verify, tls-pqc-self-check
+# export: tls-record-seal, tls-record-open, tls-next-traffic, tls-mldsa-level, tls-mldsa-scheme-kind, tls-mldsa-sign, tls-mldsa-verify, tls-pqc-self-check, tls-slot-alg, tls-slot-klen-tag, tls-slot-from-key, tls-slot-seal, tls-slot-open, tls-slot-next-traffic, tls-slot-wipe-all!
 
 import acr_tls_crypto
 
@@ -94,6 +94,75 @@ def acr_tls_pqc__tls_next_traffic(secret: str, key: str) -> tuple[str, str, str]
     hl = tls_cipher_hash_len(cipher)
     next = hkdf_expand_label_h(hl, secret, "traffic upd", "", hl)
     return [next, tls_traffic_key(cipher, next), tls_traffic_iv(cipher, next)]
+
+# SecretSlot AEAD alg ID for a TLS 1.3 cipher suite: 4865->1 (AES-128-GCM), 4866->2 (AES-256-GCM), 4867->3 (ChaCha20).
+def acr_tls_pqc__tls_slot_alg(cipher: int) -> int:
+    if al_num_eq(cipher, 4865):
+        return 1
+    elif al_num_eq(cipher, 4866):
+        return 2
+    else:
+        return 3
+
+# Tagged key length matching tls-record-limit: 16 (AES-128-GCM), 33 (AES-256-GCM), 32 (ChaCha20-Poly1305).
+def acr_tls_pqc__tls_slot_klen_tag(cipher: int) -> int:
+    if al_num_eq(cipher, 4865):
+        return 16
+    elif al_num_eq(cipher, 4866):
+        return 33
+    else:
+        return 32
+
+# Build an RFC 8446 Section 7.1 HkdfLabel info string for secret-slot-hkdf-expand / -iv12.
+# local
+def acr_tls_pqc__tls_hkdf_label_info(out_len: int, label: str) -> str:
+    full = ("tls13 " + label)
+    return (bytes_byte(((out_len >> 8) & 255)) + bytes_byte((out_len & 255)) + bytes_byte(al_len(full)) + full + bytes_byte(0))
+
+# Move a TLS traffic key (16 B, 32 B, or 33 B tagged AES-256) into a non-moving SecretSlot (0 if empty).
+def acr_tls_pqc__tls_slot_from_key(k: str) -> int:
+    n = al_len(k)
+    if al_num_eq(n, 0):
+        return 0
+    elif al_num_eq(n, 33):
+        return secret_slot_from_bytes(al_sub(k, 0, 32))
+    else:
+        return secret_slot_from_bytes(k)
+
+# Seal a TLS record reading the key directly from non-moving SecretSlot (zero GC-heap key copy).
+def acr_tls_pqc__tls_slot_seal(cipher: int, slot: int, nonce: str, aad: str, plaintext: str) -> str:
+    if ((slot <= 0) or (not al_num_eq(al_len(nonce), 12)) or (al_len(plaintext) > 68719476704)):
+        raise RuntimeError("TLS slot AEAD: invalid slot or nonce")
+    else:
+        return secret_slot_aead_seal(acr_tls_pqc__tls_slot_alg(cipher), slot, nonce, aad, plaintext)
+
+# Open a TLS record reading the key directly from non-moving SecretSlot; nil on auth failure.
+def acr_tls_pqc__tls_slot_open(cipher: int, slot: int, nonce: str, aad: str, ct: str) -> str | None:
+    if ((slot <= 0) or (al_len(ct) < 16) or (not al_num_eq(al_len(nonce), 12))):
+        return None
+    else:
+        return secret_slot_aead_open(acr_tls_pqc__tls_slot_alg(cipher), slot, nonce, aad, ct)
+
+# RFC 8446 Section 7.2 KeyUpdate directly SecretSlot -> SecretSlot: derives next traffic secret, key, and 12-B IV
+# without materializing any secret or key on the GC heap, then deterministically wipes old sec-slot and key-slot.
+def acr_tls_pqc__tls_slot_next_traffic(cipher: int, sec_slot: int, key_slot: int) -> tuple[int, int, str]:
+    halg = (2 if al_num_eq(cipher, 4866) else 1)
+    hl = (48 if al_num_eq(cipher, 4866) else 32)
+    kl = (16 if al_num_eq(cipher, 4865) else 32)
+    nsec = secret_slot_hkdf_expand(halg, sec_slot, acr_tls_pqc__tls_hkdf_label_info(hl, "traffic upd"), hl)
+    nkey = secret_slot_hkdf_expand(halg, nsec, acr_tls_pqc__tls_hkdf_label_info(kl, "key"), kl)
+    niv = secret_slot_hkdf_iv12(halg, nsec, acr_tls_pqc__tls_hkdf_label_info(12, "iv"))
+    _w1 = (secret_slot_wipe_bang(key_slot) if (key_slot > 0) else None)
+    _w2 = (secret_slot_wipe_bang(sec_slot) if (sec_slot > 0) else None)
+    return [nsec, nkey, niv]
+
+# Deterministically wipe up to four SecretSlots (0 entries are no-ops).
+def acr_tls_pqc__tls_slot_wipe_all_bang(s1: int, s2: int, s3: int, s4: int) -> bool:
+    _1 = (secret_slot_wipe_bang(s1) if (s1 > 0) else None)
+    _2 = (secret_slot_wipe_bang(s2) if (s2 > 0) else None)
+    _3 = (secret_slot_wipe_bang(s3) if (s3 > 0) else None)
+    _4 = (secret_slot_wipe_bang(s4) if (s4 > 0) else None)
+    return True
 
 # FIPS 204 parameter set of an ML-DSA key kind ('mldsa44, 'mldsa65, 'mldsa87), else 0.
 def acr_tls_pqc__tls_mldsa_level(kind: str) -> int:

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 12 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 20 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -178,11 +178,32 @@ template <typename T> inline bool al_is_null(const T& x) {
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
+  using R1 = std::decay_t<std::invoke_result_t<F1>>;
+  using R2 = std::decay_t<std::invoke_result_t<F2>>;
+  if constexpr (std::is_same_v<R1, R2>) {
+    return c ? a() : b();
+  } else if constexpr ((std::is_same_v<R1, std::string> && !std::is_same_v<R2, std::nullptr_t> && std::is_convertible_v<R2, std::string_view>) ||
+                       (std::is_same_v<R2, std::string> && !std::is_same_v<R1, std::nullptr_t> && std::is_convertible_v<R1, std::string_view>)) {
+    return c ? std::string(a()) : std::string(b());
+  } else if constexpr (std::is_integral_v<R1> && !std::is_same_v<R1, bool> &&
+                       std::is_integral_v<R2> && !std::is_same_v<R2, bool>) {
+    return c ? static_cast<int64_t>(a()) : static_cast<int64_t>(b());
+  } else {
+    return c ? AlVal(a()) : AlVal(b());
+  }
+}
 inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
 template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) << (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL));
+  } else { (void)a; (void)b; return AlVal{}; }
+}
+template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a))) >> (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL);
   } else { (void)a; (void)b; return AlVal{}; }
 }
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
@@ -338,7 +359,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 
 namespace acr_tls_pqc {
 
-// export: tls-record-seal, tls-record-open, tls-next-traffic, tls-mldsa-level, tls-mldsa-scheme-kind, tls-mldsa-sign, tls-mldsa-verify, tls-pqc-self-check
+// export: tls-record-seal, tls-record-open, tls-next-traffic, tls-mldsa-level, tls-mldsa-scheme-kind, tls-mldsa-sign, tls-mldsa-verify, tls-pqc-self-check, tls-slot-alg, tls-slot-klen-tag, tls-slot-from-key, tls-slot-seal, tls-slot-open, tls-slot-next-traffic, tls-slot-wipe-all!
 
 // using namespace acr_tls_crypto  (import acr_tls_crypto)
 // namespace r = result  (import result)
@@ -391,6 +412,90 @@ namespace acr_tls_pqc {
   const auto hl = tls_cipher_hash_len(cipher);
   const auto next = hkdf_expand_label_h(hl, secret, "traffic upd", "", hl);
   return std::make_tuple(next, tls_traffic_key(cipher, next), tls_traffic_iv(cipher, next));
+}
+
+/// SecretSlot AEAD alg ID for a TLS 1.3 cipher suite: 4865->1 (AES-128-GCM), 4866->2 (AES-256-GCM), 4867->3 (ChaCha20).
+[[nodiscard]] int64_t tls_slot_alg(int64_t cipher) {
+  if (cipher == int64_t{4865}) {
+    return int64_t{1};
+  } else if (cipher == int64_t{4866}) {
+    return int64_t{2};
+  } else {
+    return int64_t{3};
+  }
+}
+
+/// Tagged key length matching tls-record-limit: 16 (AES-128-GCM), 33 (AES-256-GCM), 32 (ChaCha20-Poly1305).
+[[nodiscard]] int64_t tls_slot_klen_tag(int64_t cipher) {
+  if (cipher == int64_t{4865}) {
+    return int64_t{16};
+  } else if (cipher == int64_t{4866}) {
+    return int64_t{33};
+  } else {
+    return int64_t{32};
+  }
+}
+
+/// Build an RFC 8446 Section 7.1 HkdfLabel info string for secret-slot-hkdf-expand / -iv12.
+// local
+[[nodiscard]] std::string tls_hkdf_label_info(int64_t out_len, std::string label) {
+  const auto full = al_cat("tls13 ", label);
+  return al_cat(al_bytes_byte((al_shr(out_len, int64_t{8}) & int64_t{255})), al_bytes_byte((out_len & int64_t{255})), al_bytes_byte(al_len(full)), full, al_bytes_byte(int64_t{0}));
+}
+
+/// Move a TLS traffic key (16 B, 32 B, or 33 B tagged AES-256) into a non-moving SecretSlot (0 if empty).
+[[nodiscard]] int64_t tls_slot_from_key(std::string k) {
+  const auto n = al_len(k);
+  if (n == int64_t{0}) {
+    return int64_t{0};
+  } else if (n == int64_t{33}) {
+    return secret_slot_from_bytes(al_sub(k, int64_t{0}, int64_t{32}));
+  } else {
+    return secret_slot_from_bytes(k);
+  }
+}
+
+/// Seal a TLS record reading the key directly from non-moving SecretSlot (zero GC-heap key copy).
+[[nodiscard]] std::string tls_slot_seal(int64_t cipher, int64_t slot, std::string nonce, std::string aad, std::string plaintext) {
+  if ((slot <= int64_t{0}) ||
+    (!(al_len(nonce) == int64_t{12})) ||
+    (al_len(plaintext) > int64_t{68719476704LL})) {
+    throw std::runtime_error(al_str("TLS slot AEAD: invalid slot or nonce"));
+  } else {
+    return secret_slot_aead_seal(tls_slot_alg(cipher), slot, nonce, aad, plaintext);
+  }
+}
+
+/// Open a TLS record reading the key directly from non-moving SecretSlot; nil on auth failure.
+[[nodiscard]] std::optional<std::string> tls_slot_open(int64_t cipher, int64_t slot, std::string nonce, std::string aad, std::string ct) {
+  if ((slot <= int64_t{0}) || (al_len(ct) < int64_t{16}) || (!(al_len(nonce) == int64_t{12}))) {
+    return std::nullopt;
+  } else {
+    return secret_slot_aead_open(tls_slot_alg(cipher), slot, nonce, aad, ct);
+  }
+}
+
+/// RFC 8446 Section 7.2 KeyUpdate directly SecretSlot -> SecretSlot: derives next traffic secret, key, and 12-B IV
+/// without materializing any secret or key on the GC heap, then deterministically wipes old sec-slot and key-slot.
+[[nodiscard]] std::tuple<int64_t, int64_t, std::string> tls_slot_next_traffic(int64_t cipher, int64_t sec_slot, int64_t key_slot) {
+  const auto halg = ((cipher == int64_t{4866}) ? int64_t{2} : int64_t{1});
+  const auto hl = ((cipher == int64_t{4866}) ? int64_t{48} : int64_t{32});
+  const auto kl = ((cipher == int64_t{4865}) ? int64_t{16} : int64_t{32});
+  const auto nsec = secret_slot_hkdf_expand(halg, sec_slot, tls_hkdf_label_info(hl, "traffic upd"), hl);
+  const auto nkey = secret_slot_hkdf_expand(halg, nsec, tls_hkdf_label_info(kl, "key"), kl);
+  const auto niv = secret_slot_hkdf_iv12(halg, nsec, tls_hkdf_label_info(int64_t{12}, "iv"));
+  [[maybe_unused]] const auto _w1 = al_if((key_slot > int64_t{0}), [&]() { return secret_slot_wipe_bang(key_slot); }, [&]() { return nullptr; });
+  [[maybe_unused]] const auto _w2 = al_if((sec_slot > int64_t{0}), [&]() { return secret_slot_wipe_bang(sec_slot); }, [&]() { return nullptr; });
+  return std::make_tuple(nsec, nkey, niv);
+}
+
+/// Deterministically wipe up to four SecretSlots (0 entries are no-ops).
+[[nodiscard]] bool tls_slot_wipe_all_bang(int64_t s1, int64_t s2, int64_t s3, int64_t s4) {
+  [[maybe_unused]] const auto _1 = al_if((s1 > int64_t{0}), [&]() { return secret_slot_wipe_bang(s1); }, [&]() { return nullptr; });
+  [[maybe_unused]] const auto _2 = al_if((s2 > int64_t{0}), [&]() { return secret_slot_wipe_bang(s2); }, [&]() { return nullptr; });
+  [[maybe_unused]] const auto _3 = al_if((s3 > int64_t{0}), [&]() { return secret_slot_wipe_bang(s3); }, [&]() { return nullptr; });
+  [[maybe_unused]] const auto _4 = al_if((s4 > int64_t{0}), [&]() { return secret_slot_wipe_bang(s4); }, [&]() { return nullptr; });
+  return true;
 }
 
 /// FIPS 204 parameter set of an ML-DSA key kind ('mldsa44, 'mldsa65, 'mldsa87), else 0.
