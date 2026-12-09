@@ -123,6 +123,26 @@
 (def- dummy-kids ((ks (list mr/MoeRouteKSpec)) (acc (map str i64))) -> (map str i64)
   (if (null ks) acc (dummy-kids (cdr ks) (put acc (mr/moeroutekspec-name (car ks)) 1))))
 
+;; Returns index of sub in ptx, or (len ptx) if absent.
+(def- idx-or-end ((ptx str) (sub str)) -> i64
+  (let ((i (string-find ptx sub 0))) (if (fx>= i 0) i (len ptx))))
+
+;; Audits fail-closed trap ordering, 32-bit upper bounds, and grid caps for every MoE v2 PTX kernel.
+(def- check-moe-v2-ptx-guards ((ks (list mr/MoeRouteKSpec))) -> bool
+  (if (null ks) t
+    (let* ((k (car ks))
+           (nm (mr/moeroutekspec-name k))
+           (ptx (mr/moeroutekspec-ptx k))
+           (tpos (string-find ptx "trap;" 0)))
+      (check (cat nm ": has trap;") (fx>= tpos 0))
+      (check (cat nm ": trap before ld.global") (fx< tpos (idx-or-end ptx "ld.global")))
+      (check (cat nm ": trap before st.global") (fx< tpos (idx-or-end ptx "st.global")))
+      (check (cat nm ": trap before cp.async") (fx< tpos (idx-or-end ptx "cp.async")))
+      (check (cat nm ": guards 2^31-1 ceiling before trap") (fx< (idx-or-end ptx "2147483647") tpos))
+      (check (cat nm ": guards %nctaid.x before trap") (fx< (idx-or-end ptx "%nctaid.x") tpos))
+      (check (cat nm ": guards %nctaid.y before trap") (fx< (idx-or-end ptx "%nctaid.y") tpos))
+      (check-moe-v2-ptx-guards (cdr ks)))))
+
 ;; Verifies fail-closed config, dtype, arch, missing-kid, missing-ref, and compile! checks.
 (def- gate1b-fail-closed! () -> bool (!io !try)
   (let* ((good (mr/make-moeroutecfg 'bf16 'swiglu 32 64 4 2 64 16))
@@ -130,6 +150,7 @@
          (bad-dt (mr/make-moeroutecfg 'f64 'swiglu 32 64 4 2 64 16))
          (bad-e (mr/make-moeroutecfg 'bf16 'swiglu 32 64 65 2 64 16))
          (bad-k (mr/make-moeroutecfg 'bf16 'swiglu 32 64 4 5 64 16))
+         (bad-huge (mr/make-moeroutecfg 'bf16 'swiglu 1000000000 1000000000 4 2 64 16))
          (refs (dummy-refs (v2/moe-v2-input-keys) (map)))
          (kids (dummy-kids (v2/moe-v2-kernels good) (map))))
     (check "good swiglu cfg ok" (v2/moe-v2-cfg-ok-p good))
@@ -137,6 +158,8 @@
     (check "bad dt rejected" (not (v2/moe-v2-cfg-ok-p bad-dt)))
     (check "E>64 rejected" (not (v2/moe-v2-cfg-ok-p bad-e)))
     (check "K>E rejected" (not (v2/moe-v2-cfg-ok-p bad-k)))
+    (check "huge dims rejected cleanly" (not (v2/moe-v2-cfg-ok-p bad-huge)))
+    (check-moe-v2-ptx-guards (v2/moe-v2-all-kernels-for "sm_80"))
     (check "tc rejects f32" (fails-p (lambda () (tc/moe-tc-gateup-swiglu-ptx 'f32))))
     (check "bad arch rejected" (fails-p (lambda () (v2/moe-v2-all-kernels-for "sm_70"))))
     (check "missing kid rejected" (fails-p (lambda () (v2/moe-v2-plan-build good (map) refs))))

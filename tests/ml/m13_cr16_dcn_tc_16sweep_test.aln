@@ -89,6 +89,8 @@
     (check (cat name ": trap before st.shared") (fx< tpos (idx-or-end ptx "st.shared")))
     (check (cat name ": trap before bar.sync") (fx< tpos (idx-or-end ptx "bar.sync")))
     (check (cat name ": guards %ntid.x") (fx< (idx-or-end ptx "%ntid.x") tpos))
+    (check (cat name ": guards %ntid.y") (fx< (idx-or-end ptx "%ntid.y") tpos))
+    (check (cat name ": guards %ntid.z") (fx< (idx-or-end ptx "%ntid.z") tpos))
     (check (cat name ": guards %nctaid.z") (fx< (idx-or-end ptx "%nctaid.z") tpos))
     (check (cat name ": guards %nctaid.y") (fx< (idx-or-end ptx "%nctaid.y") tpos))
     (check (cat name ": guards grid.y <= 65535") (fx< (idx-or-end ptx "65535") tpos))
