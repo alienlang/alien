@@ -483,11 +483,13 @@ static int32_t ffi_wgmma_jagged_attn_cpu(
                         scores[ki] = w;
                         sum_w += w;
                     }
+                    bool bad_sm = isnan(m) || isnan(sum_w);
                     if (slse) {
-                        float lse_v = (sum_w > 0.0) ? (float)(m + log(sum_w)) : -INFINITY;
+                        float lse_v = bad_sm ? (float)NAN
+                                             : ((sum_w > 0.0) ? (float)(m + log(sum_w)) : -INFINITY);
                         ((float *)slse->host_ptr)[h * total_q + q_tok] = lse_v;
                     }
-                    double inv_sum = (sum_w > 0.0) ? (d_out / sum_w) : 0.0;
+                    double inv_sum = bad_sm ? (double)NAN : ((sum_w > 0.0) ? (d_out / sum_w) : 0.0);
                     for (int64_t ki = 0; ki < k_lim; ++ki) {
                         int64_t kv_off = ((ks + ki) * H_kv + hkv) * D;
                         double w = scores[ki];
