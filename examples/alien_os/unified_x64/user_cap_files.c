@@ -1,11 +1,15 @@
 /* AlienOS Capstone Wave-1 Ring-3 AlienFS Service (dom_id = 3).
- * Reads Region-3 AOSB superblock & log via blk_drv (40), verifies Space 1 (etc/os-release) &
- * Space 2 (sunset.ppm), calls SYS_SVC_READY(dep_obs, store_gen), and serves OP_FS_STAT/READ/CREATE/WRITE/LIST.
+ * Reads Region-3 AOSB superblock & replays ALL AOSLOG1 records via blk_drv (40), verifying magic +
+ * Castagnoli CRC32C on every record and rebuilding Space 3 state directly from disk.
+ * Calls SYS_SVC_READY(dep_obs, store_gen) and serves OP_FS_STAT, OP_FS_READ, and OP_FS_CREATE
+ * (OP_FS_WRITE and OP_FS_LIST return CAP_ERR_NOSYS in Wave 1).
  * Persists Space 3 objects as canonical AOSLOG1 1:BLOB + 2:COMMIT + 0:PAD + dual-mirror AOSB superblocks
- * using Deviation D1 TWO-PHASE erase (0x00+flush -> 0xFF+flush -> program+flush -> readback verify). */
+ * using Deviation D1 TWO-PHASE erase (0x00+flush -> 0xFF+flush -> program+flush -> readback verify) on
+ * every updated 4 KiB block, with atomic post-readback state commit and sticky g_store_halted fault containment. */
 #include "user_cap_rt.h"
 
 #define R3_BASE_LBA 1026u
+#define R3_TOTAL_BYTES 4194304ull /* 4 MiB Region 3 */
 #define MAX_OBJS 16u
 
 struct fs_obj {
@@ -23,24 +27,36 @@ struct fs_obj {
     u8 data[1024];
 };
 
+struct replay_blob {
+    int used;
+    u8 cid[32];
+    u16 data_len;
+    u8 data[1024];
+};
+
 static struct fs_obj g_objs[MAX_OBJS];
+static struct replay_blob g_rblobs[MAX_OBJS];
 static u64 g_sb_seq, g_durable_seq, g_ckpt_seq, g_log_start, g_ring_cap, g_ring_head, g_ring_tail;
 static u32 g_sb_flags, g_erase_blk, g_key_epoch, g_max_rec_payload, g_prog_unit;
 static u8 g_store_uuid[16];
 static u32 g_sb_slot0, g_sb_slot1;
-static u64 g_sp3_gen, g_sp3_next_oid = 1;
+static u64 g_sp3_gen, g_sp3_next_oid = 1, g_sp3_obj_count = 0;
 static u8 g_sp3_root[32];
+static int g_store_halted = 0;
 static u8 g_blk_buf[4096], g_blk_rb[4096], g_log_stage[4096];
+static u32 g_cache_blk = 0xffffffffu;
+static u8 g_cache_buf[4096];
 
-/* ---- Freestanding Castagnoli CRC32C ---- */
-static u32 fs_crc32c(const u8 *buf, size_t len) {
-    u32 crc = 0xffffffffu;
+/* ---- Freestanding Castagnoli CRC32C (streaming + one-shot) ---- */
+static u32 fs_crc32c_step(u32 crc, const u8 *buf, size_t len) {
     for (size_t i = 0; i < len; ++i) {
         crc ^= buf[i];
         for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0x82f63b78u & (0u - (crc & 1u)));
     }
-    return crc ^ 0xffffffffu;
+    return crc;
 }
+
+static u32 fs_crc32c(const u8 *buf, size_t len) { return fs_crc32c_step(0xffffffffu, buf, len) ^ 0xffffffffu; }
 
 /* ---- Freestanding FIPS 180-4 SHA-256 ---- */
 static const u32 SHA256_K[64] = {
@@ -152,14 +168,31 @@ static void space_root_cid(u64 sid, u64 sgen, const u8 prev[32], const u8 ents[3
     fs_sha256(b, 118, out);
 }
 
-/* ---- Block IPC helpers to blk_drv (40) ---- */
+/* ---- Block IPC helpers to blk_drv (40) with exact reply_tok + src_dom correlation ---- */
+static i64 blk_wait_reply(u64 tok, u64 *out_pva) {
+    if (out_pva) *out_pva = 0;
+    for (;;) {
+        u64 rdx = 0, pva = 0, sgen = 0, rtok = 0;
+        i64 rep = cap_sys_recv(1, &rdx, &pva, &sgen, &rtok);
+        if (rep < 0) continue;
+        u32 src_dom = (u32)(rdx >> 32);
+        if (rtok == tok && src_dom == DOM_BLK_DRV) {
+            if (out_pva) *out_pva = pva;
+            else if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
+            return rep;
+        }
+        if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
+        if (rtok == tok && src_dom == DOM_KERNEL) return -1; /* synthetic TICKET_EXPIRED_PENDING timeout */
+    }
+}
+
 static int blk_read_4k(u32 rel_blk, u8 out[4096]) {
     u64 tok = 0;
     if (cap_sys_send(CAP_EP_BLK_DRV, cap_msg_blk_raw_req(OP_BLK_READ_4K, R3_BASE_LBA + rel_blk), 0, 0, &tok) != 0)
         return 0;
-    u64 rdx = 0, pva = 0, sgen = 0, rtok = 0;
-    i64 rep = cap_sys_recv(1, &rdx, &pva, &sgen, &rtok);
-    if (rep < 0 || rtok != tok || ((rep >> 16) & 0xffffu) != 0 || !pva) {
+    u64 pva = 0;
+    i64 rep = blk_wait_reply(tok, &pva);
+    if (rep < 0 || ((rep >> 16) & 0xffffu) != 0 || !pva) {
         if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
         return 0;
     }
@@ -176,19 +209,15 @@ static int blk_write_4k(u32 rel_blk, const u8 in[4096]) {
     i64 sr = cap_sys_send(CAP_EP_BLK_DRV, cap_msg_blk_raw_req(OP_BLK_WRITE_4K, R3_BASE_LBA + rel_blk), tx_va, 0, &tok);
     (void)sys2(SYS_MEM_UNMAP, tx_va, 1);
     if (sr != 0) return 0;
-    u64 rdx = 0, pva = 0, sgen = 0, rtok = 0;
-    i64 rep = cap_sys_recv(1, &rdx, &pva, &sgen, &rtok);
-    if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
-    return rep >= 0 && rtok == tok && ((rep >> 16) & 0xffffu) == 0;
+    i64 rep = blk_wait_reply(tok, 0);
+    return rep >= 0 && ((rep >> 16) & 0xffffu) == 0;
 }
 
 static int blk_flush(void) {
     u64 tok = 0;
     if (cap_sys_send(CAP_EP_BLK_DRV, (u64)OP_BLK_FLUSH, 0, 0, &tok) != 0) return 0;
-    u64 rdx = 0, pva = 0, sgen = 0, rtok = 0;
-    i64 rep = cap_sys_recv(1, &rdx, &pva, &sgen, &rtok);
-    if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
-    return rep >= 0 && rtok == tok && ((rep >> 16) & 0xffffu) == 0;
+    i64 rep = blk_wait_reply(tok, 0);
+    return rep >= 0 && ((rep >> 16) & 0xffffu) == 0;
 }
 
 /* Deviation D1 TWO-PHASE erase + flush + program + flush + exact 4 KiB readback verification. */
@@ -204,7 +233,7 @@ static int blk_twophase_write_verify(u32 rel_blk, const u8 data[4096], int need_
     return u_memeq(data, g_blk_rb, 4096);
 }
 
-/* ---- Mount Region-3 AlienFS: scan dual-mirror AOSB (blocks 0 & 1) and verify log ---- */
+/* ---- Mount Region-3 AlienFS: scan dual-mirror AOSB (blocks 0 & 1) and replay full AOSLOG1 ---- */
 static int scan_aosb_block(u32 blk_idx, u64 *best_seq, u32 *next_slot, u8 best_raw[100]) {
     if (!blk_read_4k(blk_idx, g_blk_buf)) return 0;
     u32 ns = 0;
@@ -231,6 +260,161 @@ static int scan_aosb_block(u32 blk_idx, u64 *best_seq, u32 *next_slot, u8 best_r
     return 1;
 }
 
+static int log_read_bytes(u64 off, u8 *dst, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        u32 blk = (u32)((off + got) / 4096ull);
+        u32 boff = (u32)((off + got) & 4095ull);
+        if (blk != g_cache_blk) {
+            if (!blk_read_4k(blk, g_cache_buf)) return 0;
+            g_cache_blk = blk;
+        }
+        size_t take = 4096u - boff;
+        if (take > n - got) take = n - got;
+        u_memcpy(dst + got, g_cache_buf + boff, take);
+        got += take;
+    }
+    return 1;
+}
+
+static struct replay_blob *find_rblob(const u8 cid[32]) {
+    for (u32 i = 0; i < MAX_OBJS; ++i)
+        if (g_rblobs[i].used && u_memeq(g_rblobs[i].cid, cid, 32)) return &g_rblobs[i];
+    return 0;
+}
+
+static int store_rblob(const u8 cid[32], const u8 *data, u16 dlen) {
+    struct replay_blob *b = find_rblob(cid);
+    if (!b) {
+        for (u32 i = 0; i < MAX_OBJS; ++i)
+            if (!g_rblobs[i].used) {
+                b = &g_rblobs[i];
+                break;
+            }
+    }
+    if (!b) return 0;
+    b->used = 1;
+    u_memcpy(b->cid, cid, 32);
+    b->data_len = dlen;
+    if (dlen) u_memcpy(b->data, data, dlen);
+    return 1;
+}
+
+static int replay_sp3_commit(const u8 *pl, u32 plen) {
+    if (plen < 102u) return 0;
+    u64 sgen = u_g64(pl, 0);
+    const u8 *prev_root = pl + 8;
+    const u8 *new_root = pl + 40;
+    u64 next_oid = u_g64(pl, 72);
+    u32 ops_cnt = u_g32(pl, 98);
+    if (sgen != g_sp3_gen + 1ull || !u_memeq(prev_root, g_sp3_root, 32)) return 0;
+
+    size_t p = 102u;
+    for (u32 oi = 0; oi < ops_cnt; ++oi) {
+        if (p >= plen) return 0;
+        u8 op_tag = pl[p++];
+        if (op_tag == 1u) {
+            if (p + 96u > plen) return 0;
+            u64 oid = u_g64(pl, p);
+            const u8 *cid = pl + p + 8;
+            u32 cls = pl[p + 42];
+            u32 sinks = pl[p + 44];
+            u64 sz = u_g64(pl, p + 62);
+            u64 ver = u_g64(pl, p + 86);
+            u16 llen = u_g16(pl, p + 94);
+            p += 96u;
+            if (llen == 0 || llen > 63u || p + llen + 4u > plen) return 0;
+            const u8 *lbl = pl + p;
+            p += llen;
+            u16 ntags = u_g16(pl, p);
+            p += 2u;
+            for (u16 ti = 0; ti < ntags; ++ti) {
+                if (p + 2u > plen) return 0;
+                u16 tl = u_g16(pl, p);
+                p += 2u;
+                if (p + tl > plen) return 0;
+                p += tl;
+            }
+            if (p + 2u > plen) return 0;
+            u16 nattrs = u_g16(pl, p);
+            p += 2u;
+            for (u16 ai = 0; ai < nattrs; ++ai) {
+                if (p + 2u > plen) return 0;
+                u16 kl = u_g16(pl, p);
+                p += 2u;
+                if (p + kl + 2u > plen) return 0;
+                p += kl;
+                u16 vl = u_g16(pl, p);
+                p += 2u;
+                if (p + vl > plen) return 0;
+                p += vl;
+            }
+            if (p >= plen) return 0;
+            u8 has_inline = pl[p++];
+            const u8 *bdata = 0;
+            u16 bdlen = 0;
+            if (has_inline == 1u) {
+                if (p + 2u > plen) return 0;
+                bdlen = u_g16(pl, p);
+                p += 2u;
+                if (bdlen > 1024u || p + bdlen > plen || (u64)bdlen != sz) return 0;
+                bdata = pl + p;
+                p += bdlen;
+                u8 got_cid[32];
+                aosb1_leaf_cid(bdata, bdlen, got_cid);
+                if (!u_memeq(got_cid, cid, 32)) return 0;
+            } else if (has_inline == 0u) {
+                struct replay_blob *rb = find_rblob(cid);
+                if (!rb || (u64)rb->data_len != sz) return 0;
+                bdata = rb->data;
+                bdlen = rb->data_len;
+            } else {
+                return 0;
+            }
+
+            struct fs_obj *dst = 0;
+            for (u32 i = 0; i < MAX_OBJS; ++i)
+                if (g_objs[i].used && g_objs[i].space_id == 3ull && g_objs[i].obj_id == oid) {
+                    dst = &g_objs[i];
+                    break;
+                }
+            if (!dst) {
+                for (u32 i = 0; i < MAX_OBJS; ++i)
+                    if (!g_objs[i].used) {
+                        dst = &g_objs[i];
+                        break;
+                    }
+            }
+            if (!dst) return 0;
+            u_memset(dst, 0, sizeof *dst);
+            dst->used = 1;
+            dst->space_id = 3ull;
+            dst->obj_id = oid;
+            dst->obj_ver = ver;
+            dst->size = sz;
+            dst->conf_cls = cls;
+            dst->allowed_sinks = sinks;
+            u_memcpy(dst->cid, cid, 32);
+            dst->label_len = llen;
+            u_memcpy(dst->label, lbl, llen);
+            dst->data_len = bdlen;
+            if (bdlen) u_memcpy(dst->data, bdata, bdlen);
+        } else if (op_tag == 2u) {
+            if (p + 8u > plen) return 0;
+            u64 del_oid = u_g64(pl, p);
+            p += 8u;
+            for (u32 i = 0; i < MAX_OBJS; ++i)
+                if (g_objs[i].used && g_objs[i].space_id == 3ull && g_objs[i].obj_id == del_oid) g_objs[i].used = 0;
+        } else {
+            return 0;
+        }
+    }
+    g_sp3_gen = sgen;
+    u_memcpy(g_sp3_root, new_root, 32);
+    g_sp3_next_oid = next_oid;
+    return 1;
+}
+
 static int mount_region3(void) {
     u64 best_seq = 0;
     u8 sb[100];
@@ -251,19 +435,78 @@ static int mount_region3(void) {
     u_memcpy(g_store_uuid, sb + 72, 16);
     g_max_rec_payload = u_g32(sb, 88);
     g_prog_unit = u_g32(sb, 92);
-    if (g_erase_blk != 4096u || g_prog_unit != 512u || g_log_start < 8192ull) return 0;
+    if (g_erase_blk != 4096u || g_prog_unit != 512u || g_log_start < 8192ull || g_ring_cap < 4096ull ||
+        g_log_start + g_ring_cap > R3_TOTAL_BYTES || g_ring_head < g_log_start || g_ring_tail < g_ring_head ||
+        g_ring_tail > g_log_start + g_ring_cap)
+        return 0;
 
-    /* Verify first log block starts with canonical AOSLOG1 magic "AOSL". */
-    if (!blk_read_4k((u32)(g_log_start / 4096ull), g_blk_buf)) return 0;
-    if (g_blk_buf[0] != 'A' || g_blk_buf[1] != 'O' || g_blk_buf[2] != 'S' || g_blk_buf[3] != 'L') return 0;
-
-    /* Initialize Space 3 genesis root CID (empty Space 3 at boot). */
+    /* Reset Space 3 state to genesis before replaying AOSLOG1 from disk. */
+    u_memset(g_objs, 0, sizeof g_objs);
+    u_memset(g_rblobs, 0, sizeof g_rblobs);
     u8 ec[32], z32[32];
     empty_trie_cid(ec);
     u_memset(z32, 0, 32);
     space_root_cid(3ull, 0ull, z32, ec, ec, g_sp3_root);
     g_sp3_gen = 0;
     g_sp3_next_oid = 1;
+    g_sp3_obj_count = 0;
+    g_cache_blk = 0xffffffffu;
+
+    /* Replay ALL AOSLOG1 records in [g_log_start, g_ring_tail), verifying magic + CRC32C on every record. */
+    u64 cur = g_log_start;
+    while (cur < g_ring_tail) {
+        if (cur + 32ull > g_ring_tail) return 0;
+        u8 hdr[28];
+        if (!log_read_bytes(cur, hdr, 28u)) return 0;
+        if (hdr[0] != 'A' || hdr[1] != 'O' || hdr[2] != 'S' || hdr[3] != 'L' || hdr[4] != 1u) return 0;
+        u8 rtype = hdr[5];
+        u16 rflags = u_g16(hdr, 6);
+        u64 rseq = u_g64(hdr, 8);
+        u64 rsid = u_g64(hdr, 16);
+        u32 plen = u_g32(hdr, 24);
+        if (rtype > 6u || rflags > 3u || plen > g_max_rec_payload || cur + 32ull + (u64)plen > g_ring_tail) return 0;
+        if (rtype == 0u && (rflags != 0u || rseq != 0ull || rsid != 0ull)) return 0;
+
+        /* Stream-verify Castagnoli CRC32C across header + full payload (handles large Space-2 blobs). */
+        u32 crc = fs_crc32c_step(0xffffffffu, hdr, 28u);
+        u32 done = 0;
+        int want_stage = (rsid == 3ull && (rtype == 1u || rtype == 2u));
+        if (want_stage && plen > sizeof g_log_stage) return 0;
+        while (done < plen) {
+            u8 chunk[512];
+            u32 take = plen - done;
+            if (take > sizeof chunk) take = sizeof chunk;
+            if (!log_read_bytes(cur + 28ull + done, chunk, take)) return 0;
+            if (rtype == 0u) {
+                for (u32 i = 0; i < take; ++i)
+                    if (chunk[i] != 0u) return 0;
+            }
+            if (want_stage) u_memcpy(g_log_stage + done, chunk, take);
+            crc = fs_crc32c_step(crc, chunk, take);
+            done += take;
+        }
+        crc ^= 0xffffffffu;
+        u8 crc_raw[4];
+        if (!log_read_bytes(cur + 28ull + plen, crc_raw, 4u)) return 0;
+        if (crc != u_g32(crc_raw, 0)) return 0;
+
+        if (rsid == 3ull && rtype == 1u) {
+            if (plen < 37u || plen > 37u + 1024u) return 0;
+            if (g_log_stage[32] != 0u) return 0;
+            u32 dlen = u_g32(g_log_stage, 33);
+            if (dlen > 1024u || 37u + dlen != plen) return 0;
+            u8 got_cid[32];
+            aosb1_leaf_cid(g_log_stage + 37, dlen, got_cid);
+            if (!u_memeq(got_cid, g_log_stage, 32)) return 0;
+            if (!store_rblob(g_log_stage, g_log_stage + 37, (u16)dlen)) return 0;
+        } else if (rsid == 3ull && rtype == 2u) {
+            if (!replay_sp3_commit(g_log_stage, plen)) return 0;
+        }
+        cur += 32ull + (u64)plen;
+    }
+
+    for (u32 i = 0; i < MAX_OBJS; ++i)
+        if (g_objs[i].used && g_objs[i].space_id == 3ull) g_sp3_obj_count++;
     return 1;
 }
 
@@ -320,20 +563,20 @@ static size_t encode_aosl_record(u8 rec_type, u64 seq, u64 sid, const u8 *pl, u3
     return 32u + plen;
 }
 
-static void encode_aosb(u8 out[100]) {
+static void encode_aosb_vals(u64 sb_seq, u64 durable_seq, u64 ring_tail, u8 out[100]) {
     out[0] = 'A';
     out[1] = 'O';
     out[2] = 'S';
     out[3] = 'B';
     u_p16(out, 4, 1u);
     u_p16(out, 6, (u16)g_sb_flags);
-    u_p64(out, 8, g_sb_seq);
-    u_p64(out, 16, g_durable_seq);
+    u_p64(out, 8, sb_seq);
+    u_p64(out, 16, durable_seq);
     u_p64(out, 24, g_ckpt_seq);
     u_p64(out, 32, g_log_start);
     u_p64(out, 40, g_ring_cap);
     u_p64(out, 48, g_ring_head);
-    u_p64(out, 56, g_ring_tail);
+    u_p64(out, 56, ring_tail);
     u_p32(out, 64, g_erase_blk);
     u_p32(out, 68, g_key_epoch);
     u_memcpy(out + 72, g_store_uuid, 16);
@@ -342,17 +585,18 @@ static void encode_aosb(u8 out[100]) {
     u_p32(out, 96, fs_crc32c(out, 96));
 }
 
-static int persist_sp3_create(const struct fs_obj *o) {
+/* Returns CAP_ERR_OK on atomic commit, CAP_ERR_LIMIT if log ring is full, or CAP_ERR_DEV_FAULT (setting g_store_halted=1). */
+static u16 persist_sp3_create(struct fs_obj *dst_slot, const struct fs_obj *cand) {
     /* 1. Build 1:BLOB payload. */
     static u8 blob_pl[37 + 1024];
-    u_memcpy(blob_pl, o->cid, 32);
+    u_memcpy(blob_pl, cand->cid, 32);
     blob_pl[32] = 0u; /* kind = 0 leaf */
-    u_p32(blob_pl, 33, o->data_len);
-    u_memcpy(blob_pl + 37, o->data, o->data_len);
+    u_p32(blob_pl, 33, cand->data_len);
+    u_memcpy(blob_pl + 37, cand->data, cand->data_len);
 
     /* 2. Build canon_ObjectMeta + AOSM1 hash + SpaceRoot CID + 2:COMMIT payload. */
-    static u8 om_buf[256], om_hash_in[262], om_cid[32], ec[32], new_root[32], com_pl[512];
-    size_t om_len = encode_obj_meta(o, om_buf);
+    static u8 om_buf[256], om_hash_in[262], om_cid[32], ec[32], cand_root[32], com_pl[512];
+    size_t om_len = encode_obj_meta(cand, om_buf);
     om_hash_in[0] = 'A';
     om_hash_in[1] = 'O';
     om_hash_in[2] = 'S';
@@ -362,17 +606,17 @@ static int persist_sp3_create(const struct fs_obj *o) {
     u_memcpy(om_hash_in + 6, om_buf, om_len);
     fs_sha256(om_hash_in, 6 + om_len, om_cid);
     empty_trie_cid(ec);
-    u64 new_sgen = g_sp3_gen + 1ull;
-    space_root_cid(3ull, new_sgen, g_sp3_root, om_cid, ec, new_root);
+    u64 cand_sgen = g_sp3_gen + 1ull;
+    space_root_cid(3ull, cand_sgen, g_sp3_root, om_cid, ec, cand_root);
 
     size_t cp = 0;
-    u_p64(com_pl, cp, new_sgen);
+    u_p64(com_pl, cp, cand_sgen);
     cp += 8;
     u_memcpy(com_pl + cp, g_sp3_root, 32);
     cp += 32;
-    u_memcpy(com_pl + cp, new_root, 32);
+    u_memcpy(com_pl + cp, cand_root, 32);
     cp += 32;
-    u_p64(com_pl, cp, o->obj_id + 1ull); /* next_obj_id */
+    u_p64(com_pl, cp, cand->obj_id + 1ull); /* next_obj_id */
     cp += 8;
     u_p64(com_pl, cp, 1ull); /* obj_epoch */
     cp += 8;
@@ -393,7 +637,7 @@ static int persist_sp3_create(const struct fs_obj *o) {
 
     /* 3. Frame 1:BLOB + 2:COMMIT + 0:PAD aligned to prog_unit = 512. */
     size_t pos = 0;
-    pos += encode_aosl_record(1u, g_durable_seq + 1ull, 3ull, blob_pl, 37u + o->data_len, g_log_stage + pos);
+    pos += encode_aosl_record(1u, g_durable_seq + 1ull, 3ull, blob_pl, 37u + cand->data_len, g_log_stage + pos);
     pos += encode_aosl_record(2u, g_durable_seq + 2ull, 3ull, com_pl, (u32)cp, g_log_stage + pos);
     size_t raw_gap = (512u - (pos & 511u)) & 511u;
     if (raw_gap != 0) {
@@ -403,7 +647,11 @@ static int persist_sp3_create(const struct fs_obj *o) {
         pos += encode_aosl_record(0u, 0ull, 0ull, pad_zeros, (u32)(pad_tot - 32u), g_log_stage + pos);
     }
 
-    /* 4. Write log bytes at g_ring_tail across 4 KiB blocks (TWO-PHASE erase on fresh blank block + flush + readback). */
+    /* Enforce log-ring bounds BEFORE issuing any writes. */
+    if (g_ring_tail < g_log_start || (u64)pos > g_ring_cap || g_ring_tail - g_log_start > g_ring_cap - (u64)pos)
+        return CAP_ERR_LIMIT;
+
+    /* 4. Write log bytes at g_ring_tail across 4 KiB blocks: ALWAYS full Deviation D1 TWO-PHASE erase + readback verify! */
     u64 cur_off = g_ring_tail;
     size_t written = 0;
     while (written < pos) {
@@ -411,37 +659,57 @@ static int persist_sp3_create(const struct fs_obj *o) {
         u32 boff = (u32)(cur_off & 4095ull);
         size_t take = 4096u - boff;
         if (take > pos - written) take = pos - written;
-        int fresh_blk = (boff == 0);
-        if (fresh_blk) u_memset(g_blk_buf, 0xff, 4096);
-        else if (!blk_read_4k(blk, g_blk_buf)) return 0;
+        if (boff == 0) u_memset(g_blk_buf, 0xff, 4096);
+        else if (!blk_read_4k(blk, g_blk_buf)) {
+            g_store_halted = 1;
+            return CAP_ERR_DEV_FAULT;
+        }
         u_memcpy(g_blk_buf + boff, g_log_stage + written, take);
-        if (!blk_twophase_write_verify(blk, g_blk_buf, fresh_blk)) return 0;
+        if (!blk_twophase_write_verify(blk, g_blk_buf, 1)) {
+            g_store_halted = 1;
+            return CAP_ERR_DEV_FAULT;
+        }
         cur_off += take;
         written += take;
     }
 
-    /* 5. Publish updated dual-mirror AOSB superblocks to blocks 0 & 1 (flush + readback on each). */
-    g_sb_seq += 1ull;
-    g_durable_seq += 2ull;
-    g_ring_tail = cur_off;
-    g_sp3_gen = new_sgen;
-    g_sp3_next_oid = o->obj_id + 1ull;
-    u_memcpy(g_sp3_root, new_root, 32);
+    /* 5. Compute candidate superblock values locally and write BOTH AOSB mirrors with full TWO-PHASE erase + readback! */
+    u64 cand_sb_seq = g_sb_seq + 1ull;
+    u64 cand_durable_seq = g_durable_seq + 2ull;
+    u64 cand_ring_tail = cur_off;
+    u32 cand_slots[2] = {g_sb_slot0, g_sb_slot1};
 
     u8 sb_raw[100];
-    encode_aosb(sb_raw);
+    encode_aosb_vals(cand_sb_seq, cand_durable_seq, cand_ring_tail, sb_raw);
     for (u32 m = 0; m < 2; ++m) {
-        u32 *slotp = m == 0 ? &g_sb_slot0 : &g_sb_slot1;
-        int rollover = (*slotp >= 7u);
-        if (rollover) {
+        u32 slot = cand_slots[m];
+        if (slot >= 7u) {
             u_memset(g_blk_buf, 0xff, 4096);
-            *slotp = 0;
-        } else if (!blk_read_4k(m, g_blk_buf)) return 0;
-        u_memcpy(g_blk_buf + (*slotp) * 512u, sb_raw, 100);
-        if (!blk_twophase_write_verify(m, g_blk_buf, rollover)) return 0;
-        (*slotp)++;
+            slot = 0;
+        } else if (!blk_read_4k(m, g_blk_buf)) {
+            g_store_halted = 1;
+            return CAP_ERR_DEV_FAULT;
+        }
+        u_memcpy(g_blk_buf + slot * 512u, sb_raw, 100);
+        if (!blk_twophase_write_verify(m, g_blk_buf, 1)) {
+            g_store_halted = 1;
+            return CAP_ERR_DEV_FAULT;
+        }
+        cand_slots[m] = slot + 1u;
     }
-    return 1;
+
+    /* 6. Atomic state commit ONLY AFTER log block(s) AND both superblock mirrors read back cleanly! */
+    g_sb_seq = cand_sb_seq;
+    g_durable_seq = cand_durable_seq;
+    g_ring_tail = cand_ring_tail;
+    g_sp3_gen = cand_sgen;
+    g_sp3_next_oid = cand->obj_id + 1ull;
+    u_memcpy(g_sp3_root, cand_root, 32);
+    g_sb_slot0 = cand_slots[0];
+    g_sb_slot1 = cand_slots[1];
+    *dst_slot = *cand;
+    g_sp3_obj_count++;
+    return CAP_ERR_OK;
 }
 
 static struct fs_obj *find_obj(u64 sid, const u8 *path, u16 plen) {
@@ -465,6 +733,7 @@ static void send_env_reply(u64 rtok, u16 op, u16 err, u64 outcome, u64 op_id, u1
     env->src_dom_id = (u32)id->dom_id;
     env->src_dom_gen = id->dom_gen;
     env->arg0 = outcome;
+    env->arg1 = g_sp3_obj_count;
     env->arg3 = op_id;
     if (err == 0 && plen > 0 && pl) u_memcpy((u8 *)(uintptr_t)(rep_va + 72), pl, plen);
     u64 msg = cap_msg_rep_env(op, err, err == 0 ? plen : 0u, (u16)(op_id & 0x3fffu));
@@ -508,6 +777,11 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
         }
 
         if (op == OP_FS_CREATE) {
+            if (g_store_halted) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_DEV_FAULT, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
             u64 sid = u_g64(pl, 0);
             u32 cls = u_g32(pl, 8);
             u32 sinks = u_g32(pl, 12);
@@ -518,41 +792,43 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
                 send_env_reply(rtok, op, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, op_id, 0, 0);
                 continue;
             }
-            struct fs_obj *o = 0;
+            struct fs_obj *slot = 0;
             for (u32 i = 0; i < MAX_OBJS; ++i)
                 if (!g_objs[i].used) {
-                    o = &g_objs[i];
+                    slot = &g_objs[i];
                     break;
                 }
-            if (!o) {
+            if (!slot) {
                 (void)sys2(SYS_MEM_UNMAP, pva, 1);
                 send_env_reply(rtok, op, CAP_ERR_QUOTA, OUTCOME_CLEAN_NONE, op_id, 0, 0);
                 continue;
             }
-            u_memset(o, 0, sizeof *o);
-            o->used = 1;
-            o->space_id = sid;
-            o->obj_id = g_sp3_next_oid;
-            o->obj_ver = 1;
-            o->size = data_len;
-            o->conf_cls = cls ? cls : 1u;
-            o->allowed_sinks = sinks ? sinks : 31u;
-            o->label_len = path_len;
-            u_memcpy(o->label, pl + 20, path_len);
-            o->data_len = data_len;
-            u_memcpy(o->data, pl + 20 + path_len, data_len);
-            aosb1_leaf_cid(o->data, o->data_len, o->cid);
+            static struct fs_obj cand;
+            u_memset(&cand, 0, sizeof cand);
+            cand.used = 1;
+            cand.space_id = sid;
+            cand.obj_id = g_sp3_next_oid;
+            cand.obj_ver = 1;
+            cand.size = data_len;
+            cand.conf_cls = cls ? cls : 1u;
+            cand.allowed_sinks = sinks ? sinks : 31u;
+            cand.label_len = path_len;
+            u_memcpy(cand.label, pl + 20, path_len);
+            cand.data_len = data_len;
+            u_memcpy(cand.data, pl + 20 + path_len, data_len);
+            aosb1_leaf_cid(cand.data, cand.data_len, cand.cid);
             (void)sys2(SYS_MEM_UNMAP, pva, 1);
 
-            if (!persist_sp3_create(o)) {
-                o->used = 0;
-                send_env_reply(rtok, op, CAP_ERR_DEV_FAULT, OUTCOME_ISSUED_INDETERMINATE, op_id, 0, 0);
+            u16 perr = persist_sp3_create(slot, &cand);
+            if (perr != CAP_ERR_OK) {
+                u64 outc = (perr == CAP_ERR_LIMIT) ? OUTCOME_CLEAN_NONE : OUTCOME_ISSUED_INDETERMINATE;
+                send_env_reply(rtok, op, perr, outc, op_id, 0, 0);
                 continue;
             }
             u8 rep[48];
-            u_p64(rep, 0, o->obj_id);
-            u_p64(rep, 8, o->obj_ver);
-            u_memcpy(rep + 16, o->cid, 32);
+            u_p64(rep, 0, slot->obj_id);
+            u_p64(rep, 8, slot->obj_ver);
+            u_memcpy(rep + 16, slot->cid, 32);
             send_env_reply(rtok, op, CAP_ERR_OK, OUTCOME_COMMITTED, op_id, 48u, rep);
             continue;
         }

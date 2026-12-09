@@ -212,9 +212,7 @@ static uint64_t capstone_test_id(const char *name) {
     if (!strcmp(name, "neg8_stale")) return 182;
     if (!strcmp(name, "neg8_stall")) return 183;
     if (!strcmp(name, "neg9")) return 109;
-    uint64_t h = 14695981039346656037ull;
-    for (const char *p = name; *p; ++p) h = (h ^ (uint8_t)*p) * 1099511628211ull;
-    return h ? h : 1;
+    return 0;
 }
 
 static void on_kick(int sig) { (void)sig; }
@@ -1424,7 +1422,7 @@ static void parse_args(int argc, char **argv) {
     }
     if (!opt.kernel || opt.cpus < 1 || opt.cpus > MAX_CPUS || opt.timeout < 1 || (seen[S_SCRIPT] && seen[S_TEXT]))
         usage();
-    if (!opt.capstone && (seen[S_STALL] || opt.inject_stale_blk_worker)) usage();
+    if (!opt.capstone && (seen[S_STALL] || opt.inject_stale_blk_worker || opt.capstone_test)) usage();
     if (opt.capstone_test) {
         size_t n = strlen(opt.capstone_test);
         if (n == 0 || n >= 64) usage();
@@ -1432,6 +1430,7 @@ static void parse_args(int argc, char **argv) {
             char c = opt.capstone_test[i];
             if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) usage();
         }
+        if (capstone_test_id(opt.capstone_test) == 0) usage();
     }
 }
 /* Opens and validates --disk as a regular file (>= 512 bytes) before /dev/kvm is opened; O_NONBLOCK avoids FIFO hang. */

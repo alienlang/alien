@@ -239,6 +239,8 @@ i64 capstone_blk_irq_gate(unsigned which, unsigned d, u64 caller_dom_gen, int is
 void capstone_blk_close_locked(u64 dying_dom_gen);
 void capstone_blk_quarantine_latch_locked(void);
 int capstone_dma_quarantined(void);
+int capstone_blk_saw_needs_reset(void);
+int capstone_blk_saw_cfg_irq(void);
 void capstone_blk_clear_owner(unsigned d);
 
 /* ---- kcapstone.c ---- */
