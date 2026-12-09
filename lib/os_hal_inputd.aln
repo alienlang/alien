@@ -22,6 +22,7 @@
     REC-SEQ-RESET REC-INVENTORY
     SNAP-ATTACH SNAP-AUTH SNAP-RESYNC
     INPUT-CLASS-KBD INPUT-CLASS-MOUSE WATERMARK-MAX-US RETAIN-EMPTY-MARKER
+    INPUTD-ROUTER-DOM INPUTD-SHELL-DOM INPUTD-MAX-Q-DEPTH
     ;; Core structs
     InputReport make-inputreport inputreport-p inputreport-attachment inputreport-attach-epoch
     inputreport-ev-kind inputreport-code inputreport-dx inputreport-dy inputreport-wheel
@@ -34,30 +35,32 @@
     inputrecord-sak inputrecord-reason inputrecord-req-gen inputrecord-request-id inputrecord-baseline-valid
     inputrecord-baseline-mods inputrecord-baseline-keys inputrecord-baseline-btns inputrecord-through-t-us
     inputrecord-retaining inputrecord-retain-last inputrecord-retired-epoch inputrecord-producer-inc
-    inputrecord-first-in-seq inputrecord-auth-version inputrecord-target-dom
+    inputrecord-first-in-seq inputrecord-auth-version inputrecord-target-dom inputrecord-inventory
     InvEntry make-inventry inventry-p inventry-attachment inventry-attach-epoch inventry-cls
-    inventry-baseline-valid inventry-mods inventry-btns
+    inventry-baseline-valid inventry-mods inventry-keys inventry-btns
     InputAttach make-inputattach inputattach-p inputattach-id inputattach-attach-epoch inputattach-cls
     inputattach-authorized inputattach-quarantined inputattach-alive inputattach-tokens inputattach-max-tokens
     inputattach-refill-per-ms inputattach-last-refill-us inputattach-loss-outstanding inputattach-req-gen
     inputattach-baseline-valid inputattach-baseline-mods inputattach-baseline-keys inputattach-baseline-btns
+    inputattach-pending-cut inputattach-cut-us inputattach-pending-snap-reason inputattach-pending-snap-req-id
     inputattach-usb-drained-us inputattach-inputd-drained-us inputattach-seen-resyncs
     InputdState make-inputdstate inputdstate-p inputdstate-boot-id inputdstate-desktop inputdstate-router-dom
     inputdstate-focus-dom inputdstate-shell-dom inputdstate-hid-boot-auth inputdstate-producer-inc
     inputdstate-seq-epoch inputdstate-next-in-seq inputdstate-last-t-hi-us inputdstate-auth-version
     inputdstate-lock-bootstrap inputdstate-bootstrap-att inputdstate-bootstrap-epoch inputdstate-retaining
     inputdstate-reset-req-id inputdstate-retired-epoch inputdstate-reset-cut-us inputdstate-first-in-seq
-    inputdstate-retain-last inputdstate-retain-empty inputdstate-retain-buf inputdstate-last-wm-us
-    inputdstate-attachments inputdstate-rr-order inputdstate-rr-cursor inputdstate-lane
+    inputdstate-retain-last inputdstate-retain-empty inputdstate-last-ack-seq inputdstate-retain-buf
+    inputdstate-last-wm-us inputdstate-attachments inputdstate-pending-q inputdstate-rr-order
+    inputdstate-rr-cursor inputdstate-lane
     inputdstate-with-lock-bootstrap inputdstate-with-bootstrap-att inputdstate-with-bootstrap-epoch
     inputdstate-with-focus-dom inputdstate-with-producer-inc
     InputdRes make-inputdres inputdres-p inputdres-state inputdres-ok inputdres-code inputdres-records
     ;; Operations
     inputd-init inputd-attach inputd-detach inputd-authorize inputd-revoke inputd-quarantine-att
-    inputd-route-check inputd-submit-report inputd-process-rr-batch inputd-resync-request
-    inputd-router-apply-snapshot inputd-handle-seq-reset inputd-build-inventory
-    inputd-router-intersect-auth inputd-handle-seq-reset-ack inputd-emit-watermark
-    inputd-watermark-due-p)
+    inputd-route-check inputd-submit-report inputd-enqueue-reports inputd-process-rr-batch
+    inputd-resync-request inputd-complete-snapshot-baseline inputd-router-apply-snapshot
+    inputd-handle-seq-reset inputd-build-inventory inputd-router-intersect-auth
+    inputd-handle-seq-reset-ack inputd-advance-usb-drain inputd-emit-watermark inputd-watermark-due-p)
 
   (import result :as res)
   (import os_dev_access :as acc)
@@ -104,12 +107,23 @@
   (def WATERMARK-MAX-US () -> i64 10000)
   ;; Explicit empty retention range marker for adv_seen / retain_last.
   (def RETAIN-EMPTY-MARKER () -> i64 -1)
+  ;; Trusted desktop input-router domain ID (Section 4.5 / Root 8).
+  (def INPUTD-ROUTER-DOM () -> i64 14)
+  ;; Trusted SAK shell domain ID (Section 4.5 / Root 8).
+  (def INPUTD-SHELL-DOM () -> i64 4)
+  ;; Maximum per-attachment queued reports retained across round-robin steps.
+  (def INPUTD-MAX-Q-DEPTH () -> i64 64)
 
   ;; Inbound decoded report forwarded from usb_drv to inputd.
   (struct InputReport
     (attachment i64) (attach-epoch i64) (ev-kind i64) (code i64) (dx i64) (dy i64) (wheel i64)
     (sak bool) (malformed bool) (t-lo-us i64) (t-hi-us i64) (full-baseline bool)
     (mods i64) (keys (list i64)) (btns i64) (usb-drained-us i64))
+
+  ;; One attachment summary entry inside an Inventory record (carries keyboard & pointer baseline).
+  (struct InvEntry
+    (attachment i64) (attach-epoch i64) (cls i64) (baseline-valid bool)
+    (mods i64) (keys (list i64)) (btns i64))
 
   ;; One sequenced record in inputd's global in_seq namespace.
   (struct InputRecord
@@ -118,19 +132,16 @@
     (wheel i64) (sak bool) (reason i64) (req-gen i64) (request-id i64) (baseline-valid bool)
     (baseline-mods i64) (baseline-keys (list i64)) (baseline-btns i64) (through-t-us i64)
     (retaining bool) (retain-last i64) (retired-epoch i64) (producer-inc i64) (first-in-seq i64)
-    (auth-version i64) (target-dom i64))
+    (auth-version i64) (target-dom i64) (inventory (list InvEntry)))
 
-  ;; One attachment summary entry inside an Inventory record.
-  (struct InvEntry
-    (attachment i64) (attach-epoch i64) (cls i64) (baseline-valid bool) (mods i64) (btns i64))
-
-  ;; Per-attachment state including token bucket, loss slot, req_gen and drain progress.
+  ;; Per-attachment state including token bucket, loss slot, pending snapshot cut, req_gen and drain progress.
   (struct InputAttach
     (id i64) (attach-epoch i64) (cls i64) (authorized bool) (quarantined bool) (alive bool)
     (tokens i64) (max-tokens i64) (refill-per-ms i64) (last-refill-us i64)
     (loss-outstanding bool) (req-gen i64) (baseline-valid bool) (baseline-mods i64)
-    (baseline-keys (list i64)) (baseline-btns i64) (usb-drained-us i64) (inputd-drained-us i64)
-    (seen-resyncs (list i64)))
+    (baseline-keys (list i64)) (baseline-btns i64) (pending-cut bool) (cut-us i64)
+    (pending-snap-reason i64) (pending-snap-req-id i64)
+    (usb-drained-us i64) (inputd-drained-us i64) (seen-resyncs (list i64)))
 
   ;; Complete pure state of the inputd broker.
   (struct InputdState
@@ -138,8 +149,9 @@
     (producer-inc i64) (seq-epoch i64) (next-in-seq i64) (last-t-hi-us i64) (auth-version i64)
     (lock-bootstrap bool) (bootstrap-att i64) (bootstrap-epoch i64)
     (retaining bool) (reset-req-id i64) (retired-epoch i64) (reset-cut-us i64) (first-in-seq i64)
-    (retain-last i64) (retain-empty bool) (retain-buf (list InputRecord)) (last-wm-us i64)
-    (attachments (map i64 InputAttach)) (rr-order (list i64)) (rr-cursor i64) (lane (list InputRecord)))
+    (retain-last i64) (retain-empty bool) (last-ack-seq i64) (retain-buf (list InputRecord)) (last-wm-us i64)
+    (attachments (map i64 InputAttach)) (pending-q (map i64 (list InputReport)))
+    (rr-order (list i64)) (rr-cursor i64) (lane (list InputRecord)))
 
   ;; Result of one inputd transition: updated state, ok flag, error token and newly emitted/retransmitted records.
   (struct InputdRes (state InputdState) (ok bool) (code str) (records (list InputRecord)))
@@ -165,7 +177,7 @@
 
   ;; Placeholder absent attachment (id = 0).
   (def- no-attach () -> InputAttach
-    (make-inputattach 0 0 0 nil nil nil 0 0 0 0 nil 0 nil 0 nil 0 0 0 nil))
+    (make-inputattach 0 0 0 nil nil nil 0 0 0 0 nil 0 nil 0 nil 0 nil 0 0 0 0 0 nil))
 
   ;; Lookup attachment id in st (returns id = 0 placeholder if absent).
   (def- get-att ((st InputdState) (id i64)) -> InputAttach
@@ -175,7 +187,12 @@
   (def- put-att ((st InputdState) (a InputAttach)) -> InputdState
     (inputdstate-with-attachments st (put (inputdstate-attachments st) (inputattach-id a) a)))
 
-  ;; Append record r to st's global lane (advancing next_in_seq and monotonic last_t_hi_us) and retain buffer.
+  ;; Keep at most cap trailing elements of xs so lane memory stays bounded.
+  (def- trim-rec-list ((xs (list InputRecord)) (cap i64)) -> (list InputRecord)
+    (let ((n (length xs)))
+      (if (fx<= n cap) xs (trim-rec-list (cdr xs) cap))))
+
+  ;; Append record r to st's bounded global lane (advancing next_in_seq and monotonic last_t_hi_us) and retain buffer.
   (def- emit-rec ((st InputdState) (r InputRecord)) -> (pair InputdState InputRecord)
     (let* ((sq (inputdstate-next-in-seq st))
            (thi (max2 (inputrecord-t-hi-us r) (inputdstate-last-t-hi-us st)))
@@ -183,7 +200,7 @@
            (st1 (inputdstate-with-lane
                   (inputdstate-with-last-t-hi-us
                     (inputdstate-with-next-in-seq st (fx+ sq 1)) thi)
-                  (append (inputdstate-lane st) (list r1))))
+                  (trim-rec-list (append (inputdstate-lane st) (list r1)) 256)))
            (st2 (if (or (inputdstate-retaining st1) (fx= (inputrecord-kind r1) (REC-SEQ-RESET))
                         (fx= (inputrecord-kind r1) (REC-INVENTORY)))
                   (inputdstate-with-retain-buf st1 (append (inputdstate-retain-buf st1) (list r1)))
@@ -194,7 +211,7 @@
   (def- base-rec ((st InputdState) (kind i64) (att i64) (aep i64) (t-lo i64) (t-hi i64)) -> InputRecord
     (make-inputrecord kind (inputdstate-boot-id st) (inputdstate-seq-epoch st) 0 att aep t-lo t-hi
                       nil 0 0 0 0 0 nil 0 0 0 nil 0 nil 0 0 nil 0 0 (inputdstate-producer-inc st)
-                      (inputdstate-first-in-seq st) (inputdstate-auth-version st) 0))
+                      (inputdstate-first-in-seq st) (inputdstate-auth-version st) 0 nil))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Initialization and device transitions (attach, detach, authorize, revoke)
@@ -204,26 +221,27 @@
   (def inputd-init ((boot-id i64) (desktop bool) (router-dom i64) (focus-dom i64) (shell-dom i64)
                     (hid-boot-auth bool) (producer-inc i64)) -> InputdState
     (make-inputdstate boot-id desktop router-dom focus-dom shell-dom hid-boot-auth producer-inc
-                      1 1 0 1 nil 0 0 nil 0 0 0 1 0 nil nil 0 (map) nil 0 nil))
+                      1 1 0 1 nil 0 0 nil 0 0 0 1 0 nil 0 nil 0 (map) (map) nil 0 nil))
 
-  ;; Build an InputSnapshot record for attachment a with reason and request-id.
+  ;; Build an InputSnapshot record for attachment a with reason and request-id (zeros baseline when invalid).
   (def- make-snap-rec ((st InputdState) (a InputAttach) (reason i64) (req-id i64) (t-us i64)) -> InputRecord
-    (inputrecord-with-baseline-btns
-      (inputrecord-with-baseline-keys
-        (inputrecord-with-baseline-mods
-          (inputrecord-with-baseline-valid
-            (inputrecord-with-request-id
-              (inputrecord-with-req-gen
-                (inputrecord-with-reason
-                  (inputrecord-with-authorized (base-rec st (REC-SNAPSHOT) (inputattach-id a)
-                                                         (inputattach-attach-epoch a) t-us t-us)
-                                               (inputattach-authorized a))
-                  reason) (inputattach-req-gen a)) req-id)
-            (inputattach-baseline-valid a)) (inputattach-baseline-mods a))
-        (inputattach-baseline-keys a)) (inputattach-baseline-btns a)))
+    (let ((ok (inputattach-baseline-valid a)))
+      (inputrecord-with-baseline-btns
+        (inputrecord-with-baseline-keys
+          (inputrecord-with-baseline-mods
+            (inputrecord-with-baseline-valid
+              (inputrecord-with-request-id
+                (inputrecord-with-req-gen
+                  (inputrecord-with-reason
+                    (inputrecord-with-authorized (base-rec st (REC-SNAPSHOT) (inputattach-id a)
+                                                           (inputattach-attach-epoch a) t-us t-us)
+                                                 (inputattach-authorized a))
+                    reason) (inputattach-req-gen a)) req-id)
+              ok) (if ok (inputattach-baseline-mods a) 0))
+          (if ok (inputattach-baseline-keys a) nil)) (if ok (inputattach-baseline-btns a) 0))))
 
   ;; Attach (or replug) a keyboard or mouse attachment; bumps attach_epoch, honors HID_BOOT_AUTHORIZE
-  ;; only when is-boot is true, emits REC-ATTACH followed by InputSnapshot (reason = 1).
+  ;; only when is-boot is true, emits REC-ATTACH followed by InputSnapshot (reason = 1, baseline_valid = 0).
   (def inputd-attach ((st InputdState) (att-id i64) (cls i64) (is-boot bool) (max-tokens i64)
                       (refill-per-ms i64) (now-us i64)) -> InputdRes
     (cond ((not (and (idp att-id) (or (fx= cls (INPUT-CLASS-KBD)) (fx= cls (INPUT-CLASS-MOUSE)))
@@ -233,7 +251,8 @@
                     (new-ep (if (fx= (inputattach-id old) att-id) (fx+ (inputattach-attach-epoch old) 1) 1))
                     (authed (and is-boot (inputdstate-hid-boot-auth st)))
                     (att (make-inputattach att-id new-ep cls authed nil t max-tokens max-tokens
-                                           refill-per-ms now-us nil 1 nil 0 nil 0 now-us now-us nil))
+                                           refill-per-ms now-us nil 1 nil 0 nil 0 t now-us (SNAP-ATTACH) 0
+                                           now-us now-us nil))
                     (rr (if (mem-i64 att-id (inputdstate-rr-order st)) (inputdstate-rr-order st)
                           (append (inputdstate-rr-order st) (list att-id))))
                     (st1 (inputdstate-with-rr-order (put-att st att) rr))
@@ -242,18 +261,18 @@
                     (p2 (emit-rec (car p1) (make-snap-rec (car p1) att (SNAP-ATTACH) 0 now-us))))
                (make-inputdres (car p2) t "" (list (cdr p1) (cdr p2)))))))
 
-  ;; Detach a live attachment, marking alive = nil and emitting a sequenced REC-DETACH transition.
+  ;; Detach a live attachment, marking alive = nil, dropping its pending queue, and emitting REC-DETACH.
   (def inputd-detach ((st InputdState) (att-id i64) (now-us i64)) -> InputdRes
     (let ((att (get-att st att-id)))
       (if (or (not (fx= (inputattach-id att) att-id)) (not (inputattach-alive att)))
         (make-inputdres st nil "ERR_ARG" nil)
         (let* ((att1 (inputattach-with-authorized (inputattach-with-alive att nil) nil))
-               (st1 (put-att st att1))
+               (st1 (inputdstate-with-pending-q (put-att st att1) (put (inputdstate-pending-q st) att-id nil)))
                (p1 (emit-rec st1 (base-rec st1 (REC-DETACH) att-id (inputattach-attach-epoch att1) now-us now-us))))
           (make-inputdres (car p1) t "" (list (cdr p1)))))))
 
-  ;; Authorize (boot_id, att_id, attach_epoch): pointer clicks never authorize keyboards; lock-bootstrap
-  ;; unlock authorizes only the elected (bootstrap_att, bootstrap_epoch). Emits REC-AUTHORIZE + snapshot (2).
+  ;; Authorize (boot_id, att_id, attach_epoch): pointer clicks never authorize keyboards; cuts and invalidates
+  ;; any pre-cut cached baseline (baseline_valid = 0 until a fresh post-cut report arrives).
   (def inputd-authorize ((st InputdState) (boot-id i64) (att-id i64) (att-epoch i64) (by-pointer bool)
                          (from-authed-kbd bool) (bootstrap-unlock bool) (now-us i64)) -> InputdRes
     (let ((att (get-att st att-id)))
@@ -269,8 +288,14 @@
                             (fx= att-id (inputdstate-bootstrap-att st))
                             (fx= att-epoch (inputdstate-bootstrap-epoch st)))))
              (make-inputdres st nil "ERR_RIGHTS" nil))
-            (t (let* ((att1 (inputattach-with-req-gen
-                              (inputattach-with-authorized att t) (fx+ (inputattach-req-gen att) 1)))
+            (t (let* ((att1 (inputattach-with-pending-snap-req-id
+                              (inputattach-with-pending-snap-reason
+                                (inputattach-with-cut-us
+                                  (inputattach-with-pending-cut
+                                    (inputattach-with-baseline-valid
+                                      (inputattach-with-req-gen
+                                        (inputattach-with-authorized att t)
+                                        (fx+ (inputattach-req-gen att) 1)) nil) t) now-us) (SNAP-AUTH)) 0))
                       (st1 (inputdstate-with-auth-version (put-att st att1) (fx+ (inputdstate-auth-version st) 1)))
                       (p1 (emit-rec st1 (inputrecord-with-authorized
                                           (base-rec st1 (REC-AUTHORIZE) att-id att-epoch now-us now-us) t)))
@@ -296,24 +321,27 @@
   ;; 4. Root 8 routing, token buckets, loss markers & round-robin batching
   ;; ---------------------------------------------------------------------------
 
-  ;; Evaluate Root 8 (os-dev-input-route-ok) for one report from att targeting target-dom.
+  ;; Evaluate Root 8 (os-dev-input-route-ok) with trusted desktop router (14) and SAK shell (4) bindings
+  ;; and the real capability owner cap-owner (never substituting target-dom for cap-owner).
   (def inputd-route-check ((st InputdState) (att InputAttach) (rep-epoch i64) (sak bool) (target-dom i64)
                            (cap-active i64) (cap-owner i64) (cap-gen i64) (target-gen i64) (cap-boot i64)) -> bool
-    (acc/os-dev-input-route-ok
-      (if (inputattach-authorized att) 1 0) (if (inputattach-quarantined att) 1 0)
-      (if (and (inputattach-alive att) (fx= rep-epoch (inputattach-attach-epoch att))) 1 0)
-      (if sak 1 0) (if (inputdstate-desktop st) 1 0)
-      target-dom (inputdstate-router-dom st) (inputdstate-focus-dom st) (inputdstate-shell-dom st)
-      cap-active cap-owner cap-gen target-gen cap-boot (inputdstate-boot-id st)
-      (if (inputdstate-lock-bootstrap st) 1 0) (if (fx= (inputattach-cls att) (INPUT-CLASS-KBD)) 1 0)))
+    (and (if (inputdstate-desktop st) (fx= (inputdstate-router-dom st) (INPUTD-ROUTER-DOM)) t)
+         (if (and (not (inputdstate-desktop st)) sak) (fx= (inputdstate-shell-dom st) (INPUTD-SHELL-DOM)) t)
+         (acc/os-dev-input-route-ok
+           (if (inputattach-authorized att) 1 0) (if (inputattach-quarantined att) 1 0)
+           (if (and (inputattach-alive att) (fx= rep-epoch (inputattach-attach-epoch att))) 1 0)
+           (if sak 1 0) (if (inputdstate-desktop st) 1 0)
+           target-dom (inputdstate-router-dom st) (inputdstate-focus-dom st) (inputdstate-shell-dom st)
+           cap-active cap-owner cap-gen target-gen cap-boot (inputdstate-boot-id st)
+           (if (inputdstate-lock-bootstrap st) 1 0) (if (fx= (inputattach-cls att) (INPUT-CLASS-KBD)) 1 0))))
 
-  ;; Refill att's token bucket up to now-us and consume 1 token if available; returns (att' . had-token).
+  ;; Refill att's token bucket up to now-us (preserving sub-millisecond remainder) and consume 1 token.
   (def- consume-bucket ((att InputAttach) (now-us i64)) -> (pair InputAttach bool)
-    (let* ((elapsed-ms (if (fx> now-us (inputattach-last-refill-us att))
-                         (fx/ (fx- now-us (inputattach-last-refill-us att)) 1000) 0))
+    (let* ((last-us (inputattach-last-refill-us att))
+           (elapsed-ms (if (fx> now-us last-us) (fx/ (fx- now-us last-us) 1000) 0))
            (added (fx* elapsed-ms (inputattach-refill-per-ms att)))
            (cur (min2 (inputattach-max-tokens att) (fx+ (inputattach-tokens att) added)))
-           (ref-t (if (fx> elapsed-ms 0) now-us (inputattach-last-refill-us att))))
+           (ref-t (if (fx> elapsed-ms 0) (fx+ last-us (fx* elapsed-ms 1000)) last-us)))
       (if (fx>= cur 1)
         (cons (inputattach-with-last-refill-us (inputattach-with-tokens att (fx- cur 1)) ref-t) t)
         (cons (inputattach-with-last-refill-us (inputattach-with-tokens att 0) ref-t) nil))))
@@ -339,10 +367,31 @@
           (sak (inputdstate-shell-dom st))
           (t (inputdstate-focus-dom st))))
 
+  ;; Complete a pending snapshot cut on att when a fresh post-cut full report arrives (t_lo_us >= cut_us).
+  (def inputd-complete-snapshot-baseline ((st InputdState) (att-id i64) (att-epoch i64)
+                                          (t-lo-us i64) (t-hi-us i64) (mods i64)
+                                          (keys (list i64)) (btns i64)) -> InputdRes
+    (let ((att (get-att st att-id)))
+      (cond ((or (not (fx= (inputattach-id att) att-id)) (not (inputattach-alive att))
+                 (not (fx= att-epoch (inputattach-attach-epoch att)))
+                 (not (inputattach-pending-cut att))
+                 (fx< t-lo-us (inputattach-cut-us att)) (fx< t-hi-us t-lo-us))
+             (make-inputdres st nil "ERR_STALE" nil))
+            (t (let* ((att1 (inputattach-with-pending-cut
+                              (inputattach-with-baseline-btns
+                                (inputattach-with-baseline-keys
+                                  (inputattach-with-baseline-mods
+                                    (inputattach-with-baseline-valid att t) mods) keys) btns) nil))
+                      (st1 (put-att st att1))
+                      (snap (make-snap-rec st1 att1 (inputattach-pending-snap-reason att1)
+                                           (inputattach-pending-snap-req-id att1) t-hi-us))
+                      (p1 (emit-rec st1 snap)))
+                 (make-inputdres (car p1) t "" (list (cdr p1))))))))
+
   ;; Process one report from usb_drv: drops old-epoch reports, charges token bucket (malformed included),
-  ;; enforces Root 8 routing, updates post-cut baseline and drain progress, and sequences into in_seq.
-  (def inputd-submit-report ((st InputdState) (rep InputReport) (cap-active i64) (cap-gen i64)
-                             (target-gen i64) (cap-boot i64)) -> InputdRes
+  ;; enforces Root 8 with real cap-owner, updates post-cut baseline (only if t_lo_us >= cut_us), and sequences.
+  (def inputd-submit-report ((st InputdState) (rep InputReport) (cap-active i64) (cap-owner i64)
+                             (cap-gen i64) (target-gen i64) (cap-boot i64)) -> InputdRes
     (let ((att (get-att st (inputreport-attachment rep))))
       (cond ((or (not (fx= (inputattach-id att) (inputreport-attachment rep)))
                  (not (inputattach-alive att))
@@ -359,16 +408,20 @@
                        ((inputreport-malformed rep)
                         (record-loss st att-b 4 (inputreport-t-lo-us rep) (inputreport-t-hi-us rep)))
                        (t (let* ((tdom (route-target-dom st (inputreport-sak rep)))
-                                 (att-u (if (inputreport-full-baseline rep)
-                                          (inputattach-with-baseline-btns
-                                            (inputattach-with-baseline-keys
-                                              (inputattach-with-baseline-mods
-                                                (inputattach-with-baseline-valid att-b t)
-                                                (inputreport-mods rep)) (inputreport-keys rep))
-                                            (inputreport-btns rep))
+                                 (fresh-bl (and (inputreport-full-baseline rep)
+                                                (fx>= (inputreport-t-lo-us rep) (inputattach-cut-us att-b))))
+                                 (was-pending (and fresh-bl (inputattach-pending-cut att-b)))
+                                 (att-u (if fresh-bl
+                                          (inputattach-with-pending-cut
+                                            (inputattach-with-baseline-btns
+                                              (inputattach-with-baseline-keys
+                                                (inputattach-with-baseline-mods
+                                                  (inputattach-with-baseline-valid att-b t)
+                                                  (inputreport-mods rep)) (inputreport-keys rep))
+                                              (inputreport-btns rep)) nil)
                                           att-b)))
                             (if (not (inputd-route-check st att-u (inputreport-attach-epoch rep)
-                                                         (inputreport-sak rep) tdom cap-active tdom
+                                                         (inputreport-sak rep) tdom cap-active cap-owner
                                                          cap-gen target-gen cap-boot))
                               (make-inputdres (put-att st att-u) nil "ERR_RIGHTS" nil)
                               (let* ((st1 (put-att st att-u))
@@ -388,49 +441,84 @@
                                                     (inputreport-dx rep)) (inputreport-dy rep)) (inputreport-wheel rep))
                                               (inputreport-sak rep)) tdom))
                                      (p1 (emit-rec st1 rec)))
-                                (make-inputdres (car p1) t "" (list (cdr p1)))))))))))))
+                                (if was-pending
+                                  (let ((p2 (emit-rec (car p1)
+                                                      (make-snap-rec (car p1) att-u
+                                                                     (inputattach-pending-snap-reason att-u)
+                                                                     (inputattach-pending-snap-req-id att-u)
+                                                                     (inputreport-t-hi-us rep)))))
+                                    (make-inputdres (car p2) t "" (list (cdr p1) (cdr p2))))
+                                  (make-inputdres (car p1) t "" (list (cdr p1))))))))))))))
 
-  ;; Round-robin one step over per-attachment report queues qmap, advancing rr-cursor so no flood starves others.
-  (def- rr-loop ((st InputdState) (qmap (map i64 (list InputReport))) (cap-active i64) (cap-gen i64)
-                 (target-gen i64) (cap-boot i64) (remaining i64) (acc (list InputRecord))) -> InputdRes
+  ;; Append incoming reports onto a per-attachment queue, capping length at INPUTD-MAX-Q-DEPTH.
+  (def- take-reports ((xs (list InputReport)) (n i64) (acc (list InputReport))) -> (list InputReport)
+    (if (or (null xs) (fx<= n 0)) (reverse acc)
+      (take-reports (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Merge incoming qmap entries into st's persistent bounded pending-q for attachments in ids.
+  (def- merge-qmap-loop ((pq (map i64 (list InputReport))) (qmap (map i64 (list InputReport)))
+                         (ids (list i64))) -> (map i64 (list InputReport))
+    (if (null ids) pq
+      (let* ((aid (car ids))
+             (cur (get-or pq aid nil))
+             (add (get-or qmap aid nil))
+             (merged (if (null add) cur (take-reports (append cur add) (INPUTD-MAX-Q-DEPTH) nil))))
+        (merge-qmap-loop (put pq aid merged) qmap (cdr ids)))))
+
+  ;; Enqueue incoming per-attachment reports into st's persistent bounded pending-q without discarding tails.
+  (def inputd-enqueue-reports ((st InputdState) (qmap (map i64 (list InputReport)))) -> InputdState
+    (inputdstate-with-pending-q st (merge-qmap-loop (inputdstate-pending-q st) qmap (inputdstate-rr-order st))))
+
+  ;; Round-robin one step over st's persistent pending-q, skipping empty queues (at most n skips) without
+  ;; burning budget, advancing rr-cursor and preserving unprocessed tails.
+  (def- rr-loop ((st InputdState) (cap-active i64) (cap-owner i64) (cap-gen i64) (target-gen i64)
+                 (cap-boot i64) (remaining i64) (skips i64) (acc (list InputRecord))) -> InputdRes
     (let ((n (length (inputdstate-rr-order st))))
-      (if (or (fx<= remaining 0) (fx= n 0))
+      (if (or (fx<= remaining 0) (fx= n 0) (fx>= skips n))
         (make-inputdres st t "" acc)
         (let* ((cur-idx (fxmod (inputdstate-rr-cursor st) n))
                (aid (nth-i64 (inputdstate-rr-order st) cur-idx))
-               (q (get-or qmap aid nil))
+               (pq (inputdstate-pending-q st))
+               (q (get-or pq aid nil))
                (st-next (inputdstate-with-rr-cursor st (fxmod (fx+ cur-idx 1) n))))
           (if (null q)
-            (rr-loop st-next qmap cap-active cap-gen target-gen cap-boot (fx- remaining 1) acc)
-            (let* ((r (inputd-submit-report st-next (car q) cap-active cap-gen target-gen cap-boot))
-                   (qmap1 (put qmap aid (cdr q))))
-              (rr-loop (inputdres-state r) qmap1 cap-active cap-gen target-gen cap-boot
-                       (fx- remaining 1) (append acc (inputdres-records r)))))))))
+            (rr-loop st-next cap-active cap-owner cap-gen target-gen cap-boot remaining (fx+ skips 1) acc)
+            (let* ((st-pop (inputdstate-with-pending-q st-next (put pq aid (cdr q))))
+                   (r (inputd-submit-report st-pop (car q) cap-active cap-owner cap-gen target-gen cap-boot)))
+              (rr-loop (inputdres-state r) cap-active cap-owner cap-gen target-gen cap-boot
+                       (fx- remaining 1) 0 (append acc (inputdres-records r)))))))))
 
-  ;; Process up to budget reports across attachments in fair round-robin order.
+  ;; Merge qmap into persistent pending-q and process up to budget reports in fair round-robin order.
   (def inputd-process-rr-batch ((st InputdState) (qmap (map i64 (list InputReport))) (budget i64)
-                                (cap-active i64) (cap-gen i64) (target-gen i64) (cap-boot i64)) -> InputdRes
-    (rr-loop st qmap cap-active cap-gen target-gen cap-boot budget nil))
+                                (cap-active i64) (cap-owner i64) (cap-gen i64) (target-gen i64)
+                                (cap-boot i64)) -> InputdRes
+    (rr-loop (inputd-enqueue-reports st qmap) cap-active cap-owner cap-gen target-gen cap-boot budget 0 nil))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. InputSnapshot resync, kernel seq_epoch reset & completeness watermark
   ;; ---------------------------------------------------------------------------
 
   ;; Answer resync-request{boot_id, seq_epoch, attachment, attach_epoch, request_id, after_in_seq}:
-  ;; deduplicates on request_id, cuts at current in_seq without stalling, clears loss-outstanding,
-  ;; and reports baseline_valid = 0 until a fresh post-cut report has arrived (never cached pre-cut state).
+  ;; deduplicates on request_id within seq_epoch, validates after_in_seq < next_in_seq, clears
+  ;; loss-outstanding, and ALWAYS cuts with baseline_valid = nil (never certifying pre-cut state).
   (def inputd-resync-request ((st InputdState) (boot-id i64) (seq-ep i64) (att-id i64) (att-ep i64)
-                              (req-id i64) (after-in-seq i64) (fresh-post-cut bool) (now-us i64)) -> InputdRes
+                              (req-id i64) (after-in-seq i64) (now-us i64)) -> InputdRes
     (let ((att (get-att st att-id)))
       (cond ((or (not (fx= boot-id (inputdstate-boot-id st))) (not (fx= seq-ep (inputdstate-seq-epoch st)))
                  (not (fx= (inputattach-id att) att-id)) (not (fx= att-ep (inputattach-attach-epoch att)))
-                 (not (idp req-id)) (fx< after-in-seq 0))
+                 (not (idp req-id)) (fx< after-in-seq 0)
+                 (fx>= after-in-seq (inputdstate-next-in-seq st)))
              (make-inputdres st nil "ERR_STALE" nil))
             ((mem-i64 req-id (inputattach-seen-resyncs att))
              (make-inputdres st t "" nil))
             (t (let* ((att1 (inputattach-with-seen-resyncs
-                              (inputattach-with-baseline-valid
-                                (inputattach-with-loss-outstanding att nil) fresh-post-cut)
+                              (inputattach-with-pending-snap-req-id
+                                (inputattach-with-pending-snap-reason
+                                  (inputattach-with-cut-us
+                                    (inputattach-with-pending-cut
+                                      (inputattach-with-baseline-valid
+                                        (inputattach-with-loss-outstanding att nil) nil) t) now-us)
+                                  (SNAP-RESYNC)) req-id)
                               (cons req-id (inputattach-seen-resyncs att))))
                       (st1 (put-att st att1))
                       (p1 (emit-rec st1 (make-snap-rec st1 att1 (SNAP-RESYNC) req-id now-us))))
@@ -446,16 +534,26 @@
     (if (null ids) acc
       (let ((a (get-att st (car ids))))
         (if (inputattach-alive a)
-          (build-inv-loop st (cdr ids)
-                          (append acc (list (make-inventry (inputattach-id a) (inputattach-attach-epoch a)
-                                                           (inputattach-cls a) (inputattach-baseline-valid a)
-                                                           (inputattach-baseline-mods a)
-                                                           (inputattach-baseline-btns a)))))
+          (let ((ok (inputattach-baseline-valid a)))
+            (build-inv-loop st (cdr ids)
+                            (append acc (list (make-inventry (inputattach-id a) (inputattach-attach-epoch a)
+                                                             (inputattach-cls a) ok
+                                                             (if ok (inputattach-baseline-mods a) 0)
+                                                             (if ok (inputattach-baseline-keys a) nil)
+                                                             (if ok (inputattach-baseline-btns a) 0))))))
           (build-inv-loop st (cdr ids) acc)))))
 
   ;; Return the complete inventory of live attachments at the current cut.
   (def inputd-build-inventory ((st InputdState)) -> (list InvEntry)
     (build-inv-loop st (inputdstate-rr-order st) nil))
+
+  ;; Clear seen-resyncs across all attachments so resync deduplication is scoped to the new seq_epoch.
+  (def- clear-resyncs-loop ((atts (map i64 InputAttach)) (ids (list i64))) -> (map i64 InputAttach)
+    (if (null ids) atts
+      (let* ((aid (car ids)) (a (get-or atts aid (no-attach))))
+        (if (fx= (inputattach-id a) aid)
+          (clear-resyncs-loop (put atts aid (inputattach-with-seen-resyncs a nil)) (cdr ids))
+          (clear-resyncs-loop atts (cdr ids))))))
 
   ;; Desktop auth-table intersection rule: intersect router's authorized (att . epoch) pairs with inventory (never union).
   (def- inv-has-pair ((inv (list InvEntry)) (aid i64) (aep i64)) -> bool
@@ -472,28 +570,32 @@
           (t (inputd-router-intersect-auth (cdr router-auth) inv))))
 
   ;; Handle seq-reset-request{boot_id, retired_seq_epoch, request_id} with kernel-issued new-epoch:
-  ;; emits matching pair SeqReset (in_seq 1) + Inventory (in_seq 2) at one cut and enables retention.
+  ;; scopes resync dedup to the new epoch, embeds the immutable cut inventory payload into REC-INVENTORY,
+  ;; emits matching pair SeqReset (in_seq 1) + Inventory (in_seq 2), and enables retention.
   (def inputd-handle-seq-reset ((st InputdState) (boot-id i64) (retired-ep i64) (req-id i64)
                                 (new-kernel-ep i64) (cut-us i64)) -> InputdRes
     (if (not (and (fx= boot-id (inputdstate-boot-id st)) (fx= retired-ep (inputdstate-seq-epoch st))
                   (idp req-id) (fx> new-kernel-ep retired-ep)))
       (make-inputdres st nil "ERR_STALE" nil)
-      (let* ((st0 (make-inputdstate
+      (let* ((atts1 (clear-resyncs-loop (inputdstate-attachments st) (inputdstate-rr-order st)))
+             (st0 (make-inputdstate
                     (inputdstate-boot-id st) (inputdstate-desktop st) (inputdstate-router-dom st)
                     (inputdstate-focus-dom st) (inputdstate-shell-dom st) (inputdstate-hid-boot-auth st)
                     (inputdstate-producer-inc st) new-kernel-ep 1 cut-us (inputdstate-auth-version st)
                     (inputdstate-lock-bootstrap st) (inputdstate-bootstrap-att st) (inputdstate-bootstrap-epoch st)
-                    t req-id retired-ep cut-us 1 0 nil nil (inputdstate-last-wm-us st)
-                    (inputdstate-attachments st) (inputdstate-rr-order st) (inputdstate-rr-cursor st) nil))
+                    t req-id retired-ep cut-us 1 0 nil 0 nil (inputdstate-last-wm-us st)
+                    atts1 (inputdstate-pending-q st) (inputdstate-rr-order st) (inputdstate-rr-cursor st) nil))
+             (cut-inv (inputd-build-inventory st0))
              (sr (inputrecord-with-first-in-seq
                    (inputrecord-with-retired-epoch
                      (inputrecord-with-request-id (base-rec st0 (REC-SEQ-RESET) 0 0 cut-us cut-us) req-id)
                      retired-ep) 1))
              (p1 (emit-rec st0 sr))
-             (iv (inputrecord-with-first-in-seq
-                   (inputrecord-with-retired-epoch
-                     (inputrecord-with-request-id (base-rec (car p1) (REC-INVENTORY) 0 0 cut-us cut-us) req-id)
-                     retired-ep) 1))
+             (iv (inputrecord-with-inventory
+                   (inputrecord-with-first-in-seq
+                     (inputrecord-with-retired-epoch
+                       (inputrecord-with-request-id (base-rec (car p1) (REC-INVENTORY) 0 0 cut-us cut-us) req-id)
+                       retired-ep) 1) cut-inv))
              (p2 (emit-rec (car p1) iv)))
         (make-inputdres (car p2) t "" (list (cdr p1) (cdr p2))))))
 
@@ -505,13 +607,16 @@
           (t (filter-retain (cdr buf) lo-seq hi-seq))))
 
   ;; Handle seq-reset-ack{boot_id, producer_inc, seq_epoch, request_id, next_in_seq, adv_seen}:
-  ;; freezes retain_last (or empty range -1) on first valid ack, retransmits [next_in_seq, retain_last],
-  ;; and clears retaining = nil only once next_in_seq passes retain_last AND adv_seen echoes it.
+  ;; validates monotonic ack frontier, freezes retain_last (or empty range -1) on first valid ack,
+  ;; retransmits [next_in_seq, retain_last], and releases retain-buf only once next_in_seq > retain_last
+  ;; AND adv_seen echoes retain_last.
   (def inputd-handle-seq-reset-ack ((st InputdState) (boot-id i64) (prod-inc i64) (seq-ep i64)
                                     (req-id i64) (next-seq i64) (adv-seen i64)) -> InputdRes
     (if (not (and (inputdstate-retaining st) (fx= boot-id (inputdstate-boot-id st))
                   (fx= prod-inc (inputdstate-producer-inc st)) (fx= seq-ep (inputdstate-seq-epoch st))
-                  (fx= req-id (inputdstate-reset-req-id st)) (fx>= next-seq 1)))
+                  (fx= req-id (inputdstate-reset-req-id st))
+                  (fx>= next-seq 1) (fx>= next-seq (inputdstate-last-ack-seq st))
+                  (fx<= next-seq (inputdstate-next-in-seq st))))
       (make-inputdres st nil "ERR_STALE" nil)
       (let* ((frozen-last (if (fx= (inputdstate-retain-last st) 0)
                             (let ((cur-last (fx- (inputdstate-next-in-seq st) 1)))
@@ -521,18 +626,39 @@
              (passed (if is-empty t (fx> next-seq frozen-last)))
              (done (and passed (fx= adv-seen frozen-last)))
              (retx (if (or is-empty passed) nil (filter-retain (inputdstate-retain-buf st) next-seq frozen-last)))
-             (st1 (inputdstate-with-retain-empty
-                    (inputdstate-with-retain-last
-                      (inputdstate-with-retaining st (not done)) frozen-last) is-empty)))
+             (st1 (inputdstate-with-retain-buf
+                    (inputdstate-with-last-ack-seq
+                      (inputdstate-with-retain-empty
+                        (inputdstate-with-retain-last
+                          (inputdstate-with-retaining st (not done)) frozen-last) is-empty) next-seq)
+                    (if done nil (inputdstate-retain-buf st)))))
         (make-inputdres st1 t "" retx))))
 
-  ;; Compute minimum drained timestamp across all live attachments (both usb_drv and inputd queues).
+  ;; Explicitly advance an attachment's usb_drv drain frontier (and inputd drain when its queue is empty).
+  (def inputd-advance-usb-drain ((st InputdState) (att-id i64) (usb-drained-us i64)) -> InputdState
+    (let ((att (get-att st att-id)))
+      (if (or (not (fx= (inputattach-id att) att-id)) (not (inputattach-alive att)))
+        st
+        (let* ((q (get-or (inputdstate-pending-q st) att-id nil))
+               (u1 (max2 (inputattach-usb-drained-us att) usb-drained-us))
+               (i1 (if (null q) (max2 (inputattach-inputd-drained-us att) u1)
+                     (inputattach-inputd-drained-us att))))
+          (put-att st (inputattach-with-inputd-drained-us (inputattach-with-usb-drained-us att u1) i1))))))
+
+  ;; Minimum t_lo_us among unprocessed queued reports in q (or cur if q is empty).
+  (def- min-q-t-lo ((q (list InputReport)) (cur i64)) -> i64
+    (if (null q) cur (min-q-t-lo (cdr q) (min2 cur (inputreport-t-lo-us (car q))))))
+
+  ;; Compute minimum drained timestamp across all live attachments, strictly bounded below any
+  ;; unprocessed queued report in inputd's pending-q as well as usb_drv's drain frontier.
   (def- min-drained-us ((st InputdState) (ids (list i64)) (cur i64) (any-live bool)) -> (pair i64 bool)
     (if (null ids) (cons cur any-live)
       (let ((a (get-att st (car ids))))
         (if (not (inputattach-alive a))
           (min-drained-us st (cdr ids) cur any-live)
-          (let ((d (min2 (inputattach-usb-drained-us a) (inputattach-inputd-drained-us a))))
+          (let* ((q (get-or (inputdstate-pending-q st) (inputattach-id a) nil))
+                 (d0 (min2 (inputattach-usb-drained-us a) (inputattach-inputd-drained-us a)))
+                 (d (if (null q) d0 (min2 d0 (max2 0 (fx- (min-q-t-lo (cdr q) (inputreport-t-lo-us (car q))) 1))))))
             (min-drained-us st (cdr ids) (if any-live (min2 cur d) d) t))))))
 
   ;; True iff at least 10 ms have elapsed since the last completeness watermark.
