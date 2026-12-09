@@ -121,10 +121,14 @@ RT_FFI_API int rt_dw_stream_acquire_gpu_batch(rt_dw_stream_t *st, uint64_t compu
                                               rt_dw_gpu_slab_t *slab_out);
 /* Release after enqueuing the last use on the stream passed to acquire. Any
  * other stream must first join that stream. Use the returned slab or a copy
- * with the same base and sequence; the view expires upon release. */
+ * with the same base and sequence; the view expires upon release. If CUDA
+ * event recording fails, the lease ends, the stream is marked faulted, and
+ * workers are stopped so destroy can tear down without returning BUSY. */
 RT_FFI_API int rt_dw_stream_release_gpu_batch(rt_dw_stream_t *st, const rt_dw_gpu_slab_t *slab);
 /* Returns BUSY without tearing down if a lease is still held. Otherwise
- * stops the workers and drains outstanding CUDA work before freeing memory. */
+ * stops the workers and drains outstanding CUDA work before freeing memory.
+ * On a CUDA-faulted stream, destroy joins workers, closes the source, frees
+ * host buffers, and skips cuMemFree on potentially in-flight device buffers. */
 RT_FFI_API int rt_dw_stream_destroy(rt_dw_stream_t *st);
 
 /* Scalar references. Dense assumes the default IEEE floating-point mode and
