@@ -78,9 +78,8 @@
           (set! spins (+ spins 1)))
         (return -2)))
 
-    ;; Admits EL1-mediated SYS_BLK_IO in exact C precedence: op in 1..5 or 7..8 (-22 AOS_EINVAL),
-    ;; bound mmio_base != 0 (-116 AOS_ESTALE), caller_slot == owner_slot >= 0 (-1 AOS_EPERM),
-    ;; unquarantined (-116 AOS_ESTALE). Returns 0 (AOS_OK).
+    ;; Admits EL1-mediated SYS_BLK_IO in C precedence: op 1..5/7..8 (-22), mmio_base != 0 (-116),
+    ;; caller_slot == owner_slot >= 0 (-1), and unquarantined (-116); returns 0 on success.
     (def hal_a64_virtio_io_admit ((caller_slot i64) (op i64) (mmio_base i64) (owner_slot i64) (dma_quarantined i64)) -> i64
       (if (not (or (and (>= op 1) (<= op 5)) (= op 7) (= op 8))) (return -22))
       (if (= mmio_base 0) (return -116))
