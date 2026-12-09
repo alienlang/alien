@@ -5,8 +5,9 @@
  * certified ReplyTicket ABI, prints CAPSTONE_W2_OK handle=<hex> elapsed_ms=<ms>, and exits 0. */
 #include "user_cap_rt.h"
 
-static i64 disp_rpc(u16 op, const u8 *pl, u16 plen, u64 op_id, u64 *out_pva) {
+static i64 disp_rpc(u16 op, const u8 *pl, u16 plen, u64 op_id, u64 *out_pva, u32 *out_src) {
     *out_pva = 0;
+    if (out_src) *out_src = 0;
     u64 tx_va = U_HEAP + 4096ull;
     if (sys2(SYS_MEM_ALLOC_PAGES, tx_va, 1) != 1) return -1;
     struct dom_ident_out *id = (struct dom_ident_out *)(uintptr_t)U_HEAP;
@@ -30,12 +31,14 @@ static i64 disp_rpc(u16 op, const u8 *pl, u16 plen, u64 op_id, u64 *out_pva) {
         u32 src_dom = (u32)(rdx >> 32);
         if (rtok == tok && src_dom == DOM_KERNEL) {
             if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
-            return -1;
+            if (out_src) *out_src = DOM_KERNEL;
+            return rep;
         }
         if (rtok != tok || src_dom != DOM_DISPLAY) {
             if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
             continue;
         }
+        if (out_src) *out_src = src_dom;
         *out_pva = pva;
         return rep;
     }
@@ -69,7 +72,8 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
     u_p16(dl, 28, 0u); u_p16(dl, 30, 128u); u_p16(dl, 32, 320u); u_p16(dl, 34, 40u); u_p32(dl, 36, 0xff004d40u);
 
     u64 pva = 0;
-    i64 rep = disp_rpc(OP_UI_SUBMIT_DL, dl, sizeof dl, 201ull, &pva);
+    u32 src_dom = 0;
+    i64 rep = disp_rpc(OP_UI_SUBMIT_DL, dl, sizeof dl, 201ull, &pva, &src_dom);
     if (rep < 0 || !pva || ((rep >> 16) & 0xffffu) != 0) {
         if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
         return 4;
@@ -80,9 +84,15 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
     u8 pg_req[8];
     u_p32(pg_req, 0, 1u); /* wait_flags = 1 (block_500ms) */
     u_p32(pg_req, 4, 0u);
-    rep = disp_rpc(OP_UI_POLL_GESTURE, pg_req, sizeof pg_req, 202ull, &pva);
+    rep = disp_rpc(OP_UI_POLL_GESTURE, pg_req, sizeof pg_req, 202ull, &pva, &src_dom);
     if (rep < 0 || !pva || ((rep >> 16) & 0xffffu) != 0) {
+        u32 err = rep >= 0 ? (u32)((rep >> 16) & 0xffffu) : 0xffffu;
         if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
+        struct line el = {.n = 0};
+        l_str(&el, "CAPSTONE_W2_GESTURE_ERR");
+        l_kv(&el, "src", (i64)src_dom);
+        l_kv(&el, "err", (i64)err);
+        l_end(&el);
         return 5;
     }
     u64 gesture_tok_id = u_g64((const u8 *)(uintptr_t)(pva + 72), 0);
@@ -96,9 +106,15 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
     u_p32(creq, 12, 0x0a2a0001u); /* 10.42.0.1 */
     u_p16(creq, 16, 4242u);
     u_p16(creq, 18, 17u);        /* UDP */
-    rep = disp_rpc(OP_UI_CONSENT_REQ, creq, sizeof creq, 203ull, &pva);
+    rep = disp_rpc(OP_UI_CONSENT_REQ, creq, sizeof creq, 203ull, &pva, &src_dom);
     if (rep < 0 || !pva || ((rep >> 16) & 0xffffu) != 0) {
+        u32 err = rep >= 0 ? (u32)((rep >> 16) & 0xffffu) : 0xffffu;
         if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
+        struct line el = {.n = 0};
+        l_str(&el, "CAPSTONE_W2_CONSENT_ERR");
+        l_kv(&el, "src", (i64)src_dom);
+        l_kv(&el, "err", (i64)err);
+        l_end(&el);
         return 7;
     }
     u64 cap32_h = u_g64((const u8 *)(uintptr_t)(pva + 72), 0);
