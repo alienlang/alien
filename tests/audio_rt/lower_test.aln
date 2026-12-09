@@ -19,6 +19,7 @@
 (import dsp_filter :as df)
 (import audio_rt.ir :as ir)
 (import audio_rt.f32_exact :as fe)
+(import audio_rt.eval :as ev)
 (import audio_rt.sched :as sc)
 (import audio_rt.graph :as gr)
 (import audio_rt.lower :as lw)
@@ -118,11 +119,34 @@
                   (list (gr/make-gparam 0 "d" 1.0 4.0 2.0 0.0) (gr/make-gparam 1 "fb" -0.5 0.5 0.0 1.0)) nil
                   (gr/NDelayInt 1 6 0 1) (list (gr/GIn 0)) (list (gr/GNodePort 0 0))))
          (g-sm0 (single-node-graph "sm0" 0 1 nil (list (gr/make-gparam 0 "p" 0.0 1.0 0.5 0.0)) nil
-                  (gr/NSmooth 0 0.0) nil (list (gr/GNodePort 0 0)))))
+                  (gr/NSmooth 0 0.0) nil (list (gr/GNodePort 0 0))))
+         ;; NSmooth pole=1.0 coefficients (2^-25 and subnormal 1e-40) must be rejected.
+         (g-sm-p1 (single-node-graph "smp1" 0 1 nil (list (gr/make-gparam 0 "p" 0.0 1.0 0.5 0.0)) nil
+                    (gr/NSmooth 0 2.9802322387695312e-8) nil (list (gr/GNodePort 0 0))))
+         (g-sm-sub (single-node-graph "smsub" 0 1 nil (list (gr/make-gparam 0 "p" 0.0 1.0 0.5 0.0)) nil
+                     (gr/NSmooth 0 1.0e-40) nil (list (gr/GNodePort 0 0))))
+         ;; Invalid param bounds/stability limits (NaN lo, negative/+Inf stab-limit, endpoint >= stab-limit).
+         (g-nanp (single-node-graph "nanp" 1 1 nil (list (gr/make-gparam 0 "g" (f64/ 0.0 0.0) 1.0 0.5 0.0)) nil
+                   (gr/NGain 1 0) (list (gr/GIn 0)) (list (gr/GNodePort 0 0))))
+         (g-negsl (single-node-graph "negsl" 1 1 nil (list (gr/make-gparam 0 "g" 0.0 2.0 1.0 -1.0)) nil
+                    (gr/NGain 1 0) (list (gr/GIn 0)) (list (gr/GNodePort 0 0))))
+         (g-infsl (single-node-graph "infsl" 1 1 nil (list (gr/make-gparam 0 "g" 0.0 2.0 1.0 (f64/ 1.0 0.0))) nil
+                    (gr/NGain 1 0) (list (gr/GIn 0)) (list (gr/GNodePort 0 0))))
+         (g-slvio (single-node-graph "slvio" 1 1 nil (list (gr/make-gparam 0 "r" 0.0 0.8 0.4 0.5)) nil
+                    (gr/NDcBlock 1 0) (list (gr/GIn 0)) (list (gr/GNodePort 0 0))))
+         ;; Self-loop, bad header, NaN bank mag_bound, and valid zero-node passthrough.
+         (g-self (single-node-graph "self" 1 1 nil (list (gr/make-gparam 0 "g" 0.0 2.0 1.0 0.0)) nil
+                   (gr/NGain 1 0) (list (gr/GNodePort 0 0)) (list (gr/GNodePort 0 0))))
+         (g-badhdr (gr/make-graph "1bad" 0 -1 0 nil 99 -5 0 nil -1 nil nil nil nil))
+         (g-nanbk (single-node-graph "nanbk" 1 1 nil nil
+                    (list (gr/make-gbank 0 "b" 1 t (f64/ 0.0 0.0) 0.001 lp))
+                    (gr/NBiquad 1 1 0) (list (gr/GIn 0)) (list (gr/GNodePort 0 0))))
+         (g-zero (gr/make-graph "zero_nd" 64 1 1 (list 48000) 4 8 4 nil 16384 nil nil nil (list (gr/GIn 0)))))
     (and (null (gr/graph-violations g-gm))
          (null (gr/graph-violations g-bq))
          (null (gr/graph-violations g-sv))
          (null (gr/graph-violations g-dl))
+         (null (gr/graph-violations g-zero))
          (not (null (gr/graph-violations g-cyc)))
          (match (lw/lower-graph g-cyc) ((res/Err _) t) (_ nil))
          (not (null (gr/graph-violations g-shbk)))
@@ -134,7 +158,16 @@
          (not (null (gr/graph-violations g-dl-bad)))
          (not (null (gr/graph-violations g-sv3)))
          (not (null (gr/graph-violations g-dl6)))
-         (not (null (gr/graph-violations g-sm0))))))
+         (not (null (gr/graph-violations g-sm0)))
+         (not (null (gr/graph-violations g-sm-p1)))
+         (not (null (gr/graph-violations g-sm-sub)))
+         (not (null (gr/graph-violations g-nanp)))
+         (not (null (gr/graph-violations g-negsl)))
+         (not (null (gr/graph-violations g-infsl)))
+         (not (null (gr/graph-violations g-slvio)))
+         (not (null (gr/graph-violations g-self)))
+         (not (null (gr/graph-violations g-badhdr)))
+         (not (null (gr/graph-violations g-nanbk))))))
 
 ;; Run core node mathematical checks in profile `fused` (both true and false are tested).
 (def- check-nodes-profile ((fused bool)) -> bool
@@ -226,6 +259,47 @@
          ;; W2 16-lane f32x4 SIMD SVF matches sum of 16 independent f64 TPT SVFs!
          (lists-near w2-o w2-ref 1.0e-4))))
 
+;; Extra adversarial node checks: NDcBlock subnormal state flush, SIMD SVF BP/HP parity, and diamond split invariance.
+(def- check-extra-nodes () -> bool
+  (let* (
+         ;; NDcBlock subnormal input must be flushed in st[0] (x[n-1]) as well as st[1] (y[n-1]).
+         (p-dc (lower-ok (single-node-graph "dc_sub" 1 1 t (list (gr/make-gparam 0 "r" 0.0 0.99 0.95 1.0)) nil
+                           (gr/NDcBlock 1 0) (list (gr/GIn 0)) (list (gr/GNodePort 0 0)))))
+         (st-dc0 (cdr (sc/sched-init p-dc (sc/sched-empty p-dc) 48000)))
+         (r-dc (sc/sched-process p-dc st-dc0 (list (list (fe/f32-of-bits 1))) 1))
+         (dc-st (ev/slab-get (sc/schedstate-slab (sc/schedout-state r-dc)) "st_nd0"))
+         (dc-s0
+           (if-some (v dc-st)
+             (match (vec-ref v 0) ((ev/VF x) (fe/f32-bits x)) (_ -1))
+             -1))
+         (dc-s1
+           (if-some (v dc-st)
+             (match (vec-ref v 1) ((ev/VF x) (fe/f32-bits x)) (_ -1))
+             -1))
+         ;; SIMD f32x4 SVF BP and HP modes vs independent f64 TPT SVF oracle.
+         (sinp (list 1.0 -0.5 0.25 0.75 -0.25 0.5 0.125 -0.625))
+         (sc4 (list 0.25 0.5 1.0 1.5))
+         (sp (list (gr/make-gparam 0 "g" 0.01 4.0 0.2 0.0) (gr/make-gparam 1 "k" 0.1 4.0 1.25 0.0)))
+         (p-sbp (lower-ok (single-node-graph "sv4_bp" 1 1 t sp nil (gr/NSvf 4 0 1 (gr/SvfBP) sc4)
+                            (list (gr/GIn 0)) (list (gr/GNodePort 0 0)))))
+         (p-shp (lower-ok (single-node-graph "sv4_hp" 1 1 nil sp nil (gr/NSvf 4 0 1 (gr/SvfHP) sc4)
+                            (list (gr/GIn 0)) (list (gr/GNodePort 0 0)))))
+         (sbp-o (car (sc/schedout-outs (sc/sched-process p-sbp (cdr (sc/sched-init p-sbp (sc/sched-empty p-sbp) 48000)) (list sinp) 8))))
+         (shp-o (car (sc/schedout-outs (sc/sched-process p-shp (cdr (sc/sched-init p-shp (sc/sched-empty p-shp) 48000)) (list sinp) 8))))
+         ;; Multi-block split invariance on stereo delay + feedback across block boundaries.
+         (p-dl (kw1/w1-delay t))
+         (st-dl (cdr (sc/sched-init p-dl (sc/sched-empty p-dl) 48000)))
+         (st-dl2 (cdr (sc/sched-param-set p-dl st-dl 0 2.5)))
+         (r-all (sc/sched-process p-dl st-dl2 (list sinp sinp) 8))
+         (r-p1 (sc/sched-process p-dl st-dl2 (list (list 1.0 -0.5 0.25) (list 1.0 -0.5 0.25)) 3))
+         (r-p2 (sc/sched-process p-dl (sc/schedout-state r-p1)
+                                 (list (list 0.75 -0.25 0.5 0.125 -0.625) (list 0.75 -0.25 0.5 0.125 -0.625)) 5)))
+    (and (fx= dc-s0 0) (fx= dc-s1 0)
+         (lists-near sbp-o (svf-bank-f64-ref 0.2 1.25 sc4 sinp 1) 1.0e-4)
+         (lists-near shp-o (svf-bank-f64-ref 0.2 1.25 sc4 sinp 2) 1.0e-4)
+         (equal (append (nth 0 (sc/schedout-outs r-p1)) (nth 0 (sc/schedout-outs r-p2)))
+                (nth 0 (sc/schedout-outs r-all))))))
+
 ;; Group 2: all 9 core nodes in BOTH fused and unfused profiles, plus non-topological node-ID remapping.
 (def- t-core-nodes () -> bool
   (let* (;; Node 0 (downstream mix) depends on Node 1 (gain) -> tests topo-order + id-map remapping!
@@ -239,6 +313,7 @@
                                   (list (list 2.0) (list 5.0)) 1)))
     (and (check-nodes-profile t)
          (check-nodes-profile nil)
+         (check-extra-nodes)
          (near (car (car (sc/schedout-outs r-rev))) 11.0 1.0e-6))))
 
 ;; Build a deterministic 32-sample test signal.
@@ -320,6 +395,21 @@
                           (list (ir/SStore (ir/TF32) "bs" (ir/IConst 0) (ir/XBlockIn 0 (ir/IConst 0))))))))
          (p-per (sc/program-build k-per 0 nil nil nil nil (list nil (list (sc/WireIn 0))) (list (sc/WireIn 0)) nil nil nil))
          (c-per (ce/cert-for-program p-per))
+         ;; Zero-step passthrough graph (must emit direct omega without failing simp only [staticBound]).
+         (p-nostep (lower-ok (gr/make-graph "zero_st" 32 1 1 (list 48000) 4 8 4 nil 16384
+                               nil nil nil (list (gr/GIn 0)))))
+         (c-nostep (ce/cert-for-program p-nostep))
+         ;; Branching SIf step (must emit kernel rfl equation for staticBound so max reduces for omega).
+         (k-br (ir/make-kernel "br_k" 32 1 1 (list 48000) 4 4 2 nil 65536
+                 (list (ir/make-region "arr" (ir/EF32) 4 16 (ir/KState) "n0"))
+                 (list (ir/make-step "n0" (ir/SKFrame) 1 1
+                         (list (ir/SLet "y" (ir/TF32) (ir/XF32 0))
+                               (ir/SIf (ir/XFCmp (ir/FLt) (ir/TF32) (ir/XIn 0) (ir/XF32 0))
+                                 (list (ir/SSet "y" (ir/XLoad (ir/TF32) "arr" (ir/IConst 0))))
+                                 (list (ir/SSet "y" (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XIn 0) (ir/XLoad (ir/TF32) "arr" (ir/IConst 1))))))
+                               (ir/SOut 0 (ir/XVar "y")))))))
+         (p-br (sc/program-build k-br 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (c-br (ce/cert-for-program p-br))
          (bad-k (ir/make-kernel "1bad" 128 0 0 (list 48000) 6 16 8 nil 1000 nil nil))
          (bad-p (sc/program-build bad-k 0 nil nil nil nil nil nil nil nil nil)))
     (and (fx= (len secs) 4)
@@ -334,6 +424,8 @@
          (has (nth 3 secs) "mask_range 12")
          (match c-zero ((res/Ok s) (and (null (cert/cert-source-violations s)) (has s "zero_acc_access_in_bounds : True := trivial"))) (_ nil))
          (match c-per ((res/Ok s) (and (null (cert/cert-source-violations s)) (has s "(frames + 0) / 1 + 1") (has s "(frames + 3) / 4 + 1"))) (_ nil))
+         (match c-nostep ((res/Ok s) (and (null (cert/cert-source-violations s)) (not (has s "simp only [staticBound")) (has s "zero_st_work_bound"))) (_ nil))
+         (match c-br ((res/Ok s) (and (null (cert/cert-source-violations s)) (has s "have hs0 : staticBound br_k_step_0_prog ="))) (_ nil))
          (match (ce/cert-for-program bad-p) ((res/Err _) t) (_ nil)))))
 
 ;; Return the 1-based index of the first failing group, or 0.
