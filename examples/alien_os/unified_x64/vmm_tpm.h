@@ -1091,7 +1091,11 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
 
     case VTPM_CC_EVICT_CONTROL: {
         if (plen < 4u) return vtpm_build_err(rsp, VTPM_RC_COMMAND_SIZE);
+        /* H4: Require valid owner authorization handle + session and 0x81xxxxxx persistent range. */
+        if (h[0] != VTPM_RH_OWNER) return vtpm_build_err(rsp, VTPM_RC_HANDLE);
+        if (!has_sess) return vtpm_build_err(rsp, VTPM_RC_NV_AUTHORIZATION);
         uint32_t pers_h = vtpm_be32(params);
+        if ((pers_h >> 24) != 0x81u) return vtpm_build_err(rsp, VTPM_RC_HANDLE);
         if ((h[1] >> 24) == 0x81u) {
             /* Evict persistent handle */
             vtpm_obj_t *po = vtpm_find_obj(t, nv, h[1]);
@@ -1147,6 +1151,9 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
     }
 
     case VTPM_CC_NV_UNDEFINE_SPACE: {
+        /* H4: Require valid owner authorization handle + session. */
+        if (h[0] != VTPM_RH_OWNER) return vtpm_build_err(rsp, VTPM_RC_HANDLE);
+        if (!has_sess) return vtpm_build_err(rsp, VTPM_RC_NV_AUTHORIZATION);
         vtpm_nv_t *n = vtpm_find_nv(nv, h[1]);
         if (!n) return vtpm_build_err(rsp, VTPM_RC_HANDLE);
         memset(n, 0, sizeof *n);
@@ -1192,6 +1199,18 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
         if (n->attrs & VTPMA_NV_WRITELOCKED) return vtpm_build_err(rsp, VTPM_RC_NV_LOCKED);
         if ((n->attrs & VTPMA_NV_NT_MASK) == VTPMA_NV_NT_COUNTER)
             return vtpm_build_err(rsp, VTPM_RC_NV_AUTHORIZATION);
+        /* H4: Enforce session/auth handle and POLICYWRITE policy digest when required. */
+        if (!has_sess) return vtpm_build_err(rsp, VTPM_RC_NV_AUTHORIZATION);
+        if (n->attrs & VTPMA_NV_POLICYWRITE) {
+            if (!sess || sess->session_type != VTPM_SE_POLICY)
+                return vtpm_build_err(rsp, VTPM_RC_POLICY_FAIL);
+            if (sess->policy_cc_set && sess->policy_cc != VTPM_CC_NV_WRITE)
+                return vtpm_build_err(rsp, VTPM_RC_POLICY_CC);
+            if (n->policy_len != 32u || !vtpm_ct_eq(sess->policy_digest, n->auth_policy, 32))
+                return vtpm_build_err(rsp, VTPM_RC_POLICY_FAIL);
+        } else if (h[0] != VTPM_RH_OWNER && h[0] != n->handle) {
+            return vtpm_build_err(rsp, VTPM_RC_NV_AUTHORIZATION);
+        }
         if (plen < 4u) return vtpm_build_err(rsp, VTPM_RC_COMMAND_SIZE);
         uint16_t dlen = vtpm_be16(params);
         if (2u + dlen + 2u > plen) return vtpm_build_err(rsp, VTPM_RC_SIZE);
@@ -1355,7 +1374,19 @@ static void *vtpm_worker_main(void *arg) {
 
 /* ---- Initialization & Teardown ---- */
 static int vtpm_init(vtpm_dev_t *t, const char *path) {
+    /* M1: Preserve pre-configured inject flags & seed before spawning worker thread. */
+    int inj_to = t->inject_timeout, inj_ta = t->inject_tamper;
+    int inj_ds = t->inject_dirsync_fail, inj_st = t->inject_stall_ms;
+    int h_seed = t->has_seed;
+    uint8_t s_buf[32];
+    memcpy(s_buf, t->seed, 32);
     memset(t, 0, sizeof *t);
+    t->inject_timeout = inj_to;
+    t->inject_tamper = inj_ta;
+    t->inject_dirsync_fail = inj_ds;
+    t->inject_stall_ms = inj_st;
+    t->has_seed = h_seed;
+    memcpy(t->seed, s_buf, 32);
     t->lock_fd = -1;
     t->dir_fd = -1;
     if (!path || !path[0] || strlen(path) >= sizeof(t->path) - 16) return -1;
@@ -1477,7 +1508,10 @@ static int vtpm_mmio(vtpm_dev_t *t, uint64_t off, int is_write, uint8_t *data, u
                     t->reset_gen++;
                     t->go_idle_req = 1u;
                     t->cmd_ready = 0u;
-                    if (!t->worker_busy && !t->req_pending) {
+                    if (!t->worker_busy) {
+                        /* M5: Cancel any unstarted queued command so it never executes or persists. */
+                        t->req_pending = 0u;
+                        memset(t->req_buf, 0, sizeof t->req_buf);
                         memset(t->data_buf, 0, sizeof t->data_buf);
                         t->ctrl_start = 0u;
                         t->tpm_idle = 1u;
