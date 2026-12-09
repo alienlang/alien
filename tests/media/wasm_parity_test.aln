@@ -164,28 +164,28 @@
           "(import result :as res)\n(import image :as img)\n(import png :as png)\n(import bmp :as bmp)\n(import gif :as gif)\n(import webp_lossless :as webp)\n(import media_frame :as mf)\n(import media_decode :as m)\n"
           (cat "(let* ((ml (m/wasm32-default-limits)) "
                "(ej (match (m/decode-image (cat (bytes-byte 255) (bytes-byte 216) (bytes-byte 255) \"x\") ml) ((res/Ok _) \"bad\") ((res/Err e) e))) "
-               "(im2 (match (img/image-make 2 2 4 8 (u8-vec-make 16 150)) ((res/Ok x) x) ((res/Err _) (error \"im2\")))) "
-               "(rb (match (bmp/bmp-encode im2) ((res/Ok s) (match (m/decode-image-raster-limits-only s ml) ((res/Ok f) (str (mf/frame-width f))) ((res/Err e) e))) ((res/Err e) e))) "
-               "(rg (match (gif/gif-encode im2) ((res/Ok s) (match (m/decode-image-raster-limits-only s ml) ((res/Ok f) (str (mf/frame-width f))) ((res/Err e) e))) ((res/Err e) e))) "
-               "(rw (match (webp/webp-lossless-encode im2) ((res/Ok s) (match (m/decode-image-raster-limits-only s ml) ((res/Ok f) (str (mf/frame-width f))) ((res/Err e) e))) ((res/Err e) e))) "
+               "(im2 (match (img/image-make 2 2 4 8 (u8-vec-set (u8-vec-make 16 150) 0 42)) ((res/Ok x) x) ((res/Err _) (error \"im2\")))) "
+               "(fhash (lambda ((f mf/Frame)) (cat (str (mf/frame-width f)) \"x\" (str (mf/frame-height f)) \":\" (psha (bytes-from-tvec (mf/frame-buffer f 0) 0 (u8-vec-len (mf/frame-buffer f 0))))))) "
+               "(rb (match (bmp/bmp-encode im2) ((res/Ok s) (match (m/decode-image-raster-limits-only s ml) ((res/Ok f) (fhash f)) ((res/Err e) e))) ((res/Err e) e))) "
+               "(rg (match (gif/gif-encode im2) ((res/Ok s) (match (m/decode-image-raster-limits-only s ml) ((res/Ok f) (fhash f)) ((res/Err e) e))) ((res/Err e) e))) "
+               "(rw (match (webp/webp-lossless-encode im2) ((res/Ok s) (match (m/decode-image-raster-limits-only s ml) ((res/Ok f) (fhash f)) ((res/Err e) e))) ((res/Err e) e))) "
                "(rt (match (img/image-make 8 5 4 8 (u8-vec-make 160 180)) ((res/Err e) e) "
                "((res/Ok im) (match (png/png-encode im) ((res/Err e) e) "
                "((res/Ok enc) (match (m/thumbnail enc 4 4 ml) ((res/Err e) e) "
-               "((res/Ok tf) (cat (str (mf/frame-width tf)) \"x\" (str (mf/frame-height tf)) \":\" "
-               "(bytes-from-tvec (mf/frame-buffer tf 0) 0 48)))))))))) "
+               "((res/Ok tf) (fhash tf))))))))) "
                "(cat ej \"|\" rb \"|\" rg \"|\" rw \"|\" rt))")
-          "30a27966bbc7ae34f3f653334965ce14af4fbb476ddd0c68c8b179f3c91f313a")
+          "9a0981a4d1f442c5b0bfdb30b1ac6e5487b3499e7467f0f958413f2b701e42c1")
     (list "media_wasm_soak"
           "(import result :as res)\n(import media_frame :as mf)\n(import media_yuv :as my)\n(import media_lut :as ml)\n(import media_resize :as mr)\n(import media_pipeline :as mp)\n"
           (cat "(let* ((fl (mf/frame-limits 4096 4096 8388608 33554432)) (pl (mf/pipeline-limits 67108864 4294967296)) "
-               "(by (u8-vec-make 65536 160)) (bvu (u8-vec-make 32768 140)) "
-               "(f0 (mf/frame-make 256 256 'nv21 (pu8v2 by bvu) (vec (mf/plane-make 0 0 256 1 256 256 1) (mf/plane-make 1 0 256 2 128 128 2)) fl)) "
+               "(by (u8-vec-make 1048576 160)) (bvu (u8-vec-make 524288 140)) "
+               "(f0 (mf/frame-make 1024 1024 'nv21 (pu8v2 by bvu) (vec (mf/plane-make 0 0 1024 1 1024 1024 1) (mf/plane-make 1 0 1024 2 512 512 2)) fl)) "
                "(st (match (mp/preset-stages \"warm-film\" 7) ((res/Ok s) s) ((res/Err _) nil))) "
-               "(sp (mp/pipe-spec (mp/OrderGradeThenResize) (my/YuvLibyuvBt601) (res/Some (ml/lut-g5-reference-33)) st (mp/DoResize 160 120 (mr/ResizeArea))))) "
+               "(sp (mp/pipe-spec (mp/OrderGradeThenResize) (my/YuvLibyuvBt601) (res/Some (ml/lut-g5-reference-33)) st (mp/DoResize 640 480 (mr/ResizeArea))))) "
                "(match f0 ((res/Err e) e) "
-               "((res/Ok f) (let* ((step (lambda ((acc str)) (match (mp/pipeline-run f sp fl pl) ((res/Err e) e) ((res/Ok o) (psha (cat acc (bytes-from-tvec (mf/frame-buffer o 0) 0 128)))))))) "
-               "(step (step (step (step (step (step (step (step \"soak\"))))))))))))")
-          "f8919b691e15067110f105cdfb693e11bf4bd31f57ad4198a649029e9402593a")))
+               "((res/Ok f) (let* ((step (lambda ((acc str)) (match (mp/pipeline-run f sp fl pl) ((res/Err e) e) ((res/Ok o) (psha (cat acc (bytes-from-tvec (mf/frame-buffer o 0) 0 256)))))))) "
+               "(step (step (step (step \"soak1m\"))))))))")
+          "8cc8134514f552f18f03b65f97ae23a559c8ad8212685046d8263301336a4df2")))
 
 ;; All 17 promoted Wasm32 parity probes.
 (def- promoted-probes () -> (list (list str))
@@ -358,9 +358,11 @@
            (f-cells (if (= f-nat 0)
                       (run-probe-cells alien tmp js node-st bun-st tag wasi-src web-src want (wasm-cells))
                       0))
-           (_ (if (= (+ f-nat f-cells) 0)
-                (print (cat "[PASS] " want))
-                nil)))
+           (both-ok (and (equal (car node-st) "ok") (equal (car bun-st) "ok")))
+           (_ (cond
+                ((> (+ f-nat f-cells) 0) nil)
+                (both-ok (print (cat "[PASS] " want)))
+                (t (print (cat "[SKIP] wasm32 runtime parity " tag ": one or more JS engines absent (build-only verified)"))))))
       (+ (+ f-nat f-cells) (run-all-probes alien tmp js node-st bun-st (cdr ps))))))
 
 ;; Checks an explicit engine binary path against its pinned version.
