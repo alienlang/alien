@@ -219306,19 +219306,23 @@ TG U2 ^ !TG0 xA8w
                   (fx>= (xa-be-a64-minos-major (if (pairp mo) (xa-nth-safe 4 mo) nil)) 16))
                  (t nil))))))))))
 
-;; Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), last flag wins, else `nil`.
+;; Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), skipping value-taking object flags;
+;; last flag wins, else `nil`.
 (def xa-be-a64-cli-lse-after-dd-p (argv seen-dd mode)
   (if (not (pairp argv))
     mode
-    (let ((a (car argv)))
+    (let ((a (car argv))
+          (rest (cdr argv)))
       (cond
-        ((and seen-dd (equal a "--a64-lse"))
-         (xa-be-a64-cli-lse-after-dd-p (cdr argv) t 'on))
-        ((and seen-dd (equal a "--no-a64-lse"))
-         (xa-be-a64-cli-lse-after-dd-p (cdr argv) t 'off))
-        ((equal a "--")
-         (xa-be-a64-cli-lse-after-dd-p (cdr argv) t mode))
-        (t (xa-be-a64-cli-lse-after-dd-p (cdr argv) seen-dd mode))))))
+        ((not seen-dd)
+         (xa-be-a64-cli-lse-after-dd-p rest (equal a "--") mode))
+        ((equal a "--a64-lse")
+         (xa-be-a64-cli-lse-after-dd-p rest t 'on))
+        ((equal a "--no-a64-lse")
+         (xa-be-a64-cli-lse-after-dd-p rest t 'off))
+        ((xa-ffi-cli-obj-val-flag-p a)
+         (if (pairp rest) (xa-be-a64-cli-lse-after-dd-p (cdr rest) t mode) mode))
+        (t (xa-be-a64-cli-lse-after-dd-p rest t mode))))))
 
 ;; Return `'on`, `'off`, or `nil` based on `--a64-lse` / `--no-a64-lse` after `--` in compiler process argv.
 (def xa-be-a64-cli-lse-p () (!io !try)
@@ -241841,6 +241845,7 @@ TG U2 ^ !TG0 xA8w
       ("rt_wasm_memory_grow"
        (list (list 127)
          (xa-be-wasm-asm nil
+           (lget 0) (i64 65536) (op 86) (if 64) (i64 -1) (ret) (end)
            (lget 0) (op 167) (mgrow) (ltee 1) (i32 -1) (op 71)
            (if 64) (msize) (op 173) (xa-be-wasm-sync-memlim) (end)
            (lget 1) (op 172))))
@@ -246675,6 +246680,15 @@ TG U2 ^ !TG0 xA8w
       ((or (fx= fop 46) (fx= fop 47) (fx= fop 49)) (cons (list 50) body))
       (t body))))
 
+;; True when reversed block body `body` contains any data payload op (anything other than label/align8/align16).
+(def- xa-be-wasm-body-has-payload-p (body)
+  (if (null body)
+    nil
+    (let ((op (car (car body))))
+      (if (or (fx= op 0) (fx= op 50) (fx= op 51))
+        (xa-be-wasm-body-has-payload-p (cdr body))
+        t))))
+
 ;; Split normalized data IR into atomic `(list labels insts)` blocks, keeping `rt_static_roots_start..end` contiguous.
 ;; Fails closed if any data payload appears without a preceding label.
 (def xa-be-wasm-split-data-blocks (ins al lbls body in-roots acc)
@@ -246693,12 +246707,15 @@ TG U2 ^ !TG0 xA8w
                (cons (list lbls1 (xa-be-wasm-finalize-blk al body1)) acc))
              (xa-be-wasm-split-data-blocks (cdr ins) al lbls1 body1 t acc))))
         ((or (fx= op 50) (fx= op 51))
-         (if (pairp body)
-           (if (null lbls)
-             (error "xa-be-wasm-split-data-blocks: unlabeled data item")
-             (xa-be-wasm-split-data-blocks (cdr ins) (list x) nil nil nil
-               (cons (list lbls (xa-be-wasm-finalize-blk al body)) acc)))
-           (xa-be-wasm-split-data-blocks (cdr ins) (cons x al) lbls body nil acc)))
+         (cond
+           ((xa-be-wasm-body-has-payload-p body)
+            (if (null lbls)
+              (error "xa-be-wasm-split-data-blocks: unlabeled data item")
+              (xa-be-wasm-split-data-blocks (cdr ins) (list x) nil nil nil
+                (cons (list lbls (xa-be-wasm-finalize-blk al body)) acc))))
+           ((pairp body)
+            (xa-be-wasm-split-data-blocks (cdr ins) al lbls (cons x body) nil acc))
+           (t (xa-be-wasm-split-data-blocks (cdr ins) (cons x al) lbls body nil acc))))
         ((fx= op 0)
          (let ((nm (nth 1 x)))
            (cond
@@ -246707,7 +246724,7 @@ TG U2 ^ !TG0 xA8w
                 (error "xa-be-wasm-split-data-blocks: unlabeled data item")
                 (let ((acc1 (if (pairp lbls) (cons (list lbls (xa-be-wasm-finalize-blk al body)) acc) acc)))
                   (xa-be-wasm-split-data-blocks (cdr ins) (if (pairp body) nil al) (list nm) (list x) t acc1))))
-             ((and (pairp body) (not (fx= (car (car body)) 0)))
+             ((xa-be-wasm-body-has-payload-p body)
               (if (null lbls)
                 (error "xa-be-wasm-split-data-blocks: unlabeled data item")
                 (xa-be-wasm-split-data-blocks (cdr ins) nil (list nm) (list x) nil
@@ -328576,7 +328593,8 @@ TG U2 ^ !TG0 xA8w
   (or (xa-str-in nm "t" "nil" "quote" "quasiquote" "unquote" "unquote-splicing" "if" "cond" "let" "let*" "progn")
       (xa-str-in nm "begin" "and" "or" "not" "lambda" "case" "match" "bind" "values")))
 
-;; Collect top-level (non-module) public def/struct/data/type names defined in a unit into a list of lowercase strings.
+;; Collect top-level (non-module) public def/struct/data/type/defmacro names defined in a unit into a list of lowercase
+;; strings; macro names let a sibling's macro-time use of this unit's macro force the full prelude.
 (def xa-xao-collect-pub-defs (forms acc)
   (if (null (pairp forms))
     (if (null acc) nil (xa-avl-keys-stk (list acc) nil))
@@ -328606,6 +328624,8 @@ TG U2 ^ !TG0 xA8w
                   (or (symbolp (nth 1 f)) (and (pairp (nth 1 f)) (symbolp (car (nth 1 f))))))
              (let ((tn (nth 0 (xa-parse-type-hdr (nth 1 f) "Type error"))))
                (xa-xao-collect-pub-defs (cdr forms) (xa-avl-put (cat "@t:" tn) t (xa-avl-put tn t acc)))))
+            ((and (equal hn "defmacro") (symbolp (nth 1 f)))
+             (xa-xao-collect-pub-defs (cdr forms) (xa-avl-put (string-downcase (str (nth 1 f))) t acc)))
             (t (xa-xao-collect-pub-defs (cdr forms) acc))))
         (xa-xao-collect-pub-defs (cdr forms) acc)))))
 
@@ -328670,19 +328690,22 @@ TG U2 ^ !TG0 xA8w
          ;; (only units with `(module ...)` forms can hold them, and only those module-expand cleanly in isolation).
          (cond
            ((null tmacs0)
-            (list (list 'xao-unit-pre types mods nil nil nil pub-defs (if hasm (car (xa-xao-priv-mac-ext-refs u0 types-avl)) nil))))
+            (let ((pmr (if hasm (xa-xao-priv-mac-ext-refs u0 types-avl) (cons nil nil))))
+              (list (list 'xao-unit-pre types mods nil nil (cdr pmr) pub-defs (car pmr)))))
            ((not (null (xa-xao-macgen-set tmacs0 nil))) (list (list 'xao-unit-pre types mods t nil t pub-defs nil)))
            (t
-            (let* ((mmap0 (xa-xao-index-mac-map tmacs0 nil))
+            (let* ((pmr (if hasm (xa-xao-priv-mac-ext-refs u0 types-avl) (cons nil nil)))
+                   (mmap0 (xa-xao-index-mac-map tmacs0 nil))
                    (todo0 (xa-xao-seed-mac-syms tmacs0 hmap tmap nil))
-                   (helpers0 (xa-xao-reach-all todo0 hmap tmap mmap0 (cons nil nil) (cons nil nil) nil nil))
-                   (ext0 (xa-xao-collect-mac-type-ext-refs tmacs0 hmap tmap
-                           (xa-xao-collect-todo-ext-refs todo0 hmap tmap mmap0 nil)))
-                   (ext-refs (xa-append-fast (xa-xao-collect-helpers-ext-refs helpers0 hmap tmap mmap0 ext0)
-                               (if hasm (car (xa-xao-priv-mac-ext-refs u0 types-avl)) nil)))
+                   (rr0 (xa-xao-reach-all-ext todo0 hmap tmap mmap0 (cons nil nil) (cons nil nil) nil nil nil (car p1)))
+                   (helpers0 (car rr0))
+                   (ext0 (xa-xao-collect-mac-type-ext-refs tmacs0 hmap tmap (cdr rr0)))
+                   (ext-refs (xa-append-fast (xa-xao-collect-helpers-ext-refs helpers0 hmap tmap mmap0 ext0) (car pmr)))
                    (pal (xa-xao-collect-pub-aliases helpers0 pub-raw nil nil))
                    (items (xa-xao-wrap-pre-items (xa-append-fast helpers0 tmacs0) nil)))
-              (list (list 'xao-unit-pre types mods t (xa-append-fast items (cdr pal)) nil pub-defs ext-refs))))))))))
+              (if (cdr pmr)
+                (list (list 'xao-unit-pre types mods t nil t pub-defs nil))
+                (list (list 'xao-unit-pre types mods t (xa-append-fast items (cdr pal)) nil pub-defs ext-refs)))))))))))
 
 ;;; xa_comp_mod_macro.aln -- Pure native multi-step defmacro expander (zero VM, --caps none xa-jit-sandbox)
 ;;; (split from src/xa_comp_mod.aln, Wave R4a)
@@ -331691,7 +331714,7 @@ TG U2 ^ !TG0 xA8w
                (pmacs (xa-xao-collect-unit-priv-macs um0 uid mod-exps rmap nil))
                (mmap (xa-xao-index-mac-map pmacs nil))
                (todo (xa-xao-seed-mac-syms pmacs hmap tmap nil))
-               (h0 (xa-xao-reach-all todo hmap tmap mmap (cons nil nil) (cons nil nil) nil nil))
+               (h0 (car (xa-xao-reach-all-ext todo hmap tmap mmap (cons nil nil) (cons nil nil) nil nil nil rmap)))
                (blocked (and (null force) (xa-xao-has-pending-sib-p h0 uid pending))))
           (if blocked
             (xa-xao-pass1b-wave (cdr uinfos) pub-rmap0 hmap tmap pub-raw pending force (xa-avl-put (str uid) t pend-acc) chg (cons ui acc))
@@ -331746,8 +331769,9 @@ TG U2 ^ !TG0 xA8w
          (fin (xa-xao-pass1b-finish uinfos1 pub-rmap nil)))
     (cons (car fin) (xa-append-fast (reverse uinfo-acc) (cdr fin)))))
 
-;; Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s.
-(def xa-xao-collect-priv-ext-helpers (uinfos rmaps hmap tmap seen acc)
+;; Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s, expanding sibling
+;; exported macros (`emmap`) a private macro's helpers call while being defined.
+(def xa-xao-collect-priv-ext-helpers (uinfos rmaps hmap tmap emmap seen acc)
   (if (null uinfos)
     acc
     (let* ((ui (car uinfos))
@@ -331758,17 +331782,17 @@ TG U2 ^ !TG0 xA8w
            (rmap (if (null rhit) nil (cdr rhit)))
            (pmacs (xa-xao-collect-unit-priv-macs um uid mod-exps rmap nil)))
       (if (null pmacs)
-        (xa-xao-collect-priv-ext-helpers (cdr uinfos) rmaps hmap tmap seen acc)
-        (let* ((mmap (xa-xao-index-mac-map pmacs nil))
+        (xa-xao-collect-priv-ext-helpers (cdr uinfos) rmaps hmap tmap emmap seen acc)
+        (let* ((mmap (xa-xao-merge-avl (xa-xao-index-mac-map pmacs nil) emmap))
                (todo (xa-xao-seed-mac-syms pmacs hmap tmap nil))
-               (h0 (xa-xao-reach-all todo hmap tmap mmap (cons nil nil) (cons nil nil) nil nil))
+               (h0 (car (xa-xao-reach-all-ext todo hmap tmap mmap (cons nil nil) (cons nil nil) nil nil nil rmap)))
                (sib-h (xa-xao-filter-other-uid h0 uid nil))
                (dd (xa-xao-dedup-tagged-helpers sib-h seen nil)))
-          (xa-xao-collect-priv-ext-helpers (cdr uinfos) rmaps hmap tmap (car dd)
+          (xa-xao-collect-priv-ext-helpers (cdr uinfos) rmaps hmap tmap emmap (car dd)
             (xa-append-fast acc (cdr dd))))))))
 
-;; Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers) in one unit,
-;; plus whether the unit has an unqualified `(import M)` alongside non-empty references; returns `(cons ext-refs need-full)`.
+;; Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers and reached
+;; local macros) in one unit, plus whether full-prelude extraction is required; returns `(cons ext-refs need-full)`.
 (def xa-xao-priv-mac-ext-refs (u0 types-avl)
   (let* ((um0 (xa-expand-modules-with-mods-opt u0 types-avl nil t))
          (mod-exps (xa-xao-unit-mod-exports u0 nil))
@@ -331780,11 +331804,12 @@ TG U2 ^ !TG0 xA8w
       (cons nil nil)
       (let* ((mmap (xa-xao-index-mac-map pmacs nil))
              (todo (xa-xao-seed-mac-syms pmacs hmap tmap nil))
-             (helpers (xa-xao-reach-all todo hmap tmap mmap (cons nil nil) (cons nil nil) nil nil))
-             (ext0 (xa-xao-collect-mac-type-ext-refs pmacs hmap tmap
-                     (xa-xao-collect-todo-ext-refs todo hmap tmap mmap nil)))
+             (rr (xa-xao-reach-all-ext todo hmap tmap mmap (cons nil nil) (cons nil nil) nil nil nil nil))
+             (helpers (car rr))
+             (ext0 (xa-xao-collect-mac-type-ext-refs pmacs hmap tmap (cdr rr)))
              (ext-refs (xa-xao-collect-helpers-ext-refs helpers hmap tmap mmap ext0))
-             (need-full (and (not (null ext-refs)) (xa-xao-unit-has-unqual-import-stk (list u0)))))
+             (need-full (or (not (null (xa-xao-macgen-set pmacs nil)))
+                            (and (not (null ext-refs)) (xa-xao-unit-has-unqual-import-stk (list u0))))))
         (cons ext-refs need-full)))))
 
 ;; Tail-recursively test whether a unit contains any unqualified `(import M)` (without `:as` alias).
@@ -331890,10 +331915,34 @@ TG U2 ^ !TG0 xA8w
          (xa-xao-filter-tagged-data-syms (xa-umac-all-syms-loop (list hbody) nil) hmap rsyms)))
       (t nil))))
 
-;; Transitive reachability closure across all XAO units collecting every helper and type needed by exported macros.
-(def xa-xao-reach-all (todo hmap tmap mmap vseen tseen mseen facc)
+;; Record an unresolved type reference into `ext` unless it is a builtin type name.
+(def- xa-xao-ext-put-type (nm ext)
+  (if (xa-str-in nm "i64" "f64" "bool" "str" "sym" "any" "vec" "list" "map" "pair" "pvec" "slice" "fn")
+    ext
+    (xa-avl-put nm t ext)))
+
+;; Record an unresolved value reference into `ext` unless it is a non-overridable special form.
+(def- xa-xao-ext-put-val (nm ext)
+  (if (xa-xao-special-form-p nm) ext (xa-avl-put nm t ext)))
+
+;; Tag macro body symbols as value requirements, resolving unmangled quoted names through `rmap` into `hmap` keys.
+(def- xa-xao-tag-mac-syms (syms mmap rmap acc)
+  (if (null syms)
+    acc
+    (let* ((nm (car syms))
+           (rhit (if (null rmap) nil (xa-avl-get nm rmap))))
+      (cond
+        ((null rhit) (xa-xao-tag-mac-syms (cdr syms) mmap rmap (cons (cons nil nm) acc)))
+        ((null (xa-avl-get nm mmap))
+         (xa-xao-tag-mac-syms (cdr syms) mmap rmap (cons (cons nil (string-downcase (str (cdr rhit)))) acc)))
+        (t (xa-xao-tag-mac-syms (cdr syms) mmap rmap
+             (cons (cons nil (string-downcase (str (cdr rhit)))) (cons (cons nil nm) acc))))))))
+
+;; Transitive reachability closure collecting reached helpers/types and all unresolved external refs (including symbols
+;; surfaced when expanding macros in `mmap`, resolved through `rmap`), returning `(cons helpers ext-avl)`.
+(def xa-xao-reach-all-ext (todo hmap tmap mmap vseen tseen mseen facc ext rmap)
   (if (null todo)
-    (reverse facc)
+    (cons (reverse facc) ext)
     (let* ((it (car todo))
            (is-treq (car it))
            (nm (cdr it))
@@ -331902,10 +331951,11 @@ TG U2 ^ !TG0 xA8w
         (let ((tvis (car tseen))
               (temit (cdr tseen)))
           (if (not (null (xa-avl-get nm tvis)))
-            (xa-xao-reach-all rem hmap tmap mmap vseen tseen mseen facc)
+            (xa-xao-reach-all-ext rem hmap tmap mmap vseen tseen mseen facc ext rmap)
             (let ((hit (xa-avl-get nm tmap)))
               (if (null hit)
-                (xa-xao-reach-all rem hmap tmap mmap vseen (cons (xa-avl-put nm t tvis) temit) mseen facc)
+                (xa-xao-reach-all-ext rem hmap tmap mmap vseen (cons (xa-avl-put nm t tvis) temit) mseen facc
+                  (xa-xao-ext-put-type nm ext) rmap)
                 (let* ((tagf (cdr hit))
                        (uid (car tagf))
                        (hf (cdr tagf))
@@ -331915,25 +331965,26 @@ TG U2 ^ !TG0 xA8w
                        (tseen1 (cons (xa-avl-put nm t tvis) (xa-avl-put tkey t temit)))
                        (facc1 (if already facc (cons tagf facc)))
                        (hsyms (if already nil (xa-xao-tagged-extra-syms hf hmap))))
-                  (xa-xao-reach-all (xa-rev-prepend hsyms rem) hmap tmap mmap vseen tseen1 mseen facc1))))))
+                  (xa-xao-reach-all-ext (xa-rev-prepend hsyms rem) hmap tmap mmap vseen tseen1 mseen facc1 ext rmap))))))
         (let ((vvis (car vseen))
               (vemit (cdr vseen)))
           (if (not (null (xa-avl-get nm vvis)))
-            (xa-xao-reach-all rem hmap tmap mmap vseen tseen mseen facc)
+            (xa-xao-reach-all-ext rem hmap tmap mmap vseen tseen mseen facc ext rmap)
             (let ((mhit (xa-avl-get nm mmap)))
               (if (and (not (null mhit)) (null (xa-avl-get nm mseen)))
                 (let* ((mf (cdr mhit))
-                       (msyms (xa-umac-tag-val-syms (xa-umac-all-syms-loop (list (cdr (cdr (cdr mf)))) nil) nil))
+                       (msyms (xa-xao-tag-mac-syms (xa-umac-all-syms-loop (list (cdr (cdr (cdr mf)))) nil) mmap rmap nil))
                        (dhit (xa-avl-get nm hmap))
                        (is-data (and (not (null dhit)) (pairp (cdr dhit)) (pairp (cdr (cdr dhit)))
                                      (symbolp (car (cdr (cdr dhit))))
                                      (equal (string-downcase (str (car (cdr (cdr dhit))))) "data")))
                        (todo1 (xa-rev-prepend msyms rem)))
-                  (xa-xao-reach-all (if is-data (cons it todo1) todo1) hmap tmap mmap
-                    (if is-data vseen (cons (xa-avl-put nm t vvis) vemit)) tseen (xa-avl-put nm t mseen) facc))
+                  (xa-xao-reach-all-ext (if is-data (cons it todo1) todo1) hmap tmap mmap
+                    (if is-data vseen (cons (xa-avl-put nm t vvis) vemit)) tseen (xa-avl-put nm t mseen) facc ext rmap))
                 (let ((hit (xa-avl-get nm hmap)))
                   (if (null hit)
-                    (xa-xao-reach-all rem hmap tmap mmap (cons (xa-avl-put nm t vvis) vemit) tseen mseen facc)
+                    (xa-xao-reach-all-ext rem hmap tmap mmap (cons (xa-avl-put nm t vvis) vemit) tseen mseen facc
+                      (xa-xao-ext-put-val nm ext) rmap)
                     (let* ((tagf (cdr hit))
                            (uid (car tagf))
                            (hf (cdr tagf))
@@ -331949,7 +332000,7 @@ TG U2 ^ !TG0 xA8w
                                (tseen1 (cons tvis (xa-avl-put fkey t temit)))
                                (facc1 (if already facc (cons tagf facc)))
                                (hsyms (if already nil (xa-xao-tagged-extra-syms hf hmap))))
-                          (xa-xao-reach-all (xa-rev-prepend hsyms rem) hmap tmap mmap vseen1 tseen1 mseen facc1))
+                          (xa-xao-reach-all-ext (xa-rev-prepend hsyms rem) hmap tmap mmap vseen1 tseen1 mseen facc1 ext rmap))
                         (let* ((already (not (null (xa-avl-get fkey vemit))))
                                (vseen1 (cons (xa-avl-put nm t vvis) (xa-avl-put fkey t vemit)))
                                (facc1 (if already facc (cons tagf facc)))
@@ -331958,7 +332009,11 @@ TG U2 ^ !TG0 xA8w
                                (hlex (if (and is-def (null already)) (xa-umac-bind-ps-avl (nth 2 hf) nil) nil))
                                (hsyms0 (if already nil (xa-umac-tag-val-syms (xa-umac-scan-eval-syms (xa-umac-push-lex-list hbody hlex nil) nil) nil)))
                                (hsyms (if already nil (xa-rev-prepend (xa-xao-tagged-extra-syms hf hmap) hsyms0))))
-                          (xa-xao-reach-all (xa-rev-prepend hsyms rem) hmap tmap mmap vseen1 tseen mseen facc1))))))))))))))
+                          (xa-xao-reach-all-ext (xa-rev-prepend hsyms rem) hmap tmap mmap vseen1 tseen mseen facc1 ext rmap))))))))))))))
+
+;; Transitive reachability closure across all XAO units collecting every helper and type needed by exported macros.
+(def xa-xao-reach-all (todo hmap tmap mmap vseen tseen mseen facc)
+  (car (xa-xao-reach-all-ext todo hmap tmap mmap vseen tseen mseen facc nil nil)))
 
 ;; Identify macro-generating macros (macros whose bodies mention `defmacro`) requiring pre-harvesting across units.
 (def xa-xao-macgen-set (tmacs acc)
@@ -332227,12 +332282,12 @@ TG U2 ^ !TG0 xA8w
          (priv-raw (car raw-pair))
          (pub-raw (cdr raw-pair))
          (rmaps (nth 4 p2))
-         (priv-ext-h (xa-xao-collect-priv-ext-helpers uinfos rmaps hmap tmap nil nil)))
+         (mmap0 (xa-xao-index-mac-map tmacs0 nil))
+         (priv-ext-h (xa-xao-collect-priv-ext-helpers uinfos rmaps hmap tmap mmap0 nil nil)))
     (if (and (null tmacs0) (null priv-ext-h))
       nil
-      (let* ((mmap0 (xa-xao-index-mac-map tmacs0 nil))
-             (todo0 (xa-xao-seed-mac-syms tmacs0 hmap tmap nil))
-             (helpers0a (xa-xao-reach-all todo0 hmap tmap mmap0 (cons nil nil) (cons nil nil) nil nil))
+      (let* ((todo0 (xa-xao-seed-mac-syms tmacs0 hmap tmap nil))
+             (helpers0a (car (xa-xao-reach-all-ext todo0 hmap tmap mmap0 (cons nil nil) (cons nil nil) nil nil nil pub-rmap)))
              (helpers0 (if (null priv-ext-h)
                          helpers0a
                          (cdr (xa-xao-dedup-tagged-helpers (xa-append-fast helpers0a priv-ext-h) nil nil))))
@@ -332250,7 +332305,7 @@ TG U2 ^ !TG0 xA8w
                  (tmacs1 (if (null extra-tmacs) tmacs0 (xa-append-fast tmacs0 (reverse extra-tmacs))))
                  (mmap1 (xa-xao-index-mac-map tmacs1 nil))
                  (todo1 (xa-rev-prepend al-todo (xa-xao-seed-mac-syms tmacs1 hmap tmap nil)))
-                 (helpers1a (xa-xao-reach-all todo1 hmap tmap mmap1 (cons nil nil) (cons nil nil) nil nil))
+                 (helpers1a (car (xa-xao-reach-all-ext todo1 hmap tmap mmap1 (cons nil nil) (cons nil nil) nil nil nil pub-rmap)))
                  (helpers1 (if (null priv-ext-h)
                              helpers1a
                              (cdr (xa-xao-dedup-tagged-helpers (xa-append-fast helpers1a priv-ext-h) nil nil))))

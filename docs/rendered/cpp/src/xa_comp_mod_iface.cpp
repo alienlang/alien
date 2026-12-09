@@ -6250,7 +6250,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
-/// Collect top-level (non-module) public def/struct/data/type names defined in a unit into a list of lowercase strings.
+/// Collect top-level (non-module) public def/struct/data/type/defmacro names defined in a unit into a list of lowercase
+/// strings; macro names let a sibling's macro-time use of this unit's macro force the full prelude.
 [[nodiscard]] AlVal xa_xao_collect_pub_defs(auto forms, auto acc) {
   if (al_is_null(al_is_pair(forms))) {
     if (al_is_null(acc)) {
@@ -6317,6 +6318,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         return xa_xao_collect_pub_defs(
           al_tail(forms),
           xa_avl_put(al_cat("@t:", tn), true, xa_avl_put(tn, true, acc))
+        );
+      } else if (al_equal(hn, "defmacro") && al_is_sym(al_nth(int64_t{1}, f))) {
+        return xa_xao_collect_pub_defs(
+          al_tail(forms),
+          xa_avl_put(al_string_downcase(al_str(al_nth(int64_t{1}, f))), true, acc)
         );
       } else {
         return xa_xao_collect_pub_defs(al_tail(forms), acc);
@@ -6496,6 +6502,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto tmap = al_nth(int64_t{2}, p2);
     const auto pub_raw = al_tail(al_nth(int64_t{3}, p2));
     if (al_is_null(tmacs0)) {
+      const auto pmr = al_if(al_truthy(hasm), [&]() { return xa_xao_priv_mac_ext_refs(u0, types_avl); }, [&]() { return al_cons(nullptr, nullptr); });
       return al_list(
         al_list(
           al_sym("xao-unit-pre"),
@@ -6503,17 +6510,18 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           mods,
           nullptr,
           nullptr,
-          nullptr,
+          al_tail(pmr),
           pub_defs,
-          al_if(al_truthy(hasm), [&]() { return al_head(xa_xao_priv_mac_ext_refs(u0, types_avl)); }, [&]() { return nullptr; })
+          al_head(pmr)
         )
       );
     } else if (!(al_is_null(xa_xao_macgen_set(tmacs0, nullptr)))) {
       return al_list(al_list(al_sym("xao-unit-pre"), types, mods, true, nullptr, true, pub_defs, nullptr));
     } else {
+      const auto pmr = al_if(al_truthy(hasm), [&]() { return xa_xao_priv_mac_ext_refs(u0, types_avl); }, [&]() { return al_cons(nullptr, nullptr); });
       const auto mmap0 = xa_xao_index_mac_map(tmacs0, nullptr);
       const auto todo0 = xa_xao_seed_mac_syms(tmacs0, hmap, tmap, nullptr);
-      const auto helpers0 = xa_xao_reach_all(
+      const auto rr0 = xa_xao_reach_all_ext(
         todo0,
         hmap,
         tmap,
@@ -6521,32 +6529,34 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         al_cons(nullptr, nullptr),
         al_cons(nullptr, nullptr),
         nullptr,
-        nullptr
+        nullptr,
+        nullptr,
+        al_head(p1)
       );
-      const auto ext0 = xa_xao_collect_mac_type_ext_refs(
-        tmacs0,
-        hmap,
-        tmap,
-        xa_xao_collect_todo_ext_refs(todo0, hmap, tmap, mmap0, nullptr)
-      );
+      const auto helpers0 = al_head(rr0);
+      const auto ext0 = xa_xao_collect_mac_type_ext_refs(tmacs0, hmap, tmap, al_tail(rr0));
       const auto ext_refs = xa_append_fast(
         xa_xao_collect_helpers_ext_refs(helpers0, hmap, tmap, mmap0, ext0),
-        al_if(al_truthy(hasm), [&]() { return al_head(xa_xao_priv_mac_ext_refs(u0, types_avl)); }, [&]() { return nullptr; })
+        al_head(pmr)
       );
       const auto pal = xa_xao_collect_pub_aliases(helpers0, pub_raw, nullptr, nullptr);
       const auto items = xa_xao_wrap_pre_items(xa_append_fast(helpers0, tmacs0), nullptr);
-      return al_list(
-        al_list(
-          al_sym("xao-unit-pre"),
-          types,
-          mods,
-          true,
-          xa_append_fast(items, al_tail(pal)),
-          nullptr,
-          pub_defs,
-          ext_refs
-        )
-      );
+      if (al_truthy(al_tail(pmr))) {
+        return al_list(al_list(al_sym("xao-unit-pre"), types, mods, true, nullptr, true, pub_defs, nullptr));
+      } else {
+        return al_list(
+          al_list(
+            al_sym("xao-unit-pre"),
+            types,
+            mods,
+            true,
+            xa_append_fast(items, al_tail(pal)),
+            nullptr,
+            pub_defs,
+            ext_refs
+          )
+        );
+      }
     }
   }
 }
