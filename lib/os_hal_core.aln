@@ -50,6 +50,7 @@
     devcaprecord-with-owner-dom devcaprecord-with-owner-gen devcaprecord-with-op-mask
     DevInstalled make-devinstalled devinstalled-p devinstalled-slot-id devinstalled-slot-epoch
     devinstalled-kind devinstalled-target-dom devinstalled-target-gen devinstalled-base devinstalled-len
+    devinstalled-perm
     HalRetire make-halretire halretire-p halretire-slot-id halretire-slot-epoch halretire-group halretire-ticket
     halretire-iovas halretire-aliases halretire-barrier halretire-held
     HalReg halreg-p halreg-boot halreg-now-ms halreg-power-latch halreg-seq halreg-installed halreg-retiring
@@ -278,7 +279,7 @@
   ;; 2 IOVA mapping, 3 CPU alias of a kernel NIC ring; target-dom and target-gen name the domain whose address
   ;; space holds it (the driver for kind 3, the slot holder otherwise).
   (struct DevInstalled
-    (slot-id i64) (slot-epoch i64) (kind i64) (target-dom i64) (target-gen i64) (base i64) (len i64))
+    (slot-id i64) (slot-epoch i64) (kind i64) (target-dom i64) (target-gen i64) (base i64) (len i64) (perm i64))
 
   ;; Frames of one swept slot epoch awaiting retirement: the IOTLB invalidation ticket of its sweep, the IOVA
   ;; mappings whose ranges stay reserved until that barrier, the CPU aliases still to be shot down, whether the
@@ -440,6 +441,9 @@
             ((and (fx> pid 0) (not (and (fx= (devcaprecord-dev-id p) (devcaprecord-dev-id c))
                                         (fx= (devcaprecord-win-index p) (devcaprecord-win-index c)))))
              (no g "ERR_ARG"))
+            ((and (or (fx= (devcaprecord-dev-class c) 18) (fx= (devcaprecord-owner-dom c) 37))
+                  (fx= (devcaprecord-cap-kind c) 3))
+             (no g "ERR_KIND"))
             ((not (equal (owner-refusal g c) "")) (no g (owner-refusal g c)))
             ((and (fx> pid 0) (or (kernel-dma-p p) (not (derive-ok g p c)))) (no g "ERR_RIGHTS"))
             (t (ok (halreg-with-slots g (put (halreg-slots g) (devcaprecord-slot-id c) c)) nil)))))
@@ -921,6 +925,7 @@
             ((not (and (fx= dom (devcaprecord-owner-dom c)) (fx= (installreq-caller-gen q) (devcaprecord-owner-gen c))
                        (fx= (installreq-caller-gen q) (hal-dom-gen g dom)) (or (fx= dom 1) (fx= dom (halgroup-dom gr)))))
              "ERR_PRINCIPAL")
+            ((and (or (fx= (devcaprecord-dev-class c) 18) (fx= dom 37)) (fx>= k 2)) "ERR_KIND")
             ((and (fx= k 3) (not (fx= (installreq-target-dom q) (halgroup-dom gr)))) "ERR_PRINCIPAL")
             ((and (fx= k 3) (not (fx= (installreq-target-gen q) (hal-dom-gen g (installreq-target-dom q))))) "ERR_STALE")
             ((and (fx= k 1) (fx> (vbind-phys (halreg-vbinds g) (haldev-dev-id d) (installreq-base q)) 0)) "ERR_STATE")
@@ -935,7 +940,7 @@
       (make-devinstalled (installreq-slot-id q) (installreq-slot-epoch q) k
                          (if (fx= k 3) (installreq-target-dom q) (installreq-caller-dom q))
                          (if (fx= k 3) (installreq-target-gen q) (installreq-caller-gen q))
-                         (installreq-base q) (if (fx= k 1) 1 (installreq-len q)))))
+                         (installreq-base q) (if (fx= k 1) 1 (installreq-len q)) (installreq-perm q))))
 
   ;; Install under InstallLock[group]: the group's admission claim (RUNNING only), live epochs and a principal
   ;; allowed by V4c, Root 2 and the kind's root (Root 3 MMIO, Root 4 vector, Root 5 IOVA; the kernel NIC slot,
