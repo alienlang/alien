@@ -673,16 +673,17 @@
               ((res/Err e) (res/Err (dbt/db-err-msg e)))))))
         (t (res/Ok ddb)))))
 
-  ;; Apply retained log entries [i..hi] to DiskDb in index order, stopping on the first storage/decode error.
-  (def- apply-range-to-diskdb ((ddb stor/DiskDb) (lg (map i64 RaftLogRec)) (i i64) (hi i64))
-      -> (res/Result stor/DiskDb str) (!fs !try)
+  ;; Apply retained log entries [i..hi] to DiskDb in index order, returning #(ddb-latest last-applied-idx had-err)
+  ;; so a mid-batch failure preserves every already-committed DiskDb handle and applied prefix.
+  (def- apply-range-to-diskdb ((ddb stor/DiskDb) (lg (map i64 RaftLogRec)) (i i64) (hi i64) (last-ok i64))
+      -> (tuple stor/DiskDb i64 bool) (!fs !try)
     (cond
-      ((fx> i hi) (res/Ok ddb))
-      ((not (has lg i)) (apply-range-to-diskdb ddb lg (fx+ i 1) hi))
+      ((fx> i hi) (vec ddb last-ok nil))
+      ((not (has lg i)) (apply-range-to-diskdb ddb lg (fx+ i 1) hi i))
       (t
        (match (apply-rec-to-diskdb ddb (get lg i))
-         ((res/Err e) (res/Err e))
-         ((res/Ok ddb1) (apply-range-to-diskdb ddb1 lg (fx+ i 1) hi))))))
+         ((res/Err _) (vec ddb last-ok t))
+         ((res/Ok ddb1) (apply-range-to-diskdb ddb1 lg (fx+ i 1) hi i))))))
 
   ;; Reply RAFT-ST-ERR to every pending client write in [i..hi] when state-machine application fails.
   (def- fail-apply-writes ((pw (map i64 PendWrite)) (i i64) (hi i64) (hint i64)) -> (map i64 PendWrite) !actors
@@ -707,21 +708,31 @@
          (notify-applied-writes ns (del pw i) (fx+ i 1) hi)))))
 
   ;; Apply committed entries (applied-idx .. commit-idx] to DiskDb, persist raft_meta.bin once per batch (not per
-  ;; entry), then notify writers; an apply error fails closed without advancing applied-idx or replying OK.
+  ;; entry), then notify writers; a partial apply error keeps the committed prefix's DiskDb handle and fails only
+  ;; the unapplied tail without advancing applied-idx past the last committed entry.
   (def- apply-committed-loop ((ns NodeState)) -> NodeState (!fs !try !actors)
     (let ((aidx (nodestate-applied-idx ns))
           (cidx (nodestate-commit-idx ns)))
       (if (fx>= aidx cidx)
         ns
-        (match (apply-range-to-diskdb (nodestate-ddb ns) (nodestate-log ns) (fx+ aidx 1) cidx)
-          ((res/Err _)
-           (nodestate-with-pend-w ns (fail-apply-writes (nodestate-pend-w ns) (fx+ aidx 1) cidx (nodestate-leader-id ns))))
-          ((res/Ok ddb1)
-           (if (not (save-raft-meta (nodestate-dir ns) (nodestate-term ns) (nodestate-voted-for ns)
-                                    (nodestate-snap-idx ns) (nodestate-snap-term ns) cidx))
-             (nodestate-with-ddb ns ddb1)
-             (let ((pw1 (notify-applied-writes ns (nodestate-pend-w ns) (fx+ aidx 1) cidx)))
-               (nodestate-with-ddb (nodestate-with-applied-idx (nodestate-with-pend-w ns pw1) cidx) ddb1))))))))
+        (let* ((res (apply-range-to-diskdb (nodestate-ddb ns) (nodestate-log ns) (fx+ aidx 1) cidx aidx))
+               (ddb1 (vec-ref res 0))
+               (last-ok (vec-ref res 1))
+               (had-err (vec-ref res 2))
+               (ns1 (nodestate-with-ddb ns ddb1))
+               (ns2
+                 (cond
+                   ((fx<= last-ok aidx) ns1)
+                   ((not (save-raft-meta (nodestate-dir ns1) (nodestate-term ns1) (nodestate-voted-for ns1)
+                                         (nodestate-snap-idx ns1) (nodestate-snap-term ns1) last-ok))
+                    ns1)
+                   (t
+                    (let ((pw1 (notify-applied-writes ns1 (nodestate-pend-w ns1) (fx+ aidx 1) last-ok)))
+                      (nodestate-with-applied-idx (nodestate-with-pend-w ns1 pw1) last-ok))))))
+          (if had-err
+            (nodestate-with-pend-w ns2 (fail-apply-writes (nodestate-pend-w ns2) (fx+ last-ok 1) cidx
+                                                          (nodestate-leader-id ns2)))
+            ns2)))))
 
   ;; Fail all pending client writes and reads with NOT_LEADER when stepping down.
   (def- fail-pending-clients ((ns NodeState) (hint i64)) -> NodeState !actors
@@ -1428,22 +1439,24 @@
               (match (load-raft-log ndir sidx stm)
                 ((res/Err msg) (progn (print-err (cat "node " (str node-id) " log err: " msg)) 4))
                 ((res/Ok lrec)
-                 (let ((ns0 (make-nodestate node-id ports ndir ddb tm vf 'follower -1
-                                            (vec-ref lrec 0) (vec-ref lrec 1) (vec-ref lrec 2)
-                                            sidx stm aidx aidx (map) (map) (map) (map) 0 0 (map) (map) nil))
-                       (lres (net/acr-tcp-listen-opt (vec-ref ports node-id))))
-                   (if (null lres)
-                     (progn (print-err (cat "node " (str node-id) " tcp listen failed")) 2)
-                     (let* ((lfd (car lres))
-                            (core-pid (spawn core-actor-loop (list ns0)))
-                            (_tkr (spawn ticker-actor-loop (list core-pid)))
-                            (pid-s (let ((r (xa-try (lambda () (sys-readlink "/proc/self")))))
-                                     (if (and (vecp r) (eq (vec-ref r 0) 'ok) (stringp (vec-ref r 1)))
-                                       (vec-ref r 1)
-                                       "0"))))
-                       (print (cat "READY " pid-s))
-                       (accept-loop lfd core-pid)
-                       0))))))))))))
+                 (if (or (fx< tm 0) (fx< sidx 0) (fx< aidx sidx) (fx< (vec-ref lrec 1) aidx))
+                   (progn (print-err (cat "node " (str node-id) " log err: raft_meta.bin/raft_log.bin index mismatch")) 4)
+                   (let ((ns0 (make-nodestate node-id ports ndir ddb tm vf 'follower -1
+                                              (vec-ref lrec 0) (vec-ref lrec 1) (vec-ref lrec 2)
+                                              sidx stm aidx aidx (map) (map) (map) (map) 0 0 (map) (map) nil))
+                         (lres (net/acr-tcp-listen-opt (vec-ref ports node-id))))
+                     (if (null lres)
+                       (progn (print-err (cat "node " (str node-id) " tcp listen failed")) 2)
+                       (let* ((lfd (car lres))
+                              (core-pid (spawn core-actor-loop (list ns0)))
+                              (_tkr (spawn ticker-actor-loop (list core-pid)))
+                              (pid-s (let ((r (xa-try (lambda () (sys-readlink "/proc/self")))))
+                                       (if (and (vecp r) (eq (vec-ref r 0) 'ok) (stringp (vec-ref r 1)))
+                                         (vec-ref r 1)
+                                         "0"))))
+                         (print (cat "READY " pid-s))
+                         (accept-loop lfd core-pid)
+                         0)))))))))))))
 
   ;; CLI entrypoint parsing --node-id N --ports p0,p1,p2 --dir <dir> and running the node server.
   (def raft-tcp-node-main ((args (list str))) -> i64 (!io !fs !fs-ro !try !actors)

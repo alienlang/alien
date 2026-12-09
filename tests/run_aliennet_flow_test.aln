@@ -933,6 +933,63 @@
                   "Opus L2: 4 informational 1xx heads wait, 5th fails ERR_NET_PROTO" ok)))
     ok))
 
+;; Test 12: deep audit regressions: op-fence revocation checks in F1b-result, F2-result, and F5a-read.
+(def- test-audit-flow-regressions () -> bool !io
+  (let* ((ok t)
+         (st0 (boot-demo-t2h))
+         (kt0 (fl/flow-key-table-new))
+         (slot-id (find-dom-flow-slot (map-keys (cs/netbrokerstate-slots st0))
+                                      (cs/netbrokerstate-slots st0) 6))
+         (caller (caller-for st0 6))
+         (cid7 (demo-photo-7-cid))
+         ;; 1a. Quarantine PENDING while FsPreflight is in flight -> F1b-result fails quarantined with 0 keys.
+         (a1 (advance-to-f1b st0 kt0 slot-id (demo-nonce-1) (demo-tls-seed) ""))
+         (a2 (fl/flow-f1b-begin (fl/flowstepresult-broker a1) (fl/flowstepresult-keys a1) (req-ctx a1)))
+         (st-q1 (cs/net-broker-with-quar (fl/flowstepresult-broker a2) (cs/NET-QUAR-PENDING) "audit" nil))
+         (a3q (fl/flow-f1b-result st-q1 (fl/flowstepresult-keys a2)
+                                  (req-ctx a2) (abi/FsPreflightOk (demo-preflight 1000 cid7))))
+         (ok (chk (and (not (null (fl/flowstepresult-outcome a3q)))
+                       (net-err-clean-p (abi/netoutcome-res (req-out a3q)))
+                       (equal (abi/netoutcome-code (req-out a3q)) "quarantined")
+                       (fx= (fl/flow-key-table-count (fl/flowstepresult-keys a3q) 6
+                                                     (cs/netcaller-domain-gen caller)) 0))
+                  "F1b-result fails closed (quarantined, 0 keys) under quarantine PENDING" ok))
+         ;; 1b. Op retired via core/net-close while FsPreflight is in flight -> F1b-result fails ERR_PERM with 0 keys.
+         (ctx-a2 (req-ctx a2))
+         (st-cl1 (cs/netcallresult-state (core/net-close (fl/flowstepresult-broker a2) caller
+                                                         (fl/flowctx-handle ctx-a2) (fl/flowctx-handle-gen ctx-a2))))
+         (a3c (fl/flow-f1b-result st-cl1 (fl/flowstepresult-keys a2)
+                                  ctx-a2 (abi/FsPreflightOk (demo-preflight 1000 cid7))))
+         (ok (chk (and (not (null (fl/flowstepresult-outcome a3c)))
+                       (net-err-clean-p (abi/netoutcome-res (req-out a3c)))
+                       (equal (abi/netoutcome-code (req-out a3c)) "ERR_PERM")
+                       (fx= (fl/flow-key-table-count (fl/flowstepresult-keys a3c) 6
+                                                     (cs/netcaller-domain-gen caller)) 0))
+                  "F1b-result fails closed (ERR_PERM, 0 keys) after core/net-close op cancellation" ok))
+         ;; 2. Revocation while FsOpen is in flight -> F2-result emits FsClose, reverts key, retires conn.
+         (b1 (advance-to-f1b st0 kt0 slot-id (demo-nonce-1) (demo-tls-seed) ""))
+         (b2 (fl/flow-f1b-begin (fl/flowstepresult-broker b1) (fl/flowstepresult-keys b1) (req-ctx b1)))
+         (b3 (fl/flow-f1b-result (fl/flowstepresult-broker b2) (fl/flowstepresult-keys b2)
+                                 (req-ctx b2) (abi/FsPreflightOk (demo-preflight 1000 cid7))))
+         (b4 (fl/flow-f2-begin (fl/flowstepresult-broker b3) (fl/flowstepresult-keys b3)
+                               (req-ctx b3) t t))
+         (st-rev2 (cs/netcallresult-state (core/net-revoke (fl/flowstepresult-broker b4) caller slot-id)))
+         (b5 (fl/flow-f2-result st-rev2 (fl/flowstepresult-keys b4)
+                                (req-ctx b4) (abi/FsOpened 701 cid7 1000 1 6 0 27)))
+         (ok (chk (and (net-err-clean-p (abi/netoutcome-res (req-out b5)))
+                       (match (fl/flowstepresult-cmd b5) ((abi/FsClose _ _ 701) t) (_ nil))
+                       (fx= (fl/flow-key-table-count (fl/flowstepresult-keys b5) 6
+                                                     (cs/netcaller-domain-gen caller)) 0))
+                  "F2-result checks net-source-live-p, emits FsClose and reverts key after revocation" ok))
+         ;; 3. Revocation before F5a read -> aborts instead of emitting FsRead.
+         (r5 (advance-to-f5a st0 kt0 slot-id 4096))
+         (st-rev5 (cs/netcallresult-state (core/net-revoke (fl/flowstepresult-broker r5) caller slot-id)))
+         (rd5 (fl/flow-f5a-request-read st-rev5 (fl/flowstepresult-keys r5) (req-ctx r5) 1024))
+         (ok (chk (and (not (null (fl/flowstepresult-outcome rd5)))
+                       (match (fl/flowstepresult-cmd rd5) ((abi/FsClose _ _ _) t) (_ nil)))
+                  "F5a-request-read checks net-source-live-p and aborts with FsClose after revocation" ok)))
+    ok))
+
 ;; Entry point: run all os_net_flow unit, flagship, negative, and race tests.
 (def xa-cli-main () -> i64 !io
   (let* ((ok1 (test-idem-key-v2))
@@ -945,9 +1002,10 @@
          (ok8 (test-f6-and-joint-latch))
          (ok9 (test-staging-release-and-close-regress))
          (ok10 (test-phase-guards-and-f2-validation))
-         (ok11 (test-cr2-flow-regressions)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11)
+         (ok11 (test-cr2-flow-regressions))
+         (ok12 (test-audit-flow-regressions)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12)
       (progn
-        (print "[PASS] run_aliennet_flow_test: A.3.6 golden vector, head serializer, AlienPic F0..F6 flagship, FLOW labels, issued-key table, retries, F0..F6 races, joint FsLatch & CR1/CR2 regressions OK")
+        (print "[PASS] run_aliennet_flow_test: A.3.6 golden vector, head serializer, AlienPic F0..F6 flagship, FLOW labels, issued-key table, retries, F0..F6 races, joint FsLatch & CR1/CR2/audit regressions OK")
         0)
       1)))
