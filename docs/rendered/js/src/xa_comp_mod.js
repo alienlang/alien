@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 198 fns, 0 structs | 15 effectful]
+// [Alien pure view (js) | 200 fns, 0 structs | 15 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1979,6 +1979,29 @@ function xaParAddEventDefs(evts, tbl, acc) {
   }
 }
 
+/** Pack bytes `[lo, hi)` (`1 <= hi - lo <= 6`) of `s` little-endian into a fixnum code chunk (`len` in bits 56..63). */
+// local
+function xaParPackStrWord(s, lo, hi, shift, acc) {
+  if ((lo >= hi)) {
+    return acc;
+  } else {
+    return xaParPackStrWord(s, al_wrap((lo + 1n)), hi, al_wrap((shift + 8n)), (acc | al_wrap((al_at(s, lo) << (shift & 63n)))));
+  }
+}
+
+/** Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`. */
+// local
+function xaParPackStr(s, pos, cacc, revIdx, pkFwd, relsFwd) {
+  if ((pos <= 0n)) {
+    return xaParPackCacc(cacc, revIdx, pkFwd, relsFwd);
+  } else {
+    const k = ((pos >= 6n) ? 6n : pos);
+    const lo = al_wrap((pos - k));
+    const w = xaParPackStrWord(s, lo, pos, 0n, al_wrap((k << 56n)));
+    return xaParPackStr(s, lo, cacc, al_wrap((revIdx + 1n)), cons(w, pkFwd), relsFwd);
+  }
+}
+
 /** Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer. */
 function xaParPackCacc(cacc, revIdx, pkFwd, relsFwd) {
   if ((cacc === null)) {
@@ -1987,6 +2010,8 @@ function xaParPackCacc(cacc, revIdx, pkFwd, relsFwd) {
     const el = head(cacc);
     if (pairp(el)) {
       return xaParPackCacc(tail(cacc), al_wrap((revIdx + 1n)), cons(0n, pkFwd), cons(cons(revIdx, el), relsFwd));
+    } else if (stringp(el)) {
+      return xaParPackStr(el, al_len(el), tail(cacc), revIdx, pkFwd, relsFwd);
     } else {
       return xaParPackCacc(tail(cacc), al_wrap((revIdx + 1n)), cons(el, pkFwd), relsFwd);
     }

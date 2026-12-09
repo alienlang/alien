@@ -1778,6 +1778,9 @@
       (run-marker-check repo-dir "sm90a wgmma jagged attn + grouped gemm FFI (CPU and mock CUDA/capture)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m17_sm90a_wgmma_ffi_test.aln") nil
         "M17_SM90A_WGMMA_FFI_OK")
+      (run-marker-check repo-dir "cublaslt fp8 gemm FFI (CPU and mock CUDA/cuBLASLt/capture)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m18_fp8_lt_ffi_test.aln") nil
+        "M18_FP8_LT_FFI_OK")
       (run-marker-check repo-dir "m13_ffi_inproc_rt_test (runtime_ffi --link-exe drivers, C ABI self-tests)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_ffi_inproc_rt_test.aln") nil
         "[PASS] m13_ffi_inproc_rt_test")
@@ -1918,6 +1921,8 @@
         nil "main" "M13_CR16_SEQ_VEC8_SWEEP_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr17_moe_route_fused_test" "tests/ml/m13_cr17_moe_route_fused_test.aln"
         nil "main" "M13_CR17_MOE_ROUTE_FUSED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr17_wukong_fm_fused_test" "tests/ml/m13_cr17_wukong_fm_fused_test.aln"
+        nil "main" "M13_CR17_WUKONG_FM_FUSED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr16_sharded_upgrade_test" "tests/ml/m13_cr16_sharded_upgrade_test.aln"
         nil "main" "M13_CR16_SHARDED_UPGRADE_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr15_tbe_i32_lt_nostall_test" "tests/ml/m13_cr15_tbe_i32_lt_nostall_test.aln"

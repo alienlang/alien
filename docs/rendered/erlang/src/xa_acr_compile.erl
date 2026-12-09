@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 58 fns, 0 structs | 13 effectful]
+% [Alien pure view (erlang) | 59 fns, 0 structs | 13 effectful]
 -module(alien_mod).
 -export([xa_acr_c_par_compile_user_chunk/1, xa_acr_front_opts/7, xa_acr_lib_forms/0, xa_acr_lib_expected_sigs/0, xa_acr_lib_td/2, xa_acr_lib_user_refs/2, xa_acr_lib_rt_lbls/3, xa_acr_add_core_opt_roots/2, xa_acr_lib_lbls/2, xa_acr_all_bclo_fn_lbls/1, xa_acr_lib_shutdown_gate_x64/2, xa_acr_compile_x64_obj_td/7, xa_acr_compile_x64_obj_cli/0, xa_acr_obj_write_outputs/3, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_compile_elf_opts/7, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_x64_android/0, xa_acr_selftest_all/0]).
 
@@ -1223,9 +1223,9 @@ xa_acr_lib_stop_routines() ->
         ]
     ].
 
-%% Return the --acr --lib memory teardown routines: reactor shards and fd tables, then scheduler and allocator state.
+%% Return the --acr --lib reactor teardown routines: shards, fd tables, scratch regions, hazard pins and staging slabs.
 % local
-xa_acr_lib_free_routines() ->
+xa_acr_lib_free_reactor_routines() ->
     [
         [
             routine,
@@ -1275,6 +1275,7 @@ xa_acr_lib_free_routines() ->
                     [fst, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_reactor_fdst"]], 0]],
                     [tbl, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0]],
                     [rbufs, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_tcp_rbufs"]], 0]],
+                    [pins, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_pins_raw"]], 0]],
                     [i, i64, 0]
                 ],
                 [
@@ -1292,6 +1293,7 @@ xa_acr_lib_free_routines() ->
                 ],
                 ['if', ['!=', fst, 0], ['call-void', "rt_pal_munmap_raw", fst, 4194304]],
                 ['if', ['!=', rbufs, 0], ['call-void', "rt_pal_munmap_raw", rbufs, 12451840]],
+                ['if', ['!=', pins, 0], ['call-void', "rt_pal_munmap_raw", pins, 4096]],
                 [
                     'let',
                     [[ub, i64, ['sym-addr', "acr_udp_batch_cache"]], [us, i64, 0]],
@@ -1338,6 +1340,8 @@ xa_acr_lib_free_routines() ->
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_fdst"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tcp_rbufs"]], 0, 0],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_pins"]], 0, 0],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_pins_raw"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_inited"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_ctrl_inited"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_dio_inited"]], 0, 0],
@@ -1346,7 +1350,13 @@ xa_acr_lib_free_routines() ->
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_dio_fast_nworkers"]], 0, 0],
                 [ret]
             ]
-        ],
+        ]
+    ].
+
+%% Return the --acr --lib scheduler and allocator teardown routines: word zeroer, magazine drains and sched free.
+% local
+xa_acr_lib_free_sched_routines() ->
+    [
         [
             routine,
             "rt_acr_lib_zero_words",
@@ -1778,8 +1788,11 @@ xa_acr_lib_forms() ->
         xa_append_fast(
             xa_acr_lib_stop_routines(),
             xa_append_fast(
-                xa_acr_lib_free_routines(),
-                xa_append_fast(xa_acr_lib_gate_routines(), xa_acr_lib_shutdown_routines())
+                xa_acr_lib_free_reactor_routines(),
+                xa_append_fast(
+                    xa_acr_lib_free_sched_routines(),
+                    xa_append_fast(xa_acr_lib_gate_routines(), xa_acr_lib_shutdown_routines())
+                )
             )
         )
     ).

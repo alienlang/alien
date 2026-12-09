@@ -1728,7 +1728,7 @@ func xaUqEvalCall(_ hn: Any?, _ args: Any?, _ borrowP: Any?, _ env: Any?, _ dead
                         (argc == 2 && xaUqRo2argP(bhn) != nil) ||
                         (argc == 3 &&
                             xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p") != nil) ||
-                        (argc == 4 && bhn == "crc32c-u8-vec") ||
+                        (argc == 4 && xaStrIn(bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update") != nil) ||
                         (argc == 5 && xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at") != nil)) {
                         return xaUqEvalRoArgs(args, env, dead, uid, kstk, state)
                     } else if xaUqRoUpdIdx(bhn, argc) >= 0 {
