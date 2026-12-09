@@ -2641,7 +2641,8 @@ xa_op_required_cap(Hname0) ->
                                     (Nm =:= "sys-lstat") orelse
                                     (Nm =:= "sys-readlink") orelse
                                     (Nm =:= "sys-getcwd") orelse
-                                    (Nm =:= "sys-random-bytes")) of
+                                    (Nm =:= "sys-random-bytes") orelse
+                                    (Nm =:= "secret-slot-random")) of
                                     true -> "fs-ro";
                                     false -> case ((Nm =:= "sys-mkdir") orelse (Nm =:= "sys-rename") orelse (Nm =:= "sys-unlink")) of
                                         true -> "fs-rw";
@@ -3416,6 +3417,12 @@ xa_static_fix_expr_p(Expr, Pfix, Funs) ->
                                         "bytes-find-byte",
                                         "bytes-crc32c",
                                         "bytes-find-html-special",
+                                        "crc32c-str",
+                                        "crc32c-u8-vec",
+                                        "crc32-ieee-str",
+                                        "crc32-ieee-u8-vec",
+                                        "adler32-update",
+                                        "adler32-combine",
                                         "slice-len",
                                         "slice-ref",
                                         "f64-vec-len",

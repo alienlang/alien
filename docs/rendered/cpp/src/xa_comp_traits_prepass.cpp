@@ -3001,7 +3001,8 @@ inline std::string al_string_downcase(std::string s) {
             al_equal(nm, "sys-lstat") ||
             al_equal(nm, "sys-readlink") ||
             al_equal(nm, "sys-getcwd") ||
-            al_equal(nm, "sys-random-bytes")) {
+            al_equal(nm, "sys-random-bytes") ||
+            al_equal(nm, "secret-slot-random")) {
             return "fs-ro";
           } else if (al_equal(nm, "sys-mkdir") || al_equal(nm, "sys-rename") || al_equal(nm, "sys-unlink")) {
             return "fs-rw";
@@ -3791,6 +3792,12 @@ inline std::string al_string_downcase(std::string s) {
               "bytes-find-byte",
               "bytes-crc32c",
               "bytes-find-html-special",
+              "crc32c-str",
+              "crc32c-u8-vec",
+              "crc32-ieee-str",
+              "crc32-ieee-u8-vec",
+              "adler32-update",
+              "adler32-combine",
               "slice-len",
               "slice-ref",
               "f64-vec-len",

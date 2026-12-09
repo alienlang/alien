@@ -1321,7 +1321,10 @@ fun xclPolicy(arch: String, name: String): Any? {
                 listOf("rt_aead_aes128_gcm_hw", 1L, 1L),
                 listOf("rt_aead_aes256_gcm_hw", 1L, 1L),
                 listOf("rt_aead_chacha20_avx2", 1L, 1L),
+                listOf("rt_aead_chacha20_avx512", 1L, 1L),
+                listOf("rt_aead_aes256_gcm_siv_hw", 1L, 1L),
                 listOf("rt_sha512_blocks_hw", 2L, 0L),
+                listOf("rt_sha512_blocks_avx512", 2L, 0L),
                 listOf("rt_keccak1x_hw", 2L, 0L),
                 listOf("rt_keccak4x_hw", 2L, 0L),
                 listOf("rt_ntt_avx2", 2L, 4L),
@@ -1377,11 +1380,25 @@ fun xclKnownLeaves(arch: String): Any? {
     } else {
         return xavAppendFast(
             listOf(
-                "rt_aead_hw_probe", "rt_sha512_hw_probe", "rt_pqc_hw_probe",
-                "rt_aead_aes128_ecb_hw", "rt_aead_aes128_gcm_hw", "rt_aead_aes256_gcm_hw",
-                "rt_aead_chacha20_avx2", "rt_sha512_blocks_hw", "rt_keccak1x_hw",
-                "rt_keccak4x_hw", "rt_ntt_avx2", "rt_pqmul_avx2", "rt_sha256_blocks_shani",
-                "rt_sha1_blocks_shani", "rt_ecc_hw_probe", "rt_modexp_hw_probe"
+                "rt_aead_hw_probe",
+                "rt_sha512_hw_probe",
+                "rt_pqc_hw_probe",
+                "rt_aead_aes128_ecb_hw",
+                "rt_aead_aes128_gcm_hw",
+                "rt_aead_aes256_gcm_hw",
+                "rt_aead_chacha20_avx2",
+                "rt_aead_chacha20_avx512",
+                "rt_aead_aes256_gcm_siv_hw",
+                "rt_sha512_blocks_hw",
+                "rt_sha512_blocks_avx512",
+                "rt_keccak1x_hw",
+                "rt_keccak4x_hw",
+                "rt_ntt_avx2",
+                "rt_pqmul_avx2",
+                "rt_sha256_blocks_shani",
+                "rt_sha1_blocks_shani",
+                "rt_ecc_hw_probe",
+                "rt_modexp_hw_probe"
             ),
             xclX64EccLeaves()
         )
