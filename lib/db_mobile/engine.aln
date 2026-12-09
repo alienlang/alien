@@ -29,7 +29,7 @@
     eng-get-row eng-table-row-count eng-stage-write eng-on-append-ok eng-on-flush-ok eng-on-io-fail
     eng-rotate-start eng-ckpt-start eng-ckpt-seg-written eng-ckpt-abandon eng-on-manifest-published
     eng-on-manifest-failed eng-on-abandoned-step-done eng-on-obsolete-deleted
-    eng-migrate-add-nullable-col eng-load-row-segment eng-apply-replay-frame)
+    eng-migrate-add-nullable-col eng-load-row-segment eng-apply-replay-frame eng-apply-replay-frame-checked)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -287,15 +287,17 @@
        (if written (values 0 0) (values pinned sb)))
       (_ (values 0 0))))
 
-  ;; Construct updated HeapLedger from exact live state and verify `heap-used + extra-peak <= budget - gc-headroom`.
-  (def- check-and-build-heap ((hl0 ad/HeapLedger) (head-snap DbSnap) (unfl (list PubUnflushed))
-                              (stq (list StagedEntry)) (pp PendingPub) (extra-peak i64))
+  ;; Construct updated HeapLedger with explicit extra retained snapshot bytes (e.g. unconfirmed RO replay dur-snap)
+  ;; and verify `heap-used + extra-peak <= budget - gc-headroom`.
+  (def- check-and-build-heap-ret ((hl0 ad/HeapLedger) (head-snap DbSnap) (unfl (list PubUnflushed))
+                                  (stq (list StagedEntry)) (pp PendingPub) (extra-ret i64) (extra-peak i64))
       -> (res/Result ad/HeapLedger EngErr)
     (let* ((live (snap-heap-live head-snap))
            (r1 (sum-unfl-retained unfl 0))
            (r2 (if (fx< r1 0) -1 (sum-staged-retained stq r1))))
       (bind (pin enc) (pending-ckpt-heap pp)
-        (let ((ret (if (fx< r2 0) -1 (cd/add-u60 r2 pin))))
+        (let* ((r3 (if (fx< r2 0) -1 (cd/add-u60 r2 pin)))
+               (ret (if (or (fx< r3 0) (fx< extra-ret 0)) -1 (cd/add-u60 r3 extra-ret))))
           (if (or (fx< live 0) (fx< ret 0) (fx< extra-peak 0))
             (res/Err (EngAdmitCapacityExceeded))
             (let ((hl1 (ad/make-heapledger (ad/heapledger-budget hl0) (ad/heapledger-gc-headroom hl0)
@@ -304,6 +306,12 @@
               (match (ad/heap-admit-delta hl1 extra-peak 0)
                 ((res/Err e) (res/Err (map-admit-err e)))
                 ((res/Ok _) (res/Ok hl1)))))))))
+
+  ;; Construct updated HeapLedger from exact live state and verify `heap-used + extra-peak <= budget - gc-headroom`.
+  (def- check-and-build-heap ((hl0 ad/HeapLedger) (head-snap DbSnap) (unfl (list PubUnflushed))
+                              (stq (list StagedEntry)) (pp PendingPub) (extra-peak i64))
+      -> (res/Result ad/HeapLedger EngErr)
+    (check-and-build-heap-ret hl0 head-snap unfl stq pp 0 extra-peak))
 
   ;; Build exact HeapLedger when releasing charges (flush / checkpoint completion / abort; cannot fail).
   (def- recompute-heap ((hl0 ad/HeapLedger) (head-snap DbSnap) (unfl (list PubUnflushed))
@@ -1704,9 +1712,14 @@
 
   ;; Apply one consecutive ADML frame (`ADML-OP-WRITE` or `ADML-OP-MIGRATE`) during recovery replay (`open-phase = t`,
   ;; requires exact `lsn == engine-next-lsn` and `lsn < DB-U60-MAX`), enforcing heap budget + storage max-recoverable.
-  (def eng-apply-replay-frame ((eng Engine) (op i64) (lsn i64) (payload str)) -> (res/Result Engine EngErr)
+  ;; Advances `durable-frontier` and `dur-snap` ONLY when `confirm-durable` is true (section 6.8: a non-mutating
+  ;; read-only open confirms nothing above the selected manifest's recorded durable frontier).
+  (def eng-apply-replay-frame-checked ((eng Engine) (op i64) (lsn i64) (payload str) (confirm-durable bool))
+      -> (res/Result Engine EngErr)
     (cond
       ((engine-poisoned eng) (res/Err (EngPoisoned)))
+      ((and (not confirm-durable) (not (engine-read-only eng))) (res/Err (EngBadArg)))
+      ((and confirm-durable (fx< (engine-durable-frontier eng) (engine-published-lsn eng))) (res/Err (EngBadArg)))
       ((or (not (engine-open-phase eng)) (not (null (engine-staged eng))) (not (null (engine-pub-unflushed eng)))
            (match (engine-pending-pub eng) ((PubNone) nil) (_ t)))
        (res/Err (EngInvalidState)))
@@ -1720,24 +1733,32 @@
             ((res/Err e) (res/Err e))
             ((res/Ok pr)
              (let* ((s1 (car pr)) (rep (cdr pr)) (est (snap-ckpt-est s1))
-                    (peak (cd/add-u60 rep (len payload))))
-               (if (or (fx< est 0) (fx< peak 0))
+                    (peak (cd/add-u60 rep (len payload)))
+                    (df1 (if confirm-durable lsn (engine-durable-frontier eng)))
+                    (ds1 (if confirm-durable s1 (engine-dur-snap eng)))
+                    (ret-ds (if confirm-durable
+                              0
+                              (cd/add-u60 (len (dbsnap-schema-bytes ds1)) (dbsnap-total-live-bytes ds1)))))
+               (if (or (fx< est 0) (fx< peak 0) (fx< ret-ds 0))
                  (res/Err (EngAdmitCapacityExceeded))
-                 (match (check-and-build-heap (engine-heap-ledger eng) s1 nil nil (PubNone) peak)
+                 (match (check-and-build-heap-ret (engine-heap-ledger eng) s1 nil nil (PubNone) ret-ds peak)
                    ((res/Err e) (res/Err e))
                    ((res/Ok hl1)
-                    (match (ad/ledger-advance-durable-frontier (engine-storage-ledger eng) est)
-                      ((res/Err e) (res/Err (map-admit-err e)))
-                      ((res/Ok sl1)
-                       (res/Ok (make-engine (engine-dur-mode eng) (engine-dur-class eng) (engine-heap-budget eng)
-                                            (engine-replica-id eng) (engine-read-only eng) nil t
-                                            (engine-rebuild-fence-lsn eng) lsn lsn (engine-cut-lsn eng)
-                                            (engine-cut-schema-fp eng) (engine-cut-schema-version eng) (fx+ lsn 1)
-                                            (engine-manifest-gen eng) (engine-selected-slot eng)
-                                            (engine-last-ckpt-id eng) (engine-last-log-seq eng) (PubNone) s1 s1 s1
-                                            nil nil (engine-active-log-seq eng) (engine-active-log-salt eng)
-                                            (engine-listed-logs eng) (engine-listed-segs eng) (engine-log-sizes eng)
-                                            sl1 (engine-stage-state eng) hl1)))))))))))))
+                    (let ((sl-r (if confirm-durable
+                                  (ad/ledger-advance-durable-frontier (engine-storage-ledger eng) est)
+                                  (res/Ok (engine-storage-ledger eng)))))
+                      (match sl-r
+                        ((res/Err e) (res/Err (map-admit-err e)))
+                        ((res/Ok sl1)
+                         (res/Ok (make-engine (engine-dur-mode eng) (engine-dur-class eng) (engine-heap-budget eng)
+                                              (engine-replica-id eng) (engine-read-only eng) nil t
+                                              (engine-rebuild-fence-lsn eng) lsn df1 (engine-cut-lsn eng)
+                                              (engine-cut-schema-fp eng) (engine-cut-schema-version eng) (fx+ lsn 1)
+                                              (engine-manifest-gen eng) (engine-selected-slot eng)
+                                              (engine-last-ckpt-id eng) (engine-last-log-seq eng) (PubNone) s1 ds1 s1
+                                              nil nil (engine-active-log-seq eng) (engine-active-log-salt eng)
+                                              (engine-listed-logs eng) (engine-listed-segs eng) (engine-log-sizes eng)
+                                              sl1 (engine-stage-state eng) hl1))))))))))))))
       ((fx= op (lg/ADML-OP-MIGRATE))
        (match (cd/admm-decode payload)
          ((res/Err e) (res/Err (map-codec-err e)))
@@ -1762,25 +1783,37 @@
                                            (migreplayres-total-live mr)))
                           (est (snap-ckpt-est s1))
                           (peak (cd/add-u60 (migreplayres-old-peak mr) (len payload)))
-                          (next-flsn (if (migreplayres-actual-rebuild mr) lsn (engine-rebuild-fence-lsn eng))))
-                     (if (or (fx< est 0) (fx< peak 0))
+                          (next-flsn (if (migreplayres-actual-rebuild mr) lsn (engine-rebuild-fence-lsn eng)))
+                          (df1 (if confirm-durable lsn (engine-durable-frontier eng)))
+                          (ds1 (if confirm-durable s1 (engine-dur-snap eng)))
+                          (ret-ds (if confirm-durable
+                                    0
+                                    (cd/add-u60 (len (dbsnap-schema-bytes ds1)) (dbsnap-total-live-bytes ds1)))))
+                     (if (or (fx< est 0) (fx< peak 0) (fx< ret-ds 0))
                        (res/Err (EngAdmitCapacityExceeded))
-                       (match (check-and-build-heap (engine-heap-ledger eng) s1 nil nil (PubNone) peak)
+                       (match (check-and-build-heap-ret (engine-heap-ledger eng) s1 nil nil (PubNone) ret-ds peak)
                          ((res/Err e) (res/Err e))
                          ((res/Ok hl1)
-                          (match (ad/ledger-advance-durable-frontier (engine-storage-ledger eng) est)
-                            ((res/Err e) (res/Err (map-admit-err e)))
-                            ((res/Ok sl1)
-                             (let ((eng1 (make-engine (engine-dur-mode eng) (engine-dur-class eng)
-                                                      (engine-heap-budget eng) (engine-replica-id eng)
-                                                      (engine-read-only eng) nil t next-flsn lsn lsn
-                                                      (engine-cut-lsn eng) (engine-cut-schema-fp eng)
-                                                      (engine-cut-schema-version eng) (fx+ lsn 1)
-                                                      (engine-manifest-gen eng) (engine-selected-slot eng)
-                                                      (engine-last-ckpt-id eng) (engine-last-log-seq eng) (PubNone)
-                                                      s1 s1 s1 nil nil (engine-active-log-seq eng)
-                                                      (engine-active-log-salt eng) (engine-listed-logs eng)
-                                                      (engine-listed-segs eng) (engine-log-sizes eng) sl1
-                                                      (engine-stage-state eng) hl1)))
-                               (res/Ok eng1))))))))))))))))
-      (t (res/Err (EngBadArg))))))
+                          (let ((sl-r (if confirm-durable
+                                        (ad/ledger-advance-durable-frontier (engine-storage-ledger eng) est)
+                                        (res/Ok (engine-storage-ledger eng)))))
+                            (match sl-r
+                              ((res/Err e) (res/Err (map-admit-err e)))
+                              ((res/Ok sl1)
+                               (let ((eng1 (make-engine (engine-dur-mode eng) (engine-dur-class eng)
+                                                        (engine-heap-budget eng) (engine-replica-id eng)
+                                                        (engine-read-only eng) nil t next-flsn lsn df1
+                                                        (engine-cut-lsn eng) (engine-cut-schema-fp eng)
+                                                        (engine-cut-schema-version eng) (fx+ lsn 1)
+                                                        (engine-manifest-gen eng) (engine-selected-slot eng)
+                                                        (engine-last-ckpt-id eng) (engine-last-log-seq eng) (PubNone)
+                                                        s1 ds1 s1 nil nil (engine-active-log-seq eng)
+                                                        (engine-active-log-salt eng) (engine-listed-logs eng)
+                                                        (engine-listed-segs eng) (engine-log-sizes eng) sl1
+                                                        (engine-stage-state eng) hl1)))
+                                 (res/Ok eng1)))))))))))))))))
+      (t (res/Err (EngBadArg)))))
+
+  ;; Apply one consecutive ADML frame during recovery replay; confirms durable iff handle is writable.
+  (def eng-apply-replay-frame ((eng Engine) (op i64) (lsn i64) (payload str)) -> (res/Result Engine EngErr)
+    (eng-apply-replay-frame-checked eng op lsn payload (not (engine-read-only eng)))))
