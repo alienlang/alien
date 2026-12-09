@@ -141,11 +141,9 @@ Tightened `cap_check` (selecting zero epoch on missing rights so missing rights 
   </picture>
 </p>
 
-[`alienhal_bench.aln`](alienhal_bench.aln) (`make bench-alienhal`; fast `--check` parity gate in `make test-os-hal`) measures the Section 10 HW-HAL workloads ([`docs/ALIEN-OS-HW-HAL-DESIGN.md`](../../docs/ALIEN-OS-HW-HAL-DESIGN.md#10-design-targets-and-measured-results)) against the C11 `-O3` (`noipa`) twin [`alienhal_c_ref.c`](alienhal_c_ref.c) and writes [`alienhal_results.json`](alienhal_results.json):
+[`alienhal_bench.aln`](alienhal_bench.aln) (`make bench-alienhal`; `--check` schema, XML/SVG, S2 leaf and parity gate in `make test-os-hal`) measures the Section 10 HW-HAL workloads ([`docs/ALIEN-OS-HW-HAL-DESIGN.md`](../../docs/ALIEN-OS-HW-HAL-DESIGN.md#10-design-targets-and-measured-results)) against the C11 `-O3` (`noipa`) baselines in [`alienhal_c_ref.c`](alienhal_c_ref.c) and writes [`alienhal_results.json`](alienhal_results.json):
 
-- **Policy roots (native x86-64 `-O2` / Wasm32 `-O2` p50):** Root 5 `45.45 ns` / `52.66 ns` (C11 `8.79 ns`), Root 14 `3.21 ns` / `9.84 ns` (C11 `2.16 ns`), Root 24 `2.04 ns` / `7.25 ns` (C11 `2.00 ns`).
-- **`TimePage` (`AOSTP1`) 120-byte seqlock read:** Typed Alien-S S2 leaf (`atomic-load-acq-u64`) **7.48 ns** p50 (C11 `1.34 ns`, target `< 25 ns` met); pure Alien `os_time/time-page-read-once` `70.43 ns` p50.
-- **ACPI server table walk (8 tables):** **1.22 us** p50 (C11 `0.03 us`, target `< 50 us` met).
-- **Open optimization targets:** pure control-plane NVMe 4 KiB QD1 CPU path (`351.99 ns` vs. C11 `10.64 ns`), 64 KiB FDT full tree parse (`400.50 us` vs. C11 `11.06 us`), and `T0` HAL linked-delta `.text` (`771,442 B` vs. `<= 24 KiB` freestanding target; `0 B` forbidden PCI/ACPI/IOMMU/USB/NVMe/crypto/UI confirmed; `T3-Wasm` stripped `461,871 B` gzip).
-
-
+- **Policy roots (native x86-64 `-O2` / Wasm32 `-O2` p50):** Root 5 `27.61 ns` / `50.31 ns` (C11 `8.17 ns`), Root 14 `3.12 ns` / `10.34 ns` (C11 `1.92 ns`), Root 24 `1.56 ns` / `6.92 ns` (C11 `1.34 ns`).
+- **`TimePage` (`AOSTP1`) 120-byte seqlock read (canonical `time-page-encode` buffer):** Typed Alien-S S2 leaf (`atomic-load-acq-u64`) **7.48 ns** p50 (C11 `1.34 ns`, target `< 25 ns` met); pure Alien `os_time/time-page-read-once` `67.16 ns` p50.
+- **ACPI server table walk (8 tables):** **1.20 us** p50 (immutable Alien record structs) vs. C11 single-pass semantic validator `0.07 us` (target `< 50 us` met).
+- **Open optimization targets:** pure control-plane NVMe 4 KiB QD1 CPU path (`351.95 ns` immutable `NvmeQueueState` vs. C11 mutable-struct baseline `15.96 ns`), 64 KiB FDT full tree parse (`398.55 us` immutable `FdtTree` vs. C11 single-pass counting scanner `11.14 us`), `T0` HAL linked-delta `.text` (`771,442 B` vs. `<= 24 KiB` freestanding target; `T0` stack `<= 4 KiB` and `T1` `+48 KiB .text / +16 KiB data` remain open pending `D4d`; `0 B` forbidden PCI/ACPI/IOMMU/USB/NVMe/crypto/UI confirmed; `T3-Wasm` stripped `461,871 B` gzip).
