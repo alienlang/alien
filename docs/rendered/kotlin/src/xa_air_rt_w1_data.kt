@@ -784,6 +784,19 @@ private fun xaAirRtW1dHelperPart01(): Any? {
             listOf("attrs", "noreturn"),
             listOf("call-void", "rt_restore_heap_regs"),
             listOf(
+                "if",
+                listOf(
+                    "not",
+                    listOf(
+                        "or",
+                        listOf("==", "mx", 33554432L),
+                        listOf("==", "mx", 134217724L),
+                        listOf("==", "mx", 268435456L)
+                    )
+                ),
+                listOf("tailcall", "rt_prim_oob")
+            ),
+            listOf(
                 "let*",
                 listOf(
                     listOf(
