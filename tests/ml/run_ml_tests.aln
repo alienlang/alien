@@ -1790,6 +1790,9 @@
       (run-marker-check repo-dir "tabular & recsys layers: PLE quantile embeddings, NODE oblivious trees & dense bilinear FM (--caps none)"
         (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m21_tabular_layers_test.aln" "--run" "main") nil
         "M21_TABULAR_LAYERS_OK")
+      (run-marker-check repo-dir "SET_TF32 + plan-level CUDAGraph + fused multi-tensor ADAMW_MULTI_STEP (GPU / CPU-SKIP)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_tf32_plan_adamw_test.aln") nil
+        "m15_tf32_plan_adamw_test")
       (run-marker-check repo-dir "m13_ffi_inproc_rt_test (runtime_ffi --link-exe drivers, C ABI self-tests)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_ffi_inproc_rt_test.aln") nil
         "[PASS] m13_ffi_inproc_rt_test")

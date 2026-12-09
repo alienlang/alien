@@ -21,7 +21,7 @@
           optim-state-new! optim-state-read! optim-state-set!
           optim-list-new! optim-list-add! optim-list-wd! optim-pack! optim-pack-list!
           optim-list-free! optim-grad-norm! optim-adamw! optim-sgd! optim-zero!
-          optim-adamw-step!)
+          optim-adamw-step! optim-adamw-multi-line optim-adamw-multi-step!)
 
   ;; A packed list: runtime list id, kind ("G" "ADAM" "AMP" "SGD"), private device
   ;; descriptor size in bytes, CTA count, total elements and per-CTA chunk.
@@ -295,6 +295,32 @@
   ;; 1-launch zero of every grad buffer in the list.
   (def optim-zero! ((sess rt/RtSession) (l OptimList)) -> (pair sym any) (!io !net !try)
     (rpc! sess (cat "OPTIM_MULTI_ZERO " (str (optimlist-lid l)))))
+
+  ;; Flattens string ref tuples ((p g m v) ...) in order for ADAMW_MULTI_STEP.
+  (def- flatten-ref-tuples ((ts (list (list str))) (acc (list str))) -> (list str)
+    (if (null ts)
+      (reverse acc)
+      (let ((t4 (car ts)))
+        (flatten-ref-tuples (cdr ts)
+                            (cons (at t4 3) (cons (at t4 2) (cons (at t4 1) (cons (car t4) acc))))))))
+
+  ;; Formats one ADAMW_MULTI_STEP plan op line from state ref, hyperparams, flags, and ((p g m v) ...) ref tuples.
+  (def optim-adamw-multi-line ((state-ref str) (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64)
+                               (flags i64) (tuples (list (list str)))) -> str
+    (string-join
+      (append (list "ADAMW_MULTI_STEP" state-ref (str lr) (str beta1) (str beta2) (str eps)
+                    (str wd) (str flags) (str (length tuples)))
+              (flatten-ref-tuples tuples nil))
+      " "))
+
+  ;; Runs standalone ADAMW_MULTI_STEP over K (p-h g-h m-h v-h) handle tuples in one fused GPU/CPU launch.
+  (def optim-adamw-multi-step! ((sess rt/RtSession) (state i64) (lr f64) (beta1 f64) (beta2 f64)
+                                (eps f64) (wd f64) (flags i64) (tuples (list (list i64))))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess
+          (cat (string-join (list "ADAMW_MULTI_STEP" (str state) (str lr) (str beta1) (str beta2)
+                                  (str eps) (str wd) (str flags) (str (length tuples))) " ")
+               " " (join-handles (flatten-go tuples nil)))))
 
   ;; Full 2-launch AdamW training-step tail: grad norm (clip at max-norm, 0 = off) then the
   ;; fused AdamW with found_inf skip, optional GradScaler unscale/update and zero-grad.
