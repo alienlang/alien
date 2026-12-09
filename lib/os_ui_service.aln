@@ -344,7 +344,7 @@
                                                   (if (fx> (uiresprecord-result-handle rec) 0)
                                                     (uiresprecord-minimal-json rec) (uiresprecord-full-json rec)))
                                   (make-uiexecout sv-c req-id nil (canonical-err-state req-id))))))
-                          (let ((jp (json/parse-unique body)))
+                          (let* ((jp (json/parse-unique-capped body 16)))
                             (if (or (null (car jp)) (not (mapp (cdr jp))) (not (has (cdr jp) "op"))
                                     (not (stringp (get (cdr jp) "op"))))
                               (let* ((js (encode-resp req-id "ERR_ARG" t (map "code" "ERR_ARG" "detail" "malformed request JSON")))
