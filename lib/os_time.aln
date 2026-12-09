@@ -187,10 +187,11 @@
   (def- counter-mask ((src ht/ClockSource)) -> i64
     (fx- (fxshl 1 (min2 (ht/clocksource-counter-bits src) 52)) 1))
 
-  ;; Initialize a monotonic clock from a non-wall ClockSource and explicit init-raw baseline; qualified clocks bind counter-base == init-raw.
+  ;; Initialize a monotonic clock from a non-wall ClockSource and explicit init-raw baseline; qualified clocks bind counter-base == init-raw and exclude advance-driven HOST-MONO.
   (def time-mono-init ((src ht/ClockSource) (init-mono-us i64) (counter-base i64) (mult-q32 i64) (shift i64) (init-raw i64))
       -> (res/Result MonoClock str)
     (cond ((or (not (hc/hal-clock-ok-p src)) (ht/clocksource-wall src)) (res/Err "ERR_ARG"))
+          ((and (fx= (ht/clocksource-kind src) (CLK-HOST-MONO)) (ht/clocksource-qualified src)) (res/Err "ERR_ARG"))
           ((not (and (natp init-mono-us) (natp counter-base) (natp mult-q32) (inr shift 0 63)
                      (inr init-raw 0 (counter-mask src))))
            (res/Err "ERR_ARG"))
@@ -209,10 +210,11 @@
                                      (monoclock-mult-q32 mc) (monoclock-shift mc) (monoclock-last-raw mc)
                                      (monoclock-rem-ticks mc))))))
 
-  ;; Extend a hardware counter reading (24..52 bits) into monotonic microseconds, keeping counter-base bound to raw-val.
+  ;; Extend a hardware counter reading (24..52 bits) into monotonic microseconds, refusing HOST-MONO and keeping counter-base bound to raw-val.
   (def time-mono-extend-counter ((mc MonoClock) (raw-val i64)) -> (res/Result MonoClock str)
     (let* ((src (monoclock-source mc)) (mask (counter-mask src)) (freq (ht/clocksource-freq-hz src)))
-      (cond ((or (fx< raw-val 0) (fx> raw-val mask)) (res/Err "ERR_ARG"))
+      (cond ((fx= (ht/clocksource-kind src) (CLK-HOST-MONO)) (res/Err "ERR_STATE"))
+            ((or (fx< raw-val 0) (fx> raw-val mask)) (res/Err "ERR_ARG"))
             (t (let* ((delta (fxand (fx- raw-val (monoclock-last-raw mc)) mask))
                       (q1 (fx/ delta freq)) (r1 (fxmod delta freq))
                       (p1 (fx* r1 1000)) (q-ms (fx/ p1 freq)) (r-ms (fxmod p1 freq))
@@ -305,6 +307,7 @@
     (ht/make-clocksource (CLK-RTC) 1 32 err-us nil t 1 drift-ppm pl031-read-begin pl031-step))
 
   ;; Issue one CMOS register select preserving caller NMI policy bit (0 or 0x80) on index port and data read with tag.
+  ;; Executor contract: caller must hold exclusive CMOS selector ownership (HwRegLock) across each 0x70/0x71 pair and the two-snapshot window.
   (def- cmos-read-ops ((reg i64) (tag i64) (nmi-bit i64)) -> (list ht/BusOp)
     (list (ht/MmioWr 0 0 1 (fxor (fxand reg 127) nmi-bit) 0) (ht/Fence (ht/FENCE-FULL)) (ht/MmioRd 0 1 1 tag)))
 
@@ -418,7 +421,7 @@
       ((ht/EvFault c) (ht/drv-finish st (hc/hal-err 1 "ERR_DEV_FAULT" c)))
       (_ (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0)))))
 
-  ;; Build a CMOS MC146818 RTC ClockSource preserving nmi-disable policy and century-reg (0 = 2000..2099 policy, 1..127 = register index).
+  ;; Build a CMOS MC146818 RTC ClockSource preserving live executor NMI-disable policy under HwRegLock selector serialization; century-reg 0 selects 2000..2099.
   (def time-cmos-rtc-source ((err-us i64) (drift-ppm i64) (nmi-disable bool) (century-reg i64))
       -> (res/Result ht/ClockSource str)
     (if (not (and (inr err-us 0 1000000) (inr drift-ppm 0 (TIME-MAX-DRIFT-PPM)) (inr century-reg 0 127)))
@@ -508,7 +511,7 @@
              (res/Err "ERR_CORRUPT"))
             (t (let ((st (make-timestate (timeconfig-boot-id cfg) (TQ-FLOOR) init-mono-us
                                          fl (acc/os-dev-max) fl (timeconfig-drift-ppm cfg) 1)))
-                 (res/Ok (make-timebroker cfg st anc 0 fl anc 0 0 init-mono-us
+                 (res/Ok (make-timebroker cfg st anc 0 fl anc 0 -1 init-mono-us
                                           (time-mono-coarse-us init-mono-us) nil)))))))
 
   ;; Widen [lo, hi] from base-mono-us to now-us through Roots 12-13 with err_us and upper-side ppm_hi.
@@ -539,7 +542,7 @@
   (def time-check-holdover ((tb TimeBroker) (now-us i64)) -> TimeBroker
     (let* ((st (timebroker-state tb)) (cfg (timebroker-cfg tb))
            (q (timestate-quality st)) (last-a (timebroker-last-auth-mono-us tb)))
-      (if (and (fx= q (TQ-AUTH)) (fx>= now-us last-a)
+      (if (and (fx= q (TQ-AUTH)) (fx>= last-a 0) (fx>= now-us last-a)
                (fx>= (fx/ (fx- now-us last-a) 1000) (timeconfig-holdover-ms cfg)))
         (let ((fl (timestate-floor-ms st)))
           (match (time-widen-interval st cfg now-us)
@@ -607,7 +610,8 @@
                     (eff-fl (time-effective-floor cfg st src-q)))
                (cond
                  ((and (fx= src-q (TQ-AUTH))
-                       (or (fx< sample-mono-us (timebroker-last-auth-mono-us tb0))
+                       (or (and (fx>= (timebroker-last-auth-mono-us tb0) 0)
+                                (fx< sample-mono-us (timebroker-last-auth-mono-us tb0)))
                            (fx>= (fx/ (fx- m sample-mono-us) 1000) (timeconfig-holdover-ms cfg))))
                   (res/Err "ERR_STALE"))
                  (t (match (time-widen-interval st cfg m)
@@ -727,24 +731,27 @@
                   (fx= (fxmod (timepage-coarse-now-us p) (TP-COARSE-QUANTUM-US)) 0))
              (fx= (timepage-coarse-now-us p) 0)))))
 
-  ;; Overflow-safe AUTH holdover expiry in monotonic microseconds.
+  ;; Overflow-safe AUTH holdover expiry in monotonic microseconds (0 if never AUTH).
   (def- auth-expiry-us ((tb TimeBroker)) -> i64
     (let* ((ho (timeconfig-holdover-ms (timebroker-cfg tb)))
            (la (timebroker-last-auth-mono-us tb))
            (mx (acc/os-dev-max)))
-      (if (fx> ho (fx/ (fx- mx la) 1000)) mx (fx+ la (fx* ho 1000)))))
+      (cond ((fx< la 0) 0)
+            ((fx> ho (fx/ (fx- mx la) 1000)) mx)
+            (t (fx+ la (fx* ho 1000))))))
 
   ;; Build a class-conforming TimePage with 64-bit seq limbs, binding counter_base to last-raw and translating coarse bounds with drift.
   (def time-page-from-broker-64 ((page-class i64) (seq-lo i64) (seq-hi i64) (tb TimeBroker) (mc MonoClock) (valid-until-us i64))
       -> (res/Result TimePage str)
     (if (not (and (inr page-class 0 3) (inr seq-lo 0 (TP-SEQ-HI-MAX)) (inr seq-hi 0 (TP-SEQ-HI-MAX)) (natp valid-until-us)))
       (res/Err "ERR_ARG")
-      (let* ((st (timebroker-state tb)) (cfg (timebroker-cfg tb)) (q (timestate-quality st))
+      (let* ((tb1 (time-check-holdover tb (timebroker-mono-us tb)))
+             (st (timebroker-state tb1)) (cfg (timebroker-cfg tb1)) (q (timestate-quality st))
              (wallp (or (fx= page-class (TP-CLASS-WALL)) (fx= page-class (TP-CLASS-COARSE-WALL))))
              (coarsep (or (fx= page-class (TP-CLASS-COARSE-MONO)) (fx= page-class (TP-CLASS-COARSE-WALL))))
              (flags (fxor (if wallp (TP-FLAG-WALL) 0) (if coarsep (TP-FLAG-COARSE) 0)))
              (raw-ok (and (not coarsep) (monoclock-qualified mc)))
-             (auth-exp-us (auth-expiry-us tb))
+             (auth-exp-us (auth-expiry-us tb1))
              (eff-vu (if coarsep (time-mono-coarse-us valid-until-us) valid-until-us))
              (orig-base (timestate-base-mono-us st))
              (base-us (if coarsep (time-mono-coarse-us orig-base) orig-base))
@@ -753,7 +760,8 @@
                            (fx- (timestate-utc-lo-ms st)
                                 (coarse-back-ms (fx- orig-base base-us) (timeconfig-err-us cfg) (timestate-drift-ppm st))))
                      (timestate-utc-lo-ms st))))
-        (cond ((and wallp (fx= q (TQ-AUTH)) (or (fx> valid-until-us auth-exp-us) (fx> eff-vu auth-exp-us)))
+        (cond ((and wallp (fx= q (TQ-AUTH))
+                    (or (fx< (timebroker-last-auth-mono-us tb1) 0) (fx>= valid-until-us auth-exp-us) (fx>= eff-vu auth-exp-us)))
                (res/Err "ERR_ARG"))
               ((and raw-ok (or (not (fx= (monoclock-mono-us mc) orig-base))
                                (not (fx= (monoclock-counter-base mc) (monoclock-last-raw mc)))))
@@ -769,7 +777,7 @@
                                           (if wallp q 0)
                                           (if wallp (timestate-epoch st) 0)
                                           eff-vu (TP-COARSE-QUANTUM-US) 0
-                                          (if coarsep (timebroker-coarse-now-us tb) 0))))
+                                          (if coarsep (timebroker-coarse-now-us tb1) 0))))
                    (if (page-valid-p pg) (res/Ok pg) (res/Err "ERR_ARG"))))))))
 
   ;; Build a class-conforming TimePage snapshot from broker tb, monotonic clock mc and 52-bit seq.
@@ -856,14 +864,30 @@
                  (res/Ok (make-timepageslot (timepageslot-page-class slot) (car nxt) (cdr nxt)
                                             (patch-seq (timepageslot-bytes slot) (car nxt) (cdr nxt)) nil t)))))))
 
-  ;; Writer step 2: write the full page enforcing class binding, broker boot-id, AUTH holdover horizon and even seq = odd + 1.
+  ;; Writer step 2: write the full page enforcing class binding, live broker state/epoch/boot-id, strict AUTH holdover horizon and even seq = odd + 1.
   (def time-page-finish-write ((slot TimePageSlot) (tb TimeBroker) (pg TimePage)) -> (res/Result TimePageSlot str)
-    (let* ((exp (seq-inc (timepageslot-seq slot) (timepageslot-seq-hi slot)))
-           (wallp (fx= (fxand (timepage-flags pg) (TP-FLAG-WALL)) (TP-FLAG-WALL))))
+    (let* ((tb1 (time-check-holdover tb (timebroker-mono-us tb)))
+           (st (timebroker-state tb1))
+           (exp (seq-inc (timepageslot-seq slot) (timepageslot-seq-hi slot)))
+           (wallp (fx= (fxand (timepage-flags pg) (TP-FLAG-WALL)) (TP-FLAG-WALL)))
+           (coarsep (fx= (fxand (timepage-flags pg) (TP-FLAG-COARSE)) (TP-FLAG-COARSE)))
+           (exp-base (if coarsep (time-mono-coarse-us (timestate-base-mono-us st)) (timestate-base-mono-us st))))
       (cond ((or (timepageslot-retired slot) (not (timepageslot-in-update slot))) (res/Err "ERR_STATE"))
             ((not (fx= (timepage-flags pg) (timepageslot-page-class slot))) (res/Err "ERR_PERM"))
-            ((not (fx= (timepage-boot-id pg) (timestate-boot-id (timebroker-state tb)))) (res/Err "ERR_STALE"))
-            ((and wallp (fx= (timepage-quality pg) (TQ-AUTH)) (fx> (timepage-valid-until-mono-us pg) (auth-expiry-us tb)))
+            ((not (fx= (timepage-boot-id pg) (timestate-boot-id st))) (res/Err "ERR_STALE"))
+            ((not (fx= (timepage-base-mono-us pg) exp-base)) (res/Err "ERR_ARG"))
+            ((and wallp
+                  (or (not (fx= (timepage-quality pg) (timestate-quality st)))
+                      (not (fx= (timepage-epoch pg) (timestate-epoch st)))
+                      (not (fx= (timepage-utc-hi-ms pg) (timestate-utc-hi-ms st)))
+                      (not (fx= (timepage-floor-ms pg) (timestate-floor-ms st)))
+                      (not (fx= (timepage-drift-ppm pg) (timestate-drift-ppm st)))
+                      (if coarsep (fx> (timepage-utc-lo-ms pg) (timestate-utc-lo-ms st))
+                        (not (fx= (timepage-utc-lo-ms pg) (timestate-utc-lo-ms st))))))
+             (res/Err "ERR_STALE"))
+            ((and wallp (fx= (timepage-quality pg) (TQ-AUTH))
+                  (or (fx< (timebroker-last-auth-mono-us tb1) 0)
+                      (fx>= (timepage-valid-until-mono-us pg) (auth-expiry-us tb1))))
              (res/Err "ERR_ARG"))
             ((not (and (fx= (timepage-seq pg) (car exp)) (fx= (timepage-seq-hi pg) (cdr exp)))) (res/Err "ERR_ARG"))
             (t (match (time-page-encode pg)
