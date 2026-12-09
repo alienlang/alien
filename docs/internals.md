@@ -206,7 +206,7 @@ The compiler source is organized into **195 modular `.aln` files** (175 core mod
   - **Responsibility:** ACR runtime manifest, static data, handwritten x86-64 stubs, and actor ABI routines
 - **n/a:**
   - **Module:** `src/xa_acr_runtime_core.aln`
-  - **Responsibility:** Actor storage, descriptor table, timers, runqueues, and work stealing
+  - **Responsibility:** Actor storage, descriptor table, timers, runqueues, and per-worker 256-slot Split Chase-Lev lock-free work-stealing deques (with locked overflow FIFO fallback)
 - **n/a:**
   - **Module:** `src/xa_acr_runtime_sched.aln`
   - **Responsibility:** Worker startup and scheduling, message delivery, context handoff, and actor reaping
@@ -423,6 +423,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
 - **Main thread**: demand-paged **`32 MiB`** nursery (backed by an adaptive old generation via Cheney copying collection; `--gc-size` overrides it). Once the init prefix retires, the program allocates in a **soft `1 MiB` young space** at its base ([`rt_w1s_nursery_soft0`](../src/xa_air_rt_w1_sys_gc.aln#L1722)) that each minor collection reuses while survivors stay few, so a program with a small live set keeps a small resident set. [`rt_w1s_nursery_next_end`](../src/xa_air_rt_w1_sys_gc.aln#L1736) grows it after a costly collection: survivors plus stack bytes / 8 of at least 1/6 of the young space jump to the whole nursery, and at least 1/16 doubles it once the old generation holds as much; it never shrinks. A request larger than the soft space lifts it to the smallest doubling that fits. Pages are touched on demand; only programs whose startup prefaults the nursery (compiler-sized static quote images of 64Ki+ cells, a large init program, or 4+ MiB of constants) also prefault its growth in a background helper ([`rt_w1s_nursery_grow_pf`](../src/xa_air_rt_w1_sys_gc.aln#L1804)). A compile run (`--out-elf` or `--out-elf-hex`, [`rt_w1s_compile_run_p`](../src/xa_air_rt_w1_sys.aln#L1712)) starts with the whole nursery, since it allocates tens of MiB anyway, and a Tier-1 sandbox lifts the soft limit on entry.
 - **Fork-join pool workers**: **`16 MiB`** nursery (capped by `--gc-size`) with a zero-GC per-job scratch-heap reset between independent tasks.
 - **Native actors**: **`2 MiB`** private nursery per actor (capped by `--gc-size`).
+- **Major-GC non-moving Large-Object Space (LOS)**: surviving pointer-free leaves `>= 256 KiB` (`str`, `u8-vec`, `f64`/`f32`/`i64`/`i32`-vec) promote during major GC into page-aligned non-moving `xf_leaf` slabs (`TC+69648`, direct `munmap` at `>= 1 MiB`), avoiding repeated semi-space copying of large buffers; ACR actors additionally pool power-of-two old-gen slabs up to `2 MiB`.
 - **Stack red-zone guards**: TC `stack-limit` (offset `504`) checks paired with `PROT_NONE` guard pages. The main thread limit is derived from `RLIMIT_STACK` (capped at `1 GiB`), and actor/pool stacks use `2 MiB` mappings; overflowing raises `LispError: Stack overflow` with backtrace and exit code `1` instead of `SIGSEGV`.
 
 ### Scoped `(with-arena ...)`, Shared Binaries & Persistent Collections
