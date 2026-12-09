@@ -1097,8 +1097,9 @@ func xacAppleAcrObjArgv(_ opts: XacOpts, _ compiler: String, _ objPath: String) 
     let r2a = xacPushOptKv(r2, "--gc-size", opts["gc-size"])
     let r2b = xacPushOptKv(r2a, "--emit-header", opts["emit-header"])
     let r2c = xacPushOptKv(r2b, "--emit-modulemap", opts["emit-modulemap"])
+    let r2s = xacPushOptFlag(r2c, "--strict-c-abi", opts["strict-c-abi"])
     let lseF = (xacAnyA64TargetP(opts) != nil ? xacA64LseFlag(opts) : nil)
-    let r2d = (lseF != nil ? (lseF, r2c) : r2c)
+    let r2d = (lseF != nil ? (lseF, r2s) : r2s)
     let r3 = ((opts["o2"] != nil ? "-O2" : "-O1"), r2d)
     let r4 = xacPushOptKv(r3, "--file", opts["file"])
     return reverse(r4)
@@ -1147,7 +1148,11 @@ func xacStockObjCompileArgv(_ opts: XacOpts, _ compiler: String, _ objPath: Stri
     }())
     let r9 = ((opts["no-shake"] != nil ? "--no-shake" : "--shake"), r8)
     let r10 = xacPushOptFlag(
-        xacPushOptFlag(r9, "--check-contracts", opts["check-contracts"]),
+        xacPushOptFlag(
+            xacPushOptFlag(r9, "--strict-c-abi", opts["strict-c-abi"]),
+            "--check-contracts",
+            opts["check-contracts"]
+        ),
         "--verify-ir",
         opts["verify-ir"]
     )

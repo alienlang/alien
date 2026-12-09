@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 266 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 267 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3218,21 +3218,27 @@ pub fn xa_be_wasm_ffi_out(ty: Val, mc: Val, acc: Val) -> Val {
     xa_be_wasm_str_case(s, "i64"("int")(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_i64", mc), acc)), "u64"(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_u64", mc), acc)), "i32"(cons(167, xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_i32", mc), acc))), "u32"("c-ptr")(cons(167, xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_u32", mc), acc))), "bool"(cons(167, xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_bool", mc), acc))), "f64"(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_f64", mc), acc)), "f32"(xa_obj_wasm_call(xa_be_wasm_fidx("rt_ffi_val_to_f32", mc), acc)), "void"(xa_obj_wasm_drop(acc)), "c-str"(panic!("{}", "unsupported on wasm32: export-c returning c-str (moving-heap pointers never cross wasm exports)")), else_(panic!("{}", concat("unsupported on wasm32: export-c result type ", s))))
 }
 
-/// Zero/sentinel value of an FFI result valtype for error returns.
-pub fn xa_be_wasm_ffi_zero(ty: Val, acc: Val) -> Val {
+/// Error sentinel value of an FFI result valtype for export-c error returns.
+pub fn xa_be_wasm_ffi_err_val(ty: Val, on_err: Val, acc: Val) -> Val {
     let vt = xa_be_wasm_ffi_vt(ty);
     let s = ty.to_string();
+    let v = (if on_err.is_none() { 0 } else { on_err });
     if (s == "void") {
         acc
     } else if (vt == 126) {
-        xa_obj_wasm_i64_const(0, acc)
+        xa_obj_wasm_i64_const(v, acc)
     } else if (vt == 124) {
         xa_obj_wasm_f64_const_bits(0, acc)
     } else if (vt == 125) {
         xa_obj_wasm_f32_const_bits(0, acc)
     } else {
-        xa_obj_wasm_i32_const(0, acc)
+        xa_obj_wasm_i32_const(v, acc)
     }
+}
+
+/// Zero/sentinel value of an FFI result valtype for error returns.
+pub fn xa_be_wasm_ffi_zero(ty: Val, acc: Val) -> Val {
+    xa_be_wasm_ffi_err_val(ty, 0, acc)
 }
 
 /// Convert each export parameter into a val stored in frame slot i.
@@ -3282,7 +3288,7 @@ pub fn xa_be_wasm_gen_export(d: Val, mc: Val) -> Val {
         }
     };
     let body = xa_be_wasm_asm(None, call_fn("__wasm_rt_init", mc), i32((xa_be_wasm_scratch(mc) + 24)), i32(0), mem(54, 2, 0), i32(xa_be_wasm_lasterr(mc)), i32(0), mem(58, 0, 0), xa_be_wasm_pro(fx, mc), xa_be_wasm_exp_params(ps, 0, fx, mc), xa_be_wasm_acc_append(call), xa_be_wasm_ffi_out(ret, mc));
-    let a0 = xa_be_wasm_helper_guard(sv, bt, body, xa_be_wasm_ffi_zero(ret, None), mc);
+    let a0 = xa_be_wasm_helper_guard(sv, bt, body, xa_be_wasm_ffi_err_val(ret, xa_ffi_exp_on_error(d), None), mc);
     vec![
         csym,
         pvts,

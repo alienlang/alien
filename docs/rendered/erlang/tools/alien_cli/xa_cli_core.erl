@@ -1761,6 +1761,7 @@ xac_print_help() ->
     print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools"),
     print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)"),
     print("  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports"),
+    print("  --strict-c-abi            Reject narrow 61-bit i64/fixnum Alien params for C i64/int64_t export-c/callback entries"),
     xac_print_help_wasm(),
     print("  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols"),
     print("  --emit-modulemap <path>   Emit a Clang/Swift module.modulemap for the --emit-header header"),
@@ -2511,63 +2512,66 @@ xac_bool_flag_key(A) ->
                                                                                             true -> "no-typecheck";
                                                                                             false -> case (A =:= "--strict-types") of
                                                                                                 true -> "strict-types";
-                                                                                                false -> case (A =:= "--acr-coop") of
-                                                                                                    true -> "acr-coop";
-                                                                                                    false -> case (A =:= "--acr-rt-qos") of
-                                                                                                        true -> "acr-rt-qos";
-                                                                                                        false -> case (A =:= "--no-actor-fastpath") of
-                                                                                                            true -> "no-actor-fastpath";
-                                                                                                            false -> case (A =:= "--lib") of
-                                                                                                                true -> "lib";
-                                                                                                                false -> case (A =:= "--wasm-no-eh") of
-                                                                                                                    true -> "wasm-no-eh";
-                                                                                                                    false -> case (A =:= "--wasm-no-simd") of
-                                                                                                                        true -> "wasm-no-simd";
-                                                                                                                        false -> case (A =:= "--wasm-no-tail-call") of
-                                                                                                                            true -> "wasm-no-tail-call";
-                                                                                                                            false -> case (A =:= "--wasm-compact") of
-                                                                                                                                true -> "wasm-compact";
-                                                                                                                                false -> case (A =:= "--wasm-strip") of
-                                                                                                                                    true -> "wasm-strip";
-                                                                                                                                    false -> case (A =:= "--wasm-import-memory") of
-                                                                                                                                        true -> "wasm-import-memory";
-                                                                                                                                        false -> case (A =:= "--wasm-embedded") of
-                                                                                                                                            true -> "wasm-embedded";
-                                                                                                                                            false -> case (A =:= "--auto-xao") of
-                                                                                                                                                true -> "auto-xao";
-                                                                                                                                                false -> case (A =:= "--raw") of
-                                                                                                                                                    true -> "raw";
-                                                                                                                                                    false -> case (A =:= "--format-program") of
-                                                                                                                                                        true -> "format-program";
-                                                                                                                                                        false -> case (A =:= "--gc-stats") of
-                                                                                                                                                            true -> "gc-stats";
-                                                                                                                                                            false -> case (A =:= "--opt") of
-                                                                                                                                                                true -> "opt";
-                                                                                                                                                                false -> case (A =:= "--opt-stats") of
-                                                                                                                                                                    true -> "opt-stats";
-                                                                                                                                                                    false -> case (A =:= "--lean") of
-                                                                                                                                                                        true -> "lean";
-                                                                                                                                                                        false -> case (A =:= "--annotate") of
-                                                                                                                                                                            true -> "annotate";
-                                                                                                                                                                            false -> case (A =:= "--fmt") of
-                                                                                                                                                                                true -> "fmt";
-                                                                                                                                                                                false -> case (A =:= "--no-letstar") of
-                                                                                                                                                                                    true -> "no-letstar";
-                                                                                                                                                                                    false -> case (A =:= "--no-thread") of
-                                                                                                                                                                                        true -> "no-thread";
-                                                                                                                                                                                        false -> case (A =:= "--no-cond") of
-                                                                                                                                                                                            true -> "no-cond";
-                                                                                                                                                                                            false -> case (A =:= "--no-and") of
-                                                                                                                                                                                                true -> "no-and";
-                                                                                                                                                                                                false -> case (A =:= "--stats") of
-                                                                                                                                                                                                    true -> "stats";
-                                                                                                                                                                                                    false -> case ((A =:= "-O2") orelse (A =:= "--O2")) of
-                                                                                                                                                                                                        true -> "o2";
-                                                                                                                                                                                                        false -> case (A =:= "--profile") of
-                                                                                                                                                                                                            true -> "profile";
-                                                                                                                                                                                                            false -> case ((A =:= "-g") orelse (A =:= "--debug-info")) of
-                                                                                                                                                                                                                true -> "debug-info";
-                                                                                                                                                                                                                false -> nil
+                                                                                                false -> case (A =:= "--strict-c-abi") of
+                                                                                                    true -> "strict-c-abi";
+                                                                                                    false -> case (A =:= "--acr-coop") of
+                                                                                                        true -> "acr-coop";
+                                                                                                        false -> case (A =:= "--acr-rt-qos") of
+                                                                                                            true -> "acr-rt-qos";
+                                                                                                            false -> case (A =:= "--no-actor-fastpath") of
+                                                                                                                true -> "no-actor-fastpath";
+                                                                                                                false -> case (A =:= "--lib") of
+                                                                                                                    true -> "lib";
+                                                                                                                    false -> case (A =:= "--wasm-no-eh") of
+                                                                                                                        true -> "wasm-no-eh";
+                                                                                                                        false -> case (A =:= "--wasm-no-simd") of
+                                                                                                                            true -> "wasm-no-simd";
+                                                                                                                            false -> case (A =:= "--wasm-no-tail-call") of
+                                                                                                                                true -> "wasm-no-tail-call";
+                                                                                                                                false -> case (A =:= "--wasm-compact") of
+                                                                                                                                    true -> "wasm-compact";
+                                                                                                                                    false -> case (A =:= "--wasm-strip") of
+                                                                                                                                        true -> "wasm-strip";
+                                                                                                                                        false -> case (A =:= "--wasm-import-memory") of
+                                                                                                                                            true -> "wasm-import-memory";
+                                                                                                                                            false -> case (A =:= "--wasm-embedded") of
+                                                                                                                                                true -> "wasm-embedded";
+                                                                                                                                                false -> case (A =:= "--auto-xao") of
+                                                                                                                                                    true -> "auto-xao";
+                                                                                                                                                    false -> case (A =:= "--raw") of
+                                                                                                                                                        true -> "raw";
+                                                                                                                                                        false -> case (A =:= "--format-program") of
+                                                                                                                                                            true -> "format-program";
+                                                                                                                                                            false -> case (A =:= "--gc-stats") of
+                                                                                                                                                                true -> "gc-stats";
+                                                                                                                                                                false -> case (A =:= "--opt") of
+                                                                                                                                                                    true -> "opt";
+                                                                                                                                                                    false -> case (A =:= "--opt-stats") of
+                                                                                                                                                                        true -> "opt-stats";
+                                                                                                                                                                        false -> case (A =:= "--lean") of
+                                                                                                                                                                            true -> "lean";
+                                                                                                                                                                            false -> case (A =:= "--annotate") of
+                                                                                                                                                                                true -> "annotate";
+                                                                                                                                                                                false -> case (A =:= "--fmt") of
+                                                                                                                                                                                    true -> "fmt";
+                                                                                                                                                                                    false -> case (A =:= "--no-letstar") of
+                                                                                                                                                                                        true -> "no-letstar";
+                                                                                                                                                                                        false -> case (A =:= "--no-thread") of
+                                                                                                                                                                                            true -> "no-thread";
+                                                                                                                                                                                            false -> case (A =:= "--no-cond") of
+                                                                                                                                                                                                true -> "no-cond";
+                                                                                                                                                                                                false -> case (A =:= "--no-and") of
+                                                                                                                                                                                                    true -> "no-and";
+                                                                                                                                                                                                    false -> case (A =:= "--stats") of
+                                                                                                                                                                                                        true -> "stats";
+                                                                                                                                                                                                        false -> case ((A =:= "-O2") orelse (A =:= "--O2")) of
+                                                                                                                                                                                                            true -> "o2";
+                                                                                                                                                                                                            false -> case (A =:= "--profile") of
+                                                                                                                                                                                                                true -> "profile";
+                                                                                                                                                                                                                false -> case ((A =:= "-g") orelse (A =:= "--debug-info")) of
+                                                                                                                                                                                                                    true -> "debug-info";
+                                                                                                                                                                                                                    false -> nil
+                                                                                                                                                                                                                end
                                                                                                                                                                                                             end
                                                                                                                                                                                                         end
                                                                                                                                                                                                     end

@@ -427,6 +427,21 @@ static int cmd_state(const char *good_path, const char *nan_path) {
 
     if (!check_force_tier_open(good_path, &opts)) { free(raw); return 1; }
 
+    ampk_open_opts to_pin = opts;
+    to_pin.threads = 4u;
+    to_pin.disable_thread_pinning = 1u;
+    ampk_model *mpin = NULL;
+    if (ampk_open_path(good_path, &to_pin, &mpin, &err) != AMPK_OK || !mpin) {
+        fprintf(stderr, "[FAIL] disable_thread_pinning=1 open failed\n");
+        free(raw); return 1;
+    }
+    int32_t pin_toks[4] = {1, 2, 3, 4};
+    if (ampk_prefill(mpin, pin_toks, 4, &err) != AMPK_OK) {
+        fprintf(stderr, "[FAIL] disable_thread_pinning=1 prefill failed\n");
+        ampk_close(mpin); free(raw); return 1;
+    }
+    ampk_close(mpin);
+
     /* 1-bit flip fails ampk_verify_hash. */
     raw[fsz - 1u] ^= 1u;
     seq_ctx sc = {raw, fsz, 0u, fsz};
@@ -505,7 +520,10 @@ static int cmd_state(const char *good_path, const char *nan_path) {
     int32_t bad_tok = 9999;
     if (ampk_prefill(m, &bad_tok, 1, &err) != AMPK_ERR_ARG) return 1;
     if (ampk_reset(m, 1, &err) != AMPK_ERR_ARG || ampk_reset(m, -1, &err) != AMPK_ERR_ARG) return 1;
-    if (ampk_tokenize(m, (const uint8_t *)"hi", 2, 0, &tok, 1, &vocab, &err) != AMPK_ERR_UNSUPPORTED) return 1;
+    int32_t tk_out[4] = {0, 0, 0, 0}, tk_n = 0;
+    if (ampk_tokenize(m, (const uint8_t *)"hi", 2, 0, tk_out, 1, &tk_n, &err) != AMPK_ERR_ARG) return 1;
+    if (ampk_tokenize(m, (const uint8_t *)"hi", 2, 0, tk_out, 4, &tk_n, &err) != AMPK_OK ||
+        tk_n != 2 || tk_out[0] != 'h' || tk_out[1] != 'i') return 1;
     if (ampk_audio_encode(m, NULL, 0, &err) != AMPK_ERR_UNSUPPORTED) return 1;
     if (ampk_vad_step(m, NULL, NULL, &err) != AMPK_ERR_UNSUPPORTED) return 1;
     if (ampk_vad_reset(m, &err) != AMPK_ERR_UNSUPPORTED) return 1;

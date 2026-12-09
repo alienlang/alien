@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 135 fns, 0 structs | 8 effectful]
+// [Alien pure view (cpp) | 137 fns, 0 structs | 8 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3423,15 +3423,22 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Emit zero/0.0 error sentinel in C ABI return register (`x0` or `d0`).
-[[nodiscard]] AlVal xa_be_a64_tramp_zero_ret(auto ret_ty, auto acc) {
+/// Emit the C-ABI error return sentinel in `x0` (or `d0` for `f32`/`f64`); `on-err=0` keeps `movz x0, #0` byte-identical.
+[[nodiscard]] AlVal xa_be_a64_tramp_err_ret(auto ret_ty, auto on_err, auto acc) {
   if (al_equal(ret_ty, "void")) {
     return acc;
   } else if (al_equal(ret_ty, "f64") || al_equal(ret_ty, "f32")) {
     return al_cons(al_list(al_sym("fmov-dx"), int64_t{0}, int64_t{31}), acc);
-  } else {
+  } else if (al_is_null(on_err) || al_equal(on_err, int64_t{0})) {
     return al_cons(al_list(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}), acc);
+  } else {
+    return xa_be_a64_emit_imm64_onto(int64_t{0}, on_err, acc);
   }
+}
+
+/// Emit zero/0.0 error sentinel in C ABI return register (`x0` or `d0`).
+[[nodiscard]] AlVal xa_be_a64_tramp_zero_ret(auto ret_ty, auto acc) {
+  return xa_be_a64_tramp_err_ret(ret_ty, int64_t{0}, acc);
 }
 
 /// Standalone TC acquisition onto acc: x0 = rt_sa_main_tc only when sp lies inside the registered main-thread stack
@@ -3507,8 +3514,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params,
-/// with explicit `lse-p` controlling ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active` decrement.
-[[nodiscard]] AlVal xa_be_a64_emit_c_tramp_core_lse(auto c_sym, auto alien_fn, auto params, auto ret_ty, auto lib_p, auto tgt_desc, auto lse_p) {
+/// with explicit `lse-p` and `:on-error` sentinel `on-err` (ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active`).
+[[nodiscard]] AlVal xa_be_a64_emit_c_tramp_core_lse_err(auto c_sym, auto alien_fn, auto params, auto ret_ty, auto lib_p, auto tgt_desc, auto lse_p, auto on_err) {
   const auto m = xa_list_len(params);
   const auto cls_list = xa_be_a64_classify_args(params, tgt_desc, int64_t{0});
   const auto gc_bytes = xa_be_a64_align_up(al_fx_mul(al_fx_add(m, int64_t{3}), int64_t{8}), int64_t{16});
@@ -3867,13 +3874,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       int64_t{17},
       _x_th_22
     );
-    [[maybe_unused]] const auto _x_th_24 = xa_be_a64_tramp_zero_ret(ret_ty, _x_th_23);
+    [[maybe_unused]] const auto _x_th_24 = xa_be_a64_tramp_err_ret(ret_ty, on_err, _x_th_23);
     return al_cons(al_list(al_sym("b"), epi_lbl), _x_th_24);
   }();
   const auto a15 = [&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = a14;
     [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("lbl"), fail_lbl), _x_th_1);
-    [[maybe_unused]] const auto _x_th_3 = xa_be_a64_tramp_zero_ret(ret_ty, _x_th_2);
+    [[maybe_unused]] const auto _x_th_3 = xa_be_a64_tramp_err_ret(ret_ty, on_err, _x_th_2);
     [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("lbl"), epi_lbl), _x_th_3);
     [[maybe_unused]] const auto _x_th_5 = xa_be_a64_tramp_load_regs(al_sym("d"), c_fprs, _x_th_4);
     [[maybe_unused]] const auto _x_th_6 = xa_be_a64_tramp_load_regs(al_sym("x"), c_gprs, _x_th_5);
@@ -3881,6 +3888,20 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return al_cons(al_list(al_sym("ret")), _x_th_7);
   }();
   return al_reverse(a15);
+}
+
+/// Emit an AArch64 C-ABI entry trampoline with explicit `lse-p` and default zero error sentinel.
+[[nodiscard]] AlVal xa_be_a64_emit_c_tramp_core_lse(auto c_sym, auto alien_fn, auto params, auto ret_ty, auto lib_p, auto tgt_desc, auto lse_p) {
+  return xa_be_a64_emit_c_tramp_core_lse_err(
+    c_sym,
+    alien_fn,
+    params,
+    ret_ty,
+    lib_p,
+    tgt_desc,
+    lse_p,
+    int64_t{0}
+  );
 }
 
 /// Qualify register-only FFI signatures. Checked/narrow/unsigned returns still
@@ -5221,7 +5242,17 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto alien_fn = al_if(al_is_str(alien_fn_lbl), [&]() { return alien_fn_lbl; }, [&]() { return al_str(xa_ffi_exp_alien_fn(export_decl)); });
   const auto params = xa_ffi_exp_params(export_decl);
   const auto ret_ty = xa_ffi_exp_ret(export_decl);
-  return xa_be_a64_emit_c_tramp_core_lse(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p);
+  const auto on_err = xa_ffi_exp_on_error(export_decl);
+  return xa_be_a64_emit_c_tramp_core_lse_err(
+    c_sym,
+    alien_fn,
+    params,
+    ret_ty,
+    lib_p,
+    tgt_desc,
+    lse_p,
+    on_err
+  );
 }
 
 /// Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label.

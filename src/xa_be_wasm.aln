@@ -2015,15 +2015,18 @@
        (error "unsupported on wasm32: export-c returning c-str (moving-heap pointers never cross wasm exports)"))
       (else (error (cat "unsupported on wasm32: export-c result type " s))))))
 
-;; Zero/sentinel value of an FFI result valtype for error returns.
-(def xa-be-wasm-ffi-zero (ty acc)
-  (let ((vt (xa-be-wasm-ffi-vt ty)) (s (str ty)))
+;; Error sentinel value of an FFI result valtype for export-c error returns.
+(def xa-be-wasm-ffi-err-val (ty on-err acc)
+  (let ((vt (xa-be-wasm-ffi-vt ty)) (s (str ty)) (v (if (null on-err) 0 on-err)))
     (cond
       ((equal s "void") acc)
-      ((fx= vt 126) (xa-obj-wasm-i64-const 0 acc))
+      ((fx= vt 126) (xa-obj-wasm-i64-const v acc))
       ((fx= vt 124) (xa-obj-wasm-f64-const-bits 0 acc))
       ((fx= vt 125) (xa-obj-wasm-f32-const-bits 0 acc))
-      (t (xa-obj-wasm-i32-const 0 acc)))))
+      (t (xa-obj-wasm-i32-const v acc)))))
+
+;; Zero/sentinel value of an FFI result valtype for error returns.
+(def xa-be-wasm-ffi-zero (ty acc) (xa-be-wasm-ffi-err-val ty 0 acc))
 
 ;; Convert each export parameter into a val stored in frame slot i.
 (def xa-be-wasm-exp-params (ps i fx mc acc)
@@ -2063,7 +2066,7 @@
                  (xa-be-wasm-exp-params ps 0 fx mc)
                  (xa-be-wasm-acc-append call)
                  (xa-be-wasm-ffi-out ret mc)))
-         (a0 (xa-be-wasm-helper-guard sv bt body (xa-be-wasm-ffi-zero ret nil) mc)))
+         (a0 (xa-be-wasm-helper-guard sv bt body (xa-be-wasm-ffi-err-val ret (xa-ffi-exp-on-error d) nil) mc)))
     (list csym pvts (if (null rvt) nil (list rvt)) (xa-append-fast (xa-be-wasm-gen-locals) (xa-be-wasm-state-locals)) a0)))
 
 ;; Wasm valtypes of FFI parameters.

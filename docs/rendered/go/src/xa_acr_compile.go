@@ -3451,7 +3451,7 @@ func xaAcrCompileX64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 		true,
 		true,
 		o2P,
-		xaMtOptsMk(td1, true, libP, pfx, nil, nil),
+		xaMtOptsMkCli(td1, true, libP, pfx, nil, nil, nil),
 		preemptP,
 	)
 	topFn := nth(0, s1)

@@ -885,7 +885,8 @@ func xaBeA64MtOptsWithLse(mo any, lseMode any) any {
 	if (lseMode == nil) {
 		return mo
 	} else {
-		return []any{
+		strictC := func() any { if pairp(mo) { return xaNthSafe(7, mo) }; return nil }()
+		base := []any{
 			func() any { if pairp(mo) { return xaNthSafe(0, mo) }; return nil }(),
 			func() any { if pairp(mo) { return xaNthSafe(1, mo) }; return nil }(),
 			func() any { if pairp(mo) { return xaNthSafe(2, mo) }; return nil }(),
@@ -893,6 +894,11 @@ func xaBeA64MtOptsWithLse(mo any, lseMode any) any {
 			func() any { if pairp(mo) { return xaNthSafe(4, mo) }; return 0 }(),
 			func() any { if pairp(mo) { return xaNthSafe(5, mo) }; return 0 }(),
 			func() any { if alEq(lseMode, alSym("off")) { return alSym("off") }; return alSym("on") }(),
+		}
+		if (strictC == nil) {
+			return base
+		} else {
+			return xaAppendFast(base, []any{strictC})
 		}
 	}
 }
