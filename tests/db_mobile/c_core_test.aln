@@ -1,0 +1,100 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/c_core_test.aln -- Native C11 Wave 2B conformance & live profile_core_native.o integration runner.
+;;; Compiles and runs:
+;;; (1) tests/db_mobile/c_store_conformance_test.c with -std=c11 -O1 -g -Wall -Wextra -Werror (plus ASan+UBSan when
+;;;     available via san_probe, else UBSan-trap or plain C11).
+;;; (2) tests/db_mobile/c_core_integration_test.c linked directly against compiled lib/db_mobile/profile_core_native.o
+;;;     on x86-64 Linux (end-to-end DB create/write/flush/query/close/reopen/destroy + fork()/SIGKILL flock recovery).
+
+(import sh :as sh)
+(import str :as s)
+(import san_probe :as sp)
+
+;; Locate Alien checkout root containing ext/db_mobile/core/adm_types.h.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "ext/db_mobile/core/adm_types.h")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Build and run tests/db_mobile/c_store_conformance_test.c with strict C11 and best available sanitizer.
+(def- run-conformance ((root str) (wd str) (cc str)) -> i64 (!io !fs-ro !exec)
+  (let* ((asan-flags (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+         (trap-flags (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
+         (p-asan (sp/probe-sanitizer-flags asan-flags nil))
+         (p-trap (if (eq (car p-asan) 'ok) p-asan (sp/probe-sanitizer-flags trap-flags nil)))
+         (use-cc (cond
+                   ((eq (car p-asan) 'ok) (cdr p-asan))
+                   ((eq (car p-trap) 'ok) (cdr p-trap))
+                   (t cc)))
+         (san-fl (cond
+                   ((eq (car p-asan) 'ok) asan-flags)
+                   ((eq (car p-trap) 'ok) trap-flags)
+                   (t nil)))
+         (exe (sh/path-join wd "c_store_conformance_test"))
+         (srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c.c")
+                     (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+                     (sh/path-join root "ext/db_mobile/core/adm_core.c")
+                     (sh/path-join root "tests/db_mobile/c_store_conformance_test.c")))
+         (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-DADM_NO_NATIVE_ENGINE"
+                            (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+                      (append san-fl (append srcs (list "-pthread" "-o" exe)))))
+         (rc (sh/exec-cmd cmd "")))
+    (if (not (fx= (at rc 0) 0))
+      (progn (print-err (cat "[FAIL] c_store_conformance_test compile: " (at rc 2))) 1)
+      (let* ((env (if (eq (car p-asan) 'ok)
+                    (list (cons "ASAN_OPTIONS" "halt_on_error=1:detect_leaks=1:abort_on_error=1")
+                          (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1"))
+                    nil))
+             (rr (sh/exec-env env (list exe) nil)))
+        (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] c_store_conformance_test"))
+          (progn (print (s/rstrip-nl (at rr 1))) 0)
+          (progn (print-err (cat "[FAIL] c_store_conformance_test run: " (cat (at rr 1) (at rr 2)))) 1))))))
+
+;; Compile profile_core_native.aln, link c_core_integration_test.c, and run live end-to-end + fork/SIGKILL tests.
+(def- run-integration ((root str) (wd str) (cc str)) -> i64 (!io !fs-ro !exec)
+  (let ((arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (if (not (equal arch "x86_64"))
+      (progn (print "[SKIP] c_core_integration_test: x86_64 host unavailable") 0)
+      (let* ((alien-bin (sh/path-join root "build/alien"))
+             (lib-dir (sh/path-join root "lib"))
+             (obj (sh/path-join wd "profile_core_native.o"))
+             (exe (sh/path-join wd "c_core_integration_test"))
+             (rc1 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O1"
+                                     "--lib" "--lib-dir" lib-dir
+                                     "--file" (sh/path-join root "lib/db_mobile/profile_core_native.aln")
+                                     "--out-obj" obj) "")))
+        (if (not (fx= (at rc1 0) 0))
+          (progn (print-err (cat "[FAIL] profile_core_native.o compile: " (at rc1 2))) 1)
+          (let* ((srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c.c")
+                             (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+                             (sh/path-join root "ext/db_mobile/core/adm_core.c")
+                             (sh/path-join root "tests/db_mobile/c_core_integration_test.c")
+                             obj))
+                 (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
+                                    (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+                              (append srcs (list "-pthread" "-lm" "-o" exe))))
+                 (rc2 (sh/exec-cmd cmd "")))
+            (if (not (fx= (at rc2 0) 0))
+              (progn (print-err (cat "[FAIL] c_core_integration_test link: " (at rc2 2))) 1)
+              (let ((rr (sh/exec-cmd (list exe) "")))
+                (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] c_core_integration_test"))
+                  (progn (print (s/rstrip-nl (at rr 1))) 0)
+                  (progn (print-err (cat "[FAIL] c_core_integration_test run: " (cat (at rr 1) (at rr 2)))) 1))))))))))
+
+;; CLI entrypoint: preflight cc, run both C11 suites in an isolated temp dir, print 0 on pass.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+    (if (null root)
+      (progn (print-err "[FAIL] c_core_test: run from Alien checkout") (print 1) 1)
+      (let ((cc (or (sh/sys-which "cc") (sh/sys-which "clang") (sh/sys-which "gcc"))))
+        (if (null cc)
+          (progn (print "[SKIP] c_core_test: no C compiler found") (print 0) 0)
+          (let* ((wd (sh/mktemp-dir "dbm-c-core"))
+                 (r1 (run-conformance root wd cc))
+                 (r2 (if (fx= r1 0) (run-integration root wd cc) r1)))
+            (sh/rm-rf wd)
+            (print r2)
+            r2))))))
