@@ -424,18 +424,30 @@
     (report (fx= (len why) 0) "kvm-density strict CLI parsing (exit 2 with Usage:)"
             (if (fx= (len why) 0) (cat (str (length cases)) "/" (str (length cases)) " bad CLI cases exit 2") why))))
 
-;; Verify EXIT_NO_KVM (77) propagation when /dev/kvm is missing or is not a KVM device.
-(def- check-no-kvm-77 ((work str)) -> sym (!fs-ro !exec !io)
+;; Verify EXIT_NO_KVM (77) propagation when /dev/kvm is missing, a directory, a FIFO, or not a KVM device.
+(def- check-no-kvm-77 ((work str)) -> (list sym) (!fs-ro !fs !exec !io)
   (let* ((exe (cat work "/kvm-density"))
-         (cases (list
-                  (list "--kvm-dev" "/nonexistent/w17-no-kvm" "witness")
-                  (list "--kvm-dev" "/nonexistent/w17-no-kvm" "density_1000")
-                  (list "--kvm-dev" "/nonexistent/w17-no-kvm" "rpc_pipeline")
-                  (list "--kvm-dev" "/nonexistent/w17-no-kvm" "fault_storm_100")
-                  (list "--kvm-dev" "/dev/null" "witness")))
+         (kfifo (cat work "/no-kvm-fifo"))
+         (mk (sh/which "mkfifo"))
+         (_ (if (sys-lstat kfifo) (sys-unlink kfifo)))
+         (made (and mk (fx= (at (sh/exec-timeout 10 nil (list mk kfifo) "") 0) 0)))
+         (cases (append
+                  (list
+                    (list "--kvm-dev" "/nonexistent/w17-no-kvm" "witness")
+                    (list "--kvm-dev" "/nonexistent/w17-no-kvm" "density_1000")
+                    (list "--kvm-dev" "/nonexistent/w17-no-kvm" "rpc_pipeline")
+                    (list "--kvm-dev" "/nonexistent/w17-no-kvm" "fault_storm_100")
+                    (list "--kvm-dev" "/dev/null" "witness")
+                    (list "--kvm-dev" work "witness"))
+                  (if made (list (list "--kvm-dev" kfifo "witness")) nil)))
          (why (check-rc77-loop exe cases 0)))
-    (report (fx= (len why) 0) "kvm-density EXIT_NO_KVM (77) propagation"
-            (if (fx= (len why) 0) (cat (str (length cases)) "/" (str (length cases)) " unavailable-KVM calls exit 77") why))))
+    (if made (sys-unlink kfifo))
+    (append
+      (if made nil (list (skip "kvm-density FIFO --kvm-dev EXIT_NO_KVM(77)" "mkfifo not found")))
+      (list (report (fx= (len why) 0) "kvm-density EXIT_NO_KVM (77) propagation (missing, /dev/null, dir, FIFO)"
+                    (if (fx= (len why) 0)
+                      (cat (str (length cases)) "/" (str (length cases)) " unavailable-KVM calls exit 77")
+                      why))))))
 
 ;; Tail-recursive check verifying each argv returns exit code 77.
 (def- check-rc77-loop ((exe str) (cases (list (list str))) (idx i64)) -> str (!fs-ro !exec)
@@ -549,8 +561,8 @@
                            (check-policy-unit work)
                            (check-leaves-c-abi work)
                            (check-malformed-elfs work)
-                           (check-cli-args work)
-                           (check-no-kvm-77 work))))
+                           (check-cli-args work))
+                     (check-no-kvm-77 work)))
              (kvm (if (kvm-available-p)
                     (append (list (check-live-io-policy work))
                             (check-live-witnesses work)
