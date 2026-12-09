@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 38 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 39 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -395,6 +395,18 @@ def xa_be_wasm_finalize_blk(al_rev, body_rev):
     else:
         return body
 
+# True when reversed block body `body` contains any data payload op (anything other than label/align8/align16).
+# local
+def xa_be_wasm_body_has_payload_p(body):
+    if (body is None):
+        return None
+    else:
+        op = head(head(body))
+        if (al_num_eq(op, 0) or al_num_eq(op, 50) or al_num_eq(op, 51)):
+            return xa_be_wasm_body_has_payload_p(tail(body))
+        else:
+            return True
+
 # Split normalized data IR into atomic `(list labels insts)` blocks, keeping `rt_static_roots_start..end` contiguous.
 # Fails closed if any data payload appears without a preceding label.
 def xa_be_wasm_split_data_blocks(ins, al, lbls, body, in_roots, acc):
@@ -414,11 +426,13 @@ def xa_be_wasm_split_data_blocks(ins, al, lbls, body, in_roots, acc):
             else:
                 return xa_be_wasm_split_data_blocks(tail(ins), al, lbls1, body1, True, acc)
         elif (al_num_eq(op, 50) or al_num_eq(op, 51)):
-            if pairp(body):
+            if al_truthy(xa_be_wasm_body_has_payload_p(body)):
                 if (lbls is None):
                     raise RuntimeError("xa-be-wasm-split-data-blocks: unlabeled data item")
                 else:
                     return xa_be_wasm_split_data_blocks(tail(ins), [x], None, None, None, cons([lbls, xa_be_wasm_finalize_blk(al, body)], acc))
+            elif pairp(body):
+                return xa_be_wasm_split_data_blocks(tail(ins), al, lbls, cons(x, body), None, acc)
             else:
                 return xa_be_wasm_split_data_blocks(tail(ins), cons(x, al), lbls, body, None, acc)
         elif al_num_eq(op, 0):
@@ -429,7 +443,7 @@ def xa_be_wasm_split_data_blocks(ins, al, lbls, body, in_roots, acc):
                 else:
                     acc1 = (cons([lbls, xa_be_wasm_finalize_blk(al, body)], acc) if pairp(lbls) else acc)
                     return xa_be_wasm_split_data_blocks(tail(ins), (None if pairp(body) else al), [nm], [x], True, acc1)
-            elif (pairp(body) and (not al_num_eq(head(head(body)), 0))):
+            elif al_truthy(xa_be_wasm_body_has_payload_p(body)):
                 if (lbls is None):
                     raise RuntimeError("xa-be-wasm-split-data-blocks: unlabeled data item")
                 else:

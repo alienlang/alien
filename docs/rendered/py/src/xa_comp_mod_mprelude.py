@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 201 fns, 0 structs | 37 effectful]
+# [Alien pure view (python) | 205 fns, 0 structs | 37 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -915,7 +915,7 @@ def xa_xao_pass1b_wave(uinfos, pub_rmap0, hmap, tmap, pub_raw, pending, force_2,
             pmacs = xa_xao_collect_unit_priv_macs(um0, uid, mod_exps, rmap, None)
             mmap = xa_xao_index_mac_map(pmacs, None)
             todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, None)
-            h0 = xa_xao_reach_all(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None)
+            h0 = head(xa_xao_reach_all_ext(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None, None, rmap))
             blocked = (xa_xao_has_pending_sib_p(h0, uid, pending) if (force_2 is None) else None)
             if al_truthy(blocked):
                 return xa_xao_pass1b_wave(tail(uinfos), pub_rmap0, hmap, tmap, pub_raw, pending, force_2, xa_avl_put(str(uid), True, pend_acc), chg, cons(ui, acc))
@@ -977,8 +977,9 @@ def xa_xao_pass1_units(units, uid, pub_rmap, uinfo_acc, outer_types, outer_mods)
     fin = xa_xao_pass1b_finish(uinfos1, pub_rmap, None)
     return cons(head(fin), xa_append_fast(reverse(uinfo_acc), tail(fin)))
 
-# Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s.
-def xa_xao_collect_priv_ext_helpers(uinfos, rmaps, hmap, tmap, seen, acc):
+# Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s, expanding sibling
+# exported macros (`emmap`) a private macro's helpers call while being defined.
+def xa_xao_collect_priv_ext_helpers(uinfos, rmaps, hmap, tmap, emmap, seen, acc):
     if (uinfos is None):
         return acc
     else:
@@ -990,17 +991,17 @@ def xa_xao_collect_priv_ext_helpers(uinfos, rmaps, hmap, tmap, seen, acc):
         rmap = (None if (rhit is None) else tail(rhit))
         pmacs = xa_xao_collect_unit_priv_macs(um, uid, mod_exps, rmap, None)
         if (pmacs is None):
-            return xa_xao_collect_priv_ext_helpers(tail(uinfos), rmaps, hmap, tmap, seen, acc)
+            return xa_xao_collect_priv_ext_helpers(tail(uinfos), rmaps, hmap, tmap, emmap, seen, acc)
         else:
-            mmap = xa_xao_index_mac_map(pmacs, None)
+            mmap = xa_xao_merge_avl(xa_xao_index_mac_map(pmacs, None), emmap)
             todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, None)
-            h0 = xa_xao_reach_all(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None)
+            h0 = head(xa_xao_reach_all_ext(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None, None, rmap))
             sib_h = xa_xao_filter_other_uid(h0, uid, None)
             dd = xa_xao_dedup_tagged_helpers(sib_h, seen, None)
-            return xa_xao_collect_priv_ext_helpers(tail(uinfos), rmaps, hmap, tmap, head(dd), xa_append_fast(acc, tail(dd)))
+            return xa_xao_collect_priv_ext_helpers(tail(uinfos), rmaps, hmap, tmap, emmap, head(dd), xa_append_fast(acc, tail(dd)))
 
-# Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers) in one unit,
-# plus whether the unit has an unqualified `(import M)` alongside non-empty references; returns `(cons ext-refs need-full)`.
+# Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers and reached
+# local macros) in one unit, plus whether full-prelude extraction is required; returns `(cons ext-refs need-full)`.
 def xa_xao_priv_mac_ext_refs(u0, types_avl):
     um0 = xa_expand_modules_with_mods_opt(u0, types_avl, None, True)
     mod_exps = xa_xao_unit_mod_exports(u0, None)
@@ -1013,10 +1014,15 @@ def xa_xao_priv_mac_ext_refs(u0, types_avl):
     else:
         mmap = xa_xao_index_mac_map(pmacs, None)
         todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, None)
-        helpers = xa_xao_reach_all(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None)
-        ext0 = xa_xao_collect_mac_type_ext_refs(pmacs, hmap, tmap, xa_xao_collect_todo_ext_refs(todo, hmap, tmap, mmap, None))
+        rr = xa_xao_reach_all_ext(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None, None, None)
+        helpers = head(rr)
+        ext0 = xa_xao_collect_mac_type_ext_refs(pmacs, hmap, tmap, tail(rr))
         ext_refs = xa_xao_collect_helpers_ext_refs(helpers, hmap, tmap, mmap, ext0)
-        need_full = (xa_xao_unit_has_unqual_import_stk([u0]) if (not (ext_refs is None)) else None)
+        need_full = (
+            True
+            if (not (xa_xao_macgen_set(pmacs, None) is None))
+            else (xa_xao_unit_has_unqual_import_stk([u0]) if (not (ext_refs is None)) else None)
+        )
         return cons(ext_refs, need_full)
 
 # Tail-recursively test whether a unit contains any unqualified `(import M)` (without `:as` alias).
@@ -1144,10 +1150,57 @@ def xa_xao_tagged_extra_syms(hf, hmap):
     else:
         return None
 
-# Transitive reachability closure across all XAO units collecting every helper and type needed by exported macros.
-def xa_xao_reach_all(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc):
+# Record an unresolved type reference into `ext` unless it is a builtin type name.
+# local
+def xa_xao_ext_put_type(nm, ext):
+    if al_truthy(xa_str_in(
+        nm,
+        "i64",
+        "f64",
+        "bool",
+        "str",
+        "sym",
+        "any",
+        "vec",
+        "list",
+        "map",
+        "pair",
+        "pvec",
+        "slice",
+        "fn"
+    )):
+        return ext
+    else:
+        return xa_avl_put(nm, True, ext)
+
+# Record an unresolved value reference into `ext` unless it is a non-overridable special form.
+# local
+def xa_xao_ext_put_val(nm, ext):
+    if al_truthy(xa_xao_special_form_p(nm)):
+        return ext
+    else:
+        return xa_avl_put(nm, True, ext)
+
+# Tag macro body symbols as value requirements, resolving unmangled quoted names through `rmap` into `hmap` keys.
+# local
+def xa_xao_tag_mac_syms(syms, mmap, rmap, acc):
+    if (syms is None):
+        return acc
+    else:
+        nm = head(syms)
+        rhit = (None if (rmap is None) else xa_avl_get(nm, rmap))
+        if (rhit is None):
+            return xa_xao_tag_mac_syms(tail(syms), mmap, rmap, cons(cons(None, nm), acc))
+        elif (xa_avl_get(nm, mmap) is None):
+            return xa_xao_tag_mac_syms(tail(syms), mmap, rmap, cons(cons(None, string_downcase(str(tail(rhit)))), acc))
+        else:
+            return xa_xao_tag_mac_syms(tail(syms), mmap, rmap, cons(cons(None, string_downcase(str(tail(rhit)))), cons(cons(None, nm), acc)))
+
+# Transitive reachability closure collecting reached helpers/types and all unresolved external refs (including symbols
+# surfaced when expanding macros in `mmap`, resolved through `rmap`), returning `(cons helpers ext-avl)`.
+def xa_xao_reach_all_ext(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc, ext, rmap):
     if (todo is None):
-        return reverse(facc)
+        return cons(reverse(facc), ext)
     else:
         it = head(todo)
         is_treq = head(it)
@@ -1157,11 +1210,11 @@ def xa_xao_reach_all(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc):
             tvis = head(tseen)
             temit = tail(tseen)
             if (not (xa_avl_get(nm, tvis) is None)):
-                return xa_xao_reach_all(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc)
+                return xa_xao_reach_all_ext(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc, ext, rmap)
             else:
                 hit = xa_avl_get(nm, tmap)
                 if (hit is None):
-                    return xa_xao_reach_all(rem, hmap, tmap, mmap, vseen, cons(xa_avl_put(nm, True, tvis), temit), mseen, facc)
+                    return xa_xao_reach_all_ext(rem, hmap, tmap, mmap, vseen, cons(xa_avl_put(nm, True, tvis), temit), mseen, facc, xa_xao_ext_put_type(nm, ext), rmap)
                 else:
                     tagf = tail(hit)
                     uid = head(tagf)
@@ -1172,17 +1225,17 @@ def xa_xao_reach_all(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc):
                     tseen1 = cons(xa_avl_put(nm, True, tvis), xa_avl_put(tkey, True, temit))
                     facc1 = (facc if al_truthy(already) else cons(tagf, facc))
                     hsyms = (None if al_truthy(already) else xa_xao_tagged_extra_syms(hf, hmap))
-                    return xa_xao_reach_all(xa_rev_prepend(hsyms, rem), hmap, tmap, mmap, vseen, tseen1, mseen, facc1)
+                    return xa_xao_reach_all_ext(xa_rev_prepend(hsyms, rem), hmap, tmap, mmap, vseen, tseen1, mseen, facc1, ext, rmap)
         else:
             vvis = head(vseen)
             vemit = tail(vseen)
             if (not (xa_avl_get(nm, vvis) is None)):
-                return xa_xao_reach_all(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc)
+                return xa_xao_reach_all_ext(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc, ext, rmap)
             else:
                 mhit = xa_avl_get(nm, mmap)
                 if ((not (mhit is None)) and (xa_avl_get(nm, mseen) is None)):
                     mf = tail(mhit)
-                    msyms = xa_umac_tag_val_syms(xa_umac_all_syms_loop([tail(tail(tail(mf)))], None), None)
+                    msyms = xa_xao_tag_mac_syms(xa_umac_all_syms_loop([tail(tail(tail(mf)))], None), mmap, rmap, None)
                     dhit = xa_avl_get(nm, hmap)
                     is_data = (
                         al_bool((not (dhit is None))) and
@@ -1198,11 +1251,11 @@ def xa_xao_reach_all(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc):
                         )
                     )
                     todo1 = xa_rev_prepend(msyms, rem)
-                    return xa_xao_reach_all((cons(it, todo1) if al_truthy(is_data) else todo1), hmap, tmap, mmap, (vseen if al_truthy(is_data) else cons(xa_avl_put(nm, True, vvis), vemit)), tseen, xa_avl_put(nm, True, mseen), facc)
+                    return xa_xao_reach_all_ext((cons(it, todo1) if al_truthy(is_data) else todo1), hmap, tmap, mmap, (vseen if al_truthy(is_data) else cons(xa_avl_put(nm, True, vvis), vemit)), tseen, xa_avl_put(nm, True, mseen), facc, ext, rmap)
                 else:
                     hit = xa_avl_get(nm, hmap)
                     if (hit is None):
-                        return xa_xao_reach_all(rem, hmap, tmap, mmap, cons(xa_avl_put(nm, True, vvis), vemit), tseen, mseen, facc)
+                        return xa_xao_reach_all_ext(rem, hmap, tmap, mmap, cons(xa_avl_put(nm, True, vvis), vemit), tseen, mseen, facc, xa_xao_ext_put_val(nm, ext), rmap)
                     else:
                         tagf = tail(hit)
                         uid = head(tagf)
@@ -1222,7 +1275,7 @@ def xa_xao_reach_all(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc):
                             tseen1 = cons(tvis, xa_avl_put(fkey, True, temit))
                             facc1 = (facc if al_truthy(already) else cons(tagf, facc))
                             hsyms = (None if al_truthy(already) else xa_xao_tagged_extra_syms(hf, hmap))
-                            return xa_xao_reach_all(xa_rev_prepend(hsyms, rem), hmap, tmap, mmap, vseen1, tseen1, mseen, facc1)
+                            return xa_xao_reach_all_ext(xa_rev_prepend(hsyms, rem), hmap, tmap, mmap, vseen1, tseen1, mseen, facc1, ext, rmap)
                         else:
                             already = al_bool((not (xa_avl_get(fkey, vemit) is None)))
                             vseen1 = cons(xa_avl_put(nm, True, vvis), xa_avl_put(fkey, True, vemit))
@@ -1243,7 +1296,11 @@ def xa_xao_reach_all(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc):
                                 else xa_umac_tag_val_syms(xa_umac_scan_eval_syms(xa_umac_push_lex_list(hbody, hlex, None), None), None)
                             )
                             hsyms = (None if al_truthy(already) else xa_rev_prepend(xa_xao_tagged_extra_syms(hf, hmap), hsyms0))
-                            return xa_xao_reach_all(xa_rev_prepend(hsyms, rem), hmap, tmap, mmap, vseen1, tseen, mseen, facc1)
+                            return xa_xao_reach_all_ext(xa_rev_prepend(hsyms, rem), hmap, tmap, mmap, vseen1, tseen, mseen, facc1, ext, rmap)
+
+# Transitive reachability closure across all XAO units collecting every helper and type needed by exported macros.
+def xa_xao_reach_all(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc):
+    return head(xa_xao_reach_all_ext(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc, None, None))
 
 # Identify macro-generating macros (macros whose bodies mention `defmacro`) requiring pre-harvesting across units.
 def xa_xao_macgen_set(tmacs, acc):
@@ -1547,13 +1604,13 @@ def xa_xao_macro_prelude_with_types(units, outer_types, outer_mods):
     priv_raw = head(raw_pair)
     pub_raw = tail(raw_pair)
     rmaps = nth(4, p2)
-    priv_ext_h = xa_xao_collect_priv_ext_helpers(uinfos, rmaps, hmap, tmap, None, None)
+    mmap0 = xa_xao_index_mac_map(tmacs0, None)
+    priv_ext_h = xa_xao_collect_priv_ext_helpers(uinfos, rmaps, hmap, tmap, mmap0, None, None)
     if ((tmacs0 is None) and (priv_ext_h is None)):
         return None
     else:
-        mmap0 = xa_xao_index_mac_map(tmacs0, None)
         todo0 = xa_xao_seed_mac_syms(tmacs0, hmap, tmap, None)
-        helpers0a = xa_xao_reach_all(todo0, hmap, tmap, mmap0, cons(None, None), cons(None, None), None, None)
+        helpers0a = head(xa_xao_reach_all_ext(todo0, hmap, tmap, mmap0, cons(None, None), cons(None, None), None, None, None, pub_rmap))
         helpers0 = (
             helpers0a
             if (priv_ext_h is None)
@@ -1574,7 +1631,7 @@ def xa_xao_macro_prelude_with_types(units, outer_types, outer_mods):
             tmacs1 = (tmacs0 if (extra_tmacs is None) else xa_append_fast(tmacs0, reverse(extra_tmacs)))
             mmap1 = xa_xao_index_mac_map(tmacs1, None)
             todo1 = xa_rev_prepend(al_todo, xa_xao_seed_mac_syms(tmacs1, hmap, tmap, None))
-            helpers1a = xa_xao_reach_all(todo1, hmap, tmap, mmap1, cons(None, None), cons(None, None), None, None)
+            helpers1a = head(xa_xao_reach_all_ext(todo1, hmap, tmap, mmap1, cons(None, None), cons(None, None), None, None, None, pub_rmap))
             helpers1 = (
                 helpers1a
                 if (priv_ext_h is None)

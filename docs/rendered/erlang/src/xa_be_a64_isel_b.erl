@@ -958,19 +958,27 @@ xa_be_a64_use_lse_p(Cmod) ->
             end
     end.
 
-%% Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), last flag wins, else `nil`.
+%% Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), skipping value-taking object flags;
+%% last flag wins, else `nil`.
 xa_be_a64_cli_lse_after_dd_p(Argv, SeenDd, Mode) ->
     case (not (is_list(Argv) andalso Argv =/= [])) of
         true -> Mode;
         false ->
             A = al_car(Argv),
-            case (al_truthy(SeenDd) andalso (A =:= "--a64-lse")) of
-                true -> xa_be_a64_cli_lse_after_dd_p(al_cdr(Argv), true, on);
-                false -> case (al_truthy(SeenDd) andalso (A =:= "--no-a64-lse")) of
-                    true -> xa_be_a64_cli_lse_after_dd_p(al_cdr(Argv), true, off);
-                    false -> case (A =:= "--") of
-                        true -> xa_be_a64_cli_lse_after_dd_p(al_cdr(Argv), true, Mode);
-                        false -> xa_be_a64_cli_lse_after_dd_p(al_cdr(Argv), SeenDd, Mode)
+            Rest = al_cdr(Argv),
+            case (not al_truthy(SeenDd)) of
+                true -> xa_be_a64_cli_lse_after_dd_p(Rest, (A =:= "--"), Mode);
+                false -> case (A =:= "--a64-lse") of
+                    true -> xa_be_a64_cli_lse_after_dd_p(Rest, true, on);
+                    false -> case (A =:= "--no-a64-lse") of
+                        true -> xa_be_a64_cli_lse_after_dd_p(Rest, true, off);
+                        false -> case al_truthy(xa_ffi_cli_obj_val_flag_p(A)) of
+                            true -> case (is_list(Rest) andalso Rest =/= []) of
+                                true -> xa_be_a64_cli_lse_after_dd_p(al_cdr(Rest), true, Mode);
+                                false -> Mode
+                            end;
+                            false -> xa_be_a64_cli_lse_after_dd_p(Rest, true, Mode)
+                        end
                     end
                 end
             end
