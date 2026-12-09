@@ -273,7 +273,8 @@
                                         now-us now-us nil 0 nil 0 0 0))
                  (rr (if (mem-i64 att-id (inputdstate-rr-order st0)) (inputdstate-rr-order st0)
                        (append (inputdstate-rr-order st0) (list att-id))))
-                 (st1 (inputdstate-with-rr-order (put-att st0 att) rr))
+                 (pq1 (put (inputdstate-pending-q st0) att-id nil))
+                 (st1 (inputdstate-with-pending-q (inputdstate-with-rr-order (put-att st0 att) rr) pq1))
                  (p1 (emit-rec st1 (inputrecord-with-authorized
                                      (base-rec st1 (REC-ATTACH) att-id new-ep now-us now-us) authed)))
                  (p2 (emit-rec (car p1) (make-snap-rec (car p1) att (SNAP-ATTACH) 0 now-us))))
@@ -566,10 +567,12 @@
                   (t (merge-qmap-loop (put-att st-q (defer-overflow-loss att1 drop-lo drop-t))
                                       qmap (cdr ids) acc))))))))))
 
-  ;; Enqueue incoming per-attachment reports into st's persistent bounded pending-q, emitting or deferring
-  ;; a sequenced REC-LOSS marker on queue overflow instead of silently dropping reports.
+  ;; Flush any older deferred REC-LOSS first, then enqueue incoming per-attachment reports into st's
+  ;; persistent bounded pending-q, emitting or deferring REC-LOSS on queue overflow.
   (def inputd-enqueue-reports ((st InputdState) (qmap (map i64 (list InputReport)))) -> InputdRes
-    (merge-qmap-loop st qmap (inputdstate-rr-order st) nil))
+    (let ((fl (flush-pending-losses st (inputdstate-rr-order st) nil)))
+      (merge-qmap-loop (inputdres-state fl) qmap (inputdstate-rr-order (inputdres-state fl))
+                       (inputdres-records fl))))
 
   ;; Round-robin one step over st's persistent pending-q, skipping empty queues (at most n skips) without
   ;; burning budget, advancing rr-cursor and preserving unprocessed tails.
