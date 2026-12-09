@@ -191,7 +191,7 @@
                   (nvme/nvme-init-begin cfg) nvme/nvme-init-step))
          (r-rb (sim/sim-nvme-run-transducer (sim/sim-nvme-with-bad-readback (sim/sim-nvme-ctrl-v14) t)
                  (nvme/nvme-init-begin cfg) nvme/nvme-init-step))
-         (bad-depth (nvme/make-nvmeinitcfg 0 65536 69632 32 4 128 73728 77824 81920 86016))
+         (bad-depth (nvme/make-nvmeinitcfg 0 65536 69632 32 4 128 73728 77824 86016 90112))
          (r-dep (sim/sim-nvme-run-transducer (sim/sim-nvme-ctrl-v14) (nvme/nvme-init-begin bad-depth)
                   nvme/nvme-init-step))
          (r-shn (sim/sim-nvme-run-transducer (sim/simnvmerun-ctrl r-v14) (nvme/nvme-shutdown-begin 0 500000)
@@ -1954,6 +1954,72 @@
          "    (if (and (nvme/nvme-q-alloc-ok a1) (nvme/nvme-q-alloc-ok a2)) 0 1)))\n")
     "Uniqueness error"))
 
+;; True iff nvme-init-begin refuses (phase 99) every config in cs.
+(def- all-init-refused-p ((cs (list nvme/NvmeInitCfg))) -> bool
+  (or (null cs) (and (fx= (ht/drvstate-phase (nvme/nvme-init-begin (car cs))) 99) (all-init-refused-p (cdr cs)))))
+
+;; Regression test: NVMe PRP dma-hi page bounds, init-cfg IOVA validation, NLB > 65536 and double verify-read guard.
+(def- test-nvme-prp-init-verify-regressions () -> (list (pair str bool))
+  (let* ((p2-oob (nvme/nvme-build-prp 67584 4096 65536 71680 73728 65536))
+         (p2-fit (nvme/nvme-build-prp 67584 4096 65536 73728 73728 65536))
+         (p2-oob1 (nvme/nvme-build-prp 67584 4096 65536 73727 73728 65536))
+         (pl-oob (nvme/nvme-build-prp 71680 12288 65536 83968 65536 65536))
+         (pl-fit (nvme/nvme-build-prp 71680 12288 65536 86016 65536 65536))
+         (pl-oob1 (nvme/nvme-build-prp 71680 12288 65536 86015 65536 65536))
+         (cfg-z (nvme/make-nvmeinitcfg 0 65536 69632 32 4 32 0 77824 81920 86016))
+         (cfg-dup (nvme/make-nvmeinitcfg 0 65536 65536 32 4 32 73728 77824 81920 86016))
+         ;; 4-byte LBAs so that 65536/65537 LBAs match real PRP-list plans and exercise the exact count boundary.
+         (q-big (nvme/make-nvmequal t "" (nvme/NVME-VER-1-4) 4 4096 8 70000 8 nil 0 0 nil
+                  (nvme/NVME-EVIDENCE-ATOMIC-UNIT) 0 100000 100000))
+         (pl-64k (match (nvme/nvme-build-prp 65536 262144 65536 4194304 393216 1048576)
+                   ((res/Ok p) p) ((res/Err _) (mk-plan q-big 65536 8))))
+         (pl-big (match (nvme/nvme-build-prp 65536 262148 65536 4194304 393216 1048576)
+                   ((res/Ok p) p) ((res/Err _) (mk-plan q-big 65536 8))))
+         (sqe-64k (nvme/nvme-build-sqe-rw-plan (nvme/NVME-IO-READ) 1 1 q-big pl-64k 0 65536 nil))
+         (sqe-nlb (nvme/nvme-build-sqe-rw-plan (nvme/NVME-IO-READ) 1 1 q-big pl-big 0 65537 nil))
+         ;; Zero io-sq, io-sq aliasing asq, io-sq == io-cq, acq in a 4096-entry asq ring, id-ctrl == id-ns, io-sq in a 1024-entry io-cq ring.
+         (cfg-bad (list (nvme/make-nvmeinitcfg 0 65536 69632 32 4 32 73728 0 81920 86016)
+                        (nvme/make-nvmeinitcfg 0 65536 69632 32 4 32 73728 65536 81920 86016)
+                        (nvme/make-nvmeinitcfg 0 65536 69632 32 4 32 73728 73728 81920 86016)
+                        (nvme/make-nvmeinitcfg 0 65536 69632 4096 4 32 335872 339968 344064 348160)
+                        (nvme/make-nvmeinitcfg 0 65536 69632 32 4 32 73728 77824 81920 81920)
+                        (nvme/make-nvmeinitcfg 0 65536 69632 32 4 1024 73728 77824 1048576 1052672)))
+         ;; Double nvme-fs-erase-submit-verify-read while first verify READ is still in flight -> ERR_STATE.
+         (c14 (sim/sim-nvme-ctrl-v14))
+         (q14 (nvme/nvme-qualify-partition (decode-ctrl-id c14) 0 64 (nvme/NVME-EVIDENCE-ATOMIC-UNIT)))
+         (fs0 (nvme/nvme-fs-init q14 1 10 1001 2002))
+         (fs-rw (nvme/nvmefsres-state (nvme/nvme-fs-promote-rw (nvme/nvmefsres-state (nvme/nvme-fs-open-ro fs0 55)) 55 10)))
+         ((al nvme/NvmeQueueAlloc) (nvme/nvme-fs-create-queue (nvme/nvme-q-alloc-init) fs-rw 1 8))
+         (fs1 (nvme/nvme-q-alloc-state al)) (q0 (nvme/nvme-q-alloc-queue al))
+         (pl8 (mk-plan q14 65536 8)) (c-ff (sim/sim-nvme-write-dma c14 65536 (sim/sim-fill-bytes 4096 255)))
+         (bg (nvme/nvme-fs-begin-erase fs1 0)) (et (nvme/nvmefsres-val bg))
+         (sub (nvme/nvme-fs-erase-submit-seg (nvme/nvmefsres-state bg) q0 0 et t 0 pl8 t (sim/simnvmectrl-dma-mem c-ff)))
+         (ewid (at (nvme/nvmefsiores-val sub) 0)) (q1 (nvme/nvmefsiores-q sub))
+         (io-w (sim/sim-nvme-submit-sqe c-ff 1 (nvme/nvmequeuestate-sq-tail q1) 1 (nvme/nvmefsiores-sqe sub) nil))
+         (mr-w (nvme/nvme-q-match-cqe q1 (match (nvme/nvme-decode-cqe (sim/simnvmeiores-cqe io-w))
+                                           ((res/Ok x) x) ((res/Err _) (nvme/make-nvmecqe 0 0 0 0 0 1)))))
+         (cw (nvme/nvme-fs-complete-write (nvme/nvmefsiores-state sub) ewid 10 (nvme/nvmematchres-proof mr-w) nil nil))
+         (vr1 (nvme/nvme-fs-erase-submit-verify-read (nvme/nvmefsres-state cw) (nvme/nvmematchres-q mr-w) 0 pl8))
+         (vr2 (nvme/nvme-fs-erase-submit-verify-read (nvme/nvmefsiores-state vr1) (nvme/nvmefsiores-q vr1) 0 pl8)))
+    (list
+      (ck "nvme-prp-2page-and-list-dma-hi-page-bounds"
+          (and (match p2-oob ((res/Err e) (equal e "ERR_ARG")) (_ nil))
+               (match p2-fit ((res/Ok p) (fx= (nvme/nvmeprpplan-prp2 p) 69632)) (_ nil))
+               (match p2-oob1 ((res/Err e) (equal e "ERR_ARG")) (_ nil))
+               (match pl-oob ((res/Err e) (equal e "ERR_ARG")) (_ nil))
+               (match pl-fit ((res/Ok p) (fx= (length (nvme/nvmeprpplan-list-pages p)) 3)) (_ nil))
+               (match pl-oob1 ((res/Err e) (equal e "ERR_ARG")) (_ nil))))
+      (ck "nvme-init-cfg-rejects-zero-io-iova-and-aliased-admin"
+          (and (fx= (ht/drvstate-phase (nvme/nvme-init-begin cfg-z)) 99)
+               (fx= (ht/drvstate-phase (nvme/nvme-init-begin cfg-dup)) 99)))
+      (ck "nvme-sqe-rw-rejects-count-over-65536"
+          (and (match sqe-64k ((res/Ok _) t) (_ nil))
+               (match sqe-nlb ((res/Err e) (equal e "ERR_ARG")) (_ nil))))
+      (ck "nvme-init-cfg-rejects-zero-sq-and-overlapping-queue-memory" (all-init-refused-p cfg-bad))
+      (ck "nvme-erase-verify-read-rejects-double-submit-inflight"
+          (and (fx= (ht/dev-outcome-tag (nvme/nvmefsiores-out vr1)) 0)
+               (equal (ht/dev-outcome-token (nvme/nvmefsiores-out vr2)) "ERR_STATE"))))))
+
 ;; ---------------------------------------------------------------------------
 ;; 10. Main Entrypoint
 ;; ---------------------------------------------------------------------------
@@ -1970,10 +2036,11 @@
                (list (ck "deterministic-fuzz-128-rounds" (fuzz-loop 4242 0 128))
                      (ck "affine-nvme-queue-alloc-double-use-statically-rejected"
                          (check-nvme-q-alloc-affine-refused)))))
+         (s9 (section "nvme-prp-init-verify-regressions" (test-nvme-prp-init-verify-regressions)))
          (tot (fx+ (at s1 0) (fx+ (at s2 0) (fx+ (at s3 0) (fx+ (at s4 0)
-                (fx+ (at s5 0) (fx+ (at s6 0) (fx+ (at s7 0) (at s8 0)))))))))
+                (fx+ (at s5 0) (fx+ (at s6 0) (fx+ (at s7 0) (fx+ (at s8 0) (at s9 0))))))))))
          (fails (fx+ (at s1 1) (fx+ (at s2 1) (fx+ (at s3 1) (fx+ (at s4 1)
-                  (fx+ (at s5 1) (fx+ (at s6 1) (fx+ (at s7 1) (at s8 1))))))))))
+                  (fx+ (at s5 1) (fx+ (at s6 1) (fx+ (at s7 1) (fx+ (at s8 1) (at s9 1)))))))))))
     (vec tot fails)))
 
 ;; ---------------------------------------------------------------------------
