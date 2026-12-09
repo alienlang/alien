@@ -1602,7 +1602,60 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - **Description:** Constant-time 4x64-bit elliptic-curve field VM over `GF(2^255 - 19)` and Montgomery `GF(p256)` (`R = 2^256 mod p`), running words `lo..(hi & 4095)-1` of `code` over 4-lane 256-bit slots of `st` (in-place on `!i64-vec` unless `hi & 4096` returns a fresh `[0, 2^52)`-masked vector; used by [`lib/crypto_field25519.aln`](../lib/crypto_field25519.aln) and [`lib/crypto_p256.aln`](../lib/crypto_p256.aln)).
   - **Hardware Dispatch:** x86-64 BMI2+ADX (`mulx`/`adcx`/`adox` with GPR/flag scrub, `--ct-leaf` audited) unless `ALIEN_NO_HW_ECC=1`; portable 4x64-bit runtime elsewhere.
 
-- The eleven AEAD builtins, five Keccak builtins, `bytes-blake2b`/`-param`, `bytes-sha1`/`bytes-hmac-sha1`, `bytes-hmac-sha256-init`/`bytes-hmac-sha256-mac`, `bytes-modexp-ct`, and `i64-vec-{ntt,pqmul,ecc}` fail closed in `alien-verify`/`alien-lean` and `alien-eval` (not yet modeled/bound there).
+- **[`bytes-aes256-gcm-siv-seal`](../src/xa_air_rt_w1_data_siv.aln#L182):**
+  - **Signature:** `(bytes-aes256-gcm-siv-seal key nonce aad pt)`
+  - **Cap:** `pure`
+  - **Description:** RFC 8452 nonce-misuse-resistant AES-256-GCM-SIV (32-byte key, 12-byte nonce) returning `ciphertext || tag(16)`. On x86-64 with AVX-512 VAES + VPCLMULQDQ, dispatches to the 16-block ZMM leaf `rt_aead_aes256_gcm_siv_hw` (`src/xa_comp_aead_simd_x64.aln`, `--ct-leaf` audited) with a portable constant-time fallback.
+- **[`bytes-aes256-gcm-siv-open`](../src/xa_air_rt_w1_data_siv.aln#L204):**
+  - **Signature:** `(bytes-aes256-gcm-siv-open key nonce aad ct-tag)`
+  - **Cap:** `pure`
+  - **Description:** RFC 8452 AES-256-GCM-SIV authenticated decryption returning plaintext on success or `nil` on tag mismatch or short input, wiping failed output in constant time.
+- **[`secret-slot-from-bytes`](../src/xa_air_rt_w1_data_siv.aln#L362):**
+  - **Signature:** `(secret-slot-from-bytes s)`
+  - **Cap:** `pure`
+  - **Description:** Copy a `1..96`-byte key string into a non-moving `512 KiB` (`4,096 x 128 B`, `MADV_DONTDUMP` + `MADV_WIPEONFORK`) slab slot protected by a CAS spinlock, returning an opaque generation-checked fixnum handle.
+- **[`secret-slot-random`](../src/xa_air_rt_w1_data_siv.aln#L372):**
+  - **Signature:** `(secret-slot-random n)`
+  - **Cap:** `!fs-ro`
+  - **Description:** Draw `1..96` bytes directly from the OS CSPRNG into a fresh `SecretSlot` without creating a GC-managed string, returning its opaque fixnum handle.
+- **[`secret-slot-len`](../src/xa_air_rt_w1_data_siv.aln#L391):**
+  - **Signature:** `(secret-slot-len h)`
+  - **Cap:** `pure`
+  - **Description:** Return the byte length (`1..96`) of live `SecretSlot` handle `h` (traps if wiped or invalid).
+- **`secret-slot-wipe!`** ([`rt_b_secret_slot_wipe`](../src/xa_air_rt_w1_data_siv.aln#L400)):
+  - **Signature:** `(secret-slot-wipe! h)`
+  - **Cap:** `pure`
+  - **Description:** Scrub `SecretSlot` `h` via a DSE-immune `store-rel` + `fence` wipe and bump its generation counter, returning `t` if wiped or `nil` if already wiped/invalid.
+- **[`secret-slot-aead-seal`](../src/xa_air_rt_w1_data_siv.aln#L425):**
+  - **Signature:** `(secret-slot-aead-seal alg h nonce aad pt)`
+  - **Cap:** `pure`
+  - **Description:** Seal `pt` using the key stored in `SecretSlot` `h` (supporting AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305, and AES-256-GCM-SIV) without copying the key onto the GC heap.
+- **[`secret-slot-aead-open`](../src/xa_air_rt_w1_data_siv.aln#L473):**
+  - **Signature:** `(secret-slot-aead-open alg h nonce aad ct-tag)`
+  - **Cap:** `pure`
+  - **Description:** Open `ct-tag` using the key stored in `SecretSlot` `h` without copying the key onto the GC heap, returning plaintext or `nil` on authentication failure.
+- **[`secret-slot-hmac-into`](../src/xa_air_rt_w1_data_siv.aln#L531):**
+  - **Signature:** `(secret-slot-hmac-into alg h msg)`
+  - **Cap:** `pure`
+  - **Description:** Compute HMAC over `msg` keyed by `SecretSlot` `h` and write the output directly into a fresh `SecretSlot` handle (zero GC key or MAC copy).
+- **[`secret-slot-hkdf-expand`](../src/xa_air_rt_w1_data_siv.aln#L550):**
+  - **Signature:** `(secret-slot-hkdf-expand alg prk-h info out-len)`
+  - **Cap:** `pure`
+  - **Description:** Derive `1..96` bytes via HKDF-Expand from PRK `SecretSlot` `prk-h` directly into a fresh `SecretSlot` handle (zero GC copy).
+- **[`secret-slot-hkdf-iv12`](../src/xa_air_rt_w1_data_siv.aln#L586):**
+  - **Signature:** `(secret-slot-hkdf-iv12 alg prk-h info)`
+  - **Cap:** `pure`
+  - **Description:** Derive a 12-byte non-secret IV string via HKDF-Expand from PRK `SecretSlot` `prk-h` without exposing `prk-h` to the GC heap.
+- **[`secret-slot-aes128-ecb`](../src/xa_air_rt_w1_data_siv.aln#L609):**
+  - **Signature:** `(secret-slot-aes128-ecb h blk16)`
+  - **Cap:** `pure`
+  - **Description:** Encrypt one 16-byte block (QUIC header protection) directly from `SecretSlot` `h` without copying the key onto the GC heap.
+- **[`secret-slot-ct-eq`](../src/xa_air_rt_w1_data_siv.aln#L638):**
+  - **Signature:** `(secret-slot-ct-eq h1 h2)`
+  - **Cap:** `pure`
+  - **Description:** Constant-time full-length equality comparison between two live `SecretSlot` handles.
+
+- The AEAD builtins (`bytes-aes128-*`, `bytes-aes256-gcm-*`, `bytes-aes256-gcm-siv-*`, `bytes-chacha20-poly1305-*`), the eleven `secret-slot-*` builtins, five Keccak builtins, `bytes-blake2b`/`-param`, `bytes-sha1`/`bytes-hmac-sha1`, `bytes-hmac-sha256-init`/`bytes-hmac-sha256-mac`, `bytes-modexp-ct`, and `i64-vec-{ntt,pqmul,ecc}` fail closed in `alien-verify`/`alien-lean` and `alien-eval` (not yet modeled/bound there).
 - The TLS 1.3 stack in `lib/acr_tls.aln` uses the AEAD builtins for record protection and `lib/acr_tls_psk.aln` for RFC 8446 session tickets.
 
 ---
