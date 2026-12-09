@@ -602,6 +602,7 @@
                  "-- Generated directly from runtime PrivacyPolicy definitions (proofs free as a byproduct of checks).\n"
                  "-- Scope: certifies policy decision properties directly over the extracted Alien kernel.\n\n"
                  "namespace " module-name "\n\n"
+                 "open AlienPrelude\n"
                  "open PrivacyPolicyExtracted\n\n"
                  body
                  "end " module-name "\n"))))))))
