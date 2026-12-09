@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 253 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 254 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -377,10 +377,60 @@ export function xaAirOptLoopRecN(h: unknown, fx: unknown, lim: bigint): unknown 
   }
 }
 
-/** True when header parameter `vn` (at index k) is passed back unchanged by the latch. */
+/** Incoming edge arguments for a parameter `u` of a non-header body block of `lp`, or nil. */
+export function xaAirOptLoopJoinInArgs(u: unknown, lp: unknown, fx: unknown): unknown {
+  const site = (
+    al_truthy(xaAirOptLicmVarP(u))
+      ? xaAirOptLicmSite(nth(1n, u), al_vec_ref(fx, 2n), al_vec_ref(fx, 0n))
+      : null
+  );
+  const m = ((pairp(site) && (nth(1n, site) === null)) ? nth(0n, site) : null);
+  const mb = (numberp(m) ? al_vec_ref(al_vec_ref(fx, 0n), m) : null);
+  const as = (
+    ((mb === null) || (m === al_vec_ref(lp, 0n)) || (!(al_vec_ref(lp, 1n)).has(m)))
+      ? sym("no")
+      : xaAirOptLoopInArgs(xaAirOptLoopParamIdx(xaAirBlkParams(mb), nth(1n, u), 0n), ((al_vec_ref(fx, 3n)).get(m) ?? null), al_vec_ref(fx, 0n), xaAirBlkName(mb), null)
+  );
+  if ((al_eq(as, sym("no")) || (as === null))) {
+    return null;
+  } else {
+    return as;
+  }
+}
+
+/** True when every operand of worklist `ws` equals `want`, directly or through non-header body joins of `lp`. */
+export function xaAirOptLoopInvWl(ws: unknown, want: unknown, lp: unknown, fx: unknown, seen: unknown, n: bigint): unknown {
+  if ((ws === null)) {
+    return true;
+  } else if (al_equal(head(ws), want)) {
+    return xaAirOptLoopInvWl(tail(ws), want, lp, fx, seen, n);
+  } else if (((n > 16n) || (!al_truthy(xaAirOptLicmVarP(head(ws)))))) {
+    return null;
+  } else if (seen.has(nth(1n, head(ws)))) {
+    return xaAirOptLoopInvWl(tail(ws), want, lp, fx, seen, n);
+  } else {
+    const as = xaAirOptLoopJoinInArgs(head(ws), lp, fx);
+    if ((as === null)) {
+      return null;
+    } else {
+      return xaAirOptLoopInvWl(append(as, tail(ws)), want, lp, fx, mapPut(seen, nth(1n, head(ws)), true), al_wrap((n + 1n)));
+    }
+  }
+}
+
+/**
+ * True when header parameter `vn` (at index k) is passed back unchanged by the latch (directly or through
+ * non-header body joins, as xa-air-opt-loop-fwd's merged latch).
+ */
 export function xaAirOptLoopInvParamP(vn: unknown, lp: unknown, fx: unknown): unknown {
   const k = xaAirOptLoopParamIdx(xaAirBlkParams(al_vec_ref(al_vec_ref(fx, 0n), al_vec_ref(lp, 0n))), vn, 0n);
-  return (al_bool((k >= 0n)) && al_equal(nth(k, al_vec_ref(lp, 6n)), [sym("var"), vn]));
+  const la = ((k < 0n) ? null : nth(k, al_vec_ref(lp, 6n)));
+  const want = [sym("var"), vn];
+  return (
+    (k >= 0n)
+      ? (al_equal(la, want) ? true : xaAirOptLoopInvWl([la], want, lp, fx, new Map(), 0n))
+      : null
+  );
 }
 
 /** Fresh materialization state over the `taken` name map. */
@@ -968,39 +1018,35 @@ export function xaAirOptLoopPlainStep(u: unknown, p: unknown, pval: unknown, fx:
 }
 
 /**
- * Plain step shared by the arguments that every in-edge passes for the parameter `u` of a non-header body block (a
- * merged latch, xa-air-opt-loop-fwd), or nil.
+ * Step `(c ovf-p slow-rs)` shared by every operand of worklist `ws` (walking non-header body joins of `lp`), each
+ * operand a plain step (or, when `pval`, an overflow-merge step) with the same step `c`, or nil.
  */
-export function xaAirOptLoopJoinStep(u: unknown, p: unknown, pval: unknown, lp: unknown, fx: unknown): unknown {
-  const site = (
-    al_truthy(xaAirOptLicmVarP(u))
-      ? xaAirOptLicmSite(nth(1n, u), al_vec_ref(fx, 2n), al_vec_ref(fx, 0n))
-      : null
-  );
-  const m = ((pairp(site) && (nth(1n, site) === null)) ? nth(0n, site) : null);
-  const mb = (numberp(m) ? al_vec_ref(al_vec_ref(fx, 0n), m) : null);
-  const as = (
-    ((mb === null) || (m === al_vec_ref(lp, 0n)) || (!(al_vec_ref(lp, 1n)).has(m)))
-      ? sym("no")
-      : xaAirOptLoopInArgs(xaAirOptLoopParamIdx(xaAirBlkParams(mb), nth(1n, u), 0n), ((al_vec_ref(fx, 3n)).get(m) ?? null), al_vec_ref(fx, 0n), xaAirBlkName(mb), null)
-  );
-  if ((al_eq(as, sym("no")) || (as === null))) {
-    return null;
-  } else {
-    return xaAirOptLoopSameStep(as, p, pval, fx, null);
-  }
-}
-
-/** The plain step (xa-air-opt-loop-plain-step) every operand of `as` has, seeded by `c`, or nil. */
-export function xaAirOptLoopSameStep(as: unknown, p: unknown, pval: unknown, fx: unknown, c: unknown): unknown {
-  if ((as === null)) {
-    return c;
-  } else {
-    const c1 = xaAirOptLoopPlainStep(head(as), p, pval, fx);
-    if ((numberp(c1) && ((c === null) || al_equal(c, c1)))) {
-      return xaAirOptLoopSameStep(tail(as), p, pval, fx, c1);
+export function xaAirOptLoopJoinIv(ws: unknown, p: unknown, pval: unknown, lp: unknown, fx: unknown, c: unknown, ovf: unknown, rs: unknown, seen: unknown, n: bigint): unknown {
+  if ((ws === null)) {
+    if (numberp(c)) {
+      return [c, ovf, rs];
     } else {
       return null;
+    }
+  } else if (((n > 16n) || (!al_truthy(xaAirOptLicmVarP(head(ws)))))) {
+    return null;
+  } else {
+    const a = head(ws);
+    const c1 = xaAirOptLoopPlainStep(a, p, pval, fx);
+    const ov = ((numberp(c1) || (!al_truthy(pval))) ? null : xaAirOptLoopOvfStep(a, lp, p, fx));
+    if ((numberp(c1) && ((c === null) || al_equal(c, c1)))) {
+      return xaAirOptLoopJoinIv(tail(ws), p, pval, lp, fx, c1, ovf, rs, seen, n);
+    } else if ((pairp(ov) && ((c === null) || al_equal(c, nth(0n, ov))))) {
+      return xaAirOptLoopJoinIv(tail(ws), p, pval, lp, fx, nth(0n, ov), true, append(nth(1n, ov), rs), seen, n);
+    } else if (seen.has(nth(1n, a))) {
+      return xaAirOptLoopJoinIv(tail(ws), p, pval, lp, fx, c, ovf, rs, seen, n);
+    } else {
+      const nx = xaAirOptLoopJoinInArgs(a, lp, fx);
+      if ((nx === null)) {
+        return null;
+      } else {
+        return xaAirOptLoopJoinIv(append(nx, tail(ws)), p, pval, lp, fx, c, ovf, rs, mapPut(seen, nth(1n, a), true), al_wrap((n + 1n)));
+      }
     }
   }
 }
@@ -1136,12 +1182,25 @@ export function xaAirOptLoopIvX(lp: unknown, fx: unknown, gm: bigint): unknown {
   } else {
     const u = nth(k, al_vec_ref(lp, 6n));
     const c1 = xaAirOptLoopPlainStep(u, pn, pval, fx);
-    const c0 = ((numberp(c1) || (gm === 0n)) ? c1 : xaAirOptLoopJoinStep(u, pn, pval, lp, fx));
-    const ov = ((numberp(c0) || (!al_truthy(pval))) ? null : xaAirOptLoopOvfStep(u, lp, pn, fx));
-    const c = (pairp(ov) ? nth(0n, ov) : c0);
+    const ov0 = ((numberp(c1) || (!al_truthy(pval))) ? null : xaAirOptLoopOvfStep(u, lp, pn, fx));
+    const jv = (
+      (numberp(c1) || pairp(ov0) || (gm === 0n))
+        ? null
+        : (() => {
+          const as = xaAirOptLoopJoinInArgs(u, lp, fx);
+          if ((as === null)) {
+            return null;
+          } else {
+            return xaAirOptLoopJoinIv(as, pn, pval, lp, fx, null, null, null, new Map(), 0n);
+          }
+        })()
+    );
+    const c = (numberp(c1) ? c1 : (pairp(ov0) ? nth(0n, ov0) : (pairp(jv) ? nth(0n, jv) : null)));
+    const ovp = (pairp(ov0) ? true : (pairp(jv) ? nth(1n, jv) : null));
+    const rs = (pairp(ov0) ? nth(1n, ov0) : (pairp(jv) ? nth(2n, jv) : null));
     if ((al_truthy(nth(9n, g)) && numberp(c) && (!((c & al_wrap((c - 1n))) === 0n)))) {
       return null;
-    } else if ((numberp(c0) || pairp(ov))) {
+    } else if (numberp(c)) {
       return [
         k,
         pn,
@@ -1151,8 +1210,8 @@ export function xaAirOptLoopIvX(lp: unknown, fx: unknown, gm: bigint): unknown {
         c,
         nth(3n, g),
         nth(4n, g),
-        (numberp(c0) ? sym("add") : sym("ovf")),
-        (numberp(c0) ? null : nth(1n, ov)),
+        (al_truthy(ovp) ? sym("ovf") : sym("add")),
+        rs,
         nth(0n, g),
         nth(5n, g),
         nth(6n, g),
@@ -3832,21 +3891,49 @@ export function xaAirOptLoopFwdRm(ps: unknown, blocks: unknown, bm: unknown, rm:
   }
 }
 
+/** True when block `tgt` is reachable from worklist `wl` without passing through blocks `s1` or `s2`. */
+export function xaAirOptLoopReachesP(wl: unknown, tgt: bigint, s1: bigint, s2: bigint, fx: unknown, seen: unknown): unknown {
+  if ((wl === null)) {
+    return null;
+  } else {
+    const b = head(wl);
+    if ((!numberp(b))) {
+      return xaAirOptLoopReachesP(tail(wl), tgt, s1, s2, fx, seen);
+    } else if ((b === tgt)) {
+      return true;
+    } else if (((b === s1) || (b === s2) || seen.has(b))) {
+      return xaAirOptLoopReachesP(tail(wl), tgt, s1, s2, fx, seen);
+    } else {
+      return xaAirOptLoopReachesP(xaAirOptLoopRefIds(xaAirOptLoopBlkRefs(al_vec_ref(al_vec_ref(fx, 0n), b)), al_vec_ref(fx, 1n), tail(wl)), tgt, s1, s2, fx, mapPut(seen, b, true));
+    }
+  }
+}
+
 /**
  * BCE of a loop of header `h` with the latches `ls`, rebuilt by xa-air-opt-loop-fwd: first with every latch merged
  * (the paths of one loop body), then (two latches) with each latch in turn, largest natural loop first, closing an
- * inner loop: (new-fn . header-names) for the first that versions, else nil. `cs` lists the candidate predecessor
- * sets; an inner loop, whose dispatch runs on every outer iteration, needs at least `mn` (4) checks to pay for it.
+ * inner loop whose guard exit reaches the separated outer latch: (new-fn . header-names) or nil. `cs` lists
+ * `(preds . outer-latch)` candidates; an inner loop needs at least `mn` (4) checks to pay for its per-outer-trip guard.
  */
 export function xaAirOptLoopSepBce(cs: unknown, fn: unknown, fx: unknown, h: bigint, mn: bigint): unknown {
   if ((cs === null)) {
     return null;
   } else {
-    const f1 = xaAirOptLoopFwd(fn, fx, h, head(cs));
+    const cand = head(cs);
+    const f1 = xaAirOptLoopFwd(fn, fx, h, head(cand));
     const fx1 = xaAirOptLoopFcx(f1);
     const lp = ((fx1 === null) ? null : xaAirOptLoopRecN(h, fx1, 128n));
     const iv = (((!(lp === null)) && numberp(al_vec_ref(lp, 4n))) ? xaAirOptLoopIvX(lp, fx1, 2n) : null);
-    const r = ((iv === null) ? null : xaAirOptLoopBceN(f1, fx1, lp, iv, mn));
+    const ok = (
+      (!(iv === null))
+        ? (
+          (tail(cand) === null)
+            ? true
+            : xaAirOptLoopReachesP([((al_vec_ref(fx1, 1n)).get(nth(1n, al_vec_ref(iv, 7n))) ?? null)], tail(cand), h, al_vec_ref(lp, 4n), fx1, new Map())
+        )
+        : null
+    );
+    const r = ((!al_truthy(ok)) ? null : xaAirOptLoopBceN(f1, fx1, lp, iv, mn));
     if ((r === null)) {
       return xaAirOptLoopSepBce(tail(cs), fn, fx, h, 4n);
     } else {
@@ -3856,28 +3943,25 @@ export function xaAirOptLoopSepBce(cs: unknown, fn: unknown, fx: unknown, h: big
 }
 
 /**
- * Candidate predecessor sets of xa-air-opt-loop-sep-bce for header `h` with latches `ls`: all latches, then, for two
- * latches only, each by decreasing natural-loop instruction count with every other predecessor of h (splitting more
- * latches, as radix-4 FFT stages, nests short inner trips behind a dispatch per outer trip and measured slower).
+ * Candidate `(preds . outer-latch)` entries of xa-air-opt-loop-sep-bce for header `h` with latches `ls`: all latches
+ * merged (`outer-latch` nil), then, for two latches only, each by decreasing natural-loop size with every other pred.
  */
 export function xaAirOptLoopSepSets(ls: unknown, fx: unknown, h: bigint): unknown {
   return cons(
-    ls,
+    cons(ls, null),
     (
       pairp(tail(tail(ls)))
         ? null
-        : xaAirOptLoopSepEach(xaAirOptLoopBySize(ls, fx, h, null), ((al_vec_ref(fx, 3n)).get(h) ?? null), null)
+        : (() => {
+          const ord = xaAirOptLoopBySize(ls, fx, h, null);
+          const ps = ((al_vec_ref(fx, 3n)).get(h) ?? null);
+          return [
+            cons(xaAirOptLicmOutsidePreds(ps, mapPut(new Map(), nth(0n, ord), true), null), nth(1n, ord)),
+            cons(xaAirOptLicmOutsidePreds(ps, mapPut(new Map(), nth(1n, ord), true), null), nth(0n, ord))
+          ];
+        })()
     )
   );
-}
-
-/** Predecessor lists `ps` without each latch of `ls` in turn. */
-export function xaAirOptLoopSepEach(ls: unknown, ps: unknown, acc: unknown): unknown {
-  if ((ls === null)) {
-    return reverse(acc);
-  } else {
-    return xaAirOptLoopSepEach(tail(ls), ps, cons(xaAirOptLicmOutsidePreds(ps, mapPut(new Map(), head(ls), true), null), acc));
-  }
 }
 
 /** Latches `ls` of header `h` by decreasing natural-loop size, inserted as (latch size) into `acc`. */

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 253 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 254 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -515,8 +515,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_air_opt_loop_inv_p(auto a, auto lp, auto fx);
 [[nodiscard]] AlVal xa_air_opt_loop_identity_am(auto lp, auto fx);
 [[nodiscard]] AlVal xa_air_opt_loop_am_from(auto params, auto ops, auto m);
-[[nodiscard]] AlVal xa_air_opt_loop_same_step(auto as, auto p, auto pval, auto fx, auto c);
 [[nodiscard]] AlVal xa_air_opt_loop_slow_edge(auto q, auto r, auto blocks);
+[[nodiscard]] AlVal xa_air_opt_loop_ovf_step(auto u, auto lp, auto p, auto fx);
 [[nodiscard]] AlVal xa_air_opt_loop_iv_x(auto lp, auto fx, int64_t gm);
 [[nodiscard]] AlVal xa_air_opt_loop_clone_list(auto blks, auto bmap, auto vmap, auto acc);
 [[nodiscard]] AlVal xa_air_opt_loop_blk_list(auto blocks, int64_t i, int64_t n, auto rm, auto extra, auto acc);
@@ -569,7 +569,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_air_opt_loop_arg_types_p(auto args, auto ps, auto fx);
 [[nodiscard]] AlVal xa_air_opt_loop_dom_use_p(auto e, auto b, int64_t i, auto fx);
 [[nodiscard]] AlVal xa_air_opt_loop_fwd_rm(auto ps, auto blocks, auto bm, auto rm);
-[[nodiscard]] AlVal xa_air_opt_loop_sep_each(auto ls, auto ps, auto acc);
 [[nodiscard]] AlVal xa_air_opt_loop_by_size(auto ls, auto fx, int64_t h, auto acc);
 [[nodiscard]] AlVal xa_air_opt_loop_ins_desc(auto x, auto ps, auto acc);
 [[nodiscard]] AlVal xa_air_opt_loop_took(auto kind, auto r, auto hdrs, auto fn, auto fx, auto done, auto key);
@@ -967,14 +966,79 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// True when header parameter `vn` (at index k) is passed back unchanged by the latch.
+/// Incoming edge arguments for a parameter `u` of a non-header body block of `lp`, or nil.
+[[nodiscard]] AlVal xa_air_opt_loop_join_in_args(auto u, auto lp, auto fx) {
+  const auto site = al_if(al_truthy(xa_air_opt_licm_var_p(u)), [&]() { return xa_air_opt_licm_site(al_nth(int64_t{1}, u), al_at_c<2>(fx), al_at_c<0>(fx)); }, [&]() { return nullptr; });
+  const auto m = al_if((al_is_pair(site) && al_is_null(al_nth(int64_t{1}, site))), [&]() { return al_nth(int64_t{0}, site); }, [&]() { return nullptr; });
+  const auto mb = al_if(al_is_int(m), [&]() { return al_vec_ref(al_at_c<0>(fx), m); }, [&]() { return nullptr; });
+  const auto as = [&]() -> AlVal {
+    if (al_is_null(mb) || (m == al_at_c<0>(lp)) || (!(al_has(al_at_c<1>(lp), m)))) {
+      return al_sym("no");
+    } else {
+      return xa_air_opt_loop_in_args(
+        xa_air_opt_loop_param_idx(xa_air_blk_params(mb), al_nth(int64_t{1}, u), int64_t{0}),
+        al_get(al_at_c<3>(fx), m),
+        al_at_c<0>(fx),
+        xa_air_blk_name(mb),
+        nullptr
+      );
+    }
+  }();
+  if (al_eq(as, al_sym("no")) || al_is_null(as)) {
+    return nullptr;
+  } else {
+    return as;
+  }
+}
+
+/// True when every operand of worklist `ws` equals `want`, directly or through non-header body joins of `lp`.
+[[nodiscard]] AlVal xa_air_opt_loop_inv_wl(auto ws, auto want, auto lp, auto fx, auto seen, int64_t n) {
+  if (al_is_null(ws)) {
+    return true;
+  } else if (al_equal(al_head(ws), want)) {
+    return xa_air_opt_loop_inv_wl(al_tail(ws), want, lp, fx, seen, n);
+  } else if ((n > int64_t{16}) || (!al_truthy(xa_air_opt_licm_var_p(al_head(ws))))) {
+    return nullptr;
+  } else if (al_has(seen, al_nth(int64_t{1}, al_head(ws)))) {
+    return xa_air_opt_loop_inv_wl(al_tail(ws), want, lp, fx, seen, n);
+  } else {
+    const auto as = xa_air_opt_loop_join_in_args(al_head(ws), lp, fx);
+    if (al_is_null(as)) {
+      return nullptr;
+    } else {
+      return xa_air_opt_loop_inv_wl(
+        al_append(as, al_tail(ws)),
+        want,
+        lp,
+        fx,
+        al_put(seen, al_nth(int64_t{1}, al_head(ws)), true),
+        al_fx_add(n, int64_t{1})
+      );
+    }
+  }
+}
+
+/// True when header parameter `vn` (at index k) is passed back unchanged by the latch (directly or through
+/// non-header body joins, as xa-air-opt-loop-fwd's merged latch).
 [[nodiscard]] AlVal xa_air_opt_loop_inv_param_p(auto vn, auto lp, auto fx) {
   const auto k = xa_air_opt_loop_param_idx(
     xa_air_blk_params(al_vec_ref(al_at_c<0>(fx), al_at_c<0>(lp))),
     vn,
     int64_t{0}
   );
-  return ((k >= int64_t{0}) && al_equal(al_nth(k, al_at_c<6>(lp)), al_list(al_sym("var"), vn)));
+  const auto la = al_if((k < int64_t{0}), [&]() { return nullptr; }, [&]() { return al_nth(k, al_at_c<6>(lp)); });
+  const auto want = al_list(al_sym("var"), vn);
+  return al_and(
+    (k >= int64_t{0}),
+    [&]() -> AlVal {
+      return al_or(
+        al_equal(la, want),
+        [&]() -> AlVal {
+          return xa_air_opt_loop_inv_wl(al_list(la), want, lp, fx, AlMap{}, int64_t{0});
+        }
+      );
+    }
+  );
 }
 
 /// Fresh materialization state over the `taken` name map.
@@ -1645,42 +1709,56 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Plain step shared by the arguments that every in-edge passes for the parameter `u` of a non-header body block (a
-/// merged latch, xa-air-opt-loop-fwd), or nil.
-[[nodiscard]] AlVal xa_air_opt_loop_join_step(auto u, auto p, auto pval, auto lp, auto fx) {
-  const auto site = al_if(al_truthy(xa_air_opt_licm_var_p(u)), [&]() { return xa_air_opt_licm_site(al_nth(int64_t{1}, u), al_at_c<2>(fx), al_at_c<0>(fx)); }, [&]() { return nullptr; });
-  const auto m = al_if((al_is_pair(site) && al_is_null(al_nth(int64_t{1}, site))), [&]() { return al_nth(int64_t{0}, site); }, [&]() { return nullptr; });
-  const auto mb = al_if(al_is_int(m), [&]() { return al_vec_ref(al_at_c<0>(fx), m); }, [&]() { return nullptr; });
-  const auto as = [&]() -> AlVal {
-    if (al_is_null(mb) || (m == al_at_c<0>(lp)) || (!(al_has(al_at_c<1>(lp), m)))) {
-      return al_sym("no");
-    } else {
-      return xa_air_opt_loop_in_args(
-        xa_air_opt_loop_param_idx(xa_air_blk_params(mb), al_nth(int64_t{1}, u), int64_t{0}),
-        al_get(al_at_c<3>(fx), m),
-        al_at_c<0>(fx),
-        xa_air_blk_name(mb),
-        nullptr
-      );
-    }
-  }();
-  if (al_eq(as, al_sym("no")) || al_is_null(as)) {
-    return nullptr;
-  } else {
-    return xa_air_opt_loop_same_step(as, p, pval, fx, nullptr);
-  }
-}
-
-/// The plain step (xa-air-opt-loop-plain-step) every operand of `as` has, seeded by `c`, or nil.
-[[nodiscard]] AlVal xa_air_opt_loop_same_step(auto as, auto p, auto pval, auto fx, auto c) {
-  if (al_is_null(as)) {
-    return c;
-  } else {
-    const auto c1 = xa_air_opt_loop_plain_step(al_head(as), p, pval, fx);
-    if (al_is_int(c1) && (al_is_null(c) || al_equal(c, c1))) {
-      return xa_air_opt_loop_same_step(al_tail(as), p, pval, fx, c1);
+/// Step `(c ovf-p slow-rs)` shared by every operand of worklist `ws` (walking non-header body joins of `lp`), each
+/// operand a plain step (or, when `pval`, an overflow-merge step) with the same step `c`, or nil.
+[[nodiscard]] AlVal xa_air_opt_loop_join_iv(auto ws, auto p, auto pval, auto lp, auto fx, auto c, auto ovf, auto rs, auto seen, int64_t n) {
+  if (al_is_null(ws)) {
+    if (al_is_int(c)) {
+      return al_list(c, ovf, rs);
     } else {
       return nullptr;
+    }
+  } else if ((n > int64_t{16}) || (!al_truthy(xa_air_opt_licm_var_p(al_head(ws))))) {
+    return nullptr;
+  } else {
+    const auto a = al_head(ws);
+    const auto c1 = xa_air_opt_loop_plain_step(a, p, pval, fx);
+    const auto ov = al_if((al_is_int(c1) || (!al_truthy(pval))), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_ovf_step(a, lp, p, fx); });
+    if (al_is_int(c1) && (al_is_null(c) || al_equal(c, c1))) {
+      return xa_air_opt_loop_join_iv(al_tail(ws), p, pval, lp, fx, c1, ovf, rs, seen, n);
+    } else if (al_is_pair(ov) && (al_is_null(c) || al_equal(c, al_nth(int64_t{0}, ov)))) {
+      return xa_air_opt_loop_join_iv(
+        al_tail(ws),
+        p,
+        pval,
+        lp,
+        fx,
+        al_nth(int64_t{0}, ov),
+        true,
+        al_append(al_nth(int64_t{1}, ov), rs),
+        seen,
+        n
+      );
+    } else if (al_has(seen, al_nth(int64_t{1}, a))) {
+      return xa_air_opt_loop_join_iv(al_tail(ws), p, pval, lp, fx, c, ovf, rs, seen, n);
+    } else {
+      const auto nx = xa_air_opt_loop_join_in_args(a, lp, fx);
+      if (al_is_null(nx)) {
+        return nullptr;
+      } else {
+        return xa_air_opt_loop_join_iv(
+          al_append(nx, al_tail(ws)),
+          p,
+          pval,
+          lp,
+          fx,
+          c,
+          ovf,
+          rs,
+          al_put(seen, al_nth(int64_t{1}, a), true),
+          al_fx_add(n, int64_t{1})
+        );
+      }
     }
   }
 }
@@ -1852,14 +1930,61 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else {
     const auto u = al_nth(k, al_at_c<6>(lp));
     const auto c1 = xa_air_opt_loop_plain_step(u, pn, pval, fx);
-    const auto c0 = al_if((al_is_int(c1) || (gm == int64_t{0})), [&]() { return c1; }, [&]() { return xa_air_opt_loop_join_step(u, pn, pval, lp, fx); });
-    const auto ov = al_if((al_is_int(c0) || (!al_truthy(pval))), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_ovf_step(u, lp, pn, fx); });
-    const auto c = al_if(al_is_pair(ov), [&]() { return al_nth(int64_t{0}, ov); }, [&]() { return c0; });
+    const auto ov0 = al_if((al_is_int(c1) || (!al_truthy(pval))), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_ovf_step(u, lp, pn, fx); });
+    const auto jv = [&]() -> AlVal {
+      if (al_is_int(c1) || al_is_pair(ov0) || (gm == int64_t{0})) {
+        return nullptr;
+      } else {
+        const auto as = xa_air_opt_loop_join_in_args(u, lp, fx);
+        if (al_is_null(as)) {
+          return nullptr;
+        } else {
+          return xa_air_opt_loop_join_iv(
+            as,
+            pn,
+            pval,
+            lp,
+            fx,
+            nullptr,
+            nullptr,
+            nullptr,
+            AlMap{},
+            int64_t{0}
+          );
+        }
+      }
+    }();
+    const auto c = [&]() -> AlVal {
+      if (al_is_int(c1)) {
+        return c1;
+      } else if (al_is_pair(ov0)) {
+        return al_nth(int64_t{0}, ov0);
+      } else if (al_is_pair(jv)) {
+        return al_nth(int64_t{0}, jv);
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto ovp = al_or(
+      al_is_pair(ov0),
+      [&]() -> AlVal {
+        return al_and(al_is_pair(jv), [&]() -> AlVal { return al_nth(int64_t{1}, jv); });
+      }
+    );
+    const auto rs = [&]() -> AlVal {
+      if (al_is_pair(ov0)) {
+        return al_nth(int64_t{1}, ov0);
+      } else if (al_is_pair(jv)) {
+        return al_nth(int64_t{2}, jv);
+      } else {
+        return nullptr;
+      }
+    }();
     if (al_truthy(al_nth(int64_t{9}, g)) &&
       al_is_int(c) &&
       (!((c & al_fx_sub(c, int64_t{1})) == int64_t{0}))) {
       return nullptr;
-    } else if (al_is_int(c0) || al_is_pair(ov)) {
+    } else if (al_is_int(c)) {
       return std::vector<AlVal>{
         k,
         pn,
@@ -1869,8 +1994,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
         c,
         al_nth(int64_t{3}, g),
         al_nth(int64_t{4}, g),
-        (al_is_int(c0) ? al_sym("add") : al_sym("ovf")),
-        al_if(al_is_int(c0), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{1}, ov); }),
+        (al_truthy(ovp) ? al_sym("ovf") : al_sym("add")),
+        rs,
         al_nth(int64_t{0}, g),
         al_nth(int64_t{5}, g),
         al_nth(int64_t{6}, g),
@@ -5646,19 +5771,67 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// True when block `tgt` is reachable from worklist `wl` without passing through blocks `s1` or `s2`.
+[[nodiscard]] AlVal xa_air_opt_loop_reaches_p(auto wl, int64_t tgt, int64_t s1, int64_t s2, auto fx, auto seen) {
+  if (al_is_null(wl)) {
+    return nullptr;
+  } else {
+    const auto b = al_head(wl);
+    if (!al_is_int(b)) {
+      return xa_air_opt_loop_reaches_p(al_tail(wl), tgt, s1, s2, fx, seen);
+    } else if (b == tgt) {
+      return true;
+    } else if ((b == s1) || (b == s2) || al_has(seen, b)) {
+      return xa_air_opt_loop_reaches_p(al_tail(wl), tgt, s1, s2, fx, seen);
+    } else {
+      return xa_air_opt_loop_reaches_p(
+        xa_air_opt_loop_ref_ids(
+          xa_air_opt_loop_blk_refs(al_vec_ref(al_at_c<0>(fx), b)),
+          al_at_c<1>(fx),
+          al_tail(wl)
+        ),
+        tgt,
+        s1,
+        s2,
+        fx,
+        al_put(seen, b, true)
+      );
+    }
+  }
+}
+
 /// BCE of a loop of header `h` with the latches `ls`, rebuilt by xa-air-opt-loop-fwd: first with every latch merged
 /// (the paths of one loop body), then (two latches) with each latch in turn, largest natural loop first, closing an
-/// inner loop: (new-fn . header-names) for the first that versions, else nil. `cs` lists the candidate predecessor
-/// sets; an inner loop, whose dispatch runs on every outer iteration, needs at least `mn` (4) checks to pay for it.
+/// inner loop whose guard exit reaches the separated outer latch: (new-fn . header-names) or nil. `cs` lists
+/// `(preds . outer-latch)` candidates; an inner loop needs at least `mn` (4) checks to pay for its per-outer-trip guard.
 [[nodiscard]] AlVal xa_air_opt_loop_sep_bce(auto cs, auto fn, auto fx, int64_t h, int64_t mn) {
   if (al_is_null(cs)) {
     return nullptr;
   } else {
-    const auto f1 = xa_air_opt_loop_fwd(fn, fx, h, al_head(cs));
+    const auto cand = al_head(cs);
+    const auto f1 = xa_air_opt_loop_fwd(fn, fx, h, al_head(cand));
     const auto fx1 = xa_air_opt_loop_fcx(f1);
     const auto lp = al_if(al_is_null(fx1), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_rec_n(h, fx1, int64_t{128}); });
     const auto iv = al_if(((!al_is_null(lp)) && al_is_int(al_at_c<4>(lp))), [&]() { return xa_air_opt_loop_iv_x(lp, fx1, int64_t{2}); }, [&]() { return nullptr; });
-    const auto r = al_if(al_is_null(iv), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_bce_n(f1, fx1, lp, iv, mn); });
+    const auto ok = al_and(
+      (!al_is_null(iv)),
+      [&]() -> AlVal {
+        return al_or(
+          al_is_null(al_tail(cand)),
+          [&]() -> AlVal {
+            return xa_air_opt_loop_reaches_p(
+              al_list(al_get(al_at_c<1>(fx1), al_nth(int64_t{1}, al_at_c<7>(iv)))),
+              al_tail(cand),
+              h,
+              al_at_c<4>(lp),
+              fx1,
+              AlMap{}
+            );
+          }
+        );
+      }
+    );
+    const auto r = al_if((!al_truthy(ok)), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_bce_n(f1, fx1, lp, iv, mn); });
     if (al_is_null(r)) {
       return xa_air_opt_loop_sep_bce(al_tail(cs), fn, fx, h, int64_t{4});
     } else {
@@ -5667,34 +5840,29 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Candidate predecessor sets of xa-air-opt-loop-sep-bce for header `h` with latches `ls`: all latches, then, for two
-/// latches only, each by decreasing natural-loop instruction count with every other predecessor of h (splitting more
-/// latches, as radix-4 FFT stages, nests short inner trips behind a dispatch per outer trip and measured slower).
+/// Candidate `(preds . outer-latch)` entries of xa-air-opt-loop-sep-bce for header `h` with latches `ls`: all latches
+/// merged (`outer-latch` nil), then, for two latches only, each by decreasing natural-loop size with every other pred.
 [[nodiscard]] AlVal xa_air_opt_loop_sep_sets(auto ls, auto fx, int64_t h) {
-  return al_cons(ls, [&]() -> AlVal {
+  return al_cons(al_cons(ls, nullptr), [&]() -> AlVal {
     if (al_is_pair(al_tail(al_tail(ls)))) {
       return nullptr;
     } else {
-      return xa_air_opt_loop_sep_each(
-        xa_air_opt_loop_by_size(ls, fx, h, nullptr),
-        al_get(al_at_c<3>(fx), h),
-        nullptr
+      const auto ord = xa_air_opt_loop_by_size(ls, fx, h, nullptr);
+      const auto ps = al_get(al_at_c<3>(fx), h);
+      return al_list(
+        al_cons(xa_air_opt_licm_outside_preds(
+          ps,
+          al_put(AlMap{}, al_nth(int64_t{0}, ord), true),
+          nullptr
+        ), al_nth(int64_t{1}, ord)),
+        al_cons(xa_air_opt_licm_outside_preds(
+          ps,
+          al_put(AlMap{}, al_nth(int64_t{1}, ord), true),
+          nullptr
+        ), al_nth(int64_t{0}, ord))
       );
     }
   }());
-}
-
-/// Predecessor lists `ps` without each latch of `ls` in turn.
-[[nodiscard]] AlVal xa_air_opt_loop_sep_each(auto ls, auto ps, auto acc) {
-  if (al_is_null(ls)) {
-    return al_reverse(acc);
-  } else {
-    return xa_air_opt_loop_sep_each(
-      al_tail(ls),
-      ps,
-      al_cons(xa_air_opt_licm_outside_preds(ps, al_put(AlMap{}, al_head(ls), true), nullptr), acc)
-    );
-  }
 }
 
 /// Latches `ls` of header `h` by decreasing natural-loop size, inserted as (latch size) into `acc`.
