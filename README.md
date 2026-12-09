@@ -504,13 +504,10 @@ fun view(s: State): Any? {
 
 **Alien-ML (`lib/ml/`, 273 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
-- **Single-GPU Llama-3 1B/3B/8B inference (A100-80GB):**
-  - Faster than PyTorch `gpt-fast` across 60 configs (**0** PyTorch wins, 7 ties within 3%; full numerical parity).
-  - **Speedups across all precisions:**
-    - **1.03x-1.28x** BF16
-    - **1.03x-1.45x** FP32
-    - **1.11x-2.18x** W8A16
-    - **1.19x-4.18x** W4A16
+- **Single-GPU Llama-3 1B/3B/8B, Gemma-4-31B NVFP4 & GPT-OSS-120B MXFP4 inference (A100-80GB):**
+  - Faster than PyTorch `gpt-fast` across 60 Llama-3 configs (**0** PyTorch wins, 7 ties within 3%; full numerical parity): **1.03x-1.28x** BF16, **1.03x-1.45x** FP32, **1.11x-2.18x** W8A16, **1.19x-4.18x** W4A16.
+  - Real pretrained `Gemma-4-31B-IT` NVFP4 ([results](bench/ml/results_msl_gemma4_31b_nvfp4_oss.json)): **1.68x** geomean faster (**1.12x-2.00x**, **0** PyTorch wins) than PyTorch `CUDAGraph` at **1.95x** less VRAM (`29.3` vs `57.2 GiB`, exact greedy text parity).
+  - Real pretrained `GPT-OSS-120B` MXFP4 `128E top-4` ([results](bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json)): **1.90x** geomean faster (**1.72x-2.23x**, **0** PyTorch+Triton wins; `136.1 tok/s` `B=1` / `829.2 tok/s` `B=32` in `61.7 GiB` VRAM).
 - **Multi-GPU 70B live serving, RL, speculative decoding & whole-model training:**
   - Live 4xA100-80GB HTTP/SSE serving of `Llama-3.3-70B-Instruct` AWQ vs vLLM `0.34.0` & SGLang `1.0.0` ([results](bench/ml/results_msl_4gpu_live_serving_oss.json)): **19.1 s** cold start (**4.82x** vLLM / **6.46x** SGLang) at **49.45 GiB/GPU** (**-30%** VRAM), **1.03x-1.16x** higher throughput vs vLLM (**1.02x-1.07x** vs SGLang) across `C=1/8/32`, **2.01x / 1.54x** faster `C=8` prefix-cache TTFT, and **16.95x / 22.42x** lower `C=32` worst-request max ITL stall (`125.8 ms`)
   - **1.29x** avg speedup (**1.13x-1.48x**, **0** PyTorch wins) on 4xA100-80GB TP4 `BF16` Llama-3 70B decode & prefill ([results](bench/ml/results_4gpu_70b_oss.json))
@@ -525,6 +522,7 @@ fun view(s: State): Any? {
   - Multimodal (`BF16` vs PyTorch `torch.compile`; [results](bench/ml/results_a100_multimodal_oss.json)): Whisper Large v3 (`1.55B`, **11.6x-22.7x**), Qwen3-VL-8B ViT (**1.14x-1.76x**), and Flux.1-Schnell (`12B`, **1.04x-1.17x**)
   - Fused GPU `PLE` & atom indicators (A100-40GB, `B=4096`; [results](bench/ml/results_a100_tabular.json)): **3.36x** (`FP32`, `153.7 us`), **7.44x** (`BF16`, `115.6 us`), and **6.99x** (`BF16` + atoms, `125.3 us`) faster than PyTorch 2.8 Eager
   - `Flash-NODE` & `NODE` oblivious decision trees (A100-40GB, 1 CUDA Graph; [results](bench/ml/results_a100_tabular.json)): **3.77x-6.36x** faster per step (`622.9-1,150.9 us` vs `3,964-4,598 us` PyTorch 2.8 Eager)
+  - Fused GPU oblivious GBDT (A100-40GB, 14 pure PTX kernels; [results](bench/ml/results_a100_gbdt_oblivious.json)): **3.05x-34.44x** faster 1-CUDA-Graph depth-6 tree train vs PyTorch 2.8 CG (`61.4 ms/tree` on 5M rows x 128 feats) and **20.13x-57.60x** faster branchless 100-tree infer vs CG (**55.72x-417.04x** vs Eager, `1.15 ms` on 1M rows, **0** PyTorch wins)
   - Low-rank `DCN-V2` cross & dense `Bilinear-FM` (A100-40GB, `B=4096`; [results](bench/ml/results_a100_recsys_cross.json)): **1.04x-3.98x** faster than PyTorch 2.8 Eager across all 7 configs, beating Manual CUDAGraph on `DCN-V2` fwd (**1.37x**), `DCN-V2` train (**1.04x**), and `BFM` FP32 train (**1.10x**)
   - Fused multi-task `BCE` & `Focal` loss+grad (A100-40GB; [results](bench/ml/results_a100_recsys_loss.json)): **2.00x-3.35x** faster than PyTorch 2.8 Manual CUDAGraph (**14.61x-31.44x** vs Eager) across all 6 configs (`28.7-35.8 us`, **0** PyTorch wins)
   - Variable-length listwise `Self-Attn` & `PMA Cross-Attn` (A100-40GB; [results](bench/ml/results_a100_listwise_attn.json)): **1.22x-1.87x** faster than PyTorch 2.8 Manual CUDAGraph (**1.24x-1.97x** vs Eager) across all 8 configs (**0** PyTorch wins)
