@@ -1,0 +1,702 @@
+;;; tests/ml/m22_cuda_node_tree_test.aln -- Fused NODE Oblivious-Tree Routing & Layer PTX tests.
+;;;
+;;; Gate 1 (pure, no GPU):
+;;;   * ml.cuda_node_tree compiles under --caps none, contains 0 dynamic-effect tokens and 0 bra.uni.
+;;;   * Fail-closed config / dtype / gate / B / D / M / depth / C / param / missing-kid / compile! checks.
+;;;   * ptxas -v: all 26 catalog forward + backward kernel variants have 0 stack, 0 spill, and 0 warnings
+;;;     across sm_80 / sm_86 / sm_90 / sm_100 (native sm_90 emit for sm_90 and sm_100).
+;;; Gate 2 (live CUDA; [SKIP] when CUDA unavailable unless ALIEN_ML_REQUIRE_CUDA=1):
+;;;   * Independent pure-Alien CPU FP64 NODE forward + exact backward parity (out, d_x, d_feat,
+;;;     d_thresh, d_steep, d_leaf, d_bias) across f32/bf16/f16, sparse (with max ties) & softmax,
+;;;     masked & unmasked, register-butterfly (d=1,4,6) & SMEM reverse-butterfly (d=8,10).
+;;;   * Alternating A/B/A CUDA Graph replay verifying A2 == A1 bit-identical across all 7 outputs.
+;;;   * Live 719 trap guards across all kernel families (OK controls + bad buf/grid -> ERR_SESSION_POISONED).
+
+(import ml.runtime :as rt)
+(import ml.math_pure :as mp)
+(import ml.cuda_node_tree :as nt)
+(import sh :as sh)
+(import str :as s)
+
+;; Aborts with a descriptive message when pass is nil.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "m22_cuda_node_tree_test: " label))))
+
+;; Unwraps (ok . v) or raises with the error payload.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
+    (error (cat "m22_cuda_node_tree_test " label ": " (format-sexp r)))))
+
+;; Deterministic LCG step.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Fills v[i..n) with deterministic f32 values in (-scale, scale).
+(def- fill-f32! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((nx (lcg seed))
+           (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
+           ((v1 !f32-vec) (put v i (f64* scale u))))
+      (fill-f32! v1 (fx+ i 1) n nx scale))))
+
+;; Generates n deterministic f32 values in (-scale, scale).
+(def- gen-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
+  (fill-f32! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 17)) scale))
+
+;; Generates binary inverted dropout mask {0.0, 2.0} of length n.
+(def- fill-mask! ((v !f32-vec) (i i64) (n i64) (seed i64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((nx (lcg seed))
+           (m (if (fx= (fxand nx 1) 0) 0.0 2.0))
+           ((v1 !f32-vec) (put v i m)))
+      (fill-mask! v1 (fx+ i 1) n nx))))
+
+(def- gen-mask ((n i64) (seed i64)) -> f32-vec
+  (fill-mask! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 31))))
+
+;; Copies f32-vec to f64-vec.
+(def- to-f64! ((d !f64-vec) (src f32-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) d
+    (let (((d1 !f64-vec) (put d i (at src i)))) (to-f64! d1 src (fx+ i 1) n))))
+
+(def- to-f64 ((src f32-vec)) -> f64-vec
+  (to-f64! (f64-vec-make (len src) 0.0) src 0 (len src)))
+
+;; Counts non-overlapping occurrences of needle in hay.
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; True when thunk raises an error.
+(def- fails-p ((thunk (fn () any))) -> bool !try
+  (eq (at (xa-try thunk) 0) 'err))
+
+;; Relative L2 error between f32-vec a and f64-vec ref over [0, n).
+(def- rel-l2-f64 ((a f32-vec) (ref f64-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
+  (if (fx>= i n)
+    (let ((ds (if (f64> d2 0.0) (f64/ 1.0 (mp/rsqrt d2)) 0.0))
+          (rs (if (f64> r2 0.0) (f64/ 1.0 (mp/rsqrt r2)) 0.0)))
+      (if (f64= rs 0.0) ds (f64/ ds rs)))
+    (let* ((rv (at ref i)) (df (f64- (at a i) rv)))
+      (rel-l2-f64 a ref (fx+ i 1) n (f64+ d2 (f64* df df)) (f64+ r2 (f64* rv rv))))))
+
+;; True when two f32-vecs are bit-equal over [0, n).
+(def- f32-bit-eq ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((not (f64= (at a i) (at b i))) nil)
+        (t (f32-bit-eq a b (fx+ i 1) n))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Pure --caps none, fail-closed validation, and ptxas 0-stack/0-spill
+;; ---------------------------------------------------------------------------
+
+(def- gate1a-pure! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (read-file "lib/ml/cuda_node_tree.aln"))
+         (_1 (check "0 dynamic-effect tokens in cuda_node_tree.aln" (fx= (count-sub src (cat "!" "dyn") 0 0) 0)))
+         (_2 (check "0 bra.uni in cuda_node_tree.aln" (fx= (count-sub src (cat "bra." "uni") 0 0) 0)))
+         (p (sh/path-join dir "pure_node_tree_chk.aln"))
+         (_w (write-file p "(import ml.cuda_node_tree :as nt)\n(def main () -> str (if (nt/node-cfg-ok-p (nt/make-nodetreecfg 'f32 'sparse 64 16 4 6 3 1.5 nil)) \"OK\" \"BAD\"))\n"))
+         (alien
+           (cond
+             ((sh/exec-p "build/alien") "build/alien")
+             ((sh/exec-p "/home/yariv/alien-browser-wt/build/alien")
+              "/home/yariv/alien-browser-wt/build/alien")
+             (t "build/alien")))
+         (r (sh/exec-cmd (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" p "--run" "main") "")))
+    (check (cat "--caps none compile failed: " (at r 2)) (and (fx= (at r 0) 0) (s/contains (at r 1) "OK")))
+    (print "[PASS] Gate 1a: ml.cuda_node_tree pure (--caps none, 0 dynamic effects, 0 bra.uni)")
+    t))
+
+(def- make-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (make-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+(def- make-fake-kids ((ks (list nt/NodeTreeKSpec)) (i i64) (acc (map str i64))) -> (map str i64)
+  (if (null ks) acc (make-fake-kids (cdr ks) (fx+ i 1) (put acc (nt/nodetreekspec-name (car ks)) i))))
+
+(def- gate1b-validation! () -> bool (!io !try)
+  (let* ((good (nt/make-nodetreecfg 'f32 'sparse 32 16 4 6 3 1.5 nil))
+         (refs (make-refs (nt/node-train-input-keys good) 0 (map)))
+         (kids (make-fake-kids (nt/node-train-kernels good) 1 (map))))
+    (check "good cfg valid" (nt/node-cfg-ok-p good))
+    (check "bad dt rejected" (not (nt/node-cfg-ok-p (nt/make-nodetreecfg 'f64 'sparse 32 16 4 6 3 1.5 nil))))
+    (check "bad gate rejected" (not (nt/node-cfg-ok-p (nt/make-nodetreecfg 'f32 'relu 32 16 4 6 3 1.5 nil))))
+    (check "B=0 rejected" (not (nt/node-cfg-ok-p (nt/make-nodetreecfg 'f32 'sparse 0 16 4 6 3 1.5 nil))))
+    (check "D=0 rejected" (not (nt/node-cfg-ok-p (nt/make-nodetreecfg 'f32 'sparse 32 0 4 6 3 1.5 nil))))
+    (check "M=0 rejected" (not (nt/node-cfg-ok-p (nt/make-nodetreecfg 'f32 'sparse 32 16 0 6 3 1.5 nil))))
+    (check "M=65536 rejected" (not (nt/node-cfg-ok-p (nt/make-nodetreecfg 'f32 'sparse 32 16 65536 6 3 1.5 nil))))
+    (check "depth=0 rejected" (not (nt/node-cfg-ok-p (nt/make-nodetreecfg 'f32 'sparse 32 16 4 0 3 1.5 nil))))
+    (check "depth=11 rejected" (not (nt/node-cfg-ok-p (nt/make-nodetreecfg 'f32 'sparse 32 16 4 11 3 1.5 nil))))
+    (check "C=0 rejected" (not (nt/node-cfg-ok-p (nt/make-nodetreecfg 'f32 'sparse 32 16 4 6 0 1.5 nil))))
+    (check "param<=0 rejected" (not (nt/node-cfg-ok-p (nt/make-nodetreecfg 'f32 'sparse 32 16 4 6 3 0.0 nil))))
+    (check "bad arch fails" (fails-p (lambda () (nt/node-route-fwd-ptx-for "sm_70" 'f32 nil))))
+    (check "missing kid fails" (fails-p (lambda () (nt/node-fwd-plan-build good (map) refs))))
+    (check "missing ref fails" (fails-p (lambda () (nt/node-train-plan-build good kids (map)))))
+    (let* ((p-rf (nt/node-route-fwd-ptx 'f32 nil))
+           (p-fg (nt/node-feat-gate-fwd-ptx 'f32 'sparse)))
+      (check "route-fwd stride-4 wrap guard present" (s/contains p-rf "4294967291"))
+      (check "feat-gate stride-256 wrap guard present" (s/contains p-fg "4294967040"))
+      (check "feat-gate +Inf param guard present" (s/contains p-fg "0f7F800000")))
+    (let* ((r-bad (nt/node-plan-compile!
+                    (lambda ((nm str) (ptx str) (bx i64)) (error "must not load on bad cfg"))
+                    (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (cons 'ok 1))
+                    (nt/make-nodetreecfg 'f32 'sparse 0 16 4 6 3 1.5 nil) refs 6))
+           (r-miss (nt/node-train-plan-compile!
+                     (lambda ((nm str) (ptx str) (bx i64)) (error "must not load on missing ref"))
+                     (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (cons 'ok 1))
+                     good (map) 7)))
+      (check "compile! bad cfg err" (eq (car r-bad) 'err))
+      (check "compile! missing ref err" (eq (car r-miss) 'err)))
+    (print "[PASS] Gate 1b: fail-closed config / dtype / gate / depth / wrap-guards / compile! checks")
+    t))
+
+(def- ptxas-one! ((dir str) (ptxas str) (target str) (k nt/NodeTreeKSpec)) -> bool (!io !fs !exec !try)
+  (let* ((nm (nt/nodetreekspec-name k))
+         (f (sh/path-join dir (cat nm "_" target ".ptx")))
+         (_w (write-file f (nt/nodetreekspec-ptx k)))
+         (r (sh/exec-cmd (list ptxas "-v" "-arch" target f "-o" (cat f ".cubin")) "")))
+    (check (cat "ptxas " target " " nm ": " (at r 2)) (fx= (at r 0) 0))
+    (let ((err (at r 2)))
+      (check (cat "0 stack/spill " target " " nm ": " err)
+             (s/contains err "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))
+      (check (cat "0 warnings " target " " nm ": " err) (not (s/contains err "warning")))
+      t)))
+
+(def- ptxas-list! ((dir str) (ptxas str) (target str) (ks (list nt/NodeTreeKSpec))) -> i64 (!io !fs !exec !try)
+  (if (null ks) 0
+    (let ((_ (ptxas-one! dir ptxas target (car ks))))
+      (fx+ 1 (ptxas-list! dir ptxas target (cdr ks))))))
+
+(def- gate1c-ptxas! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((p0 (sh/which "ptxas"))
+         (ptxas (cond ((not (null p0)) p0)
+                      ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+                      ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+                      (t ""))))
+    (if (equal ptxas "")
+      (print "[SKIP] Gate 1c: ptxas not found")
+      (let* ((k80 (nt/node-all-kernels-for "sm_80"))
+             (k90 (nt/node-all-kernels-for "sm_90"))
+             (n1 (ptxas-list! dir ptxas "sm_80" k80))
+             (n2 (ptxas-list! dir ptxas "sm_86" k80))
+             (n3 (ptxas-list! dir ptxas "sm_90" k90))
+             (n4 (ptxas-list! dir ptxas "sm_100" k90)))
+        (print (cat "[PASS] Gate 1c: ptxas -v 0-stack/0-spill/0-warn ("
+                    (str n1) " kernels x 4 arches = " (str (fx+ (fx+ n1 n2) (fx+ n3 n4))) " compiles)"))))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Independent Pure-Alien CPU FP64 NODE Reference (Forward + Exact Backward)
+;; ---------------------------------------------------------------------------
+
+(def- sig64 ((x f64)) -> f64
+  (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 x)))))
+
+(def- dot64 ((a f64-vec) (ao i64) (as i64) (b f64-vec) (bo i64) (bs i64) (k i64) (kk i64) (acc f64)) -> f64
+  (if (fx>= k kk) acc
+    (dot64 a ao as b bo bs (fx+ k 1) kk
+           (f64+ acc (f64* (at a (fx+ ao (fx* k as))) (at b (fx+ bo (fx* k bs))))))))
+
+(def- mm64-lp! ((c !f64-vec) (a f64-vec) (b f64-vec) (m i64) (n i64) (k i64) (ta bool) (tb bool) (idx i64)) -> !f64-vec
+  (if (fx>= idx (fx* m n)) c
+    (let* ((i (fx/ idx n)) (j (fxmod idx n))
+           (ao (if ta i (fx* i k))) (as (if ta m 1))
+           (bo (if tb (fx* j k) j)) (bs (if tb 1 n))
+           ((c1 !f64-vec) (put c idx (dot64 a ao as b bo bs 0 k 0.0))))
+      (mm64-lp! c1 a b m n k ta tb (fx+ idx 1)))))
+
+(def- mm64 ((a f64-vec) (b f64-vec) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> f64-vec
+  (mm64-lp! (f64-vec-make (fx* m n) 0.0) a b m n k ta tb 0))
+
+;; CPU FP64 feature gate fwd+bwd for row r in [0, Nsp): returns (cons w-vec df-vec).
+(def- cpu-gate-row-mx ((ft f64-vec) (base i64) (j i64) (dd i64) (mx f64)) -> f64
+  (if (fx>= j dd) mx
+    (let ((v (at ft (fx+ base j))))
+      (cpu-gate-row-mx ft base (fx+ j 1) dd (if (f64> v mx) v mx)))))
+
+(def- gate-row-stats ((ft f64-vec) (dw f64-vec) (gm sym) (prm f64) (mx f64) (cut f64)
+                      (base i64) (j i64) (dd i64) (s f64) (dt f64) (cnt f64)) -> (list f64)
+  (if (fx>= j dd) (list s dt cnt)
+    (let* ((v (at ft (fx+ base j))) (g (at dw (fx+ base j))))
+      (if (eq gm 'sparse)
+        (let* ((a (let ((z (f64- v cut))) (if (f64> z 0.0) z 0.0)))
+               (a2 (f64* a a)))
+          (gate-row-stats ft dw gm prm mx cut base (fx+ j 1) dd
+                          (f64+ s a2) (f64+ dt (f64* g a2))
+                          (f64+ cnt (if (f64= v mx) 1.0 0.0))))
+        (let ((e (mp/exp (f64* prm (f64- v mx)))))
+          (gate-row-stats ft dw gm prm mx cut base (fx+ j 1) dd
+                          (f64+ s e) (f64+ dt (f64* g e)) cnt))))))
+
+(def- gate-row-qsum ((ft f64-vec) (dw f64-vec) (cut f64) (inv-s f64) (dot-gw f64)
+                     (base i64) (j i64) (dd i64) (qs f64)) -> f64
+  (if (fx>= j dd) qs
+    (let* ((v (at ft (fx+ base j))) (g (at dw (fx+ base j)))
+           (a (let ((z (f64- v cut))) (if (f64> z 0.0) z 0.0)))
+           (q (f64* (f64* 2.0 (f64* a inv-s)) (f64- g dot-gw))))
+      (gate-row-qsum ft dw cut inv-s dot-gw base (fx+ j 1) dd (f64+ qs q)))))
+
+(def- gate-row-store-w! ((w !f64-vec) (ft f64-vec) (gm sym) (prm f64) (mx f64) (cut f64)
+                         (inv-s f64) (base i64) (j i64) (dd i64)) -> !f64-vec
+  (if (fx>= j dd) w
+    (let* ((idx (fx+ base j)) (v (at ft idx))
+           (wv (if (eq gm 'sparse)
+                 (let ((a (let ((z (f64- v cut))) (if (f64> z 0.0) z 0.0))))
+                   (f64* (f64* a a) inv-s))
+                 (f64* (mp/exp (f64* prm (f64- v mx))) inv-s)))
+           ((w1 !f64-vec) (put w idx wv)))
+      (gate-row-store-w! w1 ft gm prm mx cut inv-s base (fx+ j 1) dd))))
+
+(def- gate-row-store-df! ((df !f64-vec) (ft f64-vec) (dw f64-vec) (gm sym) (prm f64) (mx f64)
+                          (cut f64) (inv-s f64) (dot-gw f64) (dmax f64)
+                          (base i64) (j i64) (dd i64)) -> !f64-vec
+  (if (fx>= j dd) df
+    (let* ((idx (fx+ base j)) (v (at ft idx)) (g (at dw idx))
+           (dv (if (eq gm 'sparse)
+                 (let* ((a (let ((z (f64- v cut))) (if (f64> z 0.0) z 0.0)))
+                        (q (f64* (f64* 2.0 (f64* a inv-s)) (f64- g dot-gw))))
+                   (f64+ q (if (f64= v mx) dmax 0.0)))
+                 (let ((wv (f64* (mp/exp (f64* prm (f64- v mx))) inv-s)))
+                   (f64* prm (f64* wv (f64- g dot-gw))))))
+           ((df1 !f64-vec) (put df idx dv)))
+      (gate-row-store-df! df1 ft dw gm prm mx cut inv-s dot-gw dmax base (fx+ j 1) dd))))
+
+(def- cpu-gate-fwd-lp! ((w !f64-vec) (ft f64-vec) (gm sym) (prm f64) (r i64) (nsp i64) (dd i64)) -> !f64-vec
+  (if (fx>= r nsp) w
+    (let* ((base (fx* r dd)) (mx (cpu-gate-row-mx ft base 0 dd -1e300)) (cut (f64- mx prm))
+           (st (gate-row-stats ft ft gm prm mx cut base 0 dd 0.0 0.0 0.0))
+           (denom (if (eq gm 'sparse) (f64+ (at st 0) 1e-7) (at st 0)))
+           ((w1 !f64-vec) (gate-row-store-w! w ft gm prm mx cut (f64/ 1.0 denom) base 0 dd)))
+      (cpu-gate-fwd-lp! w1 ft gm prm (fx+ r 1) nsp dd))))
+
+(def- cpu-gate-bwd-lp! ((df !f64-vec) (ft f64-vec) (dw f64-vec) (gm sym) (prm f64) (r i64) (nsp i64) (dd i64)) -> !f64-vec
+  (if (fx>= r nsp) df
+    (let* ((base (fx* r dd)) (mx (cpu-gate-row-mx ft base 0 dd -1e300)) (cut (f64- mx prm))
+           (st (gate-row-stats ft dw gm prm mx cut base 0 dd 0.0 0.0 0.0))
+           (denom (if (eq gm 'sparse) (f64+ (at st 0) 1e-7) (at st 0)))
+           (inv-s (f64/ 1.0 denom)) (dot-gw (f64* (at st 1) inv-s)) (cnt (at st 2))
+           (q-sum (if (eq gm 'sparse) (gate-row-qsum ft dw cut inv-s dot-gw base 0 dd 0.0) 0.0))
+           (dmax (if (and (eq gm 'sparse) (f64> cnt 0.0)) (f64/ (f64- 0.0 q-sum) cnt) 0.0))
+           ((df1 !f64-vec) (gate-row-store-df! df ft dw gm prm mx cut inv-s dot-gw dmax base 0 dd)))
+      (cpu-gate-bwd-lp! df1 ft dw gm prm (fx+ r 1) nsp dd))))
+
+(def- cpu-gate-all ((ft f64-vec) (dw f64-vec) (gm sym) (prm f64) (nsp i64) (dd i64)) -> (pair f64-vec f64-vec)
+  (cons (cpu-gate-fwd-lp! (f64-vec-make (fx* nsp dd) 0.0) ft gm prm 0 nsp dd)
+        (cpu-gate-bwd-lp! (f64-vec-make (fx* nsp dd) 0.0) ft dw gm prm 0 nsp dd)))
+
+;; CPU FP64 exact routing helpers (one unique !f64-vec per pass -> clean uniqueness typing).
+(def- cpu-route-pr! ((v !f64-vec) (sv f64-vec) (th f64-vec) (st f64-vec)
+                     (b i64) (ti i64) (md i64) (k i64) (dep i64)) -> !f64-vec
+  (if (fx>= k dep) v
+    (let* ((sp (fx+ (fx* ti dep) k))
+           (svv (at sv (fx+ (fx* b md) sp)))
+           (sc (f64+ 0.5 (f64* 4.5 (sig64 (at st sp)))))
+           ((v1 !f64-vec) (put v k (sig64 (f64* (f64- svv (at th sp)) sc)))))
+      (cpu-route-pr! v1 sv th st b ti md (fx+ k 1) dep))))
+
+(def- cpu-leaf-prod ((pr f64-vec) (j i64) (k i64) (dep i64) (skip i64) (acc f64)) -> f64
+  (cond
+    ((fx>= k dep) acc)
+    ((fx= k skip) (cpu-leaf-prod pr j (fx+ k 1) dep skip acc))
+    (t
+     (let* ((sh (fx- (fx- dep 1) k))
+            (bt (fxand (fxshr j sh) 1))
+            (pk (at pr k)))
+       (cpu-leaf-prod pr j (fx+ k 1) dep skip (f64* acc (if (fx= bt 1) pk (f64- 1.0 pk))))))))
+
+(def- cpu-route-lp-row! ((lp !f64-vec) (pr f64-vec) (dm f64) (bm i64) (l i64) (j i64) (dep i64)) -> !f64-vec
+  (if (fx>= j l) lp
+    (let (((lp1 !f64-vec) (put lp (fx+ (fx* bm l) j) (cpu-leaf-prod pr j 0 dep -1 dm))))
+      (cpu-route-lp-row! lp1 pr dm bm l (fx+ j 1) dep))))
+
+(def- cpu-route-fwd-lp! ((lp !f64-vec) (sv f64-vec) (th f64-vec) (st f64-vec) (mk any)
+                         (bm i64) (bb i64) (m i64) (dep i64) (l i64) (md i64)) -> !f64-vec
+  (if (fx>= bm (fx* bb m)) lp
+    (let* ((b (fx/ bm m)) (ti (fxmod bm m))
+           (dm (if (null mk) 1.0 (at mk bm)))
+           (pr (cpu-route-pr! (f64-vec-make dep 0.0) sv th st b ti md 0 dep))
+           ((lp1 !f64-vec) (cpu-route-lp-row! lp pr dm bm l 0 dep)))
+      (cpu-route-fwd-lp! lp1 sv th st mk (fx+ bm 1) bb m dep l md))))
+
+(def- cpu-route-dp ((pr f64-vec) (dlp f64-vec) (dm f64) (bm i64) (l i64)
+                    (dep i64) (k i64) (bmask i64) (j i64) (acc f64)) -> f64
+  (cond
+    ((fx>= j l) acc)
+    ((fx= (fxand j bmask) 0)
+     (let* ((pex (cpu-leaf-prod pr j 0 dep k dm))
+            (g0 (at dlp (fx+ (fx* bm l) j)))
+            (g1 (at dlp (fx+ (fx* bm l) (fx+ j bmask)))))
+       (cpu-route-dp pr dlp dm bm l dep k bmask (fx+ j 1) (f64+ acc (f64* pex (f64- g1 g0))))))
+    (t (cpu-route-dp pr dlp dm bm l dep k bmask (fx+ j 1) acc))))
+
+;; Computes (du * sc) and (du * (sv - th) * 4.5 * sst * (1 - sst)) for one (b, ti, k).
+(def- cpu-route-dsv-row! ((dsv !f64-vec) (pr f64-vec) (sv f64-vec) (th f64-vec) (st f64-vec) (dlp f64-vec)
+                          (dm f64) (b i64) (ti i64) (bm i64) (md i64) (l i64) (k i64) (dep i64)) -> !f64-vec
+  (if (fx>= k dep) dsv
+    (let* ((sp (fx+ (fx* ti dep) k))
+           (bmask (nt/node-pow2 (fx- (fx- dep 1) k)))
+           (dp (cpu-route-dp pr dlp dm bm l dep k bmask 0 0.0))
+           (pk (at pr k)) (sc (f64+ 0.5 (f64* 4.5 (sig64 (at st sp)))))
+           (dsv-v (f64* (f64* dp (f64* pk (f64- 1.0 pk))) sc))
+           ((ds1 !f64-vec) (put dsv (fx+ (fx* b md) sp) dsv-v)))
+      (cpu-route-dsv-row! ds1 pr sv th st dlp dm b ti bm md l (fx+ k 1) dep))))
+
+(def- cpu-route-dsv-lp! ((dsv !f64-vec) (sv f64-vec) (th f64-vec) (st f64-vec) (mk any) (dlp f64-vec)
+                         (bm i64) (bb i64) (m i64) (dep i64) (l i64) (md i64)) -> !f64-vec
+  (if (fx>= bm (fx* bb m)) dsv
+    (let* ((b (fx/ bm m)) (ti (fxmod bm m))
+           (dm (if (null mk) 1.0 (at mk bm)))
+           (pr (cpu-route-pr! (f64-vec-make dep 0.0) sv th st b ti md 0 dep))
+           ((ds1 !f64-vec) (cpu-route-dsv-row! dsv pr sv th st dlp dm b ti bm md l 0 dep)))
+      (cpu-route-dsv-lp! ds1 sv th st mk dlp (fx+ bm 1) bb m dep l md))))
+
+;; Reduces d_thresh[sp] = sum_b (-dsv[b, sp]) and d_steep[sp] from dsv directly!
+(def- cpu-route-dth-lp! ((dth !f64-vec) (dsv f64-vec) (i i64) (n i64) (md i64)) -> !f64-vec
+  (if (fx>= i n) dth
+    (let* ((sp (fxmod i md))
+           ((d1 !f64-vec) (put dth sp (f64- (at dth sp) (at dsv i)))))
+      (cpu-route-dth-lp! d1 dsv (fx+ i 1) n md))))
+
+(def- cpu-route-dst-lp! ((dst !f64-vec) (dsv f64-vec) (sv f64-vec) (th f64-vec) (st f64-vec)
+                         (i i64) (n i64) (md i64)) -> !f64-vec
+  (if (fx>= i n) dst
+    (let* ((sp (fxmod i md))
+           (sst (sig64 (at st sp))) (sc (f64+ 0.5 (f64* 4.5 sst)))
+           (du (f64/ (at dsv i) sc))
+           (dv (f64* (f64* du (f64- (at sv i) (at th sp))) (f64* 4.5 (f64* sst (f64- 1.0 sst)))))
+           ((d1 !f64-vec) (put dst sp (f64+ (at dst sp) dv))))
+      (cpu-route-dst-lp! d1 dsv sv th st (fx+ i 1) n md))))
+
+(def- cpu-route-fwd-bwd ((sv f64-vec) (th f64-vec) (st f64-vec) (mk any) (dlp f64-vec)
+                         (bb i64) (m i64) (dep i64)) -> (list f64-vec)
+  (let* ((l (nt/node-pow2 dep)) (md (fx* m dep)) (n-sv (fx* bb md))
+         (lp (cpu-route-fwd-lp! (f64-vec-make (fx* bb (fx* m l)) 0.0) sv th st mk 0 bb m dep l md))
+         (dsv (cpu-route-dsv-lp! (f64-vec-make n-sv 0.0) sv th st mk dlp 0 bb m dep l md))
+         (dth (cpu-route-dth-lp! (f64-vec-make md 0.0) dsv 0 n-sv md))
+         (dst (cpu-route-dst-lp! (f64-vec-make md 0.0) dsv sv th st 0 n-sv md)))
+    (list lp dsv dth dst)))
+
+(def- scale-bias-fwd64! ((dst !f64-vec) (raw f64-vec) (bi f64-vec) (invs f64) (cc i64) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) dst
+    (let (((d1 !f64-vec) (put dst i (f64+ (f64* (at raw i) invs) (at bi (fxmod i cc))))))
+      (scale-bias-fwd64! d1 raw bi invs cc (fx+ i 1) n))))
+
+(def- scale-f64! ((dst !f64-vec) (src f64-vec) (s f64) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) dst
+    (let (((d1 !f64-vec) (put dst i (f64* (at src i) s))))
+      (scale-f64! d1 src s (fx+ i 1) n))))
+
+(def- colsum-f64! ((dst !f64-vec) (src f64-vec) (cc i64) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) dst
+    (let* ((ci (fxmod i cc))
+           ((d1 !f64-vec) (put dst ci (f64+ (at dst ci) (at src i)))))
+      (colsum-f64! d1 src cc (fx+ i 1) n))))
+
+;; Full CPU FP64 NODE fwd+bwd: returns (list out d_x d_feat d_thresh d_steep d_leaf d_bias).
+(def- cpu-node-train ((c nt/NodeTreeCfg) (x f64-vec) (ft f64-vec) (th f64-vec) (st f64-vec)
+                      (lf f64-vec) (bi f64-vec) (mk any) (do f64-vec)) -> (list f64-vec)
+  (let* ((bb (nt/nodetreecfg-b-sz c)) (dd (nt/nodetreecfg-in-dim c))
+         (m (nt/nodetreecfg-num-trees c)) (dep (nt/nodetreecfg-depth c))
+         (cc (nt/nodetreecfg-out-dim c)) (gm (nt/nodetreecfg-gate-mode c))
+         (gp (nt/nodetreecfg-gate-param c))
+         (md (fx* m dep)) (ml (fx* m (nt/node-pow2 dep)))
+         (invs (mp/rsqrt (f64 m)))
+         (wf (car (cpu-gate-all ft (f64-vec-make (fx* md dd) 0.0) gm gp md dd)))
+         (sv (mm64 x wf bb md dd nil t))
+         (lp (car (cpu-route-fwd-bwd sv th st mk (f64-vec-make (fx* bb ml) 0.0) bb m dep)))
+         (raw (mm64 lp lf bb cc ml nil nil))
+         (out (scale-bias-fwd64! (f64-vec-make (fx* bb cc) 0.0) raw bi invs cc 0 (fx* bb cc)))
+         (dr (scale-f64! (f64-vec-make (fx* bb cc) 0.0) do invs 0 (fx* bb cc)))
+         (dbi (colsum-f64! (f64-vec-make cc 0.0) do cc 0 (fx* bb cc)))
+         (dlf (mm64 lp dr ml cc bb t nil))
+         (dlp (mm64 dr lf bb ml cc nil t))
+         (rb (cpu-route-fwd-bwd sv th st mk dlp bb m dep))
+         (dsv (at rb 1)) (dth (at rb 2)) (dst (at rb 3))
+         (dx (mm64 dsv wf bb dd md nil nil))
+         (dwf (mm64 dsv x md dd bb t nil))
+         (dft (cdr (cpu-gate-all ft dwf gm gp md dd))))
+    (list out dx dft dth dst dlf dbi)))
+
+(def- copy-f32-with-ties! ((dst !f32-vec) (src f32-vec) (i i64) (n i64) (dd i64)) -> !f32-vec
+  (if (fx>= i n) dst
+    (let* ((v (if (or (fx= i 0) (fx= i 2) (fx= i (fx- dd 1))) 4.0 (at src i)))
+           ((d1 !f32-vec) (put dst i v)))
+      (copy-f32-with-ties! d1 src (fx+ i 1) n dd))))
+
+;; ---------------------------------------------------------------------------
+;; GPU runtime helpers
+;; ---------------------------------------------------------------------------
+
+(def- dt-tol ((dt sym)) -> f64
+  (cond ((eq dt 'f32) 1e-4) ((eq dt 'f16) 2e-2) (t 4e-2)))
+
+(def- live-handles ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let* ((info (ok "INFO" (rt/rt-rpc sess "INFO")))
+         (i (string-find info "live_handles=" 0)))
+    (if (fx< i 0) -1
+      (let* ((s0 (sub info (fx+ i 13) (len info)))
+             (j (string-find s0 " " 0)))
+        (int (if (fx< j 0) s0 (sub s0 0 j)))))))
+
+(def- upload-dt! ((sess rt/RtSession) (v f32-vec) (dt sym)) -> i64 (!io !fs !net !try)
+  (let ((hf (ok "upload-f32" (rt/rt-upload-f32 sess v))))
+    (if (eq dt 'f32) hf
+      (let ((hc (ok (cat "cast-" (str dt)) (rt/rt-rpc-i64 sess (cat "CAST " (str dt) " " (str hf)) "cast"))))
+        (ok "free-f32" (rt/rt-free sess hf))
+        hc))))
+
+(def- download-f32! ((sess rt/RtSession) (h i64) (dt sym)) -> f32-vec (!io !fs !net !try)
+  (if (eq dt 'f32) (ok "dl-f32" (rt/rt-download-f32 sess h))
+    (let* ((hf (ok "cast-f32" (rt/rt-rpc-i64 sess (cat "CAST f32 " (str h)) "cast-f32")))
+           (v (ok "dl-f32" (rt/rt-download-f32 sess hf))))
+      (ok "free-tmp" (rt/rt-free sess hf))
+      v)))
+
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !fs !net !try)
+  (if (null hs) t
+    (progn (if (fx> (car hs) 0) (ok "free" (rt/rt-free sess (car hs))) nil)
+           (free-all! sess (cdr hs)))))
+
+(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (let* ((kl (rt/rt-kernel-list sess))
+         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
+    (if (fx> dhit 0) (cons 'ok dhit)
+      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
+        (if (eq (car ra) 'err) ra
+          (let* ((sra (str (cdr ra))) (sp (s/index-of sra " "))
+                 (bid (sub sra 0 sp)) (path (sub sra (fx+ sp 1) (len sra)))
+                 (_w (write-file path ptx)))
+            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
+
+(def- check-tensor! ((sess rt/RtSession) (label str) (h i64) (dt sym) (ref f64-vec) (tol f64)) -> bool (!io !fs !net !try)
+  (let* ((g (download-f32! sess h dt))
+         (e (rel-l2-f64 g ref 0 (len ref) 0.0 0.0)))
+    (check (cat label " rel_l2=" (str e) " > tol=" (str tol)) (not (f64> e tol)))))
+
+(def- check-outs! ((sess rt/RtSession) (label str) (dt sym) (tol f64)
+                   (names (list str)) (outs (list i64)) (refs (list f64-vec)) (i i64)) -> bool (!io !fs !net !try)
+  (if (fx>= i (length names)) t
+    (progn (check-tensor! sess (cat label " " (at names i)) (at outs i) dt (at refs i) tol)
+           (check-outs! sess label dt tol names outs refs (fx+ i 1)))))
+
+(def- download-all! ((sess rt/RtSession) (dt sym) (hs (list i64))) -> (list f32-vec) (!io !fs !net !try)
+  (if (null hs) nil
+    (cons (download-f32! sess (car hs) dt) (download-all! sess dt (cdr hs)))))
+
+(def- check-bit-eq-all ((a (list f32-vec)) (b (list f32-vec)) (i i64)) -> bool
+  (if (fx>= i (length a)) t
+    (progn (check (cat "A2==A1 out " (str i)) (f32-bit-eq (at a i) (at b i) 0 (len (at a i))))
+           (check-bit-eq-all a b (fx+ i 1)))))
+
+(def- make-aba-ins! ((sess rt/RtSession) (bb i64) (dd i64) (m i64) (dep i64) (cc i64) (sd i64)) -> (list i64) (!io !fs !net !try)
+  (let ((md (fx* m dep)) (ml (fx* m (nt/node-pow2 dep))))
+    (list (upload-dt! sess (gen-f32 (fx* bb dd) sd 0.7) 'bf16)
+          (upload-dt! sess (gen-f32 (fx* md dd) (fx+ sd 1) 0.9) 'bf16)
+          (upload-dt! sess (gen-f32 md (fx+ sd 2) 0.6) 'bf16)
+          (upload-dt! sess (gen-f32 md (fx+ sd 3) 0.8) 'bf16)
+          (upload-dt! sess (gen-f32 (fx* ml cc) (fx+ sd 4) 0.3) 'bf16)
+          (upload-dt! sess (gen-f32 cc (fx+ sd 5) 0.2) 'bf16)
+          (upload-dt! sess (gen-mask (fx* bb m) (fx+ sd 6)) 'bf16)
+          (upload-dt! sess (gen-f32 (fx* bb cc) (fx+ sd 7) 0.5) 'bf16))))
+
+;; Tests one full NODE layer training plan against CPU FP64 reference with 0 handle leaks.
+(def- test-node-cell! ((sess rt/RtSession) (label str) (c nt/NodeTreeCfg) (seed i64)) -> bool (!io !fs !net !try)
+  (let* ((dt (nt/nodetreecfg-dt c)) (tol (dt-tol dt)) (hm (nt/nodetreecfg-has-mask c))
+         (bb (nt/nodetreecfg-b-sz c)) (dd (nt/nodetreecfg-in-dim c))
+         (m (nt/nodetreecfg-num-trees c)) (dep (nt/nodetreecfg-depth c)) (cc (nt/nodetreecfg-out-dim c))
+         (md (fx* m dep)) (ml (fx* m (nt/node-pow2 dep)))
+         (h0 (live-handles sess))
+         (x (gen-f32 (fx* bb dd) seed 0.7))
+         (ft0 (gen-f32 (fx* md dd) (fx+ seed 1) 0.9))
+         ;; Inject exact 3-way max tie in row 0 when sparse to prove exact 1/3 tie-splitting!
+         (ft (if (and (eq (nt/nodetreecfg-gate-mode c) 'sparse) (fx>= dd 4))
+               (copy-f32-with-ties! (f32-vec-make (len ft0) 0.0) ft0 0 (len ft0) dd)
+               ft0))
+         (th (gen-f32 md (fx+ seed 2) 0.6))
+         (st (gen-f32 md (fx+ seed 3) 0.8))
+         (lf (gen-f32 (fx* ml cc) (fx+ seed 4) 0.3))
+         (bi (gen-f32 cc (fx+ seed 5) 0.2))
+         (mk (if hm (gen-mask (fx* bb m) (fx+ seed 6)) nil))
+         (do (gen-f32 (fx* bb cc) (fx+ seed 7) 0.5))
+         (refs-cpu (cpu-node-train c (to-f64 x) (to-f64 ft) (to-f64 th) (to-f64 st)
+                                   (to-f64 lf) (to-f64 bi) (if hm (to-f64 mk) nil) (to-f64 do)))
+         (ins (append (list (upload-dt! sess x dt) (upload-dt! sess ft dt)
+                            (upload-dt! sess th dt) (upload-dt! sess st dt)
+                            (upload-dt! sess lf dt) (upload-dt! sess bi dt))
+                      (if hm (list (upload-dt! sess mk dt)) nil)
+                      (list (upload-dt! sess do dt))))
+         (ks (nt/node-train-input-keys c))
+         (ph (ok "compile-node"
+                 (nt/node-train-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
+                   c (make-refs ks 0 (map)) (length ks))))
+         (outs (ok "run-node"
+                   (nt/node-plan-run!
+                     (lambda ((pid i64) (ih (list i64)) (dh (list i64))) (rt/rt-plan-run sess pid ih dh))
+                     ph ins nil)))
+         (names (list "out" "d_x" "d_feat" "d_thresh" "d_steep" "d_leaf" "d_bias")))
+    (check-outs! sess label dt tol names outs refs-cpu 0)
+    (free-all! sess outs)
+    (ok "free-plan" (nt/node-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) ph))
+    (free-all! sess ins)
+    (let ((h1 (live-handles sess)))
+      (check (cat label " 0 handle leaks: " (str h0) " vs " (str h1)) (fx= h0 h1)))
+    t))
+
+;; Tests routing-only train plan (d=1 and d=10 edge depths!).
+(def- test-route-cell! ((sess rt/RtSession) (label str) (c nt/NodeTreeCfg) (seed i64)) -> bool (!io !fs !net !try)
+  (let* ((dt (nt/nodetreecfg-dt c)) (tol (dt-tol dt)) (hm (nt/nodetreecfg-has-mask c))
+         (bb (nt/nodetreecfg-b-sz c)) (m (nt/nodetreecfg-num-trees c)) (dep (nt/nodetreecfg-depth c))
+         (md (fx* m dep)) (ml (fx* m (nt/node-pow2 dep)))
+         (h0 (live-handles sess))
+         (sv (gen-f32 (fx* bb md) seed 1.5))
+         (th (gen-f32 md (fx+ seed 1) 0.6))
+         (st (gen-f32 md (fx+ seed 2) 1.0))
+         (mk (if hm (gen-mask (fx* bb m) (fx+ seed 3)) nil))
+         (dlp (gen-f32 (fx* bb ml) (fx+ seed 4) 0.5))
+         (rc (cpu-route-fwd-bwd (to-f64 sv) (to-f64 th) (to-f64 st) (if hm (to-f64 mk) nil) (to-f64 dlp) bb m dep))
+         (ins (append (list (upload-dt! sess sv dt) (upload-dt! sess th dt) (upload-dt! sess st dt))
+                      (if hm (list (upload-dt! sess mk dt)) nil)
+                      (list (upload-dt! sess dlp dt))))
+         (ks (nt/node-route-train-input-keys c))
+         (ph (ok "compile-route"
+                 (nt/node-route-train-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
+                   c (make-refs ks 0 (map)) (length ks))))
+         (outs (ok "run-route"
+                   (nt/node-plan-run!
+                     (lambda ((pid i64) (ih (list i64)) (dh (list i64))) (rt/rt-plan-run sess pid ih dh))
+                     ph ins nil))))
+    (check-tensor! sess (cat label " lp") (at outs 0) dt (at rc 0) tol)
+    (check-tensor! sess (cat label " d_sv") (at outs 1) dt (at rc 1) tol)
+    (check-tensor! sess (cat label " d_th") (at outs 2) dt (at rc 2) tol)
+    (check-tensor! sess (cat label " d_st") (at outs 3) dt (at rc 3) tol)
+    (free-all! sess outs)
+    (ok "free-rplan" (nt/node-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) ph))
+    (free-all! sess ins)
+    (check (cat label " 0 leaks") (fx= h0 (live-handles sess)))
+    t))
+
+;; Alternating A/B/A CUDA Graph replay: proves A2 == A1 bit-exact across all 7 outputs!
+(def- test-aba-replay! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((c (nt/make-nodetreecfg 'bf16 'sparse 37 19 6 6 4 1.5 t))
+         (h0 (live-handles sess))
+         (ks (nt/node-train-input-keys c))
+         (ph (ok "aba-compile"
+                 (nt/node-train-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
+                   c (make-refs ks 0 (map)) (length ks))))
+         (inA (make-aba-ins! sess 37 19 6 6 4 701))
+         (inB (make-aba-ins! sess 37 19 6 6 4 809))
+         (oA1 (ok "A1" (nt/node-plan-run! (lambda ((pid i64) (ih (list i64)) (dh (list i64))) (rt/rt-plan-run sess pid ih dh)) ph inA nil)))
+         (vA1 (download-all! sess 'bf16 oA1))
+         (oB  (ok "B"  (nt/node-plan-run! (lambda ((pid i64) (ih (list i64)) (dh (list i64))) (rt/rt-plan-run sess pid ih dh)) ph inB nil)))
+         (oA2 (ok "A2" (nt/node-plan-run! (lambda ((pid i64) (ih (list i64)) (dh (list i64))) (rt/rt-plan-run sess pid ih dh)) ph inA nil)))
+         (vA2 (download-all! sess 'bf16 oA2)))
+    (check-bit-eq-all vA1 vA2 0)
+    (free-all! sess oA1) (free-all! sess oB) (free-all! sess oA2)
+    (ok "aba-free" (nt/node-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) ph))
+    (free-all! sess inA) (free-all! sess inB)
+    (check "A/B/A 0 handle leaks" (fx= h0 (live-handles sess)))
+    (print "[PASS] Gate 2b: A/B/A CUDA Graph replay bit-exact (A2 == A1 across all 7 bf16 masked outputs, 0 leaks)")
+    t))
+
+;; Live 719 trap guard test helper.
+(def- trap-case! ((launcher str) (label str) (nm str) (ptx str) (bx i64) (n-in i64)
+                  (mk-ins (fn (rt/RtSession) (list i64) (!io !fs !net !try)))
+                  (ok-line (fn (i64) str)) (bad-line (fn (i64) str))) -> bool (!io !fs !net !exec !try)
+  (let* ((s1 (ok (cat label "-s1") (rt/rt-start launcher "cuda")))
+         (r1 (xa-try (lambda ()
+                       (let* ((k1 (ok (cat label "-k1") (load-ptx! s1 nm ptx bx)))
+                              (in1 (funcall mk-ins s1))
+                              (p1 (ok (cat label "-p1") (rt/rt-plan-create s1 n-in '() (list (funcall ok-line k1))))))
+                         (ok (cat label "-ok") (rt/rt-plan-run s1 p1 in1 nil))))))
+         (_st1 (rt/rt-stop s1))
+         (_ck1 (if (eq (at r1 0) 'ok) t (error (str (at r1 1)))))
+         (s2 (ok (cat label "-s2") (rt/rt-start launcher "cuda")))
+         (r2 (xa-try (lambda ()
+                       (let* ((k2 (ok (cat label "-k2") (load-ptx! s2 nm ptx bx)))
+                              (in2 (funcall mk-ins s2))
+                              (p2 (ok (cat label "-p2") (rt/rt-plan-create s2 n-in '() (list (funcall bad-line k2)))))
+                              (run2 (rt/rt-plan-run s2 p2 in2 nil))
+                              (run3 (rt/rt-fill s2 'f32 1 0.0)))
+                         (cat (format-sexp run2) " " (format-sexp run3))))))
+         (_st2 (rt/rt-stop s2))
+         (msg (if (eq (at r2 0) 'ok) (str (at r2 1)) (error (str (at r2 1))))))
+    (check (cat label " trap poisoned: " msg) (or (s/contains msg "ERR_SESSION_POISONED") (s/contains msg "719")))
+    t))
+
+(def- test-traps! ((launcher str)) -> bool (!io !fs !net !exec !try)
+  ;; 1. route-fwd: bad L (!= 1<<depth) traps
+  (trap-case! launcher "route-fwd-L" (nt/node-route-fwd-name 'f32 nil) (nt/node-route-fwd-ptx 'f32 nil) 128 4
+              (lambda ((s rt/RtSession)) (list (ok "a" (rt/rt-fill s 'f32 8 0.1)) (ok "b" (rt/rt-fill s 'f32 4 0.0))
+                                               (ok "c" (rt/rt-fill s 'f32 4 0.0)) (ok "d" (rt/rt-fill s 'f32 16 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 128 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 s:u32:2 s:u32:2 s:u32:2 s:u32:4 s:u32:1"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 128 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 s:u32:2 s:u32:2 s:u32:2 s:u32:8 s:u32:1")))
+  ;; 2. route-bwd-s1: S > B traps
+  (trap-case! launcher "route-bwd-S" (nt/node-route-bwd-s1-name 'f32 nil 2) (nt/node-route-bwd-s1-ptx 'f32 nil 2) 128 7
+              (lambda ((s rt/RtSession)) (list (ok "0" (rt/rt-fill s 'f32 16 0.1)) (ok "1" (rt/rt-fill s 'f32 8 0.1))
+                                               (ok "2" (rt/rt-fill s 'f32 4 0.0)) (ok "3" (rt/rt-fill s 'f32 4 0.0))
+                                               (ok "4" (rt/rt-fill s 'f32 8 0.0)) (ok "5" (rt/rt-fill s 'f32 12 0.0))
+                                               (ok "6" (rt/rt-fill s 'f32 12 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 128 1 1 0 12 r:f32:p:0 r:f32:p:1 r:f32:p:2 r:f32:p:3 w:f32:p:4 w:f32:p:5 w:f32:p:6 s:u32:2 s:u32:2 s:u32:2 s:u32:4 s:u32:1"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 3 1 128 1 1 0 12 r:f32:p:0 r:f32:p:1 r:f32:p:2 r:f32:p:3 w:f32:p:4 w:f32:p:5 w:f32:p:6 s:u32:2 s:u32:2 s:u32:2 s:u32:4 s:u32:3")))
+  ;; 3. feat-gate-fwd: +Inf param traps
+  (trap-case! launcher "fg-inf" (nt/node-feat-gate-fwd-name 'f32 'sparse) (nt/node-feat-gate-fwd-ptx 'f32 'sparse) 256 2
+              (lambda ((s rt/RtSession)) (list (ok "a" (rt/rt-fill s 'f32 16 0.1)) (ok "b" (rt/rt-fill s 'f32 16 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 5 r:f32:p:0 w:f32:p:1 s:u32:2 s:u32:8 s:f32:0x3fc00000"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 5 r:f32:p:0 w:f32:p:1 s:u32:2 s:u32:8 s:f32:0x7f800000")))
+  ;; 4. scale-bias-fwd: short out buffer traps
+  (trap-case! launcher "sb-short" (nt/node-scale-bias-fwd-name 'f32) (nt/node-scale-bias-fwd-ptx 'f32) 256 3
+              (lambda ((s rt/RtSession)) (list (ok "a" (rt/rt-fill s 'f32 16 0.1)) (ok "b" (rt/rt-fill s 'f32 4 0.1))
+                                               (ok "c" (rt/rt-fill s 'f32 16 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 6 r:f32:p:0 r:f32:p:1 w:f32:p:2 s:u32:4 s:u32:4 s:f32:0x3f800000"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 6 r:f32:p:0 r:f32:p:1 w:f32:p:2 s:u32:5 s:u32:4 s:f32:0x3f800000")))
+  (print "[PASS] Gate 2c: live 719 trap guards verified (route-fwd, route-bwd-s1, feat-gate, scale-bias)")
+  t)
+
+(def- cuda-masked-p () -> bool (!fs-ro !exec !try)
+  (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
+    (and (stringp cvd) (equal cvd ""))))
+
+(def- daemon-bin () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)) bin)))
+
+(def- cg-launcher! ((dir str) (bin str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir "cuda-cg-daemon")))
+    (check "write launcher"
+           (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '"
+                                      (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
+    path))
+
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "alien-node-tree-t"))
+         (_g1a (gate1a-pure! dir))
+         (_g1b (gate1b-validation!))
+         (_g1c (gate1c-ptxas! dir)))
+    (if (and (cuda-masked-p) (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
+      (print "[SKIP] Gate 2: CUDA_VISIBLE_DEVICES is empty")
+      (let* ((bin (daemon-bin))
+             (launcher (cg-launcher! dir bin))
+             (gpu-r (rt/rt-start launcher "cuda")))
+        (if (or (not (eq (car gpu-r) 'ok)) (not (equal (rt/rtsession-backend (cdr gpu-r)) "cuda")))
+          (if (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")
+            (error (cat "ALIEN_ML_REQUIRE_CUDA=1 but CUDA failed: " (format-sexp gpu-r)))
+            (print "[SKIP] Gate 2: CUDA backend unavailable"))
+          (let ((sess (cdr gpu-r)))
+            (ok "no-tf32" (rt/rt-set-tf32 sess nil))
+            (test-node-cell! sess "f32-sparse-d6-u" (nt/make-nodetreecfg 'f32 'sparse 37 19 5 6 3 1.5 nil) 101)
+            (test-node-cell! sess "bf16-softmax-d4-m" (nt/make-nodetreecfg 'bf16 'softmax 35 17 4 4 5 2.0 t) 202)
+            (test-node-cell! sess "f16-sparse-d8-u" (nt/make-nodetreecfg 'f16 'sparse 17 13 3 8 4 1.0 nil) 303)
+            (test-route-cell! sess "route-f32-d1-m" (nt/make-nodetreecfg 'f32 'sparse 29 8 5 1 2 1.5 t) 404)
+            (test-route-cell! sess "route-f32-d10-u" (nt/make-nodetreecfg 'f32 'sparse 7 8 2 10 2 1.5 nil) 505)
+            (print "[PASS] Gate 2a: live GPU FP64 parity (f32/bf16/f16, sparse+ties/softmax, masked/unmasked, d=1,4,6,8,10)")
+            (test-aba-replay! sess)
+            (rt/rt-stop sess)
+            (test-traps! launcher)))))
+    (sh/rm-rf dir)
+    (print "M22_CUDA_NODE_TREE_PASS")
+    0))
