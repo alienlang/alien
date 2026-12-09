@@ -941,10 +941,10 @@
          (pm0 (match (pxn/permit-init 1 5 7 9) ((res/Ok pm) pm) ((res/Err _) (error "pm0")))))
     (vec pb3 reg6 pm0 wdt)))
 
-;; Mint receipt cid for canonical (kind, reason, plat-dev) digest into pm.
+;; Mint receipt cid for canonical (kind, reason, plat-dev) digest into pm (held by dom 14, gen 2, oneshot, mask 3).
 (def- mint-rcpt ((pm pxn/PermitState) (cid i64) (kind i64) (reason str) (plat-dev i64)) -> pxn/PermitState
   (let ((dig (pxn/power-xn-action-digest 1 kind reason plat-dev)))
-    (match (pxn/permit-mint-receipt pm (pxn/make-permitreceipt cid 1 kind dig 5 7 9 6000))
+    (match (pxn/permit-mint-receipt pm (pxn/make-permitreceipt cid 1 kind dig 5 7 9 6000 14 2 1 3))
       ((res/Ok pm2) pm2)
       ((res/Err _) (error "mint-rcpt")))))
 
@@ -982,7 +982,7 @@
          ;; SHA-256 action digest golden check against node:crypto + reject non-32-byte raw digest
          (dig-reboot (pxn/power-xn-action-digest 1 (pwr/PWR-REBOOT) "user-reboot" 20))
          (gold-dig (hex->bytes "116e8d3f0dd09f2a4bdadb32f785902d8ab04939ff96e3d757b3389b6db830bf"))
-         (mint-raw-bad (pxn/permit-mint-receipt pm0 (pxn/make-permitreceipt 502 1 (pwr/PWR-REBOOT) "raw-unhashed" 5 7 9 6000))))
+         (mint-raw-bad (pxn/permit-mint-receipt pm0 (pxn/make-permitreceipt 502 1 (pwr/PWR-REBOOT) "raw-unhashed" 5 7 9 6000 14 2 1 3))))
     (list
       (ck "pxn-action-digest-exact-sha256-32b"
           (and (fx= (len dig-reboot) 32) (cr/ct-eq dig-reboot gold-dig) (err-code-p mint-raw-bad "ERR_ARG")))
@@ -1085,6 +1085,91 @@
           (and (fx= (ht/dev-outcome-tag (pxn/power-xn-check-power-fail xn0 2 0 0 0)) 0)
                (fx= (ht/dev-outcome-tag (pxn/power-xn-check-power-fail xn-pf 2 0 0 0)) 1)
                (fx= (ht/dev-outcome-tag (pxn/power-xn-check-power-fail xn-pf 2 1 0 0)) 3))))))
+
+;; Section 4c: Kernel-held PermitReceipt holder/kind-mask/oneshot binding (Opus M1) & strict fencing (Neon M1).
+(def- test-power-xn-holder-and-fencing () -> (list (pair str bool))
+  (let* ((fx (mk-power-fixture))
+         (pb0 (at fx 0)) (reg0 (at fx 1)) (pm0 (at fx 2)) (wdt (at fx 3))
+         (xn0 (pxn/power-xn-init nil))
+         (dig-reb (pxn/power-xn-action-digest 1 (pwr/PWR-REBOOT) "user-reboot" 20))
+         ;; Receipt 600 minted for dom 14 / gen 2, oneshot=1, kind-mask=3.
+         (pm1 (res/ok-val (pxn/permit-mint-receipt pm0 (pxn/make-permitreceipt 600 1 (pwr/PWR-REBOOT) dig-reb 5 7 9 6000 14 2 1 3))))
+         ;; Receipt 601 minted for dom 14 / gen 2 with kind-mask=PWR-POWEROFF (2), NOT authorizing PWR-REBOOT (1).
+         (pm2 (res/ok-val (pxn/permit-mint-receipt pm1 (pxn/make-permitreceipt 601 1 (pwr/PWR-REBOOT) dig-reb 5 7 9 6000 14 2 1 (pwr/PWR-POWEROFF)))))
+         ;; Receipt 602 minted with oneshot=0 (non-oneshot).
+         (pm3 (res/ok-val (pxn/permit-mint-receipt pm2 (pxn/make-permitreceipt 602 1 (pwr/PWR-REBOOT) dig-reb 5 7 9 6000 14 2 0 3))))
+         ;; Forged request from domain 99 claiming cap-holder=99, cap-gen=99, kind-mask=3, oneshot=1 against dom 14's receipt 600.
+         (req-forge-dom (pxn/make-powerconsentreq 200 600 1 99 99 99 99 1 (pwr/PWR-REBOOT) 3 1 "user-reboot" 20 5 7 9 6000))
+         (pf-forge-dom (pxn/power-xn-preflight xn0 pb0 reg0 pm3 req-forge-dom))
+         (ad-forge-dom (pxn/power-xn-admit-and-latch xn0 pb0 reg0 pm3 req-forge-dom))
+         ;; Legitimate dom 14 request with receipt 600 STILL succeeds after dom 99's failed attempt (zero burn!).
+         (req-legit (mk-consent-req 201 600 (pwr/PWR-REBOOT) "user-reboot" 20))
+         (ad-legit (pxn/power-xn-admit-and-latch xn0 pb0 reg0 (pxn/powerxnres-permit ad-forge-dom) req-legit))
+         ;; Forged kind-mask=3 in request against receipt 601 (kind-mask=PWR-POWEROFF) refused at preflight & admit.
+         (req-forge-km (mk-consent-req 202 601 (pwr/PWR-REBOOT) "user-reboot" 20))
+         (pf-forge-km (pxn/power-xn-preflight xn0 pb0 reg0 pm3 req-forge-km))
+         (ad-forge-km (pxn/power-xn-admit-and-latch xn0 pb0 reg0 pm3 req-forge-km))
+         ;; Forged oneshot=1 in request against receipt 602 (oneshot=0) refused at preflight & admit.
+         (req-forge-os (mk-consent-req 203 602 (pwr/PWR-REBOOT) "user-reboot" 20))
+         (ad-forge-os (pxn/power-xn-admit-and-latch xn0 pb0 reg0 pm3 req-forge-os))
+         ;; Neon M1: build fenced group 2, then respawn it to GS-FENCED + PH-ENABLING (cleared=nil).
+         (xn1 (pxn/powerxnres-xn ad-legit)) (pb1 (pxn/powerxnres-broker ad-legit))
+         (reg1 (hc/hal-reg-with-now (pxn/powerxnres-reg ad-legit) 2000)) (pm-ad (pxn/powerxnres-permit ad-legit))
+         (pb1b (res/ok-val (pwr/power-observe-counter pb1 reg1 2000000 0)))
+         (fp-beg (pxn/power-xn-final-pet-begin xn1 pb1b reg1 2000 5000))
+         (fp-done (finish-sbsa-pet wdt (cdr (cdr fp-beg)) 17000000 0))
+         (r-fp (pxn/power-xn-final-pet-complete xn1 (car fp-beg) reg1 pm-ad fp-done 2000000 0))
+         (xn-q (res/ok-val (pxn/power-xn-fs-quiesce (pxn/powerxnres-xn r-fp))))
+         (r-dr (pxn/power-xn-drain-groups xn-q (pxn/powerxnres-broker r-fp) reg1 pm-ad))
+         (r-pf (pxn/power-xn-planned-fence-group xn-q (pxn/powerxnres-broker r-fp) (pxn/powerxnres-reg r-dr) pm-ad 2 99 nil))
+         (td1 (pxn/power-xn-teardown-fence (pxn/powerxnres-reg r-pf) 2 99))
+         (td2 (pxn/power-xn-teardown-readback-ack (hc/halres-reg td1) 2 99 t))
+         (td3 (pxn/power-xn-teardown-shutdown-ack (hc/halres-reg td2) 2 99 t))
+         (td4 (pxn/power-xn-teardown-irq-ack (hc/halres-reg td3) 2 99))
+         (td5 (pxn/power-xn-teardown-complete (hc/halres-reg td4) 2 99 t t))
+         (reg-fenced (hc/halres-reg td5))
+         (xn-fenced (pxn/power-xn-check-all-fenced xn-q reg-fenced))
+         ;; Respawned group 2 (fault -> fenced -> respawned before power latch) is GS-FENCED + PH-ENABLING + cleared=nil!
+         (rq0 (hc/halres-reg (hc/hal-enter-quarantine reg0 2 88 (hc/CAUSE-IOMMU-FAULT))))
+         (rq1 (hc/halres-reg (pxn/power-xn-teardown-fence rq0 2 88)))
+         (rq2 (hc/halres-reg (pxn/power-xn-teardown-readback-ack rq1 2 88 t)))
+         (rq3 (hc/halres-reg (pxn/power-xn-teardown-shutdown-ack rq2 2 88 t)))
+         (rq4 (hc/halres-reg (pxn/power-xn-teardown-irq-ack rq3 2 88)))
+         (rq5 (hc/halres-reg (pxn/power-xn-teardown-complete rq4 2 88 t t)))
+         (reg-resp (hc/halres-reg (hc/hal-respawn rq5 2 2)))
+         (xn-resp (pxn/power-xn-check-all-fenced xn-q reg-resp))
+         ;; Non-empty halreg-installed on a fresh registry -> MUST NOT be classified XN-DEVS-FENCED!
+         (ri0 (hc/halres-reg (hc/hal-add-device (hc/hal-reg-empty 1 1000 1 1 1) 50 1 3)))
+         (ri1 (hc/halres-reg (hc/hal-attach ri0 3 14 2)))
+         (ri2 (hc/halres-reg (hc/hal-add-slot ri1 (hc/make-devcaprecord 100 0 0 0 0 1 14 2 50 1 1 1 3 0 0 0 32768 0 0 0 0 t))))
+         (ri3 (hc/halres-reg (hc/hal-install ri2 (hc/make-installreq 0 100 1 14 2 14 2 0 4096 3 0 0 0 0 0 0 0 0 0 0))))
+         (xn-inst (pxn/power-xn-check-all-fenced xn-q ri3)))
+    (list
+      (ck "pxn-forged-holder-dom99-refused-unburned-and-dom14-still-succeeds"
+          (and (equal (ht/dev-outcome-token pf-forge-dom) "ERR_RIGHTS")
+               (equal (ht/dev-outcome-token (pxn/powerxnres-outcome ad-forge-dom)) "ERR_RIGHTS")
+               (not (pxn/powerxnres-burned ad-forge-dom))
+               (not (pxn/permit-consumed-p (pxn/powerxnres-permit ad-forge-dom) 600))
+               (fx= (ht/dev-outcome-tag (pxn/powerxnres-outcome ad-legit)) 0)
+               (pxn/powerxnres-burned ad-legit)))
+      (ck "pxn-forged-kind-mask-and-oneshot-claims-refused-unburned"
+          (and (equal (ht/dev-outcome-token pf-forge-km) "ERR_RIGHTS")
+               (equal (ht/dev-outcome-token (pxn/powerxnres-outcome ad-forge-km)) "ERR_RIGHTS")
+               (not (pxn/powerxnres-burned ad-forge-km))
+               (not (pxn/permit-consumed-p (pxn/powerxnres-permit ad-forge-km) 601))
+               (equal (ht/dev-outcome-token (pxn/powerxnres-outcome ad-forge-os)) "ERR_RIGHTS")
+               (not (pxn/powerxnres-burned ad-forge-os))))
+      (ck "pxn-strict-fencing-rejects-respawn-enabling-and-installed-entries"
+          (and (pxn/powerxnstate-devs-fenced xn-fenced)
+               (fx= (pxn/powerxnstate-phase xn-fenced) (pxn/XN-DEVS-FENCED))
+               (fx= (hc/halgroup-state (hc/hal-group reg-resp 2)) (hc/GS-FENCED))
+               (fx= (hc/halgroup-phase (hc/hal-group reg-resp 2)) (hc/PH-ENABLING))
+               (not (hc/halgroup-cleared (hc/hal-group reg-resp 2)))
+               (not (pxn/powerxnstate-devs-fenced xn-resp))
+               (fx= (pxn/powerxnstate-phase xn-resp) (pxn/XN-QUIESCED))
+               (fx> (hc/hal-installed-count ri3) 0)
+               (not (pxn/powerxnstate-devs-fenced xn-inst))
+               (fx= (pxn/powerxnstate-phase xn-inst) (pxn/XN-QUIESCED)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 6. T3-Wasm Host Bridge (examples/alien_os/web_hal_bridge.mjs) Node smoke test
@@ -1197,7 +1282,7 @@
                  "const wasmHooks = createWasmRngHooks(we, () => 1796682878123);"
                  "const br = createWebHalBridge({ perfNow: () => tMs, dateNow: () => 1796682878123.7, eventTarget: null, ...wasmHooks });"
                  "assert.equal(br.monoUs(), 12345); assert.equal(br.coarseMonoUs(), 12000);"
-                 "assert.equal(br.wallMs(true), 1796682878123);"
+                 "assert.equal(br.wallMs(false), 1796682878123); assert.equal(br.wallMs(true), 1796682878120);"
                  "assert.throws(() => br.getRandomBytes(32), /refused release/);"
                  "const ent = br.sampleHostEntropy(32);"
                  "assert.equal(ent.srcKind, HAL_RNG_SRC_HOST_CSPRNG); assert.equal(ent.sampleSeq, 1); assert.equal(ent.bytes.length, 32);"
@@ -1220,6 +1305,11 @@
                  "assert.equal(br.heartbeat(7, 2500), false);"
                  "assert.deepEqual(br.pollWatchdog(2500), [7]);"
                  "assert.equal(terminated, 1);"
+                 "let termA = 0; let termB = 0;"
+                 "br.registerWorker(21, { terminate() { termA++; } }, 1000, 0, 5000);"
+                 "br.registerWorker(22, { terminate() { termB++; } }, 500, 0, 100);"
+                 "assert.deepEqual(br.pollWatchdog(1000), [22]);"
+                 "assert.equal(termA, 0); assert.equal(termB, 1);"
                  "const fakeMem = new Uint8Array(4096);"
                  "const fakeWasm = { memory: { buffer: fakeMem.buffer }, alien_wasm_alloc: () => 64, alien_wasm_free: () => {}, hal_rng_ingest: () => 0, hal_rng_release: (n, now, p) => { fakeMem.fill(0xab, p, p + Number(n)); return Number(n); } };"
                  "const fh = createWasmRngHooks(fakeWasm, () => 1000);"
@@ -1227,6 +1317,16 @@
                  "assert.equal(fakeMem.slice(64, 96).every((b) => b === 0), true);"
                  "assert.equal(fh.releaseGate(32).length, 32);"
                  "assert.equal(fakeMem.slice(64, 96).every((b) => b === 0), true);"
+                 "let seenMonoNow = -1;"
+                 "const monoH = createWasmRngHooks({ ...fakeWasm, hal_rng_release: (n, now, p) => { seenMonoNow = Number(now); return Number(n); } });"
+                 "assert.equal(monoH.releaseGate(16).length, 16);"
+                 "assert.ok(seenMonoNow >= 0 && seenMonoNow < 1000000000000);"
+                 "for (const badRc of [NaN, Infinity, -Infinity, 1.5, Number.MAX_SAFE_INTEGER + 10]) {"
+                 "  const badIng = createWasmRngHooks({ ...fakeWasm, hal_rng_ingest: () => badRc }, () => 1000);"
+                 "  assert.throws(() => badIng.onEntropySample({ srcKind: 7, sampleSeq: 1, bytes: new Uint8Array(16) }), /ingest failed/);"
+                 "  const badRel = createWasmRngHooks({ ...fakeWasm, hal_rng_release: () => badRc }, () => 1000);"
+                 "  assert.equal(badRel.releaseGate(16), null);"
+                 "}"
                  "const oomH = createWasmRngHooks({ ...fakeWasm, alien_wasm_alloc: () => 0 }, () => 1000);"
                  "assert.throws(() => oomH.onEntropySample({ srcKind: 7, sampleSeq: 1, bytes: new Uint8Array(32) }), /alien_wasm_alloc failed/);"
                  "assert.throws(() => oomH.releaseGate(32), /alien_wasm_alloc failed/);"
@@ -1384,12 +1484,15 @@
          (s3c (section "rng-d4g-sustained-reseed" (test-rng-d4g-sustained-reseed)))
          (s4a (section "power-xn-admit-and-races" (test-power-xn-admit-and-races)))
          (s4b (section "power-xn-flow-and-teardown" (test-power-xn-flow-and-teardown)))
+         (s4c (section "power-xn-holder-and-fencing" (test-power-xn-holder-and-fencing)))
          (s5 (section "web-hal-bridge" (test-web-hal-bridge)))
          (s6 (section "deterministic-fuzzes" (test-fuzzes)))
          (s7 (section "boundary-hardening" (test-boundary-hardening)))
          (tot (fx+ (at s1a 0) (fx+ (at s1b 0) (fx+ (at s2 0) (fx+ (at s3a 0) (fx+ (at s3b 0)
-                   (fx+ (at s3c 0) (fx+ (at s4a 0) (fx+ (at s4b 0) (fx+ (at s5 0) (fx+ (at s6 0) (at s7 0))))))))))))
+                   (fx+ (at s3c 0) (fx+ (at s4a 0) (fx+ (at s4b 0) (fx+ (at s4c 0)
+                   (fx+ (at s5 0) (fx+ (at s6 0) (at s7 0)))))))))))))
          (fails (fx+ (at s1a 1) (fx+ (at s1b 1) (fx+ (at s2 1) (fx+ (at s3a 1) (fx+ (at s3b 1)
-                     (fx+ (at s3c 1) (fx+ (at s4a 1) (fx+ (at s4b 1) (fx+ (at s5 1) (fx+ (at s6 1) (at s7 1)))))))))))))
+                     (fx+ (at s3c 1) (fx+ (at s4a 1) (fx+ (at s4b 1) (fx+ (at s4c 1)
+                     (fx+ (at s5 1) (fx+ (at s6 1) (at s7 1))))))))))))))
     (print (cat "SUMMARY: " (str tot) " checks, " (str fails) " failed"))
     (if (fx= fails 0) 0 1)))
