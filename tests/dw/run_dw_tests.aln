@@ -2475,7 +2475,7 @@
          (ch-opt (pqm/make-chunk lf-opt 0 1 4 32 4 -1 12 st0 nil -1))
          ;; 1. Sanity check: valid benign 1-row V1 PLAIN page built by w10-mk-ph decodes to non-nil ChunkI64.
          (benign-ok (not (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk
-                                 (dw.schema/DwI64) (cat (w10-mk-ph 8 8 1) "12345678") ch-req 1))))
+                                 (dw.schema/DwI64) (cat (w10-mk-ph 8 8 1) (bytes-u64 42)) ch-req 1))))
          ;; 2. Discriminating 61-bit wraparound trigger: rows = 2^58 + 1 wraps rows * 8 -> 8; old code accepted!
          (wrap-rows (fx+ (fxshl 1 58) 1))
          (rows-wrap-rej (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk
