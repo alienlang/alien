@@ -139,7 +139,6 @@ static u32 g_test_extra_grant_dom;
 #endif
 
 static u8 g_nb_sha_scratch[512];
-static u8 g_nb_cid_buf[14 + 1384];
 
 static inline u8 *nb_pa_ptr(u64 pa) { return (u8 *)(uintptr_t)pa; }
 static inline u8 *nb_caps_of(unsigned d) { return caps_all + d * CAPS_DOM; }
@@ -1357,16 +1356,8 @@ static void nb_tx_admit_and_arm(struct nb_tx *tx, int is_consent, const u8 *payl
         return;
     }
     if (is_consent) {
-        g_nb_cid_buf[0] = 'A';
-        g_nb_cid_buf[1] = 'O';
-        g_nb_cid_buf[2] = 'S';
-        g_nb_cid_buf[3] = 'B';
-        g_nb_cid_buf[4] = '1';
-        g_nb_cid_buf[5] = 0u;
-        p64(g_nb_cid_buf, 6, (u64)plen);
-        if (plen > 0) memcpy(g_nb_cid_buf + 14, payload, plen);
         u8 got_cid[32];
-        if (cap_sha256(g_nb_cid_buf, (i64)(14u + plen), got_cid, 32, g_nb_sha_scratch, sizeof g_nb_sha_scratch) != 0 ||
+        if (cap_aosb1_leaf(payload, (i64)plen, got_cid, 32, g_nb_sha_scratch, sizeof g_nb_sha_scratch) != 0 ||
             !cap_mem_eq(got_cid, tx->bound_photo_cid, 32)) {
             k_ipc_reply_from_kernel(tx, CAP_ERR_STALE, OUTCOME_CLEAN_NONE, NB_STAGE_CAP32, 0, 0, 0);
             nb_tx_release(tx, tx_gen);
@@ -2699,7 +2690,8 @@ int nb_test_delayed_respawn_check(u64 old_gen, unsigned new_ap_s) {
 
 /* Inject a forged OP_FS_BROKER_FETCH reply from files_s for h_consent:
  * mode 0 = framing mismatch (rep_plen=28, obj_data_len=64 -> trailing page overread);
- * mode 1 = valid framing (rep_plen=44, obj_data_len=16) with substituted bytes (AOSB1 CID != bound_photo_cid). */
+ * mode 1 = valid framing (rep_plen=44, obj_data_len=16) with substituted bytes (AOSB1 CID != bound_photo_cid);
+ * modes 2..5 = valid framing with one corrupted envelope field (magic, version, opcode, err_code). */
 int nb_test_forged_files_inject(unsigned ap_s, unsigned files_s, u64 h_consent, u64 fva, int mode, u64 *out_tok) {
     u64 h_slot = h_consent & 0xffffffffull;
     if (h_slot >= 32u) return -1;
@@ -2799,6 +2791,10 @@ int nb_test_forged_files_inject(unsigned ap_s, unsigned files_s, u64 h_consent, 
     fenv->err_code = CAP_ERR_OK;
     fenv->src_dom_id = doms[files_s].dom_id;
     fenv->src_dom_gen = doms[files_s].dom_gen;
+    if (mode == 2) fenv->magic ^= 1ull;
+    if (mode == 3) fenv->version = 2;
+    if (mode == 4) fenv->opcode = (u16)(OP_FS_BROKER_FETCH + 1u);
+    if (mode == 5) fenv->err_code = CAP_ERR_ARG;
     u8 *pl = fpg + 72;
     p32(pl, 0, 1u);
     p32(pl, 4, 0u);
