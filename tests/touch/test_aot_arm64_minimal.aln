@@ -18,7 +18,9 @@
 ;;; Usage:
 ;;;   build/alien-run --no-cache tests/touch/test_aot_arm64_minimal.aln SCRATCH_DIR
 
+(import result :as res)
 (import touch.aot_arm64 :as aa)
+(import touch.aot_arm64_emit :as em)
 (import touch.fe :as fe)
 (import touch.proto_ids :as p)
 (import str :as s)
@@ -243,8 +245,8 @@
   (let* ((nt (fe/make-mirmod 0 nil (fe/MTNil) "" ""
                (list
                  (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 42))
-                 (fe/make-mirfn "update" 1 nil nil (fe/MTNil) (fe/MENil))
-                 (fe/make-mirfn "view" 2 nil nil (fe/MTNil) (fe/MENil)))
+                 (fe/make-mirfn "update" 1 nil (list (fe/make-mirparam "s" (fe/MTNil)) (fe/make-mirparam "ev" (fe/MTNil))) (fe/MTNil) (fe/MENil))
+                 (fe/make-mirfn "view" 2 nil (list (fe/make-mirparam "s" (fe/MTNil))) (fe/MTNil) (fe/MENil)))
                0 1 2 65535 65535))
          (r1 (aa/aot-arm64-emit-obj nt "am_aot" (aa/TgtIosArm64) 0))
          (r2 (aa/aot-arm64-emit-obj nt "am_aot" (aa/TgtAndroidArm64) 0))
@@ -379,6 +381,46 @@
                           (str (len (aa/aot-arm64-ok-bytes a1))) "B, 0 external struct_pred relocs"))
               0))))))))
 
+;; Wave 20C regressions: direct-MIR entry arity enforcement and checked signed branch displacements.
+(def- check-w20c-arm64-guards () -> i64 (!io)
+  (let* ((p0 (fe/make-mirparam "a" (fe/MTNil)))
+         (p6 (list p0 p0 p0 p0 p0 p0))
+         (bad-init (fe/make-mirmod 0 nil (fe/MTNil) "" ""
+                     (list
+                       (fe/make-mirfn "init" 0 nil p6 (fe/MTI59) (fe/MEInt 1))
+                       (fe/make-mirfn "update" 1 nil (list p0 p0) (fe/MTNil) (fe/MENil))
+                       (fe/make-mirfn "view" 2 nil (list p0) (fe/MTNil) (fe/MENil)))
+                     0 1 2 65535 65535))
+         (bad-view (fe/make-mirmod 0 nil (fe/MTNil) "" ""
+                     (list
+                       (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 1))
+                       (fe/make-mirfn "update" 1 nil (list p0 p0) (fe/MTNil) (fe/MENil))
+                       (fe/make-mirfn "view" 2 nil (list p0 p0) (fe/MTNil) (fe/MENil)))
+                     0 1 2 65535 65535))
+         (ri (aa/aot-arm64-emit-obj bad-init "w20c" (aa/TgtIosArm64) 0))
+         (rv (aa/aot-arm64-emit-obj bad-view "w20c" (aa/TgtAndroidArm64) 0))
+         (tbz-ok (em/build-lfix-map-checked (list (em/FixTbz 0 0 0 1) (em/FixTbz 8192 0 0 2))
+                                            (put (put (map) 1 8191) 2 0) (map)))
+         (tbz-hi (em/build-lfix-map-checked (list (em/FixTbz 0 0 0 1)) (put (map) 1 8192) (map)))
+         (tbz-lo (em/build-lfix-map-checked (list (em/FixTbz 8193 0 0 1)) (put (map) 1 0) (map)))
+         (bc-ok  (em/build-lfix-map-checked (list (em/FixBCond 0 0 1) (em/FixBCond 262144 0 2))
+                                            (put (put (map) 1 262143) 2 0) (map)))
+         (bc-hi  (em/build-lfix-map-checked (list (em/FixBCond 0 0 1)) (put (map) 1 262144) (map)))
+         (bc-lo  (em/build-lfix-map-checked (list (em/FixBCond 262145 0 1)) (put (map) 1 0) (map)))
+         (bl-ok  (em/build-fcall-map-checked (list (em/make-fncallfixup 0 1) (em/make-fncallfixup 33554432 2))
+                                             (put (put (map) 1 33554431) 2 0) (map)))
+         (bl-hi  (em/build-fcall-map-checked (list (em/make-fncallfixup 0 1)) (put (map) 1 33554432) (map)))
+         (bl-lo  (em/build-fcall-map-checked (list (em/make-fncallfixup 33554433 1)) (put (map) 1 0) (map)))
+         (ok-r (lambda ((r (res/Result (map i64 i64) str))) (match r ((res/Ok _) t) (_ nil))))
+         (err-r (lambda ((r (res/Result (map i64 i64) str))) (match r ((res/Err _) t) (_ nil)))))
+    (if (and (= (aa/aot-arm64-err-code ri) (p/AM-ERR-VERIFY))
+             (= (aa/aot-arm64-err-code rv) (p/AM-ERR-VERIFY))
+             (ok-r tbz-ok) (err-r tbz-hi) (err-r tbz-lo)
+             (ok-r bc-ok) (err-r bc-hi) (err-r bc-lo)
+             (ok-r bl-ok) (err-r bl-hi) (err-r bl-lo))
+      (progn (print "[PASS] w20c ARM64 guards: direct-MIR entry arity & 14/19/26-bit branch bounds verified") 0)
+      (progn (print "[FAIL] w20c ARM64 guards check failed") 1))))
+
 ;; Top-level test driver: emit for every (target, profile) combination.
 (def- run-all () -> i64 (!io !fs-ro)
   (let* ((f1 (check-one "ios-legacy" (aa/TgtIosArm64)
@@ -401,8 +443,9 @@
          (f11 (check-surface-profile "android-wave3 companion @128"
                 (aa/TgtAndroidArm64) 1 128))
          (f12 (check-mirmod-metadata))
-         (f13 (check-w19a-stubs)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 f13))))))))))))))
+         (f13 (check-w19a-stubs))
+         (f14 (check-w20c-arm64-guards)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 f14)))))))))))))))
 
 ;; Entry point: discard SCRATCH_DIR arg if supplied; exit 0 on all-pass.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
