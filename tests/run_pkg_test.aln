@@ -1192,16 +1192,18 @@
         (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tests/run_bzip2_xz_oracle.aln" alien tmp-dir)
         nil "BZIP2_XZ_LIVE_ORACLE_OK"))))
 
-;; Check both SHA dispatch settings without giving emulation any timing interpretation: `sha` is "sha256" (SHA-NI /
-;; ARMv8 SHA-2 switches), "sha512" (ALIEN_NO_HW_SHA), "pqc" (ALIEN_NO_HW_PQC: AVX2 Keccak-4x and NTT leaves) or "" for
-;; suites without a hardware switch.
+;; Check both hardware dispatch settings without giving emulation any timing interpretation: `sha` is "sha256" (SHA-NI /
+;; ARMv8 SHA-2 switches), "sha512" (ALIEN_NO_HW_SHA), "pqc" (ALIEN_NO_HW_PQC: AVX2 Keccak-4x and NTT leaves), "modexp"
+;; (ALIEN_NO_HW_MOD: x86-64 BMI2+ADX+AVX2 Montgomery leaves) or "" for suites without a hardware switch.
 (def- run-linked-crypto-binary ((repo-dir str) (label str) (cmd (list str)) (marker str) (sha str) (a64 bool) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (let ((scalar (cond ((equal sha "sha512") (list (cons "ALIEN_NO_HW_SHA" "1")))
                       ((equal sha "pqc") (list (cons "ALIEN_NO_HW_PQC" "1")))
+                      ((equal sha "modexp") (list (cons "ALIEN_NO_HW_MOD" "1")))
                       (a64 (list (cons "ALIEN_A64_SHA2" "0")))
                       (t (list (cons "ALIEN_NO_SHA_NI" "1")))))
         (auto (cond ((equal sha "sha512") (list (cons "ALIEN_NO_HW_SHA" nil)))
                     ((equal sha "pqc") (list (cons "ALIEN_NO_HW_PQC" nil)))
+                    ((equal sha "modexp") (list (cons "ALIEN_NO_HW_MOD" nil)))
                     (a64 (list (cons "ALIEN_A64_SHA2" "1") (cons "ALIEN_NO_SHA_NI" nil)))
                     (t (list (cons "ALIEN_NO_SHA_NI" nil))))))
     (if (fx> (len sha) 0)
@@ -1223,7 +1225,9 @@
          (cmd (if (null qemu) (list bin) (list qemu "-cpu" "max" bin)))
          (sha (cond ((or (equal suite "sha256_hw_parity_test") (equal suite "hmac_sha256_keyed_test") (equal suite "sha1_test")) "sha256")
                     ((equal suite "sha512_hw_parity_test") "sha512")
-                    ((equal suite "pqc_simd_parity_test") "pqc") (t ""))))
+                    ((equal suite "pqc_simd_parity_test") "pqc")
+                    ((and (equal suite "modexp_ct_test") (null qemu)) "modexp")
+                    (t ""))))
     (if (fx> (car built) (car tally))
       (->> built
         (run-linked-crypto-binary repo-dir label cmd marker sha (not (null qemu)))
@@ -1319,6 +1323,8 @@
     (run-linked-crypto repo-dir alien tmp-dir "sha1_test" "PASS SHA-1/HMAC-SHA1: FIPS 180-4 KATs, RFC 2202 7/7, 357-case sweep (7140 B), closures, and 3 error checks")
     (run-linked-crypto repo-dir alien tmp-dir "hmac_sha256_keyed_test"
       "PASS HMAC-SHA256 keyed: RFC 4231 7/7, 330 boundary + 400 random pairs, 64 KiB/arena, closures, and 8 error checks")
+    (run-linked-crypto repo-dir alien tmp-dir "modexp_ct_test"
+      "PASS MODEXP-CT: 324-case sweep (48690 B, 8..4096 bits), RSA-2048 CRT+full, KATs, and 12 error checks")
     (run-linked-crypto repo-dir alien tmp-dir "pqc_simd_parity_test"
       "PASS PQC SIMD parity: Keccak-4x, NTT and pqmul transcripts, expanded ML-KEM / ML-DSA / Ed25519 keys")
     (run-linked-crypto repo-dir alien tmp-dir "ct_dudect_linked" "PASS linked smoke (no timing claim)")))

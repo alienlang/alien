@@ -633,7 +633,8 @@
 (def xcl-x64-ecc-leaves ()
   '("rt_fe25519_mul_hw" "rt_fe25519_sq_hw" "rt_fe25519_add_hw" "rt_fe25519_sub_hw"
     "rt_p256_mont_mul_hw" "rt_p256_mont_sq_hw" "rt_p256_add_hw" "rt_p256_sub_hw"
-    "rt_p256_dbl_hw" "rt_p256_madd_hw" "rt_fe25519_ed_dbl_hw" "rt_fe25519_ed_add_hw" "rt_ecc_lookup_hw"))
+    "rt_p256_dbl_hw" "rt_p256_madd_hw" "rt_fe25519_ed_dbl_hw" "rt_fe25519_ed_add_hw" "rt_ecc_lookup_hw"
+    "rt_mont_mul_hw" "rt_mont_sqr_hw" "rt_mont_gather_hw" "rt_mont_rmodn_hw"))
 
 ;; Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
 ;; probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
@@ -647,10 +648,11 @@
                  ("rt_ntt_a64" 2 0) ("rt_pqmul_a64" 2 0))
                '(("rt_aead_hw_probe" 0 0) ("rt_sha512_hw_probe" 0 0) ("rt_pqc_hw_probe" 0 0) ("rt_aead_aes128_ecb_hw" 1 0)
                  ("rt_aead_aes128_gcm_hw" 1 1) ("rt_aead_aes256_gcm_hw" 1 1) ("rt_aead_chacha20_avx2" 1 1)
-                 ("rt_sha512_blocks_hw" 2 0) ("rt_keccak1x_hw" 2 0) ("rt_keccak4x_hw" 2 0) ("rt_ntt_avx2" 2 4)
+                 ("rt_aead_chacha20_avx512" 1 1) ("rt_aead_aes256_gcm_siv_hw" 1 1)
+                 ("rt_sha512_blocks_hw" 2 0) ("rt_sha512_blocks_avx512" 2 0) ("rt_keccak1x_hw" 2 0) ("rt_keccak4x_hw" 2 0) ("rt_ntt_avx2" 2 4)
                  ("rt_pqmul_avx2" 2 2) ("rt_sha256_blocks_shani" 2 0) ("rt_sha1_blocks_shani" 2 0)))))
     (cond
-      ((and (equal arch "x86-64") (equal name "rt_ecc_hw_probe")) (vec 0 0))
+      ((and (equal arch "x86-64") (or (equal name "rt_ecc_hw_probe") (equal name "rt_modexp_hw_probe"))) (vec 0 0))
       ((and (equal arch "x86-64") (member name (xcl-x64-ecc-leaves))) (vec 3 0))
       (t (xcl-policy-find tbl name)))))
 
@@ -671,8 +673,9 @@
       "rt_sha1_blocks_shani" "rt_ntt_a64" "rt_pqmul_a64")
     (xav-append-fast
       '("rt_aead_hw_probe" "rt_sha512_hw_probe" "rt_pqc_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes128_gcm_hw"
-        "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_sha512_blocks_hw" "rt_keccak1x_hw" "rt_keccak4x_hw"
-        "rt_ntt_avx2" "rt_pqmul_avx2" "rt_sha256_blocks_shani" "rt_sha1_blocks_shani" "rt_ecc_hw_probe")
+        "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_aead_chacha20_avx512" "rt_aead_aes256_gcm_siv_hw"
+        "rt_sha512_blocks_hw" "rt_sha512_blocks_avx512" "rt_keccak1x_hw" "rt_keccak4x_hw"
+        "rt_ntt_avx2" "rt_pqmul_avx2" "rt_sha256_blocks_shani" "rt_sha1_blocks_shani" "rt_ecc_hw_probe" "rt_modexp_hw_probe")
       (xcl-x64-ecc-leaves))))
 
 ;; Arch info (vec sp-key flags-key vector-keys pubm) for policy kind pk.
@@ -717,7 +720,8 @@
          (ctxk (if (equal arch "aarch64") 0 7))
          (init-regs (cond
                       ((fx= pk 1) (list (cons ctxk 3)))
-                      ((and (equal arch "x86-64") (or (equal sym "rt_p256_madd_hw") (equal sym "rt_fe25519_ed_add_hw")))
+                      ((and (equal arch "x86-64") (or (equal sym "rt_p256_madd_hw") (equal sym "rt_fe25519_ed_add_hw")
+                                                      (equal sym "rt_mont_gather_hw")))
                        (list (cons 2 2)))
                       ((and (equal arch "x86-64") (equal sym "rt_ecc_lookup_hw"))
                        (list (cons 8 2)))
