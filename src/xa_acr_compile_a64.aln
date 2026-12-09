@@ -999,7 +999,7 @@
          (lib-p1 (or lib-p (xa-tgt-ios-p td1)))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
          ;; Object frontend: target capability denials, FFI validation and export-c / ffi-callback shake roots.
-         (s1 (xa-air-m4b-stage1-user-mt-opts forms "all" t t o2-p (xa-be-a64-mt-opts-with-lse (xa-mt-opts-mk td1 t lib-p1 pfx nil nil) (xa-be-a64-cli-lse-p)) preempt-p))
+         (s1 (xa-air-m4b-stage1-user-mt-opts forms "all" t t o2-p (xa-mt-opts-mk-cli td1 t lib-p1 pfx nil nil (xa-be-a64-cli-lse-p)) preempt-p))
          (top-fn (nth 0 s1))
          (fn-lbl-map0 (nth 1 s1))
          (cmod0b (nth 2 s1))

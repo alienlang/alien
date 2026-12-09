@@ -2739,9 +2739,9 @@ Run `./tests/run_pkg_test.aln pelec_motor stats pure pkg` for independent numeri
 
 ### `ml_mobile`
 
-15 opt-in modules of the [on-device ML runtime](../docs/ALIEN-ML-MOBILE-DESIGN.md) (13 pure `--caps none --strict-types` modules plus `gguf_pack_io` (`!fs,!fs-ro`) and `rt` (`!ffi`)), separate from the `ml.*` extension:
+17 opt-in modules of the [on-device ML runtime](../docs/ALIEN-ML-MOBILE-DESIGN.md) (15 pure `--caps none --strict-types` modules plus `gguf_pack_io` (`!fs,!fs-ro`) and `rt` (`!ffi`)), separate from the `ml.*` extension:
 
-- References (3): [`ml_mobile.ref_numerics`](ml_mobile/ref_numerics.aln) (CPU numerics contract), [`ml_mobile.ref_layout`](ml_mobile/ref_layout.aln) (layout-1 repacking), [`ml_mobile.ref_sample`](ml_mobile/ref_sample.aln) (binary64 Philox sampler).
+- References & Unicode tables (5): [`ml_mobile.ref_numerics`](ml_mobile/ref_numerics.aln) (CPU numerics contract), [`ml_mobile.ref_layout`](ml_mobile/ref_layout.aln) (layout 1/2/3 repacking), [`ml_mobile.ref_sample`](ml_mobile/ref_sample.aln) (binary64 Philox sampler), [`ml_mobile.tok_unicode`](ml_mobile/tok_unicode.aln) (pinned Unicode category ranges), [`ml_mobile.ref_tok`](ml_mobile/ref_tok.aln) (byte-level BPE & pre-tokenizer reference).
 - AMPK container & plan validators (5): [`ml_mobile.ampk_defs`](ml_mobile/ampk_defs.aln), [`ml_mobile.ampk_format`](ml_mobile/ampk_format.aln), [`ml_mobile.ampk_check`](ml_mobile/ampk_check.aln), [`ml_mobile.ampk_plan_check`](ml_mobile/ampk_plan_check.aln), [`ml_mobile.ampk_plan_ops_check`](ml_mobile/ampk_plan_ops_check.aln).
 - Streaming GGUF packer & planner (3): [`ml_mobile.gguf_stream`](ml_mobile/gguf_stream.aln), [`ml_mobile.packer_plan`](ml_mobile/packer_plan.aln), [`ml_mobile.gguf_pack_io`](ml_mobile/gguf_pack_io.aln) (`fd-pread`/`fd-pwrite` bounded-memory streaming file packer).
 - Extracted Lean 4 contract sources (3): [`ml_mobile.verify_quant`](ml_mobile/verify_quant.aln), [`ml_mobile.verify_layout`](ml_mobile/verify_layout.aln), [`ml_mobile.verify_plan`](ml_mobile/verify_plan.aln).

@@ -699,7 +699,8 @@ def xa_be_a64_mt_opts_with_lse(mo, lse_mode):
     if (lse_mode is None):
         return mo
     else:
-        return [
+        strict_c = (xa_nth_safe(7, mo) if pairp(mo) else None)
+        base = [
             (xa_nth_safe(0, mo) if pairp(mo) else None),
             (xa_nth_safe(1, mo) if pairp(mo) else None),
             (xa_nth_safe(2, mo) if pairp(mo) else None),
@@ -708,6 +709,10 @@ def xa_be_a64_mt_opts_with_lse(mo, lse_mode):
             (xa_nth_safe(5, mo) if pairp(mo) else 0),
             (sym("off") if al_eq(lse_mode, sym("off")) else sym("on"))
         ]
+        if (strict_c is None):
+            return base
+        else:
+            return xa_append_fast(base, [strict_c])
 
 # Return `cmod` with ARMv8.1-A LSE override (`'on`/`'off`) stored in `mt-opts` slot 6 when `lse-mode` is non-nil.
 def xa_be_a64_cmod_with_lse(cmod, lse_mode):

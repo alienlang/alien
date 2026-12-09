@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 135 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 137 fns, 0 structs | 8 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2006,14 +2006,20 @@ def xa_be_a64_tramp_marshal_ret(ret_ty, ret_off, acc):
     else:
         raise RuntimeError(("xa-be-a64-emit-export-c-tramp: unsupported FFI return type: " + str(ret_ty)))
 
-# Emit zero/0.0 error sentinel in C ABI return register (`x0` or `d0`).
-def xa_be_a64_tramp_zero_ret(ret_ty, acc):
+# Emit the C-ABI error return sentinel in `x0` (or `d0` for `f32`/`f64`); `on-err=0` keeps `movz x0, #0` byte-identical.
+def xa_be_a64_tramp_err_ret(ret_ty, on_err, acc):
     if al_equal(ret_ty, "void"):
         return acc
     elif (al_equal(ret_ty, "f64") or al_equal(ret_ty, "f32")):
         return cons([sym("fmov-dx"), 0, 31], acc)
-    else:
+    elif ((on_err is None) or al_equal(on_err, 0)):
         return cons([sym("movz"), 0, 0, 0], acc)
+    else:
+        return xa_be_a64_emit_imm64_onto(0, on_err, acc)
+
+# Emit zero/0.0 error sentinel in C ABI return register (`x0` or `d0`).
+def xa_be_a64_tramp_zero_ret(ret_ty, acc):
+    return xa_be_a64_tramp_err_ret(ret_ty, 0, acc)
 
 # Standalone TC acquisition onto acc: x0 = rt_sa_main_tc only when sp lies inside the registered main-thread stack
 # [TC[504] - 64 KiB, rt_sa_main_sp_hi), else branch to fail-lbl (never trusts the caller's callee-saved x28).
@@ -2069,8 +2075,8 @@ def xa_be_a64_tramp_clear_err_onto(lib_p, lse_p, done, retry, acc):
             return cons([sym("lbl"), done], __th_6)
 
 # Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params,
-# with explicit `lse-p` controlling ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active` decrement.
-def xa_be_a64_emit_c_tramp_core_lse(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p):
+# with explicit `lse-p` and `:on-error` sentinel `on-err` (ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active`).
+def xa_be_a64_emit_c_tramp_core_lse_err(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p, on_err):
     m = xa_list_len(params)
     cls_list = xa_be_a64_classify_args(params, tgt_desc, 0)
     gc_bytes = xa_be_a64_align_up(al_wrap((al_wrap((m + 3)) * 8)), 16)
@@ -2346,7 +2352,10 @@ def xa_be_a64_emit_c_tramp_core_lse(c_sym, alien_fn, params, ret_ty, lib_p, tgt_
                                                                                                                                                                                 lambda __th_22:
                                                                                                                                                                                     (
                                                                                                                                                                                         lambda __th_23:
-                                                                                                                                                                                            (lambda __th_24: cons([sym("b"), epi_lbl], __th_24))(xa_be_a64_tramp_zero_ret(ret_ty, __th_23))
+                                                                                                                                                                                            (
+                                                                                                                                                                                                lambda __th_24:
+                                                                                                                                                                                                    cons([sym("b"), epi_lbl], __th_24)
+                                                                                                                                                                                            )(xa_be_a64_tramp_err_ret(ret_ty, on_err, __th_23))
                                                                                                                                                                                     )(xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 70040, 17, __th_22))
                                                                                                                                                                             )(cons([sym("sub-i"), 16, 16, 1], __th_21))
                                                                                                                                                                     )(xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70040, 17, __th_20))
@@ -2389,10 +2398,14 @@ def xa_be_a64_emit_c_tramp_core_lse(c_sym, alien_fn, params, ret_ty, lib_p, tgt_
                                             )(xa_be_a64_tramp_load_regs(sym("x"), c_gprs, __th_5))
                                     )(xa_be_a64_tramp_load_regs(sym("d"), c_fprs, __th_4))
                             )(cons([sym("lbl"), epi_lbl], __th_3))
-                    )(xa_be_a64_tramp_zero_ret(ret_ty, __th_2))
+                    )(xa_be_a64_tramp_err_ret(ret_ty, on_err, __th_2))
             )(cons([sym("lbl"), fail_lbl], __th_1))
     )(a14)
     return reverse(a15)
+
+# Emit an AArch64 C-ABI entry trampoline with explicit `lse-p` and default zero error sentinel.
+def xa_be_a64_emit_c_tramp_core_lse(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p):
+    return xa_be_a64_emit_c_tramp_core_lse_err(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p, 0)
 
 # Qualify register-only FFI signatures. Checked/narrow/unsigned returns still
 # need the general conversion unless we can prove their range, not just their tag.
@@ -3109,7 +3122,8 @@ def xa_be_a64_emit_export_c_tramp_lbl_opts_lse(export_decl, lib_pfx, tgt_desc, a
     alien_fn = (alien_fn_lbl if stringp(alien_fn_lbl) else str(xa_ffi_exp_alien_fn(export_decl)))
     params = xa_ffi_exp_params(export_decl)
     ret_ty = xa_ffi_exp_ret(export_decl)
-    return xa_be_a64_emit_c_tramp_core_lse(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p)
+    on_err = xa_ffi_exp_on_error(export_decl)
+    return xa_be_a64_emit_c_tramp_core_lse_err(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p, on_err)
 
 # Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label.
 def xa_be_a64_emit_export_c_tramp_lbl_opts(export_decl, lib_pfx, tgt_desc, alien_fn_lbl, lib_p):

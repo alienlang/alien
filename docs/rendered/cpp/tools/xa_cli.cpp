@@ -782,6 +782,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return "--check-only cannot be combined with --acr";
   } else if (al_truthy(al_get(opts, "lib"))) {
     return "--check-only cannot be combined with --lib";
+  } else if (al_truthy(al_get(opts, "strict-c-abi"))) {
+    return "--check-only cannot be combined with --strict-c-abi";
   } else if (!(al_is_null(al_get(opts, "assemble")))) {
     return "--check-only cannot be combined with --assemble";
   } else {
@@ -1254,7 +1256,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     ((!(al_is_null(al_get(opts, "manifest")))) ||
       (!(al_is_null(al_get(opts, "minos")))) ||
       (!(al_is_null(al_get(opts, "sdk-version")))))) {
-    return al_cons("compile", al_cat("--acr on ", al_get(opts, "target"), " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size,", " --strict-types and -O2"));
+    return al_cons("compile", al_cat("--acr on ", al_get(opts, "target"), " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size,", " --strict-types, --strict-c-abi and -O2"));
   } else if (al_truthy(xac_acr_obj_target_p(opts)) && al_truthy(al_get(opts, "no-typecheck"))) {
     return al_cons("compile", al_cat("--acr on ", al_get(opts, "target"), " does not support --no-typecheck"));
   } else if (al_truthy(xac_acr_obj_target_p(opts)) &&
@@ -1418,6 +1420,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return "--link-staticlib";
   } else if (al_truthy(al_get(opts, "lib"))) {
     return "--lib";
+  } else if (al_truthy(al_get(opts, "strict-c-abi"))) {
+    return "--strict-c-abi";
   } else if (!(al_is_null(al_get(opts, "lib-prefix")))) {
     return "--lib-prefix";
   } else if (!(al_is_null(al_get(opts, "emit-header")))) {
@@ -1578,6 +1582,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return al_cons("cli", "--lib-prefix requires --lib (or --link-shared/--link-staticlib, or an iOS target)");
   } else if ((!(al_is_null(al_get(opts, "emit-header")))) && (!al_truthy(xac_obj_mode_p(opts)))) {
     return al_cons("cli", "--emit-header requires --out-obj, --link-exe, --link-shared, or --link-staticlib");
+  } else if (al_truthy(al_get(opts, "strict-c-abi")) && (!al_truthy(xac_obj_mode_p(opts)))) {
+    return al_cons("cli", "--strict-c-abi requires --out-obj, --link-exe, --link-shared, or --link-staticlib");
   } else if (((!(al_is_null(al_get(opts, "link-libs-rev")))) ||
       (!(al_is_null(al_get(opts, "link-dirs-rev"))))) &&
     al_is_null(al_get(opts, "link-exe")) &&

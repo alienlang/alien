@@ -1451,13 +1451,14 @@ xac_apple_acr_obj_argv(Opts, Compiler, ObjPath) ->
     R2a = xac_push_opt_kv(R2, "--gc-size", maps:get("gc-size", Opts, nil)),
     R2b = xac_push_opt_kv(R2a, "--emit-header", maps:get("emit-header", Opts, nil)),
     R2c = xac_push_opt_kv(R2b, "--emit-modulemap", maps:get("emit-modulemap", Opts, nil)),
+    R2s = xac_push_opt_flag(R2c, "--strict-c-abi", maps:get("strict-c-abi", Opts, nil)),
     LseF = case al_truthy(xac_any_a64_target_p(Opts)) of
         true -> xac_a64_lse_flag(Opts);
         false -> nil
     end,
     R2d = case (not (LseF =:= nil orelse LseF =:= [])) of
-        true -> al_cons(LseF, R2c);
-        false -> R2c
+        true -> al_cons(LseF, R2s);
+        false -> R2s
     end,
     R3 = al_cons(case al_truthy(maps:get("o2", Opts, nil)) of
     true -> "-O2";
@@ -1511,7 +1512,11 @@ end, R5a),
     false -> "--shake"
 end, R8),
     R10 = xac_push_opt_flag(
-        xac_push_opt_flag(R9, "--check-contracts", maps:get("check-contracts", Opts, nil)),
+        xac_push_opt_flag(
+            xac_push_opt_flag(R9, "--strict-c-abi", maps:get("strict-c-abi", Opts, nil)),
+            "--check-contracts",
+            maps:get("check-contracts", Opts, nil)
+        ),
         "--verify-ir",
         maps:get("verify-ir", Opts, nil)
     ),

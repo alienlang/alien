@@ -1396,7 +1396,7 @@ export function xaCompileAirObjOpts(forms: unknown, tgtDesc: unknown, outObjPath
  */
 /** @caps (!io !try !jit) */
 export function xaObjPrepLmod(forms: unknown, td: unknown, libP: unknown, pfx: unknown, minos: unknown, sdk: unknown, capsStr: unknown, shk: unknown, o2: unknown, contracts: unknown, tcMode: unknown, allowStash: unknown): unknown {
-  const mtOpts = xaBeA64MtOptsWithLse(xaMtOptsMk(td, true, libP, pfx, minos, sdk), xaBeA64CliLseP());
+  const mtOpts = xaMtOptsMkCli(td, true, libP, pfx, minos, sdk, xaBeA64CliLseP());
   const cmod0 = xaXaoCmodFpContract(xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash));
   const ffi = xaCmodFfi(cmod0);
   const exts = (pairp(ffi) ? head(ffi) : null);
@@ -1682,6 +1682,8 @@ export function xaObjCliParse(av: unknown, opts: unknown): unknown {
       return xaObjCliParse(rest, mapPut(opts, "tc", true));
     } else if (al_equal(a, "--strict-types")) {
       return xaObjCliParse(rest, mapPut(opts, "tc", sym("strict")));
+    } else if (al_equal(a, "--strict-c-abi")) {
+      return xaObjCliParse(rest, mapPut(opts, "strict-c-abi", true));
     } else if (al_equal(a, "--shake")) {
       return xaObjCliParse(rest, mapPut(opts, "shake", true));
     } else if (al_equal(a, "--no-shake")) {

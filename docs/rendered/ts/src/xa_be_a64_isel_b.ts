@@ -692,7 +692,8 @@ export function xaBeA64MtOptsWithLse(mo: unknown, lseMode: unknown): unknown {
   if ((lseMode === null)) {
     return mo;
   } else {
-    return [
+    const strictC = (pairp(mo) ? xaNthSafe(7n, mo) : null);
+    const base = [
       (pairp(mo) ? xaNthSafe(0n, mo) : null),
       (pairp(mo) ? xaNthSafe(1n, mo) : null),
       (pairp(mo) ? xaNthSafe(2n, mo) : null),
@@ -701,6 +702,11 @@ export function xaBeA64MtOptsWithLse(mo: unknown, lseMode: unknown): unknown {
       (pairp(mo) ? xaNthSafe(5n, mo) : 0n),
       (al_eq(lseMode, sym("off")) ? sym("off") : sym("on"))
     ];
+    if ((strictC === null)) {
+      return base;
+    } else {
+      return xaAppendFast(base, [strictC]);
+    }
   }
 }
 

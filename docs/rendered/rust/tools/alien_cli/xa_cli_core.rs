@@ -1775,6 +1775,7 @@ pub fn xac_print_help() -> i64 {
     print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools");
     print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)");
     print("  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports");
+    print("  --strict-c-abi            Reject narrow 61-bit i64/fixnum Alien params for C i64/int64_t export-c/callback entries");
     xac_print_help_wasm();
     print("  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols");
     print("  --emit-modulemap <path>   Emit a Clang/Swift module.modulemap for the --emit-header header");
@@ -2549,6 +2550,8 @@ fn xac_bool_flag_key(a: String) -> Val {
         "no-typecheck"
     } else if (a == "--strict-types") {
         "strict-types"
+    } else if (a == "--strict-c-abi") {
+        "strict-c-abi"
     } else if (a == "--acr-coop") {
         "acr-coop"
     } else if (a == "--acr-rt-qos") {

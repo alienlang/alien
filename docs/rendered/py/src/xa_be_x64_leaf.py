@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 171 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 172 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -919,12 +919,13 @@ def xa_be_x64_leaf_clone_ir(u_ir, flbl, leaf_lbl, pfx, fixr, ret_ty):
     else:
         return None
 
-# Emit a SysV x86-64 --lib export-c trampoline that tries the leaf path first: guard the library state, range check
-# and tag the C scalars in place, then fall into the verified clone, which returns straight to the C caller. A guard
-# miss jumps to the general FFI v2 trampoline at .Ltramp_slow_<c-sym> with every C argument register intact.
-def xa_be_x64_emit_export_c_tramp_leaf(c_sym, alien_fn, params, ret_ty, clone):
+# Emit a SysV x86-64 --lib export-c trampoline with explicit `:on-error` sentinel that tries the leaf path first:
+# guard the library state, range check and tag the C scalars in place, then fall into the verified clone, which
+# returns straight to the C caller. A guard miss jumps to the general FFI v2 trampoline at .Ltramp_slow_<c-sym>
+# with every C argument register intact.
+def xa_be_x64_emit_export_c_tramp_leaf_err(c_sym, alien_fn, params, ret_ty, on_err, clone):
     l_slow = (".Ltramp_slow_" + c_sym)
-    slow = xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym, alien_fn, params, ret_ty, None)
+    slow = xa_be_x64_emit_export_c_tramp_sysv_v2_err(c_sym, alien_fn, params, ret_ty, None, on_err)
     g0 = (
         lambda __th_1:
             (
@@ -950,6 +951,10 @@ def xa_be_x64_emit_export_c_tramp_leaf(c_sym, alien_fn, params, ret_ty, clone):
         return xa_rev_prepend(g2, xa_append_fast(clone, cons([0, l_slow], tail(slow))))
     else:
         raise RuntimeError(("xa-be-x64-emit-export-c-tramp-leaf: general trampoline must start at its C symbol: " + c_sym))
+
+# Emit a SysV x86-64 --lib export-c leaf-entry trampoline with default zero error sentinel.
+def xa_be_x64_emit_export_c_tramp_leaf(c_sym, alien_fn, params, ret_ty, clone):
+    return xa_be_x64_emit_export_c_tramp_leaf_err(c_sym, alien_fn, params, ret_ty, 0, clone)
 
 # Report whether target descriptor td takes the leaf entry: x86-64 Linux with the gs:-based TC (nil is the default
 # x86-64-linux target); Android-x64 tc-r15 and Win64 keep the general trampoline.
@@ -1002,7 +1007,7 @@ def xa_be_x64_leaf_tramp_try(d, flbl, idx):
     if (clone is None):
         return None
     else:
-        return xa_be_x64_emit_export_c_tramp_leaf(c_sym, flbl, params, ret_ty, clone)
+        return xa_be_x64_emit_export_c_tramp_leaf_err(c_sym, flbl, params, ret_ty, xa_ffi_exp_on_error(d), clone)
 
 # Tail-recursively emit each export's trampoline (the leaf entry when idx proves it, else the general one), flattened.
 def xa_be_x64_emit_export_c_tramps_loop(exps, lib_pfx, td, fn_lbl_map, idx, acc):

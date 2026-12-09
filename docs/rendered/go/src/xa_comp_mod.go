@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 200 fns, 0 structs | 15 effectful]
+// [Alien pure view (go) | 203 fns, 0 structs | 16 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -545,6 +545,39 @@ func xaCmodSdkVer(mod any) any {
 	} else {
 		return 0
 	}
+}
+
+// Return `mt-opts` with slot 7 (`strict-c-abi`) set when `strict-p` is non-nil, preserving slots 0..6; else `mo` unchanged.
+func xaMtOptsWithStrictCAbi(mo any, strictP any) any {
+	if (strictP == nil) {
+		return mo
+	} else {
+		return []any{
+			func() any { if pairp(mo) { return xaNthSafe(0, mo) }; return nil }(),
+			func() any { if pairp(mo) { return xaNthSafe(1, mo) }; return nil }(),
+			func() any { if pairp(mo) { return xaNthSafe(2, mo) }; return nil }(),
+			func() any { if pairp(mo) { return xaNthSafe(3, mo) }; return "" }(),
+			func() any { if pairp(mo) { return xaNthSafe(4, mo) }; return 0 }(),
+			func() any { if pairp(mo) { return xaNthSafe(5, mo) }; return 0 }(),
+			func() any { if pairp(mo) { return xaNthSafe(6, mo) }; return nil }(),
+			true,
+		}
+	}
+}
+
+// Construct `mt-opts` with optional AArch64 LSE override and CLI `--strict-c-abi` flag attached.
+// !caps: (!io !try)
+func xaMtOptsMkCli(tgtDesc any, outObjP any, libModeP any, libPrefix any, minos any, sdkVer any, lseMode any) any {
+	return xaMtOptsWithStrictCAbi(
+		xaBeA64MtOptsWithLse(xaMtOptsMk(tgtDesc, outObjP, libModeP, libPrefix, minos, sdkVer), lseMode),
+		xaFfiCliStrictCAbiP(),
+	)
+}
+
+// Return non-nil when `--strict-c-abi` is active on `mod` (`mt-opts` slot 7).
+func xaCmodStrictCAbiP(mod any) any {
+	mo := xaCmodMtOpts(mod)
+	return (pairp(mo) && (!(xaNthSafe(7, mo) == nil)))
 }
 
 // Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8, slot 10 (`acr-preempt`) and slot 11.

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 135 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 137 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2318,15 +2318,22 @@ func xaBeA64TrampMarshalRet(retTy any, retOff any, acc any) any {
 	}
 }
 
-// Emit zero/0.0 error sentinel in C ABI return register (`x0` or `d0`).
-func xaBeA64TrampZeroRet(retTy any, acc any) any {
+// Emit the C-ABI error return sentinel in `x0` (or `d0` for `f32`/`f64`); `on-err=0` keeps `movz x0, #0` byte-identical.
+func xaBeA64TrampErrRet(retTy any, onErr any, acc any) any {
 	if alEqual(retTy, "void") {
 		return acc
 	} else if (alEqual(retTy, "f64") || alEqual(retTy, "f32")) {
 		return alCons([]any{alSym("fmov-dx"), 0, 31}, acc)
-	} else {
+	} else if ((onErr == nil) || alEqual(onErr, 0)) {
 		return alCons([]any{alSym("movz"), 0, 0, 0}, acc)
+	} else {
+		return xaBeA64EmitImm64Onto(0, onErr, acc)
 	}
+}
+
+// Emit zero/0.0 error sentinel in C ABI return register (`x0` or `d0`).
+func xaBeA64TrampZeroRet(retTy any, acc any) any {
+	return xaBeA64TrampErrRet(retTy, 0, acc)
 }
 
 // Standalone TC acquisition onto acc: x0 = rt_sa_main_tc only when sp lies inside the registered main-thread stack
@@ -2381,8 +2388,8 @@ func xaBeA64TrampClearErrOnto(libP any, lseP any, done any, retry any, acc any) 
 }
 
 // Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params,
-// with explicit `lse-p` controlling ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active` decrement.
-func xaBeA64EmitCTrampCoreLse(cSym any, alienFn any, params any, retTy any, libP any, tgtDesc any, lseP any) any {
+// with explicit `lse-p` and `:on-error` sentinel `on-err` (ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active`).
+func xaBeA64EmitCTrampCoreLseErr(cSym any, alienFn any, params any, retTy any, libP any, tgtDesc any, lseP any, onErr any) any {
 	m := xaListLen(params)
 	clsList := xaBeA64ClassifyArgs(params, tgtDesc, 0)
 	gcBytes := xaBeA64AlignUp(alWrap((alWrap((m + 3)) * 8)), 16)
@@ -2541,13 +2548,13 @@ func xaBeA64EmitCTrampCoreLse(cSym any, alienFn any, params any, retTy any, libP
 		__th_21 := xaBeA64EmitLoadOffOnto(alSym("x"), 16, 28, 70040, 17, __th_20)
 		__th_22 := alCons([]any{alSym("sub-i"), 16, 16, 1}, __th_21)
 		__th_23 := xaBeA64EmitStoreOffOnto(alSym("x"), 16, 28, 70040, 17, __th_22)
-		__th_24 := xaBeA64TrampZeroRet(retTy, __th_23)
+		__th_24 := xaBeA64TrampErrRet(retTy, onErr, __th_23)
 		return alCons([]any{alSym("b"), epiLbl}, __th_24)
 	}()
 	a15 := func() any {
 		__th_1 := a14
 		__th_2 := alCons([]any{alSym("lbl"), failLbl}, __th_1)
-		__th_3 := xaBeA64TrampZeroRet(retTy, __th_2)
+		__th_3 := xaBeA64TrampErrRet(retTy, onErr, __th_2)
 		__th_4 := alCons([]any{alSym("lbl"), epiLbl}, __th_3)
 		__th_5 := xaBeA64TrampLoadRegs(alSym("d"), cFprs, __th_4)
 		__th_6 := xaBeA64TrampLoadRegs(alSym("x"), cGprs, __th_5)
@@ -2555,6 +2562,11 @@ func xaBeA64EmitCTrampCoreLse(cSym any, alienFn any, params any, retTy any, libP
 		return alCons([]any{alSym("ret")}, __th_7)
 	}()
 	return reverse(a15)
+}
+
+// Emit an AArch64 C-ABI entry trampoline with explicit `lse-p` and default zero error sentinel.
+func xaBeA64EmitCTrampCoreLse(cSym any, alienFn any, params any, retTy any, libP any, tgtDesc any, lseP any) any {
+	return xaBeA64EmitCTrampCoreLseErr(cSym, alienFn, params, retTy, libP, tgtDesc, lseP, 0)
 }
 
 // Qualify register-only FFI signatures. Checked/narrow/unsigned returns still
@@ -3531,7 +3543,8 @@ func xaBeA64EmitExportCTrampLblOptsLse(exportDecl any, libPfx any, tgtDesc any, 
 	alienFn := func() any { if stringp(alienFnLbl) { return alienFnLbl }; return alStr(xaFfiExpAlienFn(exportDecl)) }()
 	params := xaFfiExpParams(exportDecl)
 	retTy := xaFfiExpRet(exportDecl)
-	return xaBeA64EmitCTrampCoreLse(cSym, alienFn, params, retTy, libP, tgtDesc, lseP)
+	onErr := xaFfiExpOnError(exportDecl)
+	return xaBeA64EmitCTrampCoreLseErr(cSym, alienFn, params, retTy, libP, tgtDesc, lseP, onErr)
 }
 
 // Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label.

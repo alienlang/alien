@@ -588,12 +588,13 @@
       (reverse r)
       nil)))
 
-;; Emit a SysV x86-64 --lib export-c trampoline that tries the leaf path first: guard the library state, range check
-;; and tag the C scalars in place, then fall into the verified clone, which returns straight to the C caller. A guard
-;; miss jumps to the general FFI v2 trampoline at .Ltramp_slow_<c-sym> with every C argument register intact.
-(def xa-be-x64-emit-export-c-tramp-leaf (c-sym alien-fn params ret-ty clone)
+;; Emit a SysV x86-64 --lib export-c trampoline with explicit `:on-error` sentinel that tries the leaf path first:
+;; guard the library state, range check and tag the C scalars in place, then fall into the verified clone, which
+;; returns straight to the C caller. A guard miss jumps to the general FFI v2 trampoline at .Ltramp_slow_<c-sym>
+;; with every C argument register intact.
+(def xa-be-x64-emit-export-c-tramp-leaf-err (c-sym alien-fn params ret-ty on-err clone)
   (let* ((l-slow (cat ".Ltramp_slow_" c-sym))
-         (slow (xa-be-x64-emit-export-c-tramp-sysv-v2 c-sym alien-fn params ret-ty nil))
+         (slow (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym alien-fn params ret-ty nil on-err))
          (g0 (->> (list (list 0 c-sym))
                (cons (list 16 11 "rt_lib_init_state"))
                (cons (list 33 11 1))
@@ -607,6 +608,10 @@
     (if (equal (car slow) (list 0 c-sym))
       (xa-rev-prepend g2 (xa-append-fast clone (cons (list 0 l-slow) (cdr slow))))
       (error (cat "xa-be-x64-emit-export-c-tramp-leaf: general trampoline must start at its C symbol: " c-sym)))))
+
+;; Emit a SysV x86-64 --lib export-c leaf-entry trampoline with default zero error sentinel.
+(def xa-be-x64-emit-export-c-tramp-leaf (c-sym alien-fn params ret-ty clone)
+  (xa-be-x64-emit-export-c-tramp-leaf-err c-sym alien-fn params ret-ty 0 clone))
 
 ;; Report whether target descriptor td takes the leaf entry: x86-64 Linux with the gs:-based TC (nil is the default
 ;; x86-64-linux target); Android-x64 tc-r15 and Win64 keep the general trampoline.
@@ -638,7 +643,7 @@
                   (xa-be-x64-leaf-clone-ir (cdr hit) flbl (cat ".Lleaf_" c-sym) (cat ".Llf_" (cat c-sym "_"))
                     (xa-be-x64-leaf-fix-regs params 0 nil) ret-ty)
                   nil)))
-    (if (null clone) nil (xa-be-x64-emit-export-c-tramp-leaf c-sym flbl params ret-ty clone))))
+    (if (null clone) nil (xa-be-x64-emit-export-c-tramp-leaf-err c-sym flbl params ret-ty (xa-ffi-exp-on-error d) clone))))
 
 ;; Tail-recursively emit each export's trampoline (the leaf entry when idx proves it, else the general one), flattened.
 (def xa-be-x64-emit-export-c-tramps-loop (exps lib-pfx td fn-lbl-map idx acc)

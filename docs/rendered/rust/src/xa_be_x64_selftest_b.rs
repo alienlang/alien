@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 81 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -289,11 +289,11 @@ pub fn xa_be_x64_tramp_unmarshal_ret(ret_ty: Val, outer_off: Val, c_sym: Val, ac
 
 /// Emit SysV gs: x86-64 C-ABI export trampoline IR by delegating to the unified FFI v2 trampoline.
 pub fn xa_be_x64_emit_export_c_tramp_lbl_opts(export_decl: Val, lib_pfx: Val, alien_fn_lbl: Val) -> Val {
-    xa_be_x64_emit_export_c_tramp_sysv_v2(xa_ffi_exp_c_sym(export_decl), if stringp(alien_fn_lbl) {
+    xa_be_x64_emit_export_c_tramp_sysv_v2_err(xa_ffi_exp_c_sym(export_decl), if stringp(alien_fn_lbl) {
         alien_fn_lbl
     } else {
         xa_ffi_exp_alien_fn(export_decl).to_string()
-    }, xa_ffi_exp_params(export_decl), xa_ffi_exp_ret(export_decl).to_string(), None)
+    }, xa_ffi_exp_params(export_decl), xa_ffi_exp_ret(export_decl).to_string(), None, xa_ffi_exp_on_error(export_decl))
 }
 
 /// Emit x86-64 C-ABI export trampoline IR for one export-c declaration targeting resolved AIR label alien-fn-lbl.
@@ -1103,15 +1103,30 @@ pub fn xa_be_x64_win64_restore_xmms(k: Val, acc: Val) -> Val {
     }
 }
 
-/// Emit Win64 C-ABI export-c / callback trampoline (saves nonvol GPRs + xmm6..15, preserves LastError, pins r15=tc).
-pub fn xa_be_x64_emit_export_c_tramp_win64(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val) -> Val {
+/// Emit the C-ABI error return sentinel into rax (plus xmm0=0 for f32/f64); on-err=0 keeps xor eax, eax byte-identical.
+pub fn xa_be_x64_tramp_err_ret_onto(ret_ty: Val, on_err: Val, acc: Val) -> Val {
+    let fp_ret_p = ((ret_ty == "f64") || (ret_ty == "f32"));
+    let r0 = if (on_err.is_none() || (on_err == 0)) {
+        cons(vec![163, 0, 0], acc)
+    } else {
+        cons(vec![4, 0, on_err], acc)
+    };
+    if al_truthy(&(fp_ret_p)) {
+        cons(vec![168, 0, 0], r0)
+    } else {
+        r0
+    }
+}
+
+/// Emit Win64 C-ABI export-c / callback trampoline with explicit `:on-error` sentinel (saves nonvol GPRs + xmm6..15,
+/// preserves LastError, pins r15=tc).
+pub fn xa_be_x64_emit_export_c_tramp_win64_err(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val, on_err: Val) -> Val {
     let nparams = xa_list_len(params);
     let m_slots = (if (nparams > 0) { nparams } else { 1 });
     let base_off = al_wrap((-16 - al_wrap((m_slots * 8))));
     let outer_off = al_wrap((base_off - 120));
     let raw_frame = al_wrap((al_wrap((m_slots * 8)) + 128));
     let frame_sz = (if ((raw_frame & 15) == 0) { raw_frame } else { al_wrap((raw_frame + 8)) });
-    let fp_ret_p = ((ret_ty == "f64") || (ret_ty == "f32"));
     let tc_offs = vec![208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064];
     let l_fail = concat(".Ltramp_fail_", c_sym);
     let l_catch = concat(".Ltramp_catch_", c_sym);
@@ -1248,14 +1263,7 @@ pub fn xa_be_x64_emit_export_c_tramp_win64(c_sym: Val, alien_fn: Val, params: Va
         let __th_7 = cons(vec![71, 70040, 11], __th_6);
         cons(vec![2, 10, 5, outer_off], __th_7)
     };
-    let a18 = {
-        let z1 = cons(vec![163, 0, 0], a17);
-        if al_truthy(&(fp_ret_p)) {
-            cons(vec![168, 0, 0], z1)
-        } else {
-            z1
-        }
-    };
+    let a18 = xa_be_x64_tramp_err_ret_onto(ret_ty, on_err, a17);
     let a19 = xa_be_x64_win64_restore_xmms(6, cons(vec![1, 4, 10], a18));
     let a20 = {
         let __th_1 = a19;
@@ -1270,12 +1278,7 @@ pub fn xa_be_x64_emit_export_c_tramp_win64(c_sym: Val, alien_fn: Val, params: Va
         let __th_10 = cons(vec![19, 3], __th_9);
         cons(vec![21], __th_10)
     };
-    let a21 = {
-        let __th_1 = a20;
-        let __th_2 = cons(vec![0, l_fail], __th_1);
-        cons(vec![163, 0, 0], __th_2)
-    };
-    let a22 = (if al_truthy(&(fp_ret_p)) { cons(vec![168, 0, 0], a21) } else { a21 });
+    let a22 = xa_be_x64_tramp_err_ret_onto(ret_ty, on_err, cons(vec![0, l_fail], a20));
     let a23 = xa_be_x64_win64_restore_xmms(6, a22);
     let a24 = {
         let __th_1 = a23;
@@ -1291,6 +1294,11 @@ pub fn xa_be_x64_emit_export_c_tramp_win64(c_sym: Val, alien_fn: Val, params: Va
         cons(vec![21], __th_10)
     };
     reverse(a24)
+}
+
+/// Emit Win64 C-ABI export-c / callback trampoline with default zero error sentinel.
+pub fn xa_be_x64_emit_export_c_tramp_win64(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val) -> Val {
+    xa_be_x64_emit_export_c_tramp_win64_err(c_sym, alien_fn, params, ret_ty, 0)
 }
 
 /// Emit SysV FFI v2 TC entry setup (fast non-reentrant 4-slot path when gs: and (TC[70040]|TC[70072])==0,
@@ -1525,9 +1533,10 @@ pub fn xa_be_x64_tramp_sysv_catch_onto(c_sym: Val, tc_offs: Val, base_off: Val, 
     cons(vec![0, l_epi_er], __th_9)
 }
 
-/// Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64),
-/// saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot non-reentrant fast path on gs:.
-pub fn xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val, tc_r15_p: Val) -> Val {
+/// Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64)
+/// and explicit `:on-error` sentinel, saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot
+/// non-reentrant fast path on gs:.
+pub fn xa_be_x64_emit_export_c_tramp_sysv_v2_err(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val, tc_r15_p: Val, on_err: Val) -> Val {
     let nparams = xa_list_len(params);
     let arg_cnts = xa_be_x64_count_param_tys(params, 0, 0);
     let ngpr = head(arg_cnts);
@@ -1537,7 +1546,6 @@ pub fn xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym: Val, alien_fn: Val, params: 
     let outer_off = al_wrap((base_off - 120));
     let raw_frame = al_wrap((al_wrap((m_slots * 8)) + 128));
     let frame_sz = (if ((raw_frame & 15) == 0) { raw_frame } else { al_wrap((raw_frame + 8)) });
-    let fp_ret_p = ((ret_ty == "f64") || (ret_ty == "f32"));
     let tc_offs = vec![208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064];
     let l_fail = concat(".Ltramp_fail_", c_sym);
     let l_pr_ok = concat(".Ltramp_prok_", c_sym);
@@ -1634,14 +1642,7 @@ pub fn xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym: Val, alien_fn: Val, params: 
     } else {
         xa_be_x64_tramp_emit_gs_restore(l_pr_er, l_dn_er, a17)
     };
-    let a19 = {
-        let z1 = cons(vec![163, 0, 0], a18);
-        if al_truthy(&(fp_ret_p)) {
-            cons(vec![168, 0, 0], z1)
-        } else {
-            z1
-        }
-    };
+    let a19 = xa_be_x64_tramp_err_ret_onto(ret_ty, on_err, a18);
     let a20 = {
         let __th_1 = a19;
         let __th_2 = cons(vec![1, 4, 10], __th_1);
@@ -1654,12 +1655,7 @@ pub fn xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym: Val, alien_fn: Val, params: 
         let __th_9 = cons(vec![19, 3], __th_8);
         cons(vec![21], __th_9)
     };
-    let a21 = {
-        let __th_1 = a20;
-        let __th_2 = cons(vec![0, l_fail], __th_1);
-        cons(vec![163, 0, 0], __th_2)
-    };
-    let a22 = (if al_truthy(&(fp_ret_p)) { cons(vec![168, 0, 0], a21) } else { a21 });
+    let a22 = xa_be_x64_tramp_err_ret_onto(ret_ty, on_err, cons(vec![0, l_fail], a20));
     let a23 = {
         let __th_1 = a22;
         let __th_2 = cons(vec![11, 4, 152], __th_1);
@@ -1672,6 +1668,11 @@ pub fn xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym: Val, alien_fn: Val, params: 
         cons(vec![21], __th_8)
     };
     reverse(a23)
+}
+
+/// Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with default zero error sentinel.
+pub fn xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val, tc_r15_p: Val) -> Val {
+    xa_be_x64_emit_export_c_tramp_sysv_v2_err(c_sym, alien_fn, params, ret_ty, tc_r15_p, 0)
 }
 
 /// Count GPR and FP parameters in an export-c parameter list, returning (cons ng nf).
@@ -1694,14 +1695,15 @@ pub fn xa_be_x64_emit_export_c_tramp_lbl_td(export_decl: Val, lib_pfx: Val, flbl
     let alien_fn = (if stringp(flbl) { flbl } else { xa_ffi_exp_alien_fn(export_decl).to_string() });
     let params = xa_ffi_exp_params(export_decl);
     let ret_ty = xa_ffi_exp_ret(export_decl).to_string();
+    let on_err = xa_ffi_exp_on_error(export_decl);
     let win64_p = (if (!td.is_none()) { xa_tgt_win64_abi_p(td) } else { None });
     let tc_r15_p = (if (!td.is_none()) { xa_tgt_tc_r15_p(td) } else { None });
     if al_truthy(&(win64_p)) {
-        xa_be_x64_emit_export_c_tramp_win64(c_sym, alien_fn, params, ret_ty)
+        xa_be_x64_emit_export_c_tramp_win64_err(c_sym, alien_fn, params, ret_ty, on_err)
     } else if al_truthy(&(tc_r15_p)) {
-        xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym, alien_fn, params, ret_ty, true)
+        xa_be_x64_emit_export_c_tramp_sysv_v2_err(c_sym, alien_fn, params, ret_ty, true, on_err)
     } else {
-        xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym, alien_fn, params, ret_ty, None)
+        xa_be_x64_emit_export_c_tramp_sysv_v2_err(c_sym, alien_fn, params, ret_ty, None, on_err)
     }
 }
 
