@@ -154293,9 +154293,11 @@ static bool rt_jag_shape(RtSlot *q, RtSlot *k, RtSlot *v, RtSlot *cu_q, RtSlot *
                       "q must be [total_q, Hq, D] and k/v [total_k, Hkv, D]", errcode, errbuf, errsz))
         return false;
     int64_t tq = q->numel / rq, tk = k->numel / rk, B = cu_q->numel - 1;
+    int64_t l0 = (tq + 63) / 64 + B, l1 = (tk + 63) / 64 + B;
     if (!rt_jag_check(tq <= (int64_t)INT32_MAX - 4096 && tk <= (int64_t)INT32_MAX - 4096 && B <= (int64_t)INT32_MAX / 4 &&
-                          (tq + 63) / 64 + B <= (int64_t)INT32_MAX / 2 && (tk + 63) / 64 + B <= (int64_t)INT32_MAX / 2,
-                      "jagged sizes overflow 32-bit token indexing", errcode, errbuf, errsz))
+                          l0 <= (int64_t)INT32_MAX / 2 && l1 <= (int64_t)INT32_MAX / 2 &&
+                          l0 <= (int64_t)INT32_MAX / Hq && l1 <= (int64_t)INT32_MAX / Hkv,
+                      "jagged sizes overflow 32-bit token or grid indexing", errcode, errbuf, errsz))
         return false;
     sh->bf = q->dtype == DT_BF16;
     sh->D = D;
@@ -154318,8 +154320,13 @@ static bool rt_jag_maps(RtState *st, RtJagState *js, const RtJagShape *sh, RtSlo
     int l1 = (mode1 == 2) ? ((sh->total_k + 127) / 128 + sh->B) : ((sh->total_k + 63) / 64 + sh->B);
     size_t b0 = rt_jag_align((size_t)(l0 > 0 ? l0 : 1) * 8u);
     size_t b1 = nm > 1 ? rt_jag_align((size_t)(l1 > 0 ? l1 : 1) * 8u) : 0;
+    size_t need = 0;
+    if (__builtin_add_overflow(b0, b1, &need) || __builtin_add_overflow(need, extra, &need)) {
+        rt_jag_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "jagged workspace size overflow");
+        return false;
+    }
     CUdeviceptr ws = 0;
-    if (!rt_jag_ws(st, js, b0 + b1 + extra, &ws, errcode, errbuf, errsz)) return false;
+    if (!rt_jag_ws(st, js, need, &ws, errcode, errbuf, errsz)) return false;
     *map0 = ws;
     *len0 = l0;
     if (map1) {
@@ -154870,12 +154877,37 @@ static bool rt_jag_hstu_bwd(RtState *st, char **t, int nt, char *errcode, char *
     int l0 = 0, l1 = 0;
     int est_l0 = (sh.total_q + 63) / 64 + sh.B;
     bool det_rab = ok && st->deterministic && p->rab_grad && est_l0 > 0;
-    size_t pos_elems = (det_rab && p->dpos_w) ? (size_t)H * (size_t)est_l0 * (size_t)(2 * p->P - 1) : 0u;
-    size_t ts_elems = (det_rab && p->dts_w) ? (size_t)H * (size_t)est_l0 * (size_t)(p->NB + 1) : 0u;
-    size_t pos_bytes = pos_elems ? rt_jag_align(pos_elems * 4u) : 0u;
-    size_t ts_bytes = ts_elems ? rt_jag_align(ts_elems * 4u) : 0u;
+    size_t pos_elems = 0u, ts_elems = 0u, pos_bytes = 0u, ts_bytes = 0u, extra_bytes = 0u;
     size_t norm_det_bytes = (ok && gate) ? rt_jag_norm_det_ws(&nm, st->deterministic) : 0u;
-    size_t extra_bytes = pos_bytes + ts_bytes + norm_det_bytes;
+    if (det_rab && p->dpos_w) {
+        size_t tmp = 0u, raw = 0u;
+        if (__builtin_mul_overflow((size_t)H, (size_t)est_l0, &tmp) ||
+            __builtin_mul_overflow(tmp, (size_t)(2 * p->P - 1), &pos_elems) ||
+            __builtin_mul_overflow(pos_elems, (size_t)4u, &raw) ||
+            raw > SIZE_MAX - 255u) {
+            rt_jag_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "HSTU_ATTN_BWD deterministic dpos_w workspace overflow");
+            ok = false;
+        } else {
+            pos_bytes = rt_jag_align(raw);
+        }
+    }
+    if (ok && det_rab && p->dts_w) {
+        size_t tmp = 0u, raw = 0u;
+        if (__builtin_mul_overflow((size_t)H, (size_t)est_l0, &tmp) ||
+            __builtin_mul_overflow(tmp, (size_t)(p->NB + 1), &ts_elems) ||
+            __builtin_mul_overflow(ts_elems, (size_t)4u, &raw) ||
+            raw > SIZE_MAX - 255u) {
+            rt_jag_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "HSTU_ATTN_BWD deterministic dts_w workspace overflow");
+            ok = false;
+        } else {
+            ts_bytes = rt_jag_align(raw);
+        }
+    }
+    if (ok && (__builtin_add_overflow(pos_bytes, ts_bytes, &extra_bytes) ||
+               __builtin_add_overflow(extra_bytes, norm_det_bytes, &extra_bytes))) {
+        rt_jag_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "HSTU_ATTN_BWD workspace size overflow");
+        ok = false;
+    }
     /* workspace + tile maps first: nothing is queued if sizing fails (e.g. during capture) */
     ok = ok && rt_jag_maps(st, js, &sh, cu.s, cu.s, causal, 2, extra_bytes, &m0, &l0, &m1, &l1, &extra_ptr,
                            errcode, errbuf, errsz);

@@ -72,18 +72,21 @@
               args)
       " "))
 
-  ;; Tail loop checking CSR offsets[i..b-cnt] for monotonicity and optional max-seq-len bound.
-  (def- check-offs-loop ((offs i64-vec) (i i64) (b-cnt i64) (max-seq-len i64)) -> str
+  ;; Tail loop checking CSR offsets[i..b-cnt] for monotonicity, [0, total-l] bounds, and optional max-seq-len bound.
+  (def- check-offs-loop ((offs i64-vec) (i i64) (b-cnt i64) (total-l i64) (max-seq-len i64)) -> str
     (if (fx>= i b-cnt)
       ""
-      (let* ((a (at offs i))
-             (e (at offs (fx+ i 1)))
-             (slen (fx- e a)))
+      (let ((a (at offs i))
+            (e (at offs (fx+ i 1))))
         (cond
+          ((or (fx< a 0) (fx> a total-l))
+           (cat "offset out of [0, total-l] at batch " (str i) ": " (str a)))
+          ((or (fx< e 0) (fx> e total-l))
+           (cat "offset out of [0, total-l] at batch " (str (fx+ i 1)) ": " (str e)))
           ((fx< e a) (cat "non-monotonic offsets at batch " (str i) ": " (str a) " > " (str e)))
-          ((and (fx> max-seq-len 0) (fx> slen max-seq-len))
-           (cat "sequence length " (str slen) " at batch " (str i) " exceeds max-seq-len " (str max-seq-len)))
-          (t (check-offs-loop offs (fx+ i 1) b-cnt max-seq-len))))))
+          ((and (fx> max-seq-len 0) (fx> (fx- e a) max-seq-len))
+           (cat "sequence length " (str (fx- e a)) " at batch " (str i) " exceeds max-seq-len " (str max-seq-len)))
+          (t (check-offs-loop offs (fx+ i 1) b-cnt total-l max-seq-len))))))
 
   ;; Pure host-side CSR offsets validator: checks length B+1, offsets[0]==0, monotonic,
   ;; offsets[B]==total-l, and optional max sequence length <= max-seq-len (pass 0 to skip max check).
@@ -91,15 +94,16 @@
     (cond
       ((fx< b-cnt 1) "b-cnt must be >= 1")
       ((fx< total-l 0) "total-l must be >= 0")
+      ((fx< max-seq-len 0) "max-seq-len must be >= 0")
       ((not (fx= (len offs) (fx+ b-cnt 1)))
        (cat "offsets length must be b-cnt + 1 (" (str (fx+ b-cnt 1)) "), got " (str (len offs))))
       ((not (fx= (at offs 0) 0))
        (cat "offsets[0] must be 0, got " (str (at offs 0))))
       ((not (fx= (at offs b-cnt) total-l))
        (cat "offsets[b-cnt] must equal total-l (" (str total-l) "), got " (str (at offs b-cnt))))
-      (t (check-offs-loop offs 0 b-cnt max-seq-len))))
+      (t (check-offs-loop offs 0 b-cnt total-l max-seq-len))))
 
-  ;; Tail loop checking sequence lengths for non-negativity, max-seq-len bound, and total sum.
+  ;; Tail loop checking sequence lengths for non-negativity, max-seq-len bound, and overflow-safe total sum.
   (def- check-lens-loop ((lens (list i64)) (i i64) (acc i64) (total-l i64) (max-seq-len i64)) -> str
     (if (null lens)
       (if (fx= acc total-l) "" (cat "sum(lens)=" (str acc) " does not equal total-l=" (str total-l)))
@@ -108,6 +112,8 @@
           ((fx< l 0) (cat "negative sequence length " (str l) " at index " (str i)))
           ((and (fx> max-seq-len 0) (fx> l max-seq-len))
            (cat "sequence length " (str l) " at index " (str i) " exceeds max-seq-len " (str max-seq-len)))
+          ((fx> l (fx- total-l acc))
+           (cat "sequence length sum exceeds total-l=" (str total-l) " at index " (str i)))
           (t (check-lens-loop (cdr lens) (fx+ i 1) (fx+ acc l) total-l max-seq-len))))))
 
   ;; Pure host-side sequence-lengths validator: checks non-empty, non-negative, max <= max-seq-len, sum == total-l.
@@ -115,6 +121,7 @@
     (cond
       ((null lens) "lens must be non-empty")
       ((fx< total-l 0) "total-l must be >= 0")
+      ((fx< max-seq-len 0) "max-seq-len must be >= 0")
       (t (check-lens-loop lens 0 0 total-l max-seq-len))))
 
   ;; ---------------------------------------------------------------------------
@@ -285,13 +292,14 @@
       (cond
         ((not (or (eq dt 'f32) (eq dt 'bf16))) (cat "unsupported HSTU dtype: " (str dt) " (expected f32 or bf16)"))
         ((not (or (fx= d 64) (fx= d 128))) (cat "unsupported head-dim: " (str d) " (expected 64 or 128)"))
-        ((fx< h 1) "num-heads must be >= 1")
+        ((or (fx< h 1) (fx> h 65535)) "num-heads must be in 1..65535")
         ((or (fx< l 1) (fx> l 32)) "num-layers must be in 1..32")
         ((fx< tl 1) "total-l must be >= 1")
         ((fx< ms 1) "max-seq-len must be >= 1")
-        ((fx< p 0) "pos-bias-len must be >= 0")
-        ((or (not (f64= eps eps)) (not (f64> eps 0.0)) (f64> eps 1.0)) "eps must be finite in (0, 1]")
+        ((or (fx< p 0) (fx> p 268435456)) "pos-bias-len must be in 0..268435456")
+        ((or (not (f64= eps eps)) (not (f64> eps 0.0)) (not (f64< eps 1.0))) "eps must be finite in (0, 1)")
         ((not (safe-mul3-p tl 4 (fx* h d))) "total-l * 4 * D_model overflows i32 element bound")
+        ((not (safe-mul3-p 4 (fx* h d) (fx* h d))) "4 * D_model * D_model overflows i32 element bound")
         (t ""))))
 
   ;; Canonical kernel-cache key for the 128-bit dual-u64 fused 4-way QKVU split kernel.
