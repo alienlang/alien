@@ -2842,13 +2842,28 @@ fn xa_air_rt_w1d_aead_cc_builtins() -> Val {
             ],
             vec![sym("store"), sym("i64"), sym("ctx"), 64, sym("isdec")],
             vec![sym("store"), sym("i64"), sym("ctx"), 72, vec![sym("ptr->i64"), sym("otk")]],
-            vec![sym("store"), sym("i64"), sym("ctx"), 80, vec![sym("call"), "rt_w1d_aead_hw_flags"]],
             vec![
                 sym("let"),
                 vec![
+                    vec![sym("fl"), sym("i64"), vec![sym("call"), "rt_w1d_aead_hw_flags"]],
+                    vec![sym("rc"), sym("i64"), -1]
+                ],
+                vec![sym("store"), sym("i64"), sym("ctx"), 80, sym("fl")],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), vec![sym("and"), sym("fl"), 16], 0],
                     vec![
+                        sym("set!"),
                         sym("rc"),
-                        sym("i64"),
+                        vec![sym("call"), "rt_aead_chacha20_avx512", vec![sym("ptr->i64"), sym("ctx")]]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("<"), sym("rc"), 0],
+                    vec![
+                        sym("set!"),
+                        sym("rc"),
                         vec![sym("call"), "rt_aead_chacha20_avx2", vec![sym("ptr->i64"), sym("ctx")]]
                     ]
                 ],
@@ -7084,14 +7099,35 @@ fn xa_air_rt_w1d_sha512_drivers() -> Val {
                         sym("ptr"),
                         vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_sha512_k"]]]
                     ],
+                    vec![sym("fl"), sym("i64"), vec![sym("call"), "rt_w1d_sha512_hw_flags"]],
                     vec![sym("i"), sym("i64"), 0]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("and"), vec![sym(">"), sym("n"), 0], vec![sym("!="), vec![sym("and"), sym("fl"), 4], 0]],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("=="),
+                            vec![
+                                sym("call"),
+                                "rt_sha512_blocks_avx512",
+                                vec![sym("ptr->i64"), sym("st")],
+                                sym("blk"),
+                                sym("n"),
+                                vec![sym("ptr->i64"), sym("kp")]
+                            ],
+                            1
+                        ],
+                        vec![sym("set!"), sym("i"), sym("n")]
+                    ]
                 ],
                 vec![
                     sym("if"),
                     vec![
                         sym("and"),
-                        vec![sym(">"), sym("n"), 0],
-                        vec![sym("!="), vec![sym("and"), vec![sym("call"), "rt_w1d_sha512_hw_flags"], 2], 0]
+                        vec![sym("<"), sym("i"), sym("n")],
+                        vec![sym("!="), vec![sym("and"), sym("fl"), 2], 0]
                     ],
                     vec![
                         sym("if"),
@@ -11425,552 +11461,558 @@ pub fn xa_air_rt_w1d_ecc_routines() -> Val {
     )
 }
 
-/// Portable stubs for the 21 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
+/// Portable stubs for the 24 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
 pub fn xa_air_rt_w1d_aead_nonx64_stubs() -> Val {
-    vec![
+    xa_append_fast(
+        xa_air_rt_w1d_simd_x64_stubs(),
         vec![
-            sym("routine"),
-            "rt_sha512_hw_probe",
-            vec![vec![sym("dummy"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 1]
-        ],
-        vec![
-            sym("routine"),
-            "rt_sha512_blocks_hw",
             vec![
-                vec![sym("st"), sym("i64")],
-                vec![sym("blk"), sym("i64")],
-                vec![sym("n"), sym("i64")],
-                vec![sym("kp"), sym("i64")]
+                sym("routine"),
+                "rt_sha512_hw_probe",
+                vec![vec![sym("dummy"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 1]
             ],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_aead_hw_probe",
-            vec![vec![sym("dummy"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 1]
-        ],
-        vec![
-            sym("routine"),
-            "rt_aead_aes128_ecb_hw",
-            vec![vec![sym("ctx"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_aead_aes128_gcm_hw",
-            vec![vec![sym("ctx"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_aead_aes256_gcm_hw",
-            vec![vec![sym("ctx"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_aead_chacha20_avx2",
-            vec![vec![sym("ctx"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_pqc_hw_probe",
-            vec![vec![sym("dummy"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 1]
-        ],
-        vec![
-            sym("routine"),
-            "rt_keccak4x_hw",
-            vec![vec![sym("stp"), sym("i64")], vec![sym("rcp"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_keccak1x_hw",
-            vec![vec![sym("stp"), sym("i64")], vec![sym("rcp"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_ntt_avx2",
             vec![
-                vec![sym("vp"), sym("i64")],
-                vec![sym("mode"), sym("i64")],
-                vec![sym("zt"), sym("i64")],
-                vec![sym("aux"), sym("i64")]
+                sym("routine"),
+                "rt_sha512_blocks_hw",
+                vec![
+                    vec![sym("st"), sym("i64")],
+                    vec![sym("blk"), sym("i64")],
+                    vec![sym("n"), sym("i64")],
+                    vec![sym("kp"), sym("i64")]
+                ],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
             ],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_pqmul_avx2",
             vec![
-                vec![sym("dp"), sym("i64")],
-                vec![sym("ap"), sym("i64")],
-                vec![sym("bp"), sym("i64")],
-                vec![sym("ctl"), sym("i64")],
-                vec![sym("asb"), sym("i64")],
-                vec![sym("zt"), sym("i64")]
+                sym("routine"),
+                "rt_aead_hw_probe",
+                vec![vec![sym("dummy"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 1]
             ],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_ecc_hw_probe",
-            vec![vec![sym("dummy"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 1]
-        ],
-        vec![
-            sym("routine"),
-            "rt_fe25519_mul_hw",
-            vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_fe25519_sq_hw",
-            vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("n"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_p256_mont_mul_hw",
-            vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_p256_mont_sq_hw",
-            vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("n"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_fe25519_add_hw",
-            vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_fe25519_sub_hw",
-            vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_p256_add_hw",
-            vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_p256_sub_hw",
-            vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_p256_dbl_hw",
-            vec![vec![sym("pp"), sym("i64")], vec![sym("cnt"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_p256_madd_hw",
             vec![
-                vec![sym("pp"), sym("i64")],
-                vec![sym("qp"), sym("i64")],
-                vec![sym("neg"), sym("i64")],
-                vec![sym("rp"), sym("i64")]
+                sym("routine"),
+                "rt_aead_aes128_ecb_hw",
+                vec![vec![sym("ctx"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
             ],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_fe25519_ed_dbl_hw",
-            vec![vec![sym("pp"), sym("i64")], vec![sym("cnt"), sym("i64")], vec![sym("wt"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_fe25519_ed_add_hw",
             vec![
-                vec![sym("pp"), sym("i64")],
-                vec![sym("qp"), sym("i64")],
-                vec![sym("neg"), sym("i64")],
-                vec![sym("fl"), sym("i64")]
+                sym("routine"),
+                "rt_aead_aes128_gcm_hw",
+                vec![vec![sym("ctx"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
             ],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_ecc_lookup_hw",
             vec![
-                vec![sym("dp"), sym("i64")],
-                vec![sym("tp"), sym("i64")],
-                vec![sym("c"), sym("i64")],
-                vec![sym("e"), sym("i64")],
-                vec![sym("k"), sym("i64")]
+                sym("routine"),
+                "rt_aead_aes256_gcm_hw",
+                vec![vec![sym("ctx"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
             ],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
+            vec![
+                sym("routine"),
+                "rt_aead_chacha20_avx2",
+                vec![vec![sym("ctx"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_pqc_hw_probe",
+                vec![vec![sym("dummy"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 1]
+            ],
+            vec![
+                sym("routine"),
+                "rt_keccak4x_hw",
+                vec![vec![sym("stp"), sym("i64")], vec![sym("rcp"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_keccak1x_hw",
+                vec![vec![sym("stp"), sym("i64")], vec![sym("rcp"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_ntt_avx2",
+                vec![
+                    vec![sym("vp"), sym("i64")],
+                    vec![sym("mode"), sym("i64")],
+                    vec![sym("zt"), sym("i64")],
+                    vec![sym("aux"), sym("i64")]
+                ],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_pqmul_avx2",
+                vec![
+                    vec![sym("dp"), sym("i64")],
+                    vec![sym("ap"), sym("i64")],
+                    vec![sym("bp"), sym("i64")],
+                    vec![sym("ctl"), sym("i64")],
+                    vec![sym("asb"), sym("i64")],
+                    vec![sym("zt"), sym("i64")]
+                ],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_ecc_hw_probe",
+                vec![vec![sym("dummy"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 1]
+            ],
+            vec![
+                sym("routine"),
+                "rt_fe25519_mul_hw",
+                vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_fe25519_sq_hw",
+                vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("n"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_p256_mont_mul_hw",
+                vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_p256_mont_sq_hw",
+                vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("n"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_fe25519_add_hw",
+                vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_fe25519_sub_hw",
+                vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_p256_add_hw",
+                vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_p256_sub_hw",
+                vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_p256_dbl_hw",
+                vec![vec![sym("pp"), sym("i64")], vec![sym("cnt"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_p256_madd_hw",
+                vec![
+                    vec![sym("pp"), sym("i64")],
+                    vec![sym("qp"), sym("i64")],
+                    vec![sym("neg"), sym("i64")],
+                    vec![sym("rp"), sym("i64")]
+                ],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_fe25519_ed_dbl_hw",
+                vec![vec![sym("pp"), sym("i64")], vec![sym("cnt"), sym("i64")], vec![sym("wt"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_fe25519_ed_add_hw",
+                vec![
+                    vec![sym("pp"), sym("i64")],
+                    vec![sym("qp"), sym("i64")],
+                    vec![sym("neg"), sym("i64")],
+                    vec![sym("fl"), sym("i64")]
+                ],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_ecc_lookup_hw",
+                vec![
+                    vec![sym("dp"), sym("i64")],
+                    vec![sym("tp"), sym("i64")],
+                    vec![sym("c"), sym("i64")],
+                    vec![sym("e"), sym("i64")],
+                    vec![sym("k"), sym("i64")]
+                ],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ]
         ]
-    ]
+    )
 }
 
 /// Linux AArch64 HW leaf stubs: the `a64-aead-hw` attribute makes the AArch64 backend replace each body with the
 /// hand-written AESE/AESMC + PMULL/PMULL2, NEON ChaCha20 or SHA512H leaf from `xa_comp_aead_a64.aln` (tree-shaken
 /// with the builtins that call them).
 pub fn xa_air_rt_w1d_aead_a64_stubs() -> Val {
-    vec![
+    xa_append_fast(
+        xa_air_rt_w1d_simd_x64_stubs(),
         vec![
-            sym("routine"),
-            "rt_sha512_hw_probe",
-            vec![vec![sym("dummy"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            vec![sym("ret"), 1]
-        ],
-        vec![
-            sym("routine"),
-            "rt_sha512_blocks_hw",
             vec![
-                vec![sym("st"), sym("i64")],
-                vec![sym("blk"), sym("i64")],
-                vec![sym("n"), sym("i64")],
-                vec![sym("kp"), sym("i64")]
+                sym("routine"),
+                "rt_sha512_hw_probe",
+                vec![vec![sym("dummy"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                vec![sym("ret"), 1]
             ],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_aead_hw_probe",
-            vec![vec![sym("dummy"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            vec![sym("ret"), 1]
-        ],
-        vec![
-            sym("routine"),
-            "rt_aead_aes128_ecb_hw",
-            vec![vec![sym("ctx"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_aead_aes128_gcm_hw",
-            vec![vec![sym("ctx"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_aead_aes256_gcm_hw",
-            vec![vec![sym("ctx"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_aead_chacha20_avx2",
-            vec![vec![sym("ctx"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_pqc_hw_probe",
-            vec![vec![sym("dummy"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            vec![sym("ret"), 1]
-        ],
-        vec![
-            sym("routine"),
-            "rt_keccak4x_hw",
-            vec![vec![sym("stp"), sym("i64")], vec![sym("rcp"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_keccak1x_hw",
-            vec![vec![sym("stp"), sym("i64")], vec![sym("rcp"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_ntt_avx2",
             vec![
-                vec![sym("vp"), sym("i64")],
-                vec![sym("mode"), sym("i64")],
-                vec![sym("zt"), sym("i64")],
-                vec![sym("aux"), sym("i64")]
+                sym("routine"),
+                "rt_sha512_blocks_hw",
+                vec![
+                    vec![sym("st"), sym("i64")],
+                    vec![sym("blk"), sym("i64")],
+                    vec![sym("n"), sym("i64")],
+                    vec![sym("kp"), sym("i64")]
+                ],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                vec![sym("ret"), 0]
             ],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_pqmul_avx2",
             vec![
-                vec![sym("dp"), sym("i64")],
-                vec![sym("ap"), sym("i64")],
-                vec![sym("bp"), sym("i64")],
-                vec![sym("ctl"), sym("i64")],
-                vec![sym("asb"), sym("i64")],
-                vec![sym("zt"), sym("i64")]
+                sym("routine"),
+                "rt_aead_hw_probe",
+                vec![vec![sym("dummy"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                vec![sym("ret"), 1]
             ],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_ecc_hw_probe",
-            vec![vec![sym("dummy"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 1]
-        ],
-        vec![
-            sym("routine"),
-            "rt_fe25519_mul_hw",
-            vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_fe25519_sq_hw",
-            vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("n"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_p256_mont_mul_hw",
-            vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_p256_mont_sq_hw",
-            vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("n"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_fe25519_add_hw",
-            vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_fe25519_sub_hw",
-            vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_p256_add_hw",
-            vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_p256_sub_hw",
-            vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_p256_dbl_hw",
-            vec![vec![sym("pp"), sym("i64")], vec![sym("cnt"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_p256_madd_hw",
             vec![
-                vec![sym("pp"), sym("i64")],
-                vec![sym("qp"), sym("i64")],
-                vec![sym("neg"), sym("i64")],
-                vec![sym("rp"), sym("i64")]
+                sym("routine"),
+                "rt_aead_aes128_ecb_hw",
+                vec![vec![sym("ctx"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                vec![sym("ret"), 0]
             ],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_fe25519_ed_dbl_hw",
-            vec![vec![sym("pp"), sym("i64")], vec![sym("cnt"), sym("i64")], vec![sym("wt"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_fe25519_ed_add_hw",
             vec![
-                vec![sym("pp"), sym("i64")],
-                vec![sym("qp"), sym("i64")],
-                vec![sym("neg"), sym("i64")],
-                vec![sym("fl"), sym("i64")]
+                sym("routine"),
+                "rt_aead_aes128_gcm_hw",
+                vec![vec![sym("ctx"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                vec![sym("ret"), 0]
             ],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
-        ],
-        vec![
-            sym("routine"),
-            "rt_ecc_lookup_hw",
             vec![
-                vec![sym("dp"), sym("i64")],
-                vec![sym("tp"), sym("i64")],
-                vec![sym("c"), sym("i64")],
-                vec![sym("e"), sym("i64")],
-                vec![sym("k"), sym("i64")]
+                sym("routine"),
+                "rt_aead_aes256_gcm_hw",
+                vec![vec![sym("ctx"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                vec![sym("ret"), 0]
             ],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![sym("ret"), 0]
+            vec![
+                sym("routine"),
+                "rt_aead_chacha20_avx2",
+                vec![vec![sym("ctx"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_pqc_hw_probe",
+                vec![vec![sym("dummy"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                vec![sym("ret"), 1]
+            ],
+            vec![
+                sym("routine"),
+                "rt_keccak4x_hw",
+                vec![vec![sym("stp"), sym("i64")], vec![sym("rcp"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_keccak1x_hw",
+                vec![vec![sym("stp"), sym("i64")], vec![sym("rcp"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_ntt_avx2",
+                vec![
+                    vec![sym("vp"), sym("i64")],
+                    vec![sym("mode"), sym("i64")],
+                    vec![sym("zt"), sym("i64")],
+                    vec![sym("aux"), sym("i64")]
+                ],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_pqmul_avx2",
+                vec![
+                    vec![sym("dp"), sym("i64")],
+                    vec![sym("ap"), sym("i64")],
+                    vec![sym("bp"), sym("i64")],
+                    vec![sym("ctl"), sym("i64")],
+                    vec![sym("asb"), sym("i64")],
+                    vec![sym("zt"), sym("i64")]
+                ],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_ecc_hw_probe",
+                vec![vec![sym("dummy"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 1]
+            ],
+            vec![
+                sym("routine"),
+                "rt_fe25519_mul_hw",
+                vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_fe25519_sq_hw",
+                vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("n"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_p256_mont_mul_hw",
+                vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_p256_mont_sq_hw",
+                vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("n"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_fe25519_add_hw",
+                vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_fe25519_sub_hw",
+                vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_p256_add_hw",
+                vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_p256_sub_hw",
+                vec![vec![sym("dp"), sym("i64")], vec![sym("ap"), sym("i64")], vec![sym("bp"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_p256_dbl_hw",
+                vec![vec![sym("pp"), sym("i64")], vec![sym("cnt"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_p256_madd_hw",
+                vec![
+                    vec![sym("pp"), sym("i64")],
+                    vec![sym("qp"), sym("i64")],
+                    vec![sym("neg"), sym("i64")],
+                    vec![sym("rp"), sym("i64")]
+                ],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_fe25519_ed_dbl_hw",
+                vec![vec![sym("pp"), sym("i64")], vec![sym("cnt"), sym("i64")], vec![sym("wt"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_fe25519_ed_add_hw",
+                vec![
+                    vec![sym("pp"), sym("i64")],
+                    vec![sym("qp"), sym("i64")],
+                    vec![sym("neg"), sym("i64")],
+                    vec![sym("fl"), sym("i64")]
+                ],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ],
+            vec![
+                sym("routine"),
+                "rt_ecc_lookup_hw",
+                vec![
+                    vec![sym("dp"), sym("i64")],
+                    vec![sym("tp"), sym("i64")],
+                    vec![sym("c"), sym("i64")],
+                    vec![sym("e"), sym("i64")],
+                    vec![sym("k"), sym("i64")]
+                ],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("ret"), 0]
+            ]
         ]
-    ]
+    )
 }
 
 /// Complete AEAD routine list merged into `xa-air-rt-w1d-routines`.

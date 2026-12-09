@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 58 fns, 0 structs | 13 effectful]
+# [Alien pure view (python) | 59 fns, 0 structs | 13 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1260,9 +1260,9 @@ def xa_acr_lib_stop_routines():
         ]
     ]
 
-# Return the --acr --lib memory teardown routines: reactor shards and fd tables, then scheduler and allocator state.
+# Return the --acr --lib reactor teardown routines: shards, fd tables, scratch regions, hazard pins and staging slabs.
 # local
-def xa_acr_lib_free_routines():
+def xa_acr_lib_free_reactor_routines():
     return [
         [
             sym("routine"),
@@ -1340,6 +1340,11 @@ def xa_acr_lib_free_routines():
                         sym("i64"),
                         [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_rbufs"]], 0]
                     ],
+                    [
+                        sym("pins"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_pins_raw"]], 0]
+                    ],
                     [sym("i"), sym("i64"), 0]
                 ],
                 [
@@ -1374,6 +1379,7 @@ def xa_acr_lib_free_routines():
                     [sym("!="), sym("rbufs"), 0],
                     [sym("call-void"), "rt_pal_munmap_raw", sym("rbufs"), 12451840]
                 ],
+                [sym("if"), [sym("!="), sym("pins"), 0], [sym("call-void"), "rt_pal_munmap_raw", sym("pins"), 4096]],
                 [
                     sym("let"),
                     [[sym("ub"), sym("i64"), [sym("sym-addr"), "acr_udp_batch_cache"]], [sym("us"), sym("i64"), 0]],
@@ -1436,6 +1442,8 @@ def xa_acr_lib_free_routines():
                 [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_fdst"]], 0, 0],
                 [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0, 0],
                 [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_rbufs"]], 0, 0],
+                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_pins"]], 0, 0],
+                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_pins_raw"]], 0, 0],
                 [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_inited"]], 0, 0],
                 [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_ctrl_inited"]], 0, 0],
                 [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_dio_inited"]], 0, 0],
@@ -1444,7 +1452,13 @@ def xa_acr_lib_free_routines():
                 [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_dio_fast_nworkers"]], 0, 0],
                 [sym("ret")]
             ]
-        ],
+        ]
+    ]
+
+# Return the --acr --lib scheduler and allocator teardown routines: word zeroer, magazine drains and sched free.
+# local
+def xa_acr_lib_free_sched_routines():
+    return [
         [
             sym("routine"),
             "rt_acr_lib_zero_words",
@@ -2045,8 +2059,11 @@ def xa_acr_lib_forms():
         xa_append_fast(
             xa_acr_lib_stop_routines(),
             xa_append_fast(
-                xa_acr_lib_free_routines(),
-                xa_append_fast(xa_acr_lib_gate_routines(), xa_acr_lib_shutdown_routines())
+                xa_acr_lib_free_reactor_routines(),
+                xa_append_fast(
+                    xa_acr_lib_free_sched_routines(),
+                    xa_append_fast(xa_acr_lib_gate_routines(), xa_acr_lib_shutdown_routines())
+                )
             )
         )
     )

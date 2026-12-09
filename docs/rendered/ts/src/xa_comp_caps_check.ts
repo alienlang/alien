@@ -1702,7 +1702,8 @@ export function xaUqEvalCall(hn: unknown, args: unknown, borrowP: unknown, env: 
             (al_equal(argc, 2n) && al_truthy(xaUqRo2argP(bhn))) ||
             (al_equal(argc, 3n) &&
               al_truthy(xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) ||
-            (al_equal(argc, 4n) && al_equal(bhn, "crc32c-u8-vec")) ||
+            (al_equal(argc, 4n) &&
+              al_truthy(xaStrIn(bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update"))) ||
             (al_equal(argc, 5n) &&
               al_truthy(xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at"))))) {
             return xaUqEvalRoArgs(args, env, dead, uid, kstk, state);
