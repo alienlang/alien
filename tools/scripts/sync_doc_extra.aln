@@ -1,0 +1,268 @@
+;;; tools/scripts/sync_doc_extra.aln -- Additional pure doc-hygiene guards ([DUP-LINE] and verify brace-summary sync)
+;;;
+;;; Zero-import pure (--caps none --strict-types) helper module imported by sync_doc_hygiene:
+;;;   1. [DUP-LINE]: detects accidental near-consecutive duplicate unindented long prose lines (>= 120 B)
+;;;      outside fenced code blocks and HTML comments.
+;;;   2. [VERIFY-TARGET-DOC] brace-group sync: verifies every `make verify` (`verify-{a,b,...}`) brace
+;;;      summary stays in exact sync with Makefile `verify:` prerequisites.
+
+(module sync_doc_extra
+  (export sde-check-dup-lines sde-check-verify-brace-groups)
+
+  ;; ===========================================================================
+  ;; Shared Pure Scanning Helpers
+  ;; ===========================================================================
+
+  ;; Splits s on single byte sep starting at pos into a list of substrings.
+  (def- sde-split-byte-loop ((s str) (sep i64) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (let ((hit (bytes-find-byte s pos sep)))
+      (if (fx< hit 0)
+        (reverse (cons (sub s pos n) acc))
+        (sde-split-byte-loop s sep (fx+ hit 1) n (cons (sub s pos hit) acc)))))
+
+  ;; Splits s on single byte sep.
+  (def- sde-split-byte ((s str) (sep i64)) -> (list str)
+    (sde-split-byte-loop s sep 0 (len s) nil))
+
+  ;; Strips a single trailing carriage return so CRLF files behave identically to LF.
+  (def- sde-strip-cr ((line str)) -> str
+    (let ((n (len line)))
+      (if (and (fx> n 0) (fx= (byte line (fx- n 1)) 13))
+        (sub line 0 (fx- n 1))
+        line)))
+
+  ;; Counts consecutive leading occurrences of byte ch starting at i.
+  (def- sde-count-run ((line str) (i i64) (n i64) (ch i64) (acc i64)) -> i64
+    (if (and (fx< i n) (fx= (byte line i) ch))
+      (sde-count-run line (fx+ i 1) n ch (fx+ acc 1))
+      acc))
+
+  ;; Skips up to three leading spaces per CommonMark fenced code block rules.
+  (def- sde-skip-3-spaces ((line str) (i i64) (n i64) (left i64)) -> i64
+    (if (and (fx< i n) (fx> left 0) (fx= (byte line i) 32))
+      (sde-skip-3-spaces line (fx+ i 1) n (fx- left 1))
+      i))
+
+  ;; Returns t when line[i..n) contains only spaces or tabs.
+  (def- sde-rest-hws-p ((line str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte line i)))
+        (if (or (fx= b 32) (fx= b 9))
+          (sde-rest-hws-p line (fx+ i 1) n)
+          nil))))
+
+  ;; Returns t when backtick info string line[i..n) contains no backticks (CommonMark opening rule).
+  (def- sde-no-backtick-p ((line str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (byte line i) 96) nil)
+      (t (sde-no-backtick-p line (fx+ i 1) n))))
+
+  ;; Steps fenced code block state; returns (cons in-fence-now next-fence-state).
+  (def- sde-step-fence ((line str) (fstate (? (pair i64 i64)))) -> (pair bool (? (pair i64 i64)))
+    (let* ((n (len line))
+           (i (sde-skip-3-spaces line 0 n 3)))
+      (if (null fstate)
+        (if (and (fx< i n) (or (fx= (byte line i) 96) (fx= (byte line i) 126)))
+          (let* ((ch (byte line i))
+                 (run (sde-count-run line i n ch 0)))
+            (if (and (fx>= run 3) (or (fx= ch 126) (sde-no-backtick-p line (fx+ i run) n)))
+              (cons t (cons ch run))
+              (cons nil nil)))
+          (cons nil nil))
+        (let ((ch (car fstate))
+              (need (cdr fstate)))
+          (if (and (fx< i n) (fx= (byte line i) ch))
+            (let ((run (sde-count-run line i n ch 0)))
+              (if (and (fx>= run need) (sde-rest-hws-p line (fx+ i run) n))
+                (cons t nil)
+                (cons t fstate)))
+            (cons t fstate))))))
+
+  ;; Steps multi-line HTML comment state across line; returns (cons line-visible-p next-in-comm).
+  (def- sde-step-html-comm-loop ((line str) (i i64) (n i64) (in-comm bool) (saw-vis bool)) -> (pair bool bool)
+    (cond
+      ((fx>= i n) (cons saw-vis in-comm))
+      (in-comm
+       (let ((end (string-find line "-->" i)))
+         (if (fx< end 0)
+           (cons saw-vis t)
+           (sde-step-html-comm-loop line (fx+ end 3) n nil saw-vis))))
+      (t
+       (let ((st (string-find line "<!--" i)))
+         (if (fx< st 0)
+           (cons t nil)
+           (sde-step-html-comm-loop line (fx+ st 4) n t (or saw-vis (fx> st i))))))))
+
+  ;; ===========================================================================
+  ;; [DUP-LINE] Near-Consecutive Unindented Long Prose Duplicate Guard
+  ;; ===========================================================================
+
+  ;; Drops window entries older than 4 lines before cur-ln.
+  (def- sde-prune-recent ((recent (list (pair i64 str))) (cur-ln i64) (acc (list (pair i64 str))))
+    -> (list (pair i64 str))
+    (if (null recent)
+      (reverse acc)
+      (let* ((e (car recent))
+             (keep (fx<= (fx- cur-ln (car e)) 4)))
+        (sde-prune-recent (cdr recent) cur-ln (if keep (cons e acc) acc)))))
+
+  ;; Finds the most recent matching line number in recent, or -1 if absent.
+  (def- sde-find-dup-ln ((recent (list (pair i64 str))) (line str)) -> i64
+    (cond
+      ((null recent) -1)
+      ((equal (cdr (car recent)) line) (car (car recent)))
+      (t (sde-find-dup-ln (cdr recent) line))))
+
+  ;; Returns t when byte b is ASCII space or horizontal tab.
+  (def- sde-hws-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  ;; Scans lines for exact duplicate unindented long prose lines (>= 120 B) within a 4-line window.
+  (def- sde-dup-lines-loop ((doc-rel str) (lines (list str)) (ln i64) (fstate (? (pair i64 i64)))
+                            (in-comm bool) (recent (list (pair i64 str))) (errs-rev (list str))) -> (list str)
+    (if (null lines)
+      (reverse errs-rev)
+      (let* ((line (sde-strip-cr (car lines)))
+             (fr (if in-comm (cons nil fstate) (sde-step-fence line fstate)))
+             (in-fence (car fr))
+             (next-fstate (cdr fr)))
+        (if in-fence
+          (sde-dup-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fstate in-comm nil errs-rev)
+          (let* ((cr (sde-step-html-comm-loop line 0 (len line) in-comm nil))
+                 (vis (car cr))
+                 (next-comm (cdr cr))
+                 (eligible (and vis
+                                (not next-comm)
+                                (not in-comm)
+                                (fx>= (len line) 120)
+                                (not (sde-hws-p (byte line 0)))
+                                (not (fx= (byte line 0) 60)))))
+            (if (not eligible)
+              (sde-dup-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fstate next-comm
+                (sde-prune-recent recent ln nil) errs-rev)
+              (let* ((win (sde-prune-recent recent ln nil))
+                     (hit (sde-find-dup-ln win line))
+                     (e2 (if (fx>= hit 0)
+                           (cons (cat "[DUP-LINE] " doc-rel ":" (str hit) " & " (str ln)
+                                      ": duplicate unindented long prose line")
+                                 errs-rev)
+                           errs-rev)))
+                (sde-dup-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fstate next-comm
+                  (cons (cons ln line) win) e2))))))))
+
+  ;; Audits one Markdown document for accidental near-consecutive duplicate long prose lines.
+  (def sde-check-dup-lines ((doc-rel str) (lines (list str))) -> (list str)
+    (sde-dup-lines-loop doc-rel lines 1 nil nil nil nil))
+
+  ;; ===========================================================================
+  ;; [VERIFY-TARGET-DOC] Brace-Group Summary Sync (`make verify` `verify-{...}`)
+  ;; ===========================================================================
+
+  ;; Returns t when byte b is valid inside a Makefile verify target suffix ([a-z0-9_-]).
+  (def- sde-target-ch-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57))
+        (fx= b 45)
+        (fx= b 95)))
+
+  ;; Returns t when s[i..n) consists solely of valid target suffix bytes.
+  (def- sde-valid-suffix-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((sde-target-ch-p (byte s i)) (sde-valid-suffix-loop s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Parses comma-separated suffixes inside verify-{...} into full verify-* names, or nil if invalid.
+  (def- sde-parse-brace-items ((parts (list str)) (acc (list str))) -> (? (list str))
+    (if (null parts)
+      (reverse acc)
+      (let ((p (car parts)))
+        (if (or (fx= (len p) 0) (not (sde-valid-suffix-loop p 0 (len p))))
+          nil
+          (sde-parse-brace-items (cdr parts) (cons (cat "verify-" p) acc))))))
+
+  ;; Returns t when needle appears in xs.
+  (def- sde-in-list-p ((needle str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal needle (car xs)) t)
+      (t (sde-in-list-p needle (cdr xs)))))
+
+  ;; Reports any Makefile verify:* prerequisites omitted from a verify-{...} brace summary.
+  (def- sde-check-missing-in-brace ((doc-rel str) (ln i64) (toks (list str))
+                                    (items (list str)) (errs-rev (list str))) -> (list str)
+    (if (null toks)
+      errs-rev
+      (let* ((tok (car toks))
+             (e2 (if (sde-in-list-p tok items)
+                   errs-rev
+                   (cons (cat "[VERIFY-TARGET-DOC] " doc-rel ":" (str ln)
+                              ": verify-{...} summary is missing Makefile verify prerequisite '"
+                              tok "'")
+                         errs-rev))))
+        (sde-check-missing-in-brace doc-rel ln (cdr toks) items e2))))
+
+  ;; Reports any non-prerequisite target listed inside a verify-{...} brace summary.
+  (def- sde-check-extra-in-brace ((doc-rel str) (ln i64) (items (list str))
+                                  (toks (list str)) (errs-rev (list str))) -> (list str)
+    (if (null items)
+      errs-rev
+      (let* ((it (car items))
+             (e2 (if (sde-in-list-p it toks)
+                   errs-rev
+                   (cons (cat "[VERIFY-TARGET-DOC] " doc-rel ":" (str ln)
+                              ": verify-{...} summary lists non-prerequisite '"
+                              it "'")
+                         errs-rev))))
+        (sde-check-extra-in-brace doc-rel ln (cdr items) toks e2))))
+
+  ;; Scans one line containing `make verify` for multi-item `verify-{a,b,...}` brace summaries.
+  (def- sde-scan-line-braces ((doc-rel str) (ln i64) (line str) (pos i64) (toks (list str))
+                              (errs-rev (list str))) -> (list str)
+    (let ((hit (string-find line "verify-{" pos)))
+      (if (fx< hit 0)
+        errs-rev
+        (let* ((prev-ok (or (fx= hit 0) (not (sde-target-ch-p (byte line (fx- hit 1))))))
+               (close (bytes-find-byte line (fx+ hit 8) 125)))
+          (if (or (not prev-ok) (fx< close 0))
+            (sde-scan-line-braces doc-rel ln line (fx+ hit 8) toks errs-rev)
+            (let* ((body (sub line (fx+ hit 8) close))
+                   (parts (sde-split-byte body 44))
+                   (parsed (if (fx>= (len parts) 2) (sde-parse-brace-items parts nil) nil))
+                   (e1 (if (null parsed)
+                         errs-rev
+                         (sde-check-extra-in-brace doc-rel ln parsed toks
+                           (sde-check-missing-in-brace doc-rel ln toks parsed errs-rev)))))
+              (sde-scan-line-braces doc-rel ln line (fx+ close 1) toks e1)))))))
+
+  ;; Returns t when line contains `make verify` bounded so `make verify-*` sub-targets do not match.
+  (def- sde-has-make-verify-loop ((line str) (pos i64) (n i64)) -> bool
+    (let ((hit (string-find line "make verify" pos)))
+      (if (fx< hit 0)
+        nil
+        (let* ((end (fx+ hit 11))
+               (prev-ok (or (fx= hit 0) (not (sde-target-ch-p (byte line (fx- hit 1))))))
+               (next-ok (or (fx>= end n) (not (sde-target-ch-p (byte line end))))))
+          (if (and prev-ok next-ok)
+            t
+            (sde-has-make-verify-loop line (fx+ hit 11) n))))))
+
+  ;; Walks visible lines of a doc (skipping fenced code blocks) to verify `make verify` brace summaries.
+  (def- sde-verify-braces-loop ((doc-rel str) (lines (list str)) (ln i64) (fstate (? (pair i64 i64)))
+                                (toks (list str)) (errs-rev (list str))) -> (list str)
+    (if (null lines)
+      (reverse errs-rev)
+      (let* ((line (sde-strip-cr (car lines)))
+             (fr (sde-step-fence line fstate))
+             (in-fence (car fr))
+             (next-fstate (cdr fr))
+             (e2 (if (and (not in-fence) (sde-has-make-verify-loop line 0 (len line)))
+                   (sde-scan-line-braces doc-rel ln line 0 toks errs-rev)
+                   errs-rev)))
+        (sde-verify-braces-loop doc-rel (cdr lines) (fx+ ln 1) next-fstate toks e2))))
+
+  ;; Verifies that any `make verify` (`verify-{...}`) brace summary in visible doc text matches Makefile prerequisites.
+  (def sde-check-verify-brace-groups ((doc-rel str) (vis str) (toks (list str))) -> (list str)
+    (sde-verify-braces-loop doc-rel (sde-split-byte vis 10) 1 nil toks nil)))

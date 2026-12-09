@@ -60,10 +60,10 @@ VERIFY_JOBS=12 make verify-crypto-lean
 
 - **Static zero-capability isolation (`--caps none`):** **31** pure cryptographic and parser modules (ASN.1/DER, X.509, PEM, JWT/JWKS, AEAD, ECC, ML-KEM, ML-DSA, SLH-DSA, `crypto_safe`) compile under `--caps none --strict-types` -- the compiler statically rejects any filesystem, network, process, or FFI call inside them. Zero crypto symbols appear in a hello-world ELF (`HELLO_WORLD_CRYPTO_SYMS=0`).
 - **Hostile-input CVE-class red-team suite:** [`tests/crypto/adversarial_cve_suite.aln`](../tests/crypto/adversarial_cve_suite.aln) runs **190** targeted CVE-class checks (DER/X.509/PEM/JWKS/TLS/QUIC parser abuse, algorithm confusion, IP-literal hostname rejection, negative timestamp fail-closed checks, Bleichenbacher padding, low-order points) plus **2,800** deterministic fuzz mutations across `-O1`, `-O2`, and 64 KiB GC stress.
-- **Repo-wide static crypto footgun linter:** [`tests/crypto/crypto_footgun_audit.aln`](../tests/crypto/crypto_footgun_audit.aln) scans the repository for non-CT equality on auth tags/secrets, weak/legacy algorithms, clock-seeded RNG, `alg=none` bypasses, and unpinned TLS, while enforcing the 26-module `--caps none` invariant and Web Live binary-size budget (`705,088 <= 819,200 B`).
+- **Repo-wide static crypto footgun linter:** [`tests/crypto/crypto_footgun_audit.aln`](../tests/crypto/crypto_footgun_audit.aln) scans the repository for non-CT equality on auth tags/secrets, weak/legacy algorithms, clock-seeded RNG, `alg=none` bypasses, and unpinned TLS, while enforcing the 31-module `--caps none` invariant and Web Live binary-size budget (`<= 819,200 B`).
 
 ```bash
-# Run the repo-wide static crypto footgun audit + 26-module --caps none check:
+# Run the repo-wide static crypto footgun audit + 31-module --caps none check:
 build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
 ```
 
@@ -82,7 +82,7 @@ build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
 ## 6. One-Command Full Strict Verification
 
 ```bash
-# Run all 8 verification steps (74 checks, 0 skips allowed in strict mode):
+# Run all 8 verification steps (78 checks, 0 skips allowed in strict mode):
 VERIFY_CRYPTO_STRICT=1 make verify-crypto
 # Expected:
 # === verify-crypto: 78 passed, 0 failed, proofs: 28 file(s) / 1380 theorem(s), 0 distinct skip(s) ===

@@ -794,8 +794,8 @@ Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, 
 Summary of the [six-language harness](../bench/acr/conc_bench/README.md) above:
 
 - **Actor workloads:** Alien leads all four at matched counts (`fanout` compares the four 50,000-actor green runtimes; C/Rust run 1,000 OS threads).
-- **Repeated-request `http_ka`:** **612,449.9 req/s**, within **0.32%** of C `epoll` (**614,418.2 req/s**, `0.997x`) and ahead of Rust, Erlang, Go, and Node.js.
-- **Unique-request-ID `http_ka_varied`:** **576,795.8 req/s**, near-tie with Rust (`0.992x`), ahead of Erlang, Go, and Node.js (**0.90x** C `epoll`).
+- **Repeated-request `http_ka`:** **663,121.0 req/s** (**1.19x** C `epoll` **555,580.6 req/s** and Rust **556,050.0 req/s**), ahead of Erlang (**234,118.1**), Go (**200,507.2**), and Node.js (**124,534.6 req/s**).
+- **Unique-request-ID `http_ka_varied`:** **572,503.0 req/s** (**1.09x** C `epoll` **523,625.2 req/s** and **1.19x** Rust **480,357.1 req/s**), ahead of Erlang (**216,863.8**), Go (**196,525.1**), and Node.js (**113,305.9 req/s**).
 
 ### ACR vs. Stock OS Threads & Scale
 
