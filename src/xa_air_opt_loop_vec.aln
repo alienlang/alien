@@ -9,7 +9,7 @@
 ;;;   2. `i64-vec` integer reductions (`+`, `xor`, `and`, `or`, 2-wide `v2i64`), supporting both direct unboxed `i64`
 ;;;      loops and user-level `i64-vec-ref` loops with branchless 61-bit fixnum range tracking (`v_ovf`) for exact trap parity.
 ;;;   3. Elementwise contiguous maps (`f64-vec` add/sub/mul/div/sqrt/axpy and fused arithmetic, 2-wide `v2f64`,
-;;;      `u8-vec` xor/and/or 16-wide `v16i8`,
+;;;      `u8-vec` xor/and/or including scalar broadcasts and masked wrapping add 16-wide `v16i8`,
 ;;;      `i64-vec` add/sub/xor/and/or 2-wide `v2i64`) whose single store runs on every iteration (a store under an
 ;;;      in-loop condition stays scalar) and whose other blocks make no call (only the stored container's own setter
 ;;;      slow path behind guards the vector loop proves is exempt), guarded in the preheader by runtime writability
@@ -18,10 +18,11 @@
 ;;;   4-5. `i32-vec` sum / exact dot-product reductions and `min`/`max` reductions (4-wide `v4i32`, `v4f32`, 2-wide).
 ;;;   6. Min/max tree maps (clamps, scalar-broadcast and elementwise min/max over `i32`/`f32`/`f64`, section 5b).
 ;;; Every target lowers the emitted `v.*` ops (x86-64 SSE2/AVX2, AArch64 NEON, wasm32 SIMD128). A family 3 map whose
-;;; lane op has an exact AVX2 form (`f64` add/sub/mul/div/axpy, `f32` add/mul, `i64` add/xor/or, `i32` and `u8` xor/or,
-;;; xa-air-opt-lv-map-wide) also gets an x86-64 256-bit arm (`(vec f64 4)`, `(vec f32 8)`, `(vec i64 4)`, `(vec i32 8)`,
-;;; `(vec i8 32)`) behind an `lv-avx2` CPU select (section 0b, xa-air-opt-lv-emit-map-dual), which every other backend
-;;; strips back to the 128-bit loop.
+;;; lane op has an exact 256-bit form (`f64` add/sub/mul/div/axpy, `f32` add/mul, `i64` add/xor/or, `i32` and `u8` xor/or,
+;;; xa-air-opt-lv-map-wide) also gets a 256-bit arm (`(vec f64 4)`, `(vec f32 8)`, `(vec i64 4)`, `(vec i32 8)`,
+;;; `(vec i8 32)`) behind an `lv-avx2` select (section 0b, xa-air-opt-lv-emit-map-dual), which AArch64 statically
+;;; legalizes into an unconditional baseline ARMv8.0 2x128-bit NEON loop with paired `ldp`/`stp q`
+;;; (xa-be-a64-neon-w256-fn) and wasm32 strips back to the 128-bit loop.
 ;;; Loops no family here covers (source-unrolled two-latch loops, offset-indexed or deeper single-latch maps) go to
 ;;; the hot-path trace / SLP family of xa_air_opt_loop_slp.aln (xa-air-opt-lv-u-try, xa-air-opt-lv-s-try).
 ;;; Every vectorized main loop jumps to the untouched original scalar loop as its remainder epilogue so every trip
@@ -297,16 +298,18 @@
     (xa-air-opt-loop-emit (cdr r1) "lv_r2" "i64" rop (list (car r0) (car r1)) fx)))
 
 ;;; ============================================================================
-;;; 0b. AVX2 Dual-Width Arms (x86-64 256-bit loops behind a CPU select)
+;;; 0b. Dual-Width 256-bit Arms (x86-64 AVX2 and AArch64 2x128-bit NEON)
 ;;; ============================================================================
-;;; A map or SLP rewrite whose lanes also fit 256-bit vectors (`f64` SLP plans and maps, `f32` / `i64` / `i32` / `u8`
-;;; maps) emits two vector loops after its dispatch: an `lv-avx2` select block branches on `(l.cpu.has (sym avx2-fma))`
-;;; (x86-64: the cached `rt_has_avx2_fma` startup flag, AVX2 + FMA + OS-enabled YMM state) to a 256-bit loop, whose own
-;;; preheader holds its 256-bit broadcasts and whose header exits through a `v.zeroupper` block, or to the unchanged
-;;; 128-bit loop. Each lane of the vector ops used (`v.add`, `v.sub`, `v.mul`, `v.div`, `v.sqrt`, `v.xor`, `v.or`) is
-;;; exactly the scalar op at either width (no FMA contraction), so both arms and the scalar loop agree bit for bit. 256-bit vectors are x86-64 only: every other backend first statically rewrites each
-;;; select to its 128-bit target (xa-air-opt-lv-avx2-strip-fn), and the x86-64 backend does the same for a function
-;;; whose allocation would spill a 256-bit value (only register-resident YMM operands have a lowering).
+;;; A map or SLP rewrite whose lanes also fit 256-bit vectors (`f64`, `f32`, `i64`, `i32`, `u8`) emits two vector loops
+;;; after its dispatch: an `lv-avx2` select block branches on `(l.cpu.has (sym avx2-fma))` (x86-64: the cached
+;;; `rt_has_avx2_fma` startup flag, AVX2 + FMA + OS-enabled YMM state) to a 256-bit loop, whose own preheader holds its
+;;; 256-bit broadcasts and whose header exits through a `v.zeroupper` block, or to the unchanged 128-bit loop. Each lane
+;;; of the vector ops used (`v.add`, `v.sub`, `v.mul`, `v.div`, `v.sqrt`, `v.xor`, `v.or`) is exact at either width (no
+;;; FMA contraction), so both arms and the scalar loop agree bit for bit. On AArch64, `xa-be-a64-neon-w256-fn` statically
+;;; legalizes each dual-width arm into an unconditional baseline ARMv8.0 2x128-bit NEON loop (chaining into the 128-bit
+;;; tail arm when the trip bounds differ) with paired `ldp`/`stp q` (and `xa-be-a64-neon-f32-quiet-fn` preserves exact
+;;; `f32` `(qNaN, sNaN)` priority). `wasm32` rewrites each select to its 128-bit target (xa-air-opt-lv-avx2-strip-fn),
+;;; and x86-64 does the same when allocation would spill a 256-bit value.
 
 ;; Select block `sel-nm` of a dual-width rewrite: `(l.cpu.has (sym avx2-fma))` picks the 256-bit arm `t-nm` or the
 ;; 128-bit arm `f-nm`; marked `lv-avx2` for xa-air-opt-lv-avx2-strip-fn. Returns (blk . taken).
@@ -862,7 +865,10 @@
   (cond
     ((equal ety "i8")
      (let ((bo (xa-air-opt-lv-byte-op a kind 11 lp iv fx)))
-       (if (and (not (null bo)) (equal (cdr bo) tag-p)) (list 'vec (car bo)) nil)))
+       (cond
+         ((and (not (null bo)) (equal (cdr bo) tag-p)) (list 'vec (car bo)))
+         ((xa-air-opt-loop-inv-i64-p a lp fx) (list 'sc a tag-p))
+         (t nil))))
     ((equal ety "f32")
      (let ((b (xa-air-opt-lv-f32-load a lp iv fx)))
        (cond
@@ -907,6 +913,22 @@
                  (equal (xa-air-opt-loop-def-op f fx) "l.fmsub")))
       f nil)))
 
+;; Matches a masked wrapping byte add `((a + b) & 255)` (or tagged `& 2040`) for `u8-vec` maps: returns `('bin "v.add" l0 l1)` or nil.
+(def- xa-air-opt-lv-match-u8-add (op args tag-p lp iv fx)
+  (let* ((mask (if tag-p 2040 255))
+         (m1 (and (equal op "l.and") (fx= (xa-list-len args) 2) (equal (xa-air-opt-loop-imm (nth 1 args)) mask)))
+         (m0 (and (not m1) (equal op "l.and") (fx= (xa-list-len args) 2) (equal (xa-air-opt-loop-imm (nth 0 args)) mask)))
+         (in (cond (m1 (nth 0 args)) (m0 (nth 1 args)) (t nil)))
+         (ia (if (and (not (null in)) (equal (xa-air-opt-loop-def-op in fx) "l.add"))
+               (xa-air-opt-loop-def-args in fx) nil)))
+    (if (not (fx= (xa-list-len ia) 2))
+      nil
+      (let ((l0 (xa-air-opt-lv-map-leaf (nth 0 ia) "i8" "u8-vec" 1 tag-p lp iv fx))
+            (l1 (xa-air-opt-lv-map-leaf (nth 1 ia) "i8" "u8-vec" 1 tag-p lp iv fx)))
+        (if (and (not (null l0)) (not (null l1)) (or (eq (car l0) 'vec) (eq (car l1) 'vec)))
+          (list 'bin "v.add" l0 l1)
+          nil)))))
+
 ;; Matches an elementwise map expression tree: a binary op, unfused axpy, or an already fused ternary op.
 ;; A fused op comes from an explicit builtin or fast H2L contraction, never from an unfused vector expression.
 (def xa-air-opt-lv-map-expr (val ety kind (sc i64) lp iv fx)
@@ -928,6 +950,8 @@
             (or (equal ety "f64") (and (equal ety "f32") (or (not cv-p) fw)))
             (xa-air-opt-licm-var-p v0) (equal (xa-air-opt-licm-type-of (nth 1 v0) (vec-ref fx 2)) ety))
        (xa-air-opt-lv-map-fused op args ety kind sc lp iv fx))
+      ((and (equal ety "i8") tr-p (equal op "l.and") (not (null (xa-air-opt-lv-match-u8-add op args tag-p lp iv fx))))
+       (xa-air-opt-lv-match-u8-add op args tag-p lp iv fx))
       ((or (null vop) (not (fx= (xa-list-len args) 2))) nil)
       ((and (equal ety "i32") (equal op "l.mul") tag-p)
        (xa-air-opt-lv-match-i32-mul (nth 0 args) (nth 1 args) lp iv fx))
@@ -1083,7 +1107,7 @@
                  (expr (if (and (null e3) oinv (or pwf-ok (and inv-ok (fx= (car st) (vec-ref lp 3)))))
                          (xa-air-opt-lv-mmt-expr (nth 5 sargs) ety kind sc lp iv fx)
                          e3)))
-            (if (null expr)
+            (if (or (null expr) (xa-air-opt-list-has-eq-p (xa-air-opt-lv-expr-vecs expr) dstop))
               nil
               (vec ety kind sc lanes dstop didx pwf-idx expr))))))))
 
@@ -1380,6 +1404,19 @@
               (cge (xa-air-opt-loop-emit (cdr su) "lv_s1" "b1" "l.ge" (list (car su) (list 'imm-i lo)) fx))
               (cle (xa-air-opt-loop-emit (cdr cge) "lv_s2" "b1" "l.le" (list (car su) (list 'imm-i hi)) fx)))
          (list (car su) (cons (car cge) (cons (car cle) conds)) (cdr cle))))
+      ((equal ety "i8")
+       (let* ((tag-p (nth 1 sc-info))
+              (tl (if tag-p (xa-air-opt-loop-emit (cdr msc) "lv_tl" "i64" "l.and" (list (car msc) (list 'imm-i 7)) fx) nil))
+              (ct (if tag-p (xa-air-opt-loop-emit (cdr tl) "lv_tf" "b1" "l.eq" (list (car tl) (list 'imm-i 0)) fx) nil))
+              (su (if tag-p
+                    (xa-air-opt-loop-emit (cdr ct) "lv_su" "i64" "l.sar" (list (car msc) (list 'imm-i 3)) fx)
+                    msc))
+              (cs0 (if tag-p (cons (car ct) conds) conds))
+              (wrap-p (and (eq (car expr) 'bin) (equal (nth 1 expr) "v.add"))))
+         (if wrap-p
+           (list (car su) cs0 (cdr su))
+           (let ((cu (xa-air-opt-loop-emit (cdr su) "lv_s8" "b1" "l.ult" (list (car su) (list 'imm-i 256)) fx)))
+             (list (car su) (cons (car cu) cs0) (cdr cu))))))
       (t (list (car msc) conds (cdr msc))))))
 
 ;; Returns the `i32` overflow tracking kind for a map (`'add`, `'sub`, `'mul`), or nil when no overflow check is needed.
