@@ -252,36 +252,17 @@
            ((st !i64-vec) (fp5-put! (i64-vec-make 98 0) 93 u0 u1 u2 u3 u4)))
       (x25519-ladder (x25519-clamp-scalar k) (x25519-run st init) 254 0)))
 
-  ;; Extended Edwards doubling of (x=0, y=4, z=8, tt=12) (4S + 3M, plus T = E H when want-t).
-  (def- ed-dbl-prog ((want-t bool)) -> (list int)
-    (let ((x 0) (y 4) (z 8) (tt 12) (ta 28) (tb 32) (tc 36) (te 44) (tf 48) (tg 52) (th 56))
-      (append (list (w0 'sqr ta x 1) (w0 'sqr tb y 1) (w0 'sqr tc z 1) (w0 'add tc tc tc) (w0 'add th ta tb)
-                    (w0 'add te x y) (w0 'sqr te te 1) (w0 'sub te th te) (w0 'sub tg ta tb) (w0 'add tf tc tg)
-                    (w0 'mul x te tf) (w0 'mul y tg th) (w0 'mul z tf tg))
-              (if want-t (list (w0 'mul tt te th)) nil))))
+  ;; Fused extended Edwards doubling of (x=0, y=4, z=8, tt=12) repeated n times (plus T = E H when want-t).
+  (def- ed-dbl-prog ((n int) (want-t bool)) -> (list int)
+    (list (vm/ecc-w 0 'pdbl 0 0 n 0 (if want-t 1 0))))
 
-  ;; Shared tail of an addition: E = B - A, H = B + A, F = D -/+ C, G = D +/- C (signs swapped when neg), then
-  ;; X = E F, Y = G H, Z = F G and, when want-t, T = E H.
-  (def- ed-add-tail ((neg bool) (want-t bool)) -> (list int)
-    (let ((x 0) (y 4) (z 8) (tt 12) (ta 28) (tb 32) (tc 36) (td 40) (te 44) (tf 48) (tg 52) (th 56))
-      (append (list (w0 'sub te tb ta) (w0 'add th tb ta) (if neg (w0 'add tf td tc) (w0 'sub tf td tc))
-                    (if neg (w0 'sub tg td tc) (w0 'add tg td tc)) (w0 'mul x te tf) (w0 'mul y tg th)
-                    (w0 'mul z tf tg))
-              (if want-t (list (w0 'mul tt te th)) nil))))
+  ;; Fused mixed addition of Niels operand at lane q (neg lane = 8191 for +Q, 8190 for -Q, or lane index).
+  (def- ed-madd-prog ((q int) (neg-lane int) (want-t bool)) -> (list int)
+    (list (vm/ecc-w 0 'pmadd 0 q neg-lane 0 (if want-t 1 0))))
 
-  ;; Mixed addition of the Niels operand (y+x, y-x, 2dxy) in slots pp, qq, kk (affine, Z = 1), negated when neg.
-  (def- ed-madd-prog ((pp int) (qq int) (kk int) (neg bool)) -> (list int)
-    (let ((x 0) (y 4) (z 8) (tt 12) (ta 28) (tb 32) (tc 36) (td 40))
-      (append (list (w0 'sub ta y x) (w0 'add tb y x) (w0 'mul ta ta (if neg pp qq)) (w0 'mul tb tb (if neg qq pp))
-                    (w0 'mul tc tt kk) (w0 'add td z z))
-              (ed-add-tail neg t))))
-
-  ;; Addition of the cached operand (Y+X, Y-X, 2Z, 2dT) at lane base o (negated when neg).
+  ;; Fused addition of cached operand (Y+X, Y-X, 2Z, 2dT) at lane o (neg lane = 8191 for +Q, 8190 for -Q).
   (def- ed-addc-prog ((o int) (neg bool) (want-t bool)) -> (list int)
-    (let ((x 0) (y 4) (z 8) (tt 12) (ta 28) (tb 32) (tc 36) (td 40))
-      (append (list (w0 'sub ta y x) (w0 'add tb y x) (w0 'mul ta ta (if neg o (+ o 4)))
-                    (w0 'mul tb tb (if neg (+ o 4) o)) (w0 'mul tc tt (+ o 12)) (w0 'mul td z (+ o 8)))
-              (ed-add-tail neg want-t))))
+    (list (vm/ecc-w 0 'pmadd 0 o (if neg 8190 8191) 0 (if want-t 3 2))))
 
   ;; Store the cached form of (x y z tt) at lane base o (cd2 at lane 112).
   (def- ed-cache-prog ((o int)) -> (list int)
@@ -297,56 +278,52 @@
   (def- ed-variants ((name str) (n int) (f (fn (int) (list int)))) -> (list (pair sym (list int)))
     (ed-variants-loop name n f 0 nil))
 
-  ;; Fixed-base Ed25519 / X25519 field VM programs (signing, key generation): comb rows c<j> (masked lookup,
-  ;; signed by lane neg, mixed addition), four doublings and the two encodings. Data blocks: r0..r31 at 27*j
-  ;; (0..863), then one=864, cd=865, cd2=866, csm1=867.
+  ;; Comb pass steps j..31 for odd (par = 1) or even (par = 0) nibbles: masked lookup + fused Niels mixed add.
+  (def- ed-comb-pass ((j int) (par int)) -> (list int)
+    (if (= j 32) nil
+      (let ((di (+ (* 2 j) par)))
+        (cons (vm/ecc-w 0 'lookup 16 (* 27 j) (+ 120 di) 3 9)
+              (cons (vm/ecc-w 0 'pmadd 0 16 (+ 184 di) 0 (if (and (= par 0) (= j 31)) 0 1))
+                    (ed-comb-pass (+ j 1) par))))))
+
+  ;; Fixed-base Ed25519 / X25519 field VM programs (signing, key generation): single-call comb (32 odd rows,
+  ;; dbl4, 32 even rows) and the two encodings. Data blocks: r0..r31 at 27*j (0..863), then one=864..csm1=867.
   (def- ed-base-progs () -> (list (pair sym (list int)))
-    (let ((x 0) (y 4) (z 8) (p 16) (q 20) (k 24) (ta 28) (tb 32) (tc 36) (idx 60) (neg 61) (lim 62) (lim2 67)
-          (one 104) (b-one 864))
-      (append
-        (list (cons 'init (list (vm/ecc-w 0 'ldc one b-one 0 4 0) (w0 'ldc y b-one 0) (w0 'ldc z b-one 0)))
-              (cons 'dbl4 (append (ed-dbl-prog nil) (ed-dbl-prog nil) (ed-dbl-prog nil) (ed-dbl-prog t)))
-              (cons 'enc (append (fe-chain-prog 72 z tc 5 80)
-                                 (list (w0 'mul ta x tc) (w0 'mul tb y tc) (w0 'unpack lim ta 0) (w0 'unpack lim2 tb 0))))
-              (cons 'xb (append (list (w0 'add ta z y) (w0 'sub tb z y))
-                                (fe-chain-prog 72 tb tc 5 80)
-                                (list (w0 'mul tc tc ta) (w0 'unpack lim tc 0)))))
-        (ed-variants "c" 32 (lambda ((j int))
-                              (append (list (vm/ecc-w 0 'lookup p (* 27 j) idx 3 9)
-                                            (vm/ecc-w 0 'cswap neg p q 1 0) (w0 'cneg k k neg))
-                                      (ed-madd-prog p q k nil)))))))
+    (let ((x 0) (y 4) (z 8) (ta 28) (tb 32) (tc 36) (lim 62) (lim2 67) (one 104) (b-one 864))
+      (list (cons 'comb (append (list (vm/ecc-w 0 'ldc one b-one 0 4 0) (w0 'ldc y b-one 0) (w0 'ldc z b-one 0))
+                                (ed-comb-pass 0 1) (ed-dbl-prog 4 t) (ed-comb-pass 0 0)))
+            (cons 'enc (append (fe-chain-prog 72 z tc 5 80)
+                               (list (w0 'mul ta x tc) (w0 'mul tb y tc) (w0 'unpack lim ta 0) (w0 'unpack lim2 tb 0))))
+            (cons 'xb (append (list (w0 'add ta z y) (w0 'sub tb z y))
+                              (fe-chain-prog 72 tb tc 5 80)
+                              (list (w0 'mul tc tc ta) (w0 'unpack lim tc 0)))))))
 
   ;; Public-data Ed25519 verification programs (kept in their own string so fixed-base users never link them):
-  ;; doublings, decompression, the small-order test, the -A table and the Straus additions vb<2i+s> / va<2j+s>.
+  ;; decompression, the small-order test, the -A table and single-call Straus verification.
   ;; Data blocks: b0..b31 at 3*i (0..95), then one=96, cd=97, cd2=98, csm1=99.
   (def- ed-vfy-progs () -> (list (pair sym (list int)))
     (let ((x 0) (y 4) (z 8) (tt 12) (ta 28) (tb 32) (tc 36) (td 40) (te 44) (lim 62) (lim2 67) (one 104) (cd 108)
           (sm1 116) (rx 248) (ry 252) (u 256) (v 260) (w 264) (sx 268) (zz 300) (lim3 304) (b-one 96))
-      (append
-        (list (cons 'dbl (ed-dbl-prog nil)) (cons 'dblt (ed-dbl-prog t))
-              (cons 'dec (append (list (vm/ecc-w 0 'ldc one b-one 0 4 0) (w0 'pack ry lim2 0) (w0 'sqr w ry 1)
-                                       (w0 'sub u w one) (w0 'mul v w cd) (w0 'add v v one) (w0 'sqr ta v 1)
-                                       (w0 'mul ta ta v) (w0 'sqr tb ta 1) (w0 'mul tb tb v) (w0 'mul tb tb u))
-                                 (fe-chain-prog 72 tb tc 2 tb)
-                                 (list (w0 'mul td u ta) (w0 'mul rx td tc) (w0 'sqr te rx 1) (w0 'mul te te v)
-                                       (w0 'unpack lim te 0) (w0 'unpack lim2 u 0) (w0 'sub w zz u) (w0 'unpack lim3 w 0))))
-              (cons 'decx (list (w0 'unpack lim rx 0)))
-              (cons 'decsq (list (w0 'mul rx rx sm1) (w0 'unpack lim rx 0)))
-              (cons 'decneg (list (w0 'sub rx zz rx) (w0 'unpack lim rx 0)))
-              (cons 'so (append (list (w0 'pack x lim 0) (w0 'pack y lim2 0) (w0 'ldc z b-one 0))
-                                (ed-dbl-prog nil) (ed-dbl-prog nil) (ed-dbl-prog nil)
-                                (list (w0 'unpack lim x 0) (w0 'sub ta y z) (w0 'unpack lim2 ta 0))))
-              (cons 'atab (append (list (vm/ecc-w 0 'ldc one b-one 0 4 0) (w0 'pack ta lim 0) (w0 'pack y lim2 0)
-                                        (w0 'sub x zz ta) (w0 'ldc z b-one 0) (w0 'mul tt x y))
-                                  (ed-cache-prog 120) (list (vm/ecc-w 0 'copy sx x 0 4 0)) (ed-dbl-prog t)
-                                  (ed-cache-prog 284) (list (vm/ecc-w 0 'copy x sx 0 4 0)) (ed-atab-fill 1)))
-              (cons 'vid (list (w0 'copy x zz 0) (w0 'ldc y b-one 0) (w0 'ldc z b-one 0) (w0 'copy tt zz 0)))
-              (cons 'vfin (list (w0 'pack ta lim 0) (w0 'pack tb lim2 0) (w0 'mul tc ta z) (w0 'sub tc tc x)
-                                (w0 'unpack lim tc 0) (w0 'mul td tb z) (w0 'sub td td y) (w0 'unpack lim2 td 0))))
-        (ed-variants "vb" 64 (lambda ((i int))
-                               (cons (vm/ecc-w 0 'ldc 16 (* 3 (/ i 2)) 0 3 0)
-                                     (ed-madd-prog 16 20 24 (= (mod i 2) 1)))))
-        (ed-variants "va" 16 (lambda ((i int)) (ed-addc-prog (+ 120 (* 16 (/ i 2))) (= (mod i 2) 1) nil))))))
+      (list (cons 'dec (append (list (vm/ecc-w 0 'ldc one b-one 0 4 0) (w0 'pack ry lim2 0) (w0 'sqr w ry 1)
+                                     (w0 'sub u w one) (w0 'mul v w cd) (w0 'add v v one) (w0 'sqr ta v 1)
+                                     (w0 'mul ta ta v) (w0 'sqr tb ta 1) (w0 'mul tb tb v) (w0 'mul tb tb u))
+                               (fe-chain-prog 72 tb tc 2 tb)
+                               (list (w0 'mul td u ta) (w0 'mul rx td tc) (w0 'sqr te rx 1) (w0 'mul te te v)
+                                     (w0 'unpack lim te 0) (w0 'unpack lim2 u 0) (w0 'sub w zz u) (w0 'unpack lim3 w 0))))
+            (cons 'decx (list (w0 'unpack lim rx 0)))
+            (cons 'decsq (list (w0 'mul rx rx sm1) (w0 'unpack lim rx 0)))
+            (cons 'decneg (list (w0 'sub rx zz rx) (w0 'unpack lim rx 0)))
+            (cons 'so (append (list (w0 'copy x rx 0) (w0 'copy y ry 0) (w0 'ldc z b-one 0))
+                              (ed-dbl-prog 3 nil)
+                              (list (w0 'unpack lim x 0) (w0 'sub ta y z) (w0 'unpack lim2 ta 0))))
+            (cons 'vrun (append (list (vm/ecc-w 0 'ldc one b-one 0 4 0) (w0 'pack ta lim 0) (w0 'pack y lim2 0)
+                                      (w0 'sub x zz ta) (w0 'ldc z b-one 0) (w0 'mul tt x y))
+                                (ed-cache-prog 120) (list (vm/ecc-w 0 'copy sx x 0 4 0)) (ed-dbl-prog 1 t)
+                                (ed-cache-prog 284) (list (vm/ecc-w 0 'copy x sx 0 4 0)) (ed-atab-fill 1)
+                                (list (w0 'copy x zz 0) (w0 'ldc y b-one 0) (w0 'ldc z b-one 0) (w0 'copy tt zz 0)
+                                      (vm/ecc-w 0 'straus 310 0 566 0 0))))
+            (cons 'vfin (list (w0 'pack ta lim 0) (w0 'pack tb lim2 0) (w0 'mul tc ta z) (w0 'sub tc tc x)
+                              (w0 'unpack lim tc 0) (w0 'mul td tb z) (w0 'sub td td y) (w0 'unpack lim2 td 0))))))
 
   ;; -A table entries j..7: (x y z tt) += cached 2(-A), cache into lane 120 + 16 j.
   (def- ed-atab-fill ((j int)) -> (list int)
@@ -414,39 +391,28 @@
       `(let ((j# ,i))
          (i64-vec-ecc ,st ,(ed-str-of n0) (fx+ ,lo (fx* j# ,sz)) (fx+ ,lo (fx* (fx+ j# 1) ,sz))))))
 
-  ;; Recode a scalar below 2^255 into 64 signed radix-16 digits in [-8, 8) (the top digit in [0, 8]) with
-  ;; arithmetic carries only, so no step branches on a secret nibble.
-  (def- ed-comb-recode ((s str) (i i64) (carry i64) (e (!i64-vec 64))) -> (i64-vec 64)
-    (if (fx>= i 64) e
+  ;; Recode a scalar below 2^255 into 64 signed radix-16 digits and write (|d|, sign) directly into st[120..247]
+  ;; with arithmetic carries only (no secret branches or secret-indexed memory accesses).
+  (def- ed-comb-load ((s str) (i i64) (carry i64) (st !i64-vec)) -> !i64-vec
+    (if (fx>= i 64) st
       (let* ((mask (if (fx= i 63) 7 15))
              (v (fx+ (fxand (fxshr (byte s (fxshr i 1)) (fxshl (fxand i 1) 2)) mask) carry))
              (c (if (fx= i 63) 0 (fxshr (fx+ v 8) 4)))
-             ((e (!i64-vec 64)) (put e i (fx- v (fxshl c 4)))))
-        (ed-comb-recode s (fx+ i 1) c e))))
+             (dg (fx- v (fxshl c 4)))
+             (ng (fxxor (fxshr (fx+ dg 16) 4) 1))
+             ((st !i64-vec) (put (put st (fx+ 120 i) (fx- dg (fx* (fx* 2 ng) dg))) (fx+ 184 i) ng)))
+        (ed-comb-load s (fx+ i 1) c st))))
 
   ;; All-ones when a equals b (both in 0..15), else zero, without a branch. Kept as a Lean extraction root
   ;; (Field25519ExtractedProof.lean proves it exact), so `make verify-crypto-lean` needs it.
   (def- ct-eq-mask ((a i64) (b i64)) -> i64
     (fx- 0 (fxand (fxshr (fx- (fxxor a b) 1) 8) 1)))
 
-  ;; Add the comb entries of digits i, i+2, .. < 64 into the VM accumulator: the digit's magnitude and sign go to
-  ;; lanes idx / neg (branch-free), and the row program does the masked scan and the mixed addition.
-  (def- ed-comb-loop ((e (i64-vec 64)) (i i64) (st !i64-vec)) -> !i64-vec
-    (if (fx>= i 64) st
-      (let* ((dg (at e i))
-             (ng (fxxor (fxshr (fx+ dg 16) 4) 1))
-             ((st !i64-vec) (put (put st 60 (fx- dg (fx* (fx* 2 ng) dg))) 61 ng)))
-        (ed-comb-loop e (fx+ i 2) (ed-run-at st c (fxshr i 1))))))
-
-  ;; Constant-time fixed-base [s]B for a 32-byte scalar below 2^255 as a field VM state (x y z t at lanes 0..15).
+  ;; Constant-time fixed-base [s]B for a 32-byte scalar below 2^255 as a field VM state (single VM call).
   (def- ed-comb-mul ((s str)) -> !i64-vec
     (if (not (fx= (len s) 32))
       (error "Ed25519 comb scalar must be 32 bytes")
-      (let* ((e (ed-comb-recode s 0 0 (i64-vec-make 64 0)))
-             ((st !i64-vec) (ed-run (i64-vec-make 310 0) init))
-             ((st !i64-vec) (ed-comb-loop e 1 st))
-             ((st !i64-vec) (ed-run st dbl4)))
-        (ed-comb-loop e 0 st))))
+      (ed-run (ed-comb-load s 0 0 (i64-vec-make 256 0)) comb)))
 
   ;; Constant-time X25519 base-point multiplication (u = 9) via [clamp(k)]B and u = (Z + Y) / (Z - Y).
   (def x25519-base-raw ((k str)) -> str
@@ -490,8 +456,9 @@
   (def- ed-copy5 ((dst !i64-vec) (b i64) (src i64-vec) (a i64)) -> !i64-vec
     (fp5-put! dst b (at src a) (at src (fx+ a 1)) (at src (fx+ a 2)) (at src (fx+ a 3)) (at src (fx+ a 4))))
 
-  ;; Strictly decompress a 32-byte RFC 8032 point into ten canonical limbs (x, y), or nil on an invalid encoding.
-  (def- ed-decode ((s str)) -> (? i64-vec)
+  ;; Strictly decompress a 32-byte RFC 8032 point in-place on a VM state, returning (cons st 10-limb-pt) or nil.
+  ;; Leaves (rx, ry) in st so `ed-small-order-st` can check [8]P without allocating or re-packing.
+  (def- ed-decode-st ((s str)) -> (? (pair i64-vec i64-vec))
     (let* ((m 2251799813685247)
            (y0 (fxand (bytes-u56-at s 0) m))
            (y1 (fxand (fxshr (bytes-u56-at s 6) 3) m))
@@ -508,43 +475,43 @@
             ((null st) nil)
             ((and (ed-lanes-zero st 62) (fx= x-sign 1)) nil)
             (t (let (((st i64-vec) (if (fx= (fxand (at st 62) 1) x-sign) st (ed-run st decneg))))
-                 (fp5-put! (ed-copy5 (i64-vec-make 10 0) 0 st 62) 5 y0 y1 y2 y3 y4))))))))
+                 (cons st (fp5-put! (ed-copy5 (i64-vec-make 10 0) 0 st 62) 5 y0 y1 y2 y3 y4)))))))))
 
-  ;; True iff [8]P is the neutral element for decoded limbs pt (pure torsion point).
-  (def- ed-small-order ((pt i64-vec)) -> bool
-    (let (((q i64-vec) (ed-run (ed-copy5 (ed-copy5 (i64-vec-make 310 0) 62 pt 0) 67 pt 5) so)))
+  ;; True iff [8]P is the neutral element for the decoded point (rx, ry) already live in VM state st.
+  (def- ed-small-order-st ((st i64-vec)) -> bool
+    (let (((q i64-vec) (ed-run st so)))
       (and (ed-lanes-zero q 62) (ed-lanes-zero q 67))))
 
   ;; Classify a public 32-byte RFC 8032 point encoding as 'invalid, 'small-order, or 'valid.
   (def ed-point-status5 ((wire str)) -> sym
     (if (not (fx= (len wire) 32))
       'invalid
-      (let ((st (ed-decode wire)))
-        (cond ((null st) 'invalid) ((ed-small-order st) 'small-order) (t 'valid)))))
+      (let ((d (ed-decode-st wire)))
+        (cond ((null d) 'invalid) ((ed-small-order-st (car d)) 'small-order) (t 'valid)))))
 
   ;; Decode a 32-byte RFC 8032 point into ten limbs (x, y), returning nil if invalid or pure torsion.
   (def ed-decode-valid5 ((wire str)) -> (? i64-vec)
     (if (not (fx= (len wire) 32))
       nil
-      (let ((st (ed-decode wire)))
-        (if (or (null st) (ed-small-order st)) nil st))))
+      (let ((d (ed-decode-st wire)))
+        (if (or (null d) (ed-small-order-st (car d))) nil (cdr d)))))
 
-  ;; Write signed width-w NAF digits of (l0..l4) (radix 2^51, < 2^255) into naf[0..256), returning digit count.
+  ;; Write signed width-w NAF digits of (l0..l4) (radix 2^51, < 2^255) into naf[base..base+255].
   (def- ed-wnaf-loop ((l0 i64) (l1 i64) (l2 i64) (l3 i64) (l4 i64)
-                      (mask i64) (half i64) (full i64) (naf !i64-vec) (i i64)) -> (pair i64-vec i64)
+                      (mask i64) (half i64) (full i64) (naf !i64-vec) (base i64) (i i64)) -> !i64-vec
     (cond
-      ((fx= (fxor (fxor l0 l1) (fxor l2 (fxor l3 l4))) 0) (cons naf i))
+      ((fx= (fxor (fxor l0 l1) (fxor l2 (fxor l3 l4))) 0) naf)
       ((fx= (fxand l0 1) 0)
        (ed-wnaf-loop (fxor (fxshr l0 1) (fxshl (fxand l1 1) 50))
                      (fxor (fxshr l1 1) (fxshl (fxand l2 1) 50))
                      (fxor (fxshr l2 1) (fxshl (fxand l3 1) 50))
                      (fxor (fxshr l3 1) (fxshl (fxand l4 1) 50))
-                     (fxshr l4 1) mask half full naf (fx+ i 1)))
+                     (fxshr l4 1) mask half full naf base (fx+ i 1)))
       (t
        (let ((u (fxand l0 mask)))
          (if (fx>= u half)
            (let* ((m 2251799813685247)
-                  ((naf !i64-vec) (put naf i (fx- u full)))
+                  ((naf !i64-vec) (put naf (fx+ base i) (fx- u full)))
                   (t0 (fx+ l0 (fx- full u))) (c0 (fxshr t0 51)) (r0 (fxand t0 m))
                   (t1 (fx+ l1 c0)) (c1 (fxshr t1 51)) (r1 (fxand t1 m))
                   (t2 (fx+ l2 c1)) (c2 (fxshr t2 51)) (r2 (fxand t2 m))
@@ -554,17 +521,17 @@
                            (fxor (fxshr r1 1) (fxshl (fxand r2 1) 50))
                            (fxor (fxshr r2 1) (fxshl (fxand r3 1) 50))
                            (fxor (fxshr r3 1) (fxshl (fxand r4 1) 50))
-                           (fxshr r4 1) mask half full naf (fx+ i 1)))
-           (let* (((naf !i64-vec) (put naf i u))
+                           (fxshr r4 1) mask half full naf base (fx+ i 1)))
+           (let* (((naf !i64-vec) (put naf (fx+ base i) u))
                   (r0 (fx- l0 u)))
              (ed-wnaf-loop (fxor (fxshr r0 1) (fxshl (fxand l1 1) 50))
                            (fxor (fxshr l1 1) (fxshl (fxand l2 1) 50))
                            (fxor (fxshr l2 1) (fxshl (fxand l3 1) 50))
                            (fxor (fxshr l3 1) (fxshl (fxand l4 1) 50))
-                           (fxshr l4 1) mask half full naf (fx+ i 1))))))))
+                           (fxshr l4 1) mask half full naf base (fx+ i 1))))))))
 
-  ;; Compute width-w signed NAF of a 32-byte public scalar < 2^255; returns (cons naf-vec top).
-  (def- ed-wnaf ((s str) (w i64)) -> (pair i64-vec i64)
+  ;; Write width-w signed NAF of a 32-byte public scalar < 2^255 directly into st[base..base+255].
+  (def- ed-wnaf-into ((st !i64-vec) (base i64) (s str) (w i64)) -> !i64-vec
     (let* ((m 2251799813685247)
            (l0 (fxand (bytes-u56-at s 0) m))
            (l1 (fxand (fxshr (bytes-u56-at s 6) 3) m))
@@ -572,21 +539,7 @@
            (l3 (fxand (fxshr (bytes-u56-at s 19) 1) m))
            (l4 (fxand (fxshr (bytes-u56-at s 25) 4) m))
            (full (fxshl 1 w)))
-      (ed-wnaf-loop l0 l1 l2 l3 l4 (fx- full 1) (fxshr full 1) full (i64-vec-make 256 0) 0)))
-
-
-  ;; Joint Straus / Shamir double-scalar loop computing [S]B + [k](-A) on the VM accumulator (public digits select
-  ;; the program variants; a doubling keeps T only when an addition follows).
-  (def- ed-straus ((st !i64-vec) (ns i64-vec) (nk i64-vec) (i i64) (first bool)) -> !i64-vec
-    (if (fx< i 0) st
-      (let* ((ds (at ns i))
-             (dk (at nk i))
-             (has-s (not (fx= ds 0)))
-             (has-k (not (fx= dk 0)))
-             ((st !i64-vec) (cond (first st) ((or has-s has-k) (ed-run st dblt)) (t (ed-run st dbl))))
-             ((st !i64-vec) (if has-s (ed-run-at st vb (fx+ (fx* 2 (fxshr (if (fx< ds 0) (fx- 0 ds) ds) 1)) (if (fx< ds 0) 1 0))) st))
-             ((st !i64-vec) (if has-k (ed-run-at st va (fx+ (fx* 2 (fxshr (if (fx< dk 0) (fx- 0 dk) dk) 1)) (if (fx< dk 0) 1 0))) st)))
-        (ed-straus st ns nk (fx- i 1) nil))))
+      (ed-wnaf-loop l0 l1 l2 l3 l4 (fx- full 1) (fxshr full 1) full st base 0)))
 
   ;; True when both limb areas of the final verification state are zero (X = x_R Z and Y = y_R Z).
   (def- ed-final-ok ((st i64-vec)) -> bool (and (ed-lanes-zero st 62) (ed-lanes-zero st 67)))
@@ -594,11 +547,8 @@
   ;; Variable-time Ed25519 equation check [S]B - [k]A == R for decoded limb points r-pt, a-pt (ten limbs x, y).
   ;; Caller owns S < L, SHA-512 challenge k mod L, and non-torsion decoding of R and A.
   (def ed-verify-flat5 ((r-pt i64-vec) (a-pt i64-vec) (s-bytes str) (k-bytes str)) -> bool
-    (let* ((ns (ed-wnaf s-bytes 7))
-           (nk (ed-wnaf k-bytes 5))
-           (top (if (fx> (cdr ns) (cdr nk)) (cdr ns) (cdr nk)))
-           ((st !i64-vec) (ed-copy5 (ed-copy5 (i64-vec-make 310 0) 62 a-pt 0) 67 a-pt 5))
-           ((st !i64-vec) (ed-run (ed-run st atab) vid))
-           ((st !i64-vec) (ed-straus st (car ns) (car nk) (fx- top 1) t))
+    (let* (((st !i64-vec) (ed-copy5 (ed-copy5 (i64-vec-make 824 0) 62 a-pt 0) 67 a-pt 5))
+           ((st !i64-vec) (ed-wnaf-into (ed-wnaf-into st 310 s-bytes 7) 566 k-bytes 5))
+           ((st !i64-vec) (ed-run st vrun))
            ((st !i64-vec) (ed-run (ed-copy5 (ed-copy5 st 62 r-pt 0) 67 r-pt 5) vfin)))
       (ed-final-ok st))))
