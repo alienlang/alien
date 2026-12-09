@@ -1,32 +1,55 @@
-;;; RFC 9649 canonical prefix codes and checked LSB-first bit reads for VP8L.
+;;; RFC 9649 canonical prefix codes, adaptive two-level packed LUTs, and checked LSB-first bit reads for VP8L.
 
 (module webp_huffman
-  (export BitInput make-bitinput bitinput-data bitinput-end Huff huff-single huff-lut
-          read-bits read-symbol read-tree span-bits)
+  (export BitInput make-bitinput bitinput-data bitinput-end
+          Huff huff-single huff-root-bits huff-mask huff-table huff-lut
+          TreeBudgetRes treebudgetres-huff treebudgetres-next treebudgetres-rem
+          read-bits read-symbol read-tree read-tree-budget span-bits)
   (import result :as res)
 
-  ;; Half-open payload in absolute bit offsets; byte-aligned end excludes RIFF padding.
-  (struct BitInput (data str) (end i64))
+  ;; Half-open payload in absolute bit offsets; constructor clamps end to [0, len(data) << 3].
+  (data BitInput (MkBitInput (data str) (end i64)))
 
-  ;; A zero-bit singleton or a compact canonical tree with a 9-bit flat LSB lookup table.
-  (struct Huff (single i64) (lut i32-vec) (levels i64-vec) (symbols i32-vec) (width i64))
+  ;; Returns the backing byte string of BitInput.
+  (def bitinput-data ((in BitInput)) -> str
+    (match in ((MkBitInput d _) d)))
+
+  ;; Returns the clamped bit-end offset of BitInput.
+  (def bitinput-end ((in BitInput)) -> i64
+    (match in ((MkBitInput _ e) e)))
+
+  ;; Constructs a validated BitInput clamping end to [0, len(data) << 3].
+  (def make-bitinput ((data str) (end i64)) -> BitInput
+    (let* ((maxb (fxshl (len data) 3))
+           (ce (cond ((fx< end 0) 0) ((fx> end maxb) maxb) (t end))))
+      (MkBitInput data ce)))
+
+  ;; Adaptive two-level packed canonical table (root-bits = min(10, max_len), private constructor).
+  ;; Primary leaf (len in 1..root-bits): (sym << 4) | len (low 4 bits > 0).
+  ;; Primary link (len > 10, root-bits == 10): (sub-off << 8) | (sub-bits << 4) (low 4 bits == 0).
+  ;; Secondary leaf (len in 11..15): (sym << 4) | (len - 10).
+  (struct Huff (single i64) (root-bits i64) (mask i64) (table i32-vec))
+
+  ;; Result of budgeted tree parsing: parsed Huff, next bit cursor, and remaining decoding-LUT entry budget.
+  (struct TreeBudgetRes (huff Huff) (next i64) (rem i64))
 
   ;; Reports available bits without rounding into a later chunk.
   (def span-bits ((in BitInput) (p i64)) -> i64
     (fx- (bitinput-end in) p))
 
-  ;; Slow checked bit read for the final three bytes of a chunk where a 32-bit word load would cross end.
+  ;; Slow checked bit read for the final bytes of a chunk where a 32-bit word load would cross end.
   (def- read-bits-tail ((s str) (p i64) (n i64)) -> i64
     (let* ((o (fxshr p 3)) (k (fxand p 7)) (needed (fx+ k n))
-           (word (fxor (byte s o) (fxor (if (fx> needed 8) (fxshl (byte s (fx+ o 1)) 8) 0)
-                    (fxor (if (fx> needed 16) (fxshl (byte s (fx+ o 2)) 16) 0)
-                          (if (fx> needed 24) (fxshl (byte s (fx+ o 3)) 24) 0))))))
+           (word (fxor (byte s o)
+                       (fxor (if (fx> needed 8) (fxshl (byte s (fx+ o 1)) 8) 0)
+                             (fxor (if (fx> needed 16) (fxshl (byte s (fx+ o 2)) 16) 0)
+                                   (if (fx> needed 24) (fxshl (byte s (fx+ o 3)) 24) 0))))))
       (fxand (fxshr word k) (fx- (fxshl 1 n) 1))))
 
-  ;; Reads up to 24 little-endian bits, returning -1 on truncation.
+  ;; Reads 0..24 little-endian bits, returning -1 on out-of-range n, negative p, or truncation.
   (def read-bits ((in BitInput) (p i64) (n i64)) -> i64
     (cond
-      ((or (fx< p 0) (fx> n (span-bits in p))) -1)
+      ((or (fx< p 0) (fx< n 0) (fx> n 24) (fx> n (span-bits in p))) -1)
       ((fx= n 0) 0)
       (t
        (let* ((s (bitinput-data in)) (o (fxshr p 3)) (byte-end (fxshr (bitinput-end in) 3)))
@@ -34,38 +57,58 @@
            (fxand (fxshr (bytes-u32-at s o) (fxand p 7)) (fx- (fxshl 1 n) 1))
            (read-bits-tail s p n))))))
 
-  ;; Searches canonical groups by growing the MSB-first code from bits read in stream order.
-  (def- match-code ((h Huff) (word i64) (p i64) (limit i64) (depth i64) (code i64)) -> i64
-    (if (fx> depth limit) -1
-      (let* ((meta (i64-vec-ref (huff-levels h) depth))
-             (v (fxor (fxshl code 1) (fxand word 1)))
-             (diff (fx- v (fxand meta 65535)))
-             (count (fxand (fxshr meta 16) 4095)))
-        (if (and (fx>= diff 0) (fx< diff count))
-          (fxor (fxshl (fx+ p depth) 12) (i32-vec-ref (huff-symbols h) (fx+ (fxshr meta 28) diff)))
-          (match-code h (fxshr word 1) p limit (fx+ depth 1) v)))))
-
   ;; Returns (new bit offset << 12) | symbol, or -1 on an invalid or truncated code.
+  ;; Preserves exact RFC 9649 singleton-at-EOF ordering: p < 0 or p > end rejected; singleton succeeds at p == end.
   (def read-symbol ((in BitInput) (p i64) (h Huff)) -> i64
-    (if (fx< p 0) -1
-      (let ((one (huff-single h)))
-        (if (fx>= one 0) (fxor (fxshl p 12) one)
-          (let ((available (span-bits in p)))
-            (if (fx<= available 0) -1
-              (let* ((s (bitinput-data in)) (o (fxshr p 3)) (byte-end (fxshr (bitinput-end in) 3))
-                     (word (if (fx<= (fx+ o 4) byte-end)
-                             (fxshr (bytes-u32-at s o) (fxand p 7))
-                             (read-bits-tail s p (if (fx< available 15) available 15))))
-                     (entry (i32-vec-ref (huff-lut h) (fxand word 511)))
-                     (nb (fxand entry 15)))
-                (cond
-                  ((fx> nb 0) (if (fx<= nb available) (fxor (fxshl (fx+ p nb) 12) (fxshr entry 4)) -1))
-                  (t (let* ((width (huff-width h)) (k (if (fx< available width) available width)))
-                       (match-code h word p k 1 0)))))))))))
+    (let ((end (bitinput-end in)))
+      (if (or (fx< p 0) (fx> p end))
+        -1
+        (let ((one (huff-single h)))
+          (if (fx>= one 0)
+            (fxor (fxshl p 12) one)
+            (let ((available (fx- end p)))
+              (if (fx<= available 0)
+                -1
+                (let* ((s (bitinput-data in))
+                       (o (fxshr p 3))
+                       (byte-end (fxshr end 3))
+                       (word (if (fx<= (fx+ o 4) byte-end)
+                               (fxshr (bytes-u32-at s o) (fxand p 7))
+                               (read-bits-tail s p (if (fx< available 15) available 15))))
+                       (tab (huff-table h))
+                       (e (i32-vec-ref tab (fxand word (huff-mask h))))
+                       (nb (fxand e 15)))
+                  (cond
+                    ((fx> nb 0)
+                     (if (fx<= nb available) (fxor (fxshl (fx+ p nb) 12) (fxshr e 4)) -1))
+                    ((fx<= available 10) -1)
+                    (t
+                     (let* ((sb (fxand (fxshr e 4) 15))
+                            (soff (fxshr e 8))
+                            (idx2 (fxand (fxshr word 10) (fx- (fxshl 1 sb) 1)))
+                            (e2 (i32-vec-ref tab (fx+ soff idx2)))
+                            (tot (fx+ 10 (fxand e2 15))))
+                       (if (fx<= tot available) (fxor (fxshl (fx+ p tot) 12) (fxshr e2 4)) -1))))))))))))
+
+  ;; Builds 512-entry 9-bit flat compatibility LUT view for external callers of huff-lut (zero cost in decoder).
+  (def- compat-lut-fill ((tab i32-vec) (mask i64) (i i64) (out !i32-vec)) -> i32-vec
+    (if (fx>= i 512)
+      out
+      (let* ((e (i32-vec-ref tab (fxand i mask)))
+             (nb (fxand e 15))
+             (v (if (and (fx> nb 0) (fx<= nb 9)) e 0)))
+        (compat-lut-fill tab mask (fx+ i 1) (i32-vec-set out i v)))))
+
+  ;; Backward-compatible 9-bit flat LUT accessor (empty i32-vec for singletons, 512-entry view for non-singletons).
+  (def huff-lut ((h Huff)) -> i32-vec
+    (if (fx>= (huff-single h) 0)
+      (i32-vec-make 0 0)
+      (compat-lut-fill (huff-table h) (huff-mask h) 0 (i32-vec-make 512 0))))
 
   ;; Counts symbols by nonzero code length in one pass.
   (def- lengths-hist ((lengths u8-vec) (i i64) (n i64) (counts !i64-vec)) -> i64-vec
-    (if (fx= i n) counts
+    (if (fx= i n)
+      counts
       (let ((k (u8-vec-ref lengths i)))
         (lengths-hist lengths (fx+ i 1) n (i64-vec-set counts k (fx+ (i64-vec-ref counts k) 1))))))
 
@@ -73,121 +116,226 @@
   (def- sole ((lengths u8-vec) (i i64)) -> i64
     (if (fx= (u8-vec-ref lengths i) 0) (sole lengths (fx+ i 1)) i))
 
-  ;; Makes a compact canonical lookup record (including degenerate trees used by valid VP8L encoders).
+  ;; Makes a zero-bit singleton Huff without allocating any lookup table.
   (def- single ((sym0 i64)) -> Huff
-    (make-huff sym0 (i32-vec-make 0 0) (i64-vec-make 0 0) (i32-vec-make 0 0) 0))
+    (make-huff sym0 0 0 (i32-vec-make 0 0)))
 
   ;; Reverses the low k bits of a canonical MSB-first code to LSB-first lookup order.
   (def- rev-bits ((v i64) (k i64) (acc i64)) -> i64
     (if (fx= k 0) acc (rev-bits (fxshr v 1) (fx- k 1) (fxor (fxshl acc 1) (fxand v 1)))))
 
-  ;; Replicates one short code across all 9-bit LUT slots sharing its LSB prefix.
-  (def- fill-lut ((lut !i32-vec) (idx i64) (step i64) (val i64)) -> !i32-vec
-    (if (fx>= idx 512) lut (fill-lut (i32-vec-set lut idx val) (fx+ idx step) step val)))
+  ;; Replicates one code entry across [idx, lim) with stride step inside affine lut.
+  (def- fill-stride ((lut !i32-vec) (idx i64) (lim i64) (step i64) (val i64)) -> !i32-vec
+    (if (fx>= idx lim) lut (fill-stride (i32-vec-set lut idx val) (fx+ idx step) lim step val)))
 
-  ;; Populates the 9-bit flat lookup table from validated canonical levels and sorted symbols.
-  (def- build-lut ((levels i64-vec) (syms i32-vec) (len0 i64) (i i64) (cnt i64) (code i64) (off i64)
-                   (lut !i32-vec)) -> i32-vec
+  ;; Sorts nonzero symbols by canonical bit length into out[0..off).
+  (def- sort-syms ((lens u8-vec) (i i64) (n i64) (meta i64-vec) (used !i64-vec) (out !i32-vec)) -> i32-vec
+    (if (fx= i n)
+      out
+      (let* ((k (u8-vec-ref lens i)) (v (i64-vec-ref used k)))
+        (if (fx= k 0)
+          (sort-syms lens (fx+ i 1) n meta used out)
+          (sort-syms lens (fx+ i 1) n meta (i64-vec-set used k (fx+ v 1))
+                     (i32-vec-set out (fx+ (fxshr (i64-vec-ref meta k) 28) v) i))))))
+
+  ;; Computes max secondary bit width (1..5) per 10-bit prefix across canonical lengths 11..15.
+  (def- scan-sec-widths ((levels i64-vec) (len0 i64) (i i64) (cnt i64) (code i64) (sb !u8-vec)) -> u8-vec
     (cond
-      ((fx> len0 9) lut)
+      ((fx> len0 15) sb)
       ((fx= i cnt)
-       (if (fx= len0 9) lut
+       (if (fx= len0 15)
+         sb
          (let* ((nl (fx+ len0 1)) (meta (i64-vec-ref levels nl)))
-           (build-lut levels syms nl 0 (fxand (fxshr meta 16) 4095) (fxand meta 65535) (fxshr meta 28) lut))))
+           (scan-sec-widths levels nl 0 (fxand (fxshr meta 16) 4095) (fxand meta 65535) sb))))
+      (t (let* ((pfx (fxand (rev-bits (fx+ code i) len0 0) 1023))
+                (need (fx- len0 10))
+                (cur (u8-vec-ref sb pfx))
+                ((sb1 !u8-vec) (if (fx> need cur) (u8-vec-set sb pfx need) sb)))
+           (scan-sec-widths levels len0 (fx+ i 1) cnt code sb1)))))
+
+  ;; Sums exact secondary table entries required by sec-bits[0..1024).
+  (def- sum-sec-entries ((sb u8-vec) (i i64) (acc i64)) -> i64
+    (if (fx>= i 1024)
+      acc
+      (let ((k (u8-vec-ref sb i)))
+        (sum-sec-entries sb (fx+ i 1) (if (fx> k 0) (fx+ acc (fxshl 1 k)) acc)))))
+
+  ;; Writes primary links (sub-off << 8) | (sub-bits << 4) for every prefix pfx with sec-bits[pfx] > 0.
+  (def- assign-sec-links ((sb u8-vec) (i i64) (off i64) (lut !i32-vec)) -> !i32-vec
+    (if (fx>= i 1024)
+      lut
+      (let ((k (u8-vec-ref sb i)))
+        (if (fx= k 0)
+          (assign-sec-links sb (fx+ i 1) off lut)
+          (let (((l1 !i32-vec) (i32-vec-set lut i (fxor (fxshl off 8) (fxshl k 4)))))
+            (assign-sec-links sb (fx+ i 1) (fx+ off (fxshl 1 k)) l1))))))
+
+  ;; Populates primary leaf entries (lengths 1..root-bits) in lut[0..root-size).
+  (def- fill-primary ((levels i64-vec) (syms i32-vec) (root-bits i64) (root-size i64)
+                      (len0 i64) (i i64) (cnt i64) (code i64) (off i64) (lut !i32-vec)) -> !i32-vec
+    (cond
+      ((fx> len0 root-bits) lut)
+      ((fx= i cnt)
+       (if (fx= len0 root-bits)
+         lut
+         (let* ((nl (fx+ len0 1)) (meta (i64-vec-ref levels nl)))
+           (fill-primary levels syms root-bits root-size nl 0
+                         (fxand (fxshr meta 16) 4095) (fxand meta 65535) (fxshr meta 28) lut))))
       (t (let* ((sym0 (i32-vec-ref syms (fx+ off i)))
                 (val (fxor (fxshl sym0 4) len0))
                 (rev (rev-bits (fx+ code i) len0 0)))
-           (build-lut levels syms len0 (fx+ i 1) cnt code off (fill-lut lut rev (fxshl 1 len0) val))))))
+           (fill-primary levels syms root-bits root-size len0 (fx+ i 1) cnt code off
+                         (fill-stride lut rev root-size (fxshl 1 len0) val))))))
 
-  ;; Allocates a symbol only after establishing its checked destination inside the complete tree.
-  (def- sorted ((lens u8-vec) (i i64) (n i64) (meta i64-vec) (used !i64-vec) (out !i32-vec)) -> i32-vec
-    (if (fx= i n) out
-      (let* ((k (u8-vec-ref lens i)) (v (i64-vec-ref used k)))
-        (if (fx= k 0) (sorted lens (fx+ i 1) n meta used out)
-          (sorted lens (fx+ i 1) n meta (i64-vec-set used k (fx+ v 1))
-                  (i32-vec-set out (fx+ (fxshr (i64-vec-ref meta k) 28) v) i))))))
+  ;; Populates secondary leaf entries (lengths 11..15) inside disjoint subtables lut[1024..total).
+  (def- fill-secondary ((levels i64-vec) (syms i32-vec) (len0 i64) (i i64) (cnt i64)
+                        (code i64) (off i64) (lut !i32-vec)) -> !i32-vec
+    (cond
+      ((fx> len0 15) lut)
+      ((fx= i cnt)
+       (if (fx= len0 15)
+         lut
+         (let* ((nl (fx+ len0 1)) (meta (i64-vec-ref levels nl)))
+           (fill-secondary levels syms nl 0 (fxand (fxshr meta 16) 4095) (fxand meta 65535) (fxshr meta 28) lut))))
+      (t (let* ((sym0 (i32-vec-ref syms (fx+ off i)))
+                (rev (rev-bits (fx+ code i) len0 0))
+                (link (i32-vec-ref lut (fxand rev 1023)))
+                (soff (fxshr link 8))
+                (sbits (fxand (fxshr link 4) 15))
+                (nb2 (fx- len0 10))
+                (val (fxor (fxshl sym0 4) nb2))
+                (start (fx+ soff (fxshr rev 10)))
+                (lim (fx+ soff (fxshl 1 sbits))))
+           (fill-secondary levels syms len0 (fx+ i 1) cnt code off
+                           (fill-stride lut start lim (fxshl 1 nb2) val))))))
 
-  ;; Validates the Kraft sum and constructs canonical code starts, symbol offsets, and 9-bit LUT.
-  (def- build-levels ((lens u8-vec) (counts i64-vec) (len0 i64) (first i64) (off i64) (last i64)
-                      (meta !i64-vec) (p i64)) -> (res/Result (pair Huff i64) str)
-    (if (fx= len0 16)
-      (if (not (fx= first 65536)) (res/Err "webp: incomplete Huffman tree")
-        (let* ((levels meta) (syms (sorted lens 0 (u8-vec-len lens) levels (i64-vec-make 16 0) (i32-vec-make off 0)))
+  ;; Allocates and fills the exact adaptive two-level LUT after Kraft validation and budget check.
+  (def- materialize-lut ((lens u8-vec) (levels i64-vec) (total-syms i64) (max-len i64) (p i64)
+                         (rem-budget i64) (charge? bool)) -> (res/Result TreeBudgetRes str)
+    (let* ((rb (if (fx< max-len 10) max-len 10))
+           (rsz (fxshl 1 rb))
+           (has-sec (fx> max-len 10))
+           (m11 (if has-sec (i64-vec-ref levels 11) 0))
+           (sb (if has-sec
+                 (scan-sec-widths levels 11 0 (fxand (fxshr m11 16) 4095) (fxand m11 65535) (u8-vec-make 1024 0))
+                 (u8-vec-make 0 0)))
+           (total (if has-sec (fx+ 1024 (sum-sec-entries sb 0 0)) rsz)))
+      (if (and charge? (fx> total rem-budget))
+        (res/Err "webp: Huffman tables exceed memory limit")
+        (let* ((syms (sort-syms lens 0 (u8-vec-len lens) levels (i64-vec-make 16 0) (i32-vec-make total-syms 0)))
                (m1 (i64-vec-ref levels 1))
-               (lut (build-lut levels syms 1 0 (fxand (fxshr m1 16) 4095) (fxand m1 65535) (fxshr m1 28)
-                               (i32-vec-make 512 0))))
-          (res/Ok (cons (make-huff -1 lut levels syms last) p))))
-      (let* ((count (i64-vec-ref counts len0)) (next (fx+ first count)))
-        (if (fx> next (fxshl 1 len0)) (res/Err "webp: oversubscribed Huffman tree")
-          (build-levels lens counts (fx+ len0 1) (fxshl next 1) (fx+ off count) (if (fx= count 0) last len0)
-                        (i64-vec-set meta len0 (fxor first (fxor (fxshl count 16) (fxshl off 28)))) p)))))
+               ((lut0 !i32-vec) (i32-vec-make total 0))
+               ((lut1 !i32-vec) (fill-primary levels syms rb rsz 1 0
+                                              (fxand (fxshr m1 16) 4095) (fxand m1 65535) (fxshr m1 28) lut0))
+               ((lut2 !i32-vec) (if has-sec (assign-sec-links sb 0 1024 lut1) lut1))
+               (lut3 (if has-sec
+                       (fill-secondary levels syms 11 0
+                                       (fxand (fxshr m11 16) 4095) (fxand m11 65535) (fxshr m11 28) lut2)
+                       lut2))
+               (next-rem (if charge? (fx- rem-budget total) rem-budget)))
+          (res/Ok (make-treebudgetres (make-huff -1 rb (fx- rsz 1) lut3) p next-rem))))))
 
-  ;; Builds a complete canonical tree and handles a single leaf without consuming bits.
-  (def- build ((lens u8-vec) (p i64)) -> (res/Result (pair Huff i64) str)
-    (let* ((n (u8-vec-len lens)) (counts (lengths-hist lens 0 n (i64-vec-make 16 0)))
+  ;; Validates Kraft sum across lengths 1..15 before allocating any lookup table.
+  (def- build-levels ((lens u8-vec) (counts i64-vec) (len0 i64) (first i64) (off i64) (last i64)
+                      (meta !i64-vec) (p i64) (rem-budget i64) (charge? bool)) -> (res/Result TreeBudgetRes str)
+    (if (fx= len0 16)
+      (if (not (fx= first 65536))
+        (res/Err "webp: incomplete Huffman tree")
+        (materialize-lut lens meta off last p rem-budget charge?))
+      (let* ((count (i64-vec-ref counts len0)) (next (fx+ first count)))
+        (if (fx> next (fxshl 1 len0))
+          (res/Err "webp: oversubscribed Huffman tree")
+          (build-levels lens counts (fx+ len0 1) (fxshl next 1) (fx+ off count) (if (fx= count 0) last len0)
+                        (i64-vec-set meta len0 (fxor first (fxor (fxshl count 16) (fxshl off 28))))
+                        p rem-budget charge?)))))
+
+  ;; Builds a complete canonical tree (0 entries charged for singletons) under optional entry budget.
+  (def- build-budget ((lens u8-vec) (p i64) (rem-budget i64) (charge? bool)) -> (res/Result TreeBudgetRes str)
+    (let* ((n (u8-vec-len lens))
+           (counts (lengths-hist lens 0 n (i64-vec-make 16 0)))
            (nonzero (fx- n (i64-vec-ref counts 0))))
-      (cond ((fx= nonzero 0) (res/Err "webp: empty Huffman tree"))
-            ((fx= nonzero 1) (res/Ok (cons (single (sole lens 0)) p)))
-            (t (build-levels lens counts 1 0 0 0 (i64-vec-make 16 0) p)))))
+      (cond
+        ((fx= nonzero 0) (res/Err "webp: empty Huffman tree"))
+        ((fx= nonzero 1) (res/Ok (make-treebudgetres (single (sole lens 0)) p rem-budget)))
+        (t (build-levels lens counts 1 0 0 0 (i64-vec-make 16 0) p rem-budget charge?)))))
 
   ;; RFC 9649 code-length alphabet permutation.
   (def- length-order () -> str
     (cat (bytes-u64 361417177238082065) (bytes-u64 867798387104613904) (sub (bytes-u32 986637) 0 3)))
 
-  ;; Reads the lower-level alphabet after its entire bit span has been checked.
+  ;; Reads the lower-level code-length alphabet after its entire bit span has been checked.
   (def- read-length-alphabet ((in BitInput) (p i64) (i i64) (n i64) (order str) (out !u8-vec)) -> u8-vec
-    (if (fx= i n) out
+    (if (fx= i n)
+      out
       (read-length-alphabet in (fx+ p 3) (fx+ i 1) n order (u8-vec-set out (byte order i) (read-bits in p 3)))))
 
-  ;; Materializes an already bounded nonzero code-length repetition.
+  ;; Materializes an already bounded nonzero code-length repetition via R1 u8-vec-fill.
   (def- fill ((out !u8-vec) (i i64) (n i64) (v i64)) -> !u8-vec
-    (if (fx= n 0) out (fill (u8-vec-set out i v) (fx+ i 1) (fx- n 1) v)))
+    (if (fx<= n 0) out (u8-vec-fill out i n v)))
 
-  ;; Reads exactly the represented length tokens, expanding repeat codes only inside the alphabet.
+  ;; Reads represented length tokens, expanding repeat codes strictly inside the alphabet.
   (def- read-lengths ((in BitInput) (p i64) (cl Huff) (count i64) (i i64) (n i64) (prev i64)
-                      (out !u8-vec)) -> (res/Result (pair Huff i64) str)
-    (if (or (fx= i n) (fx= count 0)) (build out p)
+                      (out !u8-vec) (rem-budget i64)) -> (res/Result TreeBudgetRes str)
+    (if (or (fx= i n) (fx= count 0))
+      (build-budget out p rem-budget t)
       (let* ((x (read-symbol in p cl)) (k (fxand x 4095)) (q (fxshr x 12)))
         (cond
           ((fx< x 0) (res/Err "webp: truncated Huffman lengths"))
-          ((fx< k 16) (read-lengths in q cl (fx- count 1) (fx+ i 1) n (if (fx= k 0) prev k) (u8-vec-set out i k)))
+          ((fx< k 16)
+           (read-lengths in q cl (fx- count 1) (fx+ i 1) n (if (fx= k 0) prev k) (u8-vec-set out i k) rem-budget))
           (t (let* ((bits (cond ((fx= k 16) 2) ((fx= k 17) 3) (t 7)))
-                    (extra (read-bits in q bits)) (rep (fx+ extra (if (fx= k 18) 11 3))))
-               (if (or (fx< extra 0) (fx> rep (fx- n i))) (res/Err "webp: invalid Huffman repeat")
+                    (extra (read-bits in q bits))
+                    (rep (fx+ extra (if (fx= k 18) 11 3))))
+               (if (or (fx< extra 0) (fx> rep (fx- n i)))
+                 (res/Err "webp: invalid Huffman repeat")
                  (read-lengths in (fx+ q bits) cl (fx- count 1) (fx+ i rep) n prev
-                               (if (fx= k 16) (fill out i rep prev) out)))))))))
+                               (if (fx= k 16) (fill out i rep prev) out) rem-budget))))))))
 
   ;; Parses the optional token cap before allocating the target alphabet.
-  (def- normal-lengths ((in BitInput) (p i64) (cl Huff) (n i64)) -> (res/Result (pair Huff i64) str)
+  (def- normal-lengths ((in BitInput) (p i64) (cl Huff) (n i64) (rem-budget i64)) -> (res/Result TreeBudgetRes str)
     (let ((small (read-bits in p 1)) (q (fx+ p 1)))
       (cond
         ((fx< small 0) (res/Err "webp: truncated Huffman length cap"))
-        ((fx= small 0) (read-lengths in q cl n 0 n 8 (u8-vec-make n 0)))
-        (t (let* ((selector (read-bits in q 3)) (bits (fx+ 2 (fxshl selector 1)))
+        ((fx= small 0) (read-lengths in q cl n 0 n 8 (u8-vec-make n 0) rem-budget))
+        (t (let* ((selector (read-bits in q 3))
+                  (bits (fx+ 2 (fxshl selector 1)))
                   (cap (if (fx< selector 0) -1 (read-bits in (fx+ q 3) bits))))
-             (if (or (fx< cap 0) (fx> (fx+ cap 2) n)) (res/Err "webp: invalid Huffman length cap")
-               (read-lengths in (fx+ (fx+ q 3) bits) cl (fx+ cap 2) 0 n 8 (u8-vec-make n 0))))))))
+             (if (or (fx< cap 0) (fx> (fx+ cap 2) n))
+               (res/Err "webp: invalid Huffman length cap")
+               (read-lengths in (fx+ (fx+ q 3) bits) cl (fx+ cap 2) 0 n 8 (u8-vec-make n 0) rem-budget)))))))
 
-  ;; Reads a normal prefix code, using the code-length alphabet as an inner Huffman stream.
-  (def- normal-tree ((in BitInput) (p i64) (n i64)) -> (res/Result (pair Huff i64) str)
+  ;; Reads a normal prefix code; temporary 19-symbol code-length tree (<= 128 entries) is not charged to rem-budget.
+  (def- normal-tree ((in BitInput) (p i64) (n i64) (rem-budget i64)) -> (res/Result TreeBudgetRes str)
     (let* ((k (read-bits in p 4)) (count (fx+ k 4)) (q (fx+ p 4)) (end (fx+ q (fx* count 3))))
-      (if (or (fx< k 0) (fx< (span-bits in end) 0)) (res/Err "webp: truncated Huffman length alphabet")
-        (match (build (read-length-alphabet in q 0 count (length-order) (u8-vec-make 19 0)) end)
+      (if (or (fx< k 0) (fx< (span-bits in end) 0))
+        (res/Err "webp: truncated Huffman length alphabet")
+        (match (build-budget (read-length-alphabet in q 0 count (length-order) (u8-vec-make 19 0)) end 0 nil)
           ((res/Err e) (res/Err e))
-          ((res/Ok cl) (normal-lengths in end (car cl) n))))))
+          ((res/Ok cl) (normal-lengths in end (treebudgetres-huff cl) n rem-budget))))))
 
   ;; Reads one or two byte-valued simple symbols, sorting them canonically by symbol.
-  (def- simple-tree ((in BitInput) (p i64) (n i64)) -> (res/Result (pair Huff i64) str)
+  (def- simple-tree ((in BitInput) (p i64) (n i64) (rem-budget i64)) -> (res/Result TreeBudgetRes str)
     (let* ((flags (read-bits in p 2)) (bits (if (fx>= flags 2) 8 1)) (q (fx+ p 2))
            (a (read-bits in q bits)) (r (fx+ q bits)) (two (fx= (fxand flags 1) 1))
            (b (if two (read-bits in r 8) a)) (end (if two (fx+ r 8) r)))
-      (cond ((or (fx< flags 0) (fx< a 0) (fx< b 0) (fx>= a n) (fx>= b n)) (res/Err "webp: invalid simple Huffman tree"))
-            ((fx= a b) (res/Ok (cons (single a) end)))
-            (t (build (u8-vec-set (u8-vec-set (u8-vec-make n 0) a 1) b 1) end)))))
+      (cond
+        ((or (fx< flags 0) (fx< a 0) (fx< b 0) (fx>= a n) (fx>= b n)) (res/Err "webp: invalid simple Huffman tree"))
+        ((fx= a b) (res/Ok (make-treebudgetres (single a) end rem-budget)))
+        (t (build-budget (u8-vec-set (u8-vec-set (u8-vec-make n 0) a 1) b 1) end rem-budget t)))))
 
-  ;; Selects the simple or normal representation for a validated VP8L alphabet size.
+  ;; Reads a VP8L Huffman tree for validated alphabet size 1..2328 under pre-allocation entry budget rem-budget.
+  (def read-tree-budget ((in BitInput) (p i64) (n i64) (rem-budget i64)) -> (res/Result TreeBudgetRes str)
+    (cond
+      ((or (fx< n 1) (fx> n 2328)) (res/Err "webp: invalid Huffman alphabet size"))
+      ((fx< rem-budget 0) (res/Err "webp: Huffman tables exceed memory limit"))
+      (t (let ((k (read-bits in p 1)))
+           (cond
+             ((fx< k 0) (res/Err "webp: truncated Huffman tree"))
+             ((fx= k 0) (normal-tree in (fx+ p 1) n rem-budget))
+             (t (simple-tree in (fx+ p 1) n rem-budget)))))))
+
+  ;; Selects the simple or normal representation for a validated VP8L alphabet size (default 8,388,608 entry cap).
   (def read-tree ((in BitInput) (p i64) (n i64)) -> (res/Result (pair Huff i64) str)
-    (let ((k (read-bits in p 1)))
-      (cond ((fx< k 0) (res/Err "webp: truncated Huffman tree"))
-            ((fx= k 0) (normal-tree in (fx+ p 1) n))
-            (t (simple-tree in (fx+ p 1) n))))))
+    (match (read-tree-budget in p n 8388608)
+      ((res/Err e) (res/Err e))
+      ((res/Ok r) (res/Ok (cons (treebudgetres-huff r) (treebudgetres-next r)))))))

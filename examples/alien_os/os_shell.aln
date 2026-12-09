@@ -10,6 +10,7 @@
   (import os_kernel :as k)
   (import os_app_driver :as drv)
   (import os_apps :as apps)
+  (import os_capstone_demo :as cap)
 
   ;; Parse non-negative base-10 integer string `sv`, clamping safely to <= 10^12 to prevent fixnum overflow.
   (def- parse-uint-loop ((sv str) (i i64) (n i64) (acc i64) (defv i64)) -> i64
@@ -306,6 +307,7 @@
       (cond
         ((stringp q) (vec st q))
         ((and (equal cmd "reset") (fx= na 0)) (let ((st0 (k/os-boot))) (vec st0 "AlienOS rebooted to clean initial state.")))
+        ((or (equal cmd "capstone-boot") (equal cmd "cap")) (cap/os-cap-dispatch st cmd args))
         ((and (equal cmd "uam-demo") (fx= na 0)) (run-uam-demo st))
         ((and (equal cmd "run") (fx>= na 1)) (run-app st (car args) (cdr args)))
         ((and (equal cmd "tick") (fx<= na 1)) (cmd-tick st args na))
