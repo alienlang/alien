@@ -3418,6 +3418,20 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       sexp(
         al_sym("store-rel"),
         al_sym("i64"),
+        sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tc_eff_cap")),
+        int64_t{0},
+        int64_t{1024}
+      ),
+      sexp(
+        al_sym("store-rel"),
+        al_sym("i64"),
+        sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_glane_any")),
+        int64_t{0},
+        int64_t{0}
+      ),
+      sexp(
+        al_sym("store-rel"),
+        al_sym("i64"),
         sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_nur_grown")),
         int64_t{0},
         int64_t{0}

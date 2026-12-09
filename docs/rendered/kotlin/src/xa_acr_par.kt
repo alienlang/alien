@@ -346,12 +346,18 @@ private fun xaAcrParSpawnRoutines(): Any? {
                                                 listOf("store", "i64", listOf("i64->ptr", "act"), 24L, "srsp")
                                             )
                                         ),
-                                        listOf("xadd", "i64", listOf("i64->ptr", "w"), 56L, 1L),
                                         listOf("call-void", "rt_acr_tbl_insert", "act"),
                                         listOf(
                                             "let",
                                             listOf(listOf("wake_peer", "i64", 0L), listOf("need_wake", "i64", 0L)),
                                             listOf("call-void", "rt_spin_lock", "w"),
+                                            listOf(
+                                                "store",
+                                                "i64",
+                                                listOf("i64->ptr", "w"),
+                                                56L,
+                                                listOf("+", listOf("load", "i64", listOf("i64->ptr", "w"), 56L), 1L)
+                                            ),
                                             listOf("call-void", "rt_acr_runq_push_locked", "w", "act"),
                                             listOf(
                                                 "if",
