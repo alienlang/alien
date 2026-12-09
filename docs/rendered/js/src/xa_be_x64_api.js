@@ -2626,12 +2626,28 @@ function xaBeX64EmitFnBodySvTd(airLFn, raRes, locMap, vmap, fr, fnLblMap, dataMa
       : xaBeX64CollectFnArities(blks, 0n, xaAirVNblks(blks), fnLblMap, new Map())
   );
   const isrP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "isr");
+  const mvRetP = al_bool((xaBeX64RetGprCount(xaAirFnRets(airLFn), 0n) >= 2n));
   const irPeep = (
     al_truthy(isrP)
       ? irRaw
-      : xaBeX64PeepholeSv(irRaw, fr, hasSw, hasFpGet, cmod1, nth(2n, st3), coldFirst, callArM, svM)
+      : xaBeX64PeepholeSvEx(
+        irRaw,
+        fr,
+        hasSw,
+        hasFpGet,
+        cmod1,
+        nth(2n, st3),
+        coldFirst,
+        callArM,
+        svM,
+        mvRetP
+      )
   );
-  const irRcs = (al_truthy(isrP) ? irPeep : xaBeX64RemapCalleeSaved(irPeep, fr, cloSelfVids, hasFpGet, callArM));
+  const irRcs = (
+    al_truthy(isrP)
+      ? irPeep
+      : xaBeX64RemapCalleeSavedEx(irPeep, fr, cloSelfVids, hasFpGet, callArM, mvRetP)
+  );
   const irGcd = (
     al_truthy(isrP)
       ? xaBeX64TrimFrame(irRcs, fr)
@@ -3116,7 +3132,11 @@ function xaBeX64SvInitLoop(funcs, fnLblMap, svM, deps) {
     const fn = head(funcs);
     const blks = xaAirFnBlocks(fn);
     const flbl = xaBeX64FnLbl(xaAirFnName(fn), fnLblMap);
-    const sr = xaBeX64SvScanBlks(blks, 0n, xaAirVNblks(blks), fnLblMap, null);
+    const sr = (
+      al_truthy(xaAirIntFnRawMvP(fn))
+        ? cons(null, null)
+        : xaBeX64SvScanBlks(blks, 0n, xaAirVNblks(blks), fnLblMap, null)
+    );
     if (al_truthy(head(sr))) {
       return xaBeX64SvInitLoop(tail(funcs), fnLblMap, mapPut(svM, flbl, true), ((tail(sr) === null) ? deps : cons(cons(flbl, tail(sr)), deps)));
     } else {

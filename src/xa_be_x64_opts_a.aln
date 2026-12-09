@@ -1317,11 +1317,12 @@
 
 ;; Exact 17-bit (16 GPR + RFLAGS) backward liveness and dead-def/copy-retarget optimization over one function's IR,
 ;; stripping unreferenced local labels inline (preserving `cold-first`), fast-pathing single-block leaf functions,
+;; seeding `mv-ret-p` so `raw-mv` and multi-return `no-tc` functions keep `rdx`/`rcx`/`r8` live at `ret`,
 ;; and using pre-summarized O(1) block fixpoint sweeps for multi-block functions.
-(def xa-be-x64-liveness-opt-r2 (ir-list ref-m cold-first call-arity-m safe-slot-min)
+(def xa-be-x64-liveness-opt-r3 (ir-list ref-m cold-first call-arity-m safe-slot-min mv-ret-p)
   (if (null ir-list)
     ir-list
-    (let* ((sp (xa-be-x64-lv-split ir-list ref-m cold-first 0 nil nil nil nil nil (map)))
+    (let* ((sp (xa-be-x64-lv-split ir-list ref-m cold-first 0 nil nil nil mv-ret-p nil (map)))
            (blks-raw (nth 0 sp))
            (lbl-to-bid (nth 1 sp))
            (ret-mask (if (nth 2 sp) 61759 61497)))
@@ -1347,6 +1348,10 @@
              ir-list
              (let ((nz-m (if (fx> nb 1) (xa-be-x64-lv-nz-lbls blks 0 nb (map)) nil)))
                (xa-be-x64-lv-emit-blks blks (fx- nb 1) nb lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-m nil)))))))))
+
+;; Backwards-compatible 5-argument liveness pass entry point (`mv-ret-p` inferred from TC ops only).
+(def xa-be-x64-liveness-opt-r2 (ir-list ref-m cold-first call-arity-m safe-slot-min)
+  (xa-be-x64-liveness-opt-r3 ir-list ref-m cold-first call-arity-m safe-slot-min nil))
 
 ;; Backwards-compatible 4-argument liveness pass entry point (spill-cache promotion disabled).
 (def xa-be-x64-liveness-opt-ex (ir-list ref-m cold-first call-arity-m)

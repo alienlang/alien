@@ -2022,15 +2022,118 @@
                               (r13-contains (nth 2 r-extra) "verify-{...} summary lists non-prerequisite 'verify-retired'"))
                "sync-doc-extra catches retired non-prerequisite in brace summary"
                (cat (nth 1 r-extra) (nth 2 r-extra))))
+         (_cli-plist (write-file (cat repo "/docs/cli-and-tooling.md")
+                       (cat "# CLI\n\nMentions `verify-alpha`, `verify-beta`, `verify-gamma`.\n\n"
+                            "  - Runs all subsystem Make prerequisites before runner: `verify-alpha`, `verify-beta`.\n"
+                            "- **`make verify` (`verify-{alpha,beta,gamma}`):** synced\n")))
+         (r-plist (r13-exec (list runner script "--root" repo "--check")))
+         (_1b (r13-assert (and (fx= (nth 0 r-plist) 1)
+                               (r13-contains (nth 2 r-plist) "prerequisite list is missing Makefile verify prerequisite 'verify-gamma'"))
+                "sync-doc-extra catches missing verify prerequisite in prerequisite-list bullet"
+                (cat (nth 1 r-plist) (nth 2 r-plist))))
          (_cli-ok (write-file (cat repo "/docs/cli-and-tooling.md")
                     (cat "# CLI\n\nMentions `verify-alpha`, `verify-beta`, `verify-gamma`.\n\n"
+                         "  - Runs all subsystem Make prerequisites before runner: `verify-alpha`, `verify-beta`, and `verify-gamma`.\n"
                          "- **`make verify` (`verify-{alpha,beta,gamma}`):** synced\n"
                          "- Placeholder `make verify` `verify-{target}` is ignored.\n"
                          "- Sub-target `make verify-alpha` (`verify-{alpha,beta}`) is ignored.\n"
                          "```sh\n# make verify verify-{stale,only}\n```\n")))
          (r-ok (r13-exec (list runner script "--root" repo "--check")))
          (_2 (r13-assert (fx= (nth 0 r-ok) 0)
-               "sync-doc-extra passes on exact brace summary, single placeholder, sub-target, and fenced snippet"
+               "sync-doc-extra passes on exact brace/prereq summaries, single placeholder, sub-target, and fenced snippet"
+               (cat (nth 1 r-ok) (nth 2 r-ok)))))
+    t))
+
+;; Verify [LEAN-INVENTORY] cross-doc checks for docs/benchmarks.md, docs/README.md, and bench/verify/acr/README.md.
+(def- test-sync-lean-cross-docs ((root str) (work str)) -> bool (!io !fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/lean_cross_repo"))
+         (_mk (r13-exec (list "mkdir" "-p"
+                              (cat repo "/docs")
+                              (cat repo "/bench/verify/acr")
+                              (cat repo "/bench/verify/os")
+                              (cat repo "/lib/touch"))))
+         (_rm (write-file (cat repo "/README.md") "# Repo\n\n- Directories: `lib/touch/`\n"))
+         (_a1 (write-file (cat repo "/bench/verify/acr/A.lean") "theorem a1 : True := trivial\ntheorem a2 : True := trivial\n"))
+         (_o1 (write-file (cat repo "/bench/verify/os/OsCapstoneBridge.lean")
+                "theorem c1 : True := trivial\nprivate theorem c2 : True := trivial\n"))
+         (_t1 (write-file (cat repo "/lib/touch/verify_touch_theorems.lean")
+                "theorem t1 : True := trivial\ntheorem t2 : True := trivial\nprivate theorem t3 : True := trivial\n"))
+         (_vs (write-file (cat repo "/docs/verification-and-security.md")
+                (cat "# Verify\n\n### Complete Lean 4 Verification Inventory\n\n"
+                     "In Lean 4, across `bench/verify/**/*.lean`, **2** Lean 4 proof files prove **3 public / 4 total**.\n\n"
+                     "- **ACR:**\n  - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/)\n"
+                     "  - **Files:** 1\n  - **Public Theorems:** 2\n  - **Total Theorems:** 2\n"
+                     "- **OS:**\n  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/)\n"
+                     "  - **Files:** 1\n  - **Public Theorems:** 1\n  - **Total Theorems:** 2\n"
+                     "- **Total:**\n  - **Directory / Files:** `bench/verify/**/*.lean`\n"
+                     "  - **Files:** **2**\n  - **Public Theorems:** **3**\n  - **Total Theorems:** **4**\n\n"
+                     "**Library-local Lean 4 proofs:**\n"
+                     "- **[`lib/touch/`](../lib/touch/):** `verify_touch_theorems.lean` (**2 public / 3 total**).\n")))
+         (_dr-bad (write-file (cat repo "/docs/README.md")
+                    (cat "# Docs\n\n- [Bench](benchmarks.md)\n- [Verify](verification-and-security.md)\n"
+                         "- Capstone: `make verify-os-capstone` 9 public / 10 total proofs.\n")))
+         (_bm-bad (write-file (cat repo "/docs/benchmarks.md")
+                    (cat "# Bench\n\n"
+                         "- AlienTouch: **99** public (**100** total) Init-only Lean 4 proofs.\n"
+                         "- OS: **8** public (`9` total) Capstone bridge proofs.\n")))
+         (_ar-bad (write-file (cat repo "/bench/verify/acr/README.md")
+                    (cat "# ACR\n\nThe proof suite covers 7 public theorems across 1 file.\n"
+                         "The second prints one `[OK]` line per file (6 public theorems and axiom reports in total).\n")))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (e-bad (nth 2 r-bad))
+         (_0 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains e-bad "docs/benchmarks.md:3: stale lib/touch/verify_touch_theorems.lean public theorem count '99'")
+                              (r13-contains e-bad "docs/benchmarks.md:4: stale OsCapstoneBridge.lean public theorem count '8'")
+                              (r13-contains e-bad "docs/README.md:5: stale OsCapstoneBridge.lean public theorem count '9'")
+                              (r13-contains e-bad "bench/verify/acr/README.md:3: stale ACR aggregate public theorem count '7'")
+                              (r13-contains e-bad "bench/verify/acr/README.md:4: stale ACR aggregate public theorem count '6'"))
+               "sync-doc-lean flags stale cross-doc counts in benchmarks.md, docs/README.md, and acr/README.md"
+               (cat (nth 1 r-bad) e-bad)))
+         (_dr-ok (write-file (cat repo "/docs/README.md")
+                   (cat "# Docs\n\n- [Bench](benchmarks.md)\n- [Verify](verification-and-security.md)\n"
+                        "- Capstone: `make verify-os-capstone` 1 public / 2 total proofs.\n")))
+         (_bm-ok (write-file (cat repo "/docs/benchmarks.md")
+                   (cat "# Bench\n\n"
+                        "- AlienTouch: **2** public (**3** total) Init-only Lean 4 proofs.\n"
+                        "- Other pillar: **9** public (**9** total) Init-only Lean 4 proofs.\n"
+                        "- OS: **1** public (`2` total) Capstone bridge proofs.\n")))
+         (_ar-ok (write-file (cat repo "/bench/verify/acr/README.md")
+                   (cat "# ACR\n\nThe proof suite covers 2 public theorems across 1 file.\n"
+                        "The second prints one `[OK]` line per file (2 public theorems and axiom reports in total).\n")))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_1 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-lean passes when benchmarks.md, docs/README.md, and acr/README.md match live Lean counts"
+               (cat (nth 1 r-ok) (nth 2 r-ok)))))
+    t))
+
+;; Verify [CODE-HOME-LEAK] catches hardcoded /home/<user>/ and /Users/<user>/ paths in tools/scripts/ and tests/.
+(def- test-sync-code-home-leaks ((root str) (work str)) -> bool (!io !fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/code_home_repo"))
+         (_mk (r13-exec (list "mkdir" "-p" (cat repo "/docs") (cat repo "/tools/scripts") (cat repo "/tests/ml"))))
+         (_rm (write-file (cat repo "/README.md") "# Repo\n"))
+         (_dr (write-file (cat repo "/docs/README.md") "# Docs\n"))
+         (_t-bad (write-file (cat repo "/tests/ml/leak_test.aln")
+                   "(def f () \"/home/jdoe/work/build/alien\")\n"))
+         (_s-bad (write-file (cat repo "/tools/scripts/leak.aln")
+                   "(def g () \"/Users/jdoe/bin/tool\")\n"))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (e-bad (nth 2 r-bad))
+         (_0 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains e-bad "[CODE-HOME-LEAK] tests/ml/leak_test.aln:1: hardcoded local home path '/home/'")
+                              (r13-contains e-bad "[CODE-HOME-LEAK] tools/scripts/leak.aln:1: hardcoded local home path '/Users/'"))
+               "sync-doc-extra catches hardcoded /home/<user>/ and /Users/<user>/ leaks in code/tests"
+               (cat (nth 1 r-bad) e-bad)))
+         (_t-ok (write-file (cat repo "/tests/ml/leak_test.aln")
+                  "(def f () (list \"/home/user/repo\" \"/Users/dev/repo\" \"/home/u/a.aln\" \"aml://home/page\" \"/home/\"))\n"))
+         (_s-ok (write-file (cat repo "/tools/scripts/leak.aln")
+                  "(def g () \"https://example.com/home/docs\")\n"))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_1 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-extra allows placeholders, URLs, and bare /home/ tokens in code/tests"
                (cat (nth 1 r-ok) (nth 2 r-ok)))))
     t))
 
@@ -2057,6 +2160,8 @@
                  (test-sync-lean-inventory-doc root work)
                  (test-sync-doc-dup-lines root work)
                  (test-sync-doc-verify-braces root work)
+                 (test-sync-lean-cross-docs root work)
+                 (test-sync-code-home-leaks root work)
                  (test-readme-icon-table root work)
                  (test-readme-icon-table-hardening root work)
                  (test-sync-no-table-policy root work)

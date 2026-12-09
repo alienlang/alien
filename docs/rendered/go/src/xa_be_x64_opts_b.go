@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 167 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -570,10 +570,10 @@ func xaBeX64DeadMvClear(ir any, fr any, svM any) any {
 	}
 }
 
-// Run the full x86-64 peephole pipeline: exact jump-table label seeding, forward-edge/cold-stub merges, 17-bit GPR+flag
-// liveness with module `sv-m`, stub hoisting, runtime tail calls, dead MV-marker clear, scalar XMM peepholes and dead
-// slot-store removal.
-func xaBeX64PeepholeSv(irList any, fr any, hasJtblP any, hasFpGetP any, cmodIn any, cmodOut any, coldFirst any, callArityM any, svM any) any {
+// Run the full x86-64 peephole pipeline with explicit `mv-ret-p` multi-return liveness seeding: exact jump-table label
+// seeding, forward-edge/cold-stub merges, 17-bit GPR+flag liveness with module `sv-m`, stub hoisting, runtime tail calls,
+// dead MV-marker clear, scalar XMM peepholes and dead slot-store removal.
+func xaBeX64PeepholeSvEx(irList any, fr any, hasJtblP any, hasFpGetP any, cmodIn any, cmodOut any, coldFirst any, callArityM any, svM any, mvRetP any) any {
 	if (irList == nil) {
 		return irList
 	} else {
@@ -606,12 +606,13 @@ func xaBeX64PeepholeSv(irList any, fr any, hasJtblP any, hasFpGetP any, cmodIn a
 		lc := func() any { if alTruthy(nth(1, pre)) { return xaBeX64LeaCse(p1, alHead(refM), nil, nil) }; return p1 }()
 		rot := xaBeX64LoopLayout(lc, alHead(refM), coldFirst, nth(0, pre), nth(2, pre))
 		ref2 := xaBeX64CollectRefLbls(alHead(rot), ref0)
-		p2 := xaBeX64LivenessOptR2(
+		p2 := xaBeX64LivenessOptR3(
 			alHead(rot),
 			ref2,
 			coldFirst,
 			callArityM,
 			func() any { if alTruthy(hasFpGetP) { return nil }; return safeSlotMin }(),
+			mvRetP,
 		)
 		p3 := xaBeX64PostLvBrClean(p2, ref0, coldFirst, xaBeX64FrCountedP(fr))
 		p3h := xaBeX64SteadyPeep(p3, fr, hasFpGetP, callArityM, safeSlotMin, cmodOut)
@@ -619,6 +620,22 @@ func xaBeX64PeepholeSv(irList any, fr any, hasJtblP any, hasFpGetP any, cmodIn a
 		p4x := xaBeX64XsPeep(p4, fr, hasFpGetP, safeSlotMin)
 		return xaBeX64DeadSlotStores(p4x, fr, safeSlotMin, hasFpGetP)
 	}
+}
+
+// Backwards-compatible 9-argument peephole entry point (`mv-ret-p` inferred from TC ops only).
+func xaBeX64PeepholeSv(irList any, fr any, hasJtblP any, hasFpGetP any, cmodIn any, cmodOut any, coldFirst any, callArityM any, svM any) any {
+	return xaBeX64PeepholeSvEx(
+		irList,
+		fr,
+		hasJtblP,
+		hasFpGetP,
+		cmodIn,
+		cmodOut,
+		coldFirst,
+		callArityM,
+		svM,
+		nil,
+	)
 }
 
 // Backwards-compatible 8-argument peephole entry point without module-wide `sv-m`.
@@ -1339,10 +1356,11 @@ func xaBeX64RcsPatchHdr(xs any, oldHdr any, newHdr any, acc any) any {
 	}
 }
 
-// Post-liveness callee-saved register remapper for uncounted framed functions: uses exact 17-bit interference to
-// remap callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs
-// header tag), and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
-func xaBeX64RemapCalleeSaved(ir any, fr any, cloSelfVids any, hasFpGetP any, callArityM any) any {
+// Post-liveness callee-saved register remapper for uncounted framed functions: uses exact 17-bit interference (with
+// explicit `mv-ret-p` keeping `rdx`/`rcx`/`r8` live at `ret` for `raw-mv` and multi-return `no-tc` functions) to remap
+// callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs header tag),
+// and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
+func xaBeX64RemapCalleeSavedEx(ir any, fr any, cloSelfVids any, hasFpGetP any, callArityM any, mvRetP any) any {
 	if ((ir == nil) ||
 		alTruthy(xaBeX64FrFramelessP(fr)) ||
 		alTruthy(xaBeX64FrCountedP(fr)) ||
@@ -1369,7 +1387,7 @@ func xaBeX64RemapCalleeSaved(ir any, fr any, cloSelfVids any, hasFpGetP any, cal
 		} else {
 			hasCall := alTail(chk)
 			irM := xaBeX64RcsMaskSr(ir, csOffM, nil)
-			sp := xaBeX64LvSplit(irM, nil, nil, 0, nil, nil, nil, nil, nil, map[any]any{})
+			sp := xaBeX64LvSplit(irM, nil, nil, 0, nil, nil, nil, mvRetP, nil, map[any]any{})
 			blksRaw := nth(0, sp)
 			lblToBid := nth(1, sp)
 			retMask := (func() any { if alTruthy(nth(2, sp)) { return 61759 }; return 61497 }() & (131071 ^ csMask))
@@ -1414,6 +1432,11 @@ func xaBeX64RemapCalleeSaved(ir any, fr any, cloSelfVids any, hasFpGetP any, cal
 			}
 		}
 	}
+}
+
+// Backwards-compatible 5-argument callee-saved remapper entry point (`mv-ret-p` inferred from TC ops only).
+func xaBeX64RemapCalleeSaved(ir any, fr any, cloSelfVids any, hasFpGetP any, callArityM any) any {
+	return xaBeX64RemapCalleeSavedEx(ir, fr, cloSelfVids, hasFpGetP, callArityM, nil)
 }
 
 // Return `(cons rmask wmask)` of GPRs read/written by a pure/load/cmp instruction allowed in shrink-wrap hoisted
@@ -3818,6 +3841,7 @@ func xaBeX64ColdCallWrap(ir any, airLFn any, fr any, gcdColdM any, cloSelfVids a
 		pairp(cloSelfVids) ||
 		(alTruthy(xaBeX64FrCountedP(fr)) &&
 			(!(xaBeX64FrNTot(fr) == xaListLen(xaBeX64FrSavedRoots(fr))))) ||
+		((!(airLFn == nil)) && (xaBeX64RetGprCount(xaAirFnRets(airLFn), 0) >= 2)) ||
 		alTruthy(xaCmodSandboxP(cmod))) {
 		return alCons(ir, cmod)
 	} else {
