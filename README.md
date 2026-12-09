@@ -854,7 +854,7 @@ ORDER BY region ASC;
   - **203.5 us** warm KVM reset (**1.96x** `posix_spawn`, **7.40x** `unshare`)
   - Hardware-isolated CR3+PCID IPC **10.1x** faster than Linux
   - Ring-0 `/dev/kvm` syscalls and SMP/`virtio-net` paths up to **8.4%** faster than bare-metal GCC `-O3`
-  - Typed Alien-S HW-HAL leaves beat C11 `-O3`: **31.11 ns** NVMe 4K QD1 (**1.43x** vs `44.52 ns`) and **9.07 us** FDT 64 KiB (**1.13x** vs `10.21 us`; [HAL JSON](bench/alien_os/alienhal_results.json))
+  - Typed Alien-S HW-HAL leaves beat or match fair C11 `-O3`: **1.81 ns** TimePage seqlock (**1.04x** vs `1.88 ns`), **39.54 ns** NVMe 4K QD1 (**1.13x** vs `44.83 ns`), **0.26 us** ACPI 8-table walk (**1.19x** vs `0.31 us`), and **11.81 us** FDT 64 KiB (`11.79 us` SWAR C11; [HAL JSON](bench/alien_os/alienhal_results.json))
   - Compact ACR domains use **1.83x-3.39x** less memory than Go (Go still leads 4-worker full-batch sweeps)
 - **Zero ambient authority & portable Wasm32 kernel:**
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames)

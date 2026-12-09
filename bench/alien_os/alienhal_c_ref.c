@@ -1,7 +1,7 @@
 /* bench/alien_os/alienhal_c_ref.c -- Clean C11 -O3 comparison baseline for AlienOS HW-HAL
  * Section 10 benchmarks: Policy Roots (5, 14, 24), TimePage (AOSTP1) 120-byte seqlock read,
  * NVMe 4 KiB QD1 per-command CPU path (mutable struct baseline), 64 KiB version-17 FDT
- * single-pass counting scanner, and server ACPI semantic table validator.
+ * single-pass structural validator/scanner, and server ACPI semantic table validator.
  *
  * Compile: cc -O3 -std=c11 -Wall -Wextra -Werror bench/alien_os/alienhal_c_ref.c -o /tmp/alienhal_c_ref
  * Usage:
@@ -444,6 +444,7 @@ typedef struct {
 } FdtParseRes;
 
 /* Fast 8-byte SWAR NUL-byte scanner over buf[pos..end), symmetric with fdt_walk_64k_s2. */
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "little-endian required for SWAR NUL scan");
 static inline size_t fdt_scan_nul_swar(const uint8_t *buf, size_t pos, size_t end) {
   while (pos + 8 <= end) {
     uint64_t w;
