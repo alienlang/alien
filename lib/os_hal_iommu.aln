@@ -1498,12 +1498,17 @@
       (cons (IopSmmuCmd uid (SMMU-CMD-TLBI-S2-IPA) 0 dom-id (fx+ iova (fx* i 4096)))
             (smmu-unmap-page-ops uid dom-id iova pages (fx+ i 1)))))
 
-  ;; Emit per-page SMMUv3 CMD_TLBI_S2_IPA BusOps for pages [0 .. count-1].
-  (def- smmu-unmap-page-bops ((dom-id i64) (iova i64) (pages i64) (i i64) (qt i64)) -> (list ht/BusOp)
+  ;; Prepend elements of xs onto acc in reverse order.
+  (def- rev-onto ((xs (list ht/BusOp)) (acc (list ht/BusOp))) -> (list ht/BusOp)
+    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+
+  ;; Emit per-page SMMUv3 CMD_TLBI_S2_IPA BusOps for pages [0 .. count-1] in O(n).
+  (def- smmu-unmap-page-bops ((dom-id i64) (iova i64) (pages i64) (i i64) (qt i64) (acc (list ht/BusOp)))
+      -> (list ht/BusOp)
     (if (fx>= i pages)
-      nil
-      (append (smmu-cmd-bops (fx+ qt i) (SMMU-CMD-TLBI-S2-IPA) 0 dom-id (fx+ iova (fx* i 4096)))
-              (smmu-unmap-page-bops dom-id iova pages (fx+ i 1) qt))))
+      (reverse acc)
+      (smmu-unmap-page-bops dom-id iova pages (fx+ i 1) qt
+                            (rev-onto (smmu-cmd-bops (fx+ qt i) (SMMU-CMD-TLBI-S2-IPA) 0 dom-id (fx+ iova (fx* i 4096))) acc))))
 
   ;; Unmap one IOVA range: emits IopClearPte BEFORE invalidation + wait/sync, binds PendingInv directly
   ;; to the exact HalRetire ticket in reg (verifying range coverage), and reserves the IOVA until completion.
@@ -1564,7 +1569,7 @@
                                     (use-vmall
                                      (append (smmu-cmd-bops qt (SMMU-CMD-TLBI-S12-VMALL) 0 dom-id 0)
                                              (smmu-sync-bops (fx+ qt 1) 240)))
-                                    (t (append (smmu-unmap-page-bops dom-id iova pages 0 qt)
+                                    (t (append (smmu-unmap-page-bops dom-id iova pages 0 qt nil)
                                                (smmu-sync-bops (fx+ qt pages) 240)))))))
                  (res/Ok (make-iommuplan u2 (cons clr-op inv-ops) bops))))))))))
 
@@ -1793,7 +1798,7 @@
     (let* ((ov-p (fxand (fxshr cur-prod 31) 1))
            (ov-c (fxand (fxshr cur-cons 31) 1))
            (ovf (not (fx= ov-p ov-c)))
-           (empty (fx= (fxand cur-prod 511) (fxand cur-cons 511)))
+           (empty (fx= (fxand cur-prod 255) (fxand cur-cons 255)))
            (ev-cons (if (iommucaps-page0-only (iommuunit-caps u))
                       (SMMU-REG-EVENTQ-CONS-P0) (SMMU-REG-EVENTQ-CONS)))
            (ov-bit (if (fx= ov-p 1) 2147483648 0)))
