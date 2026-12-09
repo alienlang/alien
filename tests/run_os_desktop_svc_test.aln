@@ -102,7 +102,7 @@
                   (svc/uikernelstate-tile-jobs st0) (svc/uikernelstate-tile-resident st0)
                   (svc/uikernelstate-inspector-grants st0) (svc/uikernelstate-next-id st0)
                   (svc/uikernelstate-dom-names st0) (svc/uikernelstate-op-gens st0) (svc/uikernelstate-ref-state st0)
-                  (svc/uikernelstate-effects st0) 42 nil nil nil is-hw t))
+                  (svc/uikernelstate-effects st0) 42 nil nil nil is-hw t (map)))
          (st-u (res/ok-val (svc/os-ui-svc-unlock-commit st-lk t 1 1 10)))
          (sa-u (con/uiconsentledger-scanout (svc/uikernelstate-ledger st-u)))
          (st-n (res/ok-val (svc/os-ui-svc-latch-neutral st-u 10 (con/scanoutauthority-scanout-gen sa-u))))
@@ -124,7 +124,7 @@
       (svc/uikernelstate-outbound st-n) (svc/uikernelstate-preps st-n) (svc/uikernelstate-tile-jobs st-n)
       (svc/uikernelstate-tile-resident st-n) (svc/uikernelstate-inspector-grants st-n) (svc/uikernelstate-next-id st-n)
       (svc/uikernelstate-dom-names st-n) (svc/uikernelstate-op-gens st-n) (svc/uikernelstate-ref-state st-n)
-      (svc/uikernelstate-effects st-n) 42 nil nil nil is-hw t)))
+      (svc/uikernelstate-effects st-n) 42 nil nil nil is-hw t (map))))
 
 ;; Group 1 (SYS): Fixture keystore attempt records, boot/display-instance checks, backoff, bootstrap detach & lock barrier.
 (def- test-keystore-fixture () -> bool !io
@@ -537,7 +537,7 @@
                   (svc/uikernelstate-preps st3) (svc/uikernelstate-tile-jobs st3) (svc/uikernelstate-tile-resident st3)
                   (svc/uikernelstate-inspector-grants st3) (svc/uikernelstate-next-id st3)
                   (svc/uikernelstate-dom-names st3) (svc/uikernelstate-op-gens st3) (svc/uikernelstate-ref-state st3)
-                  (svc/uikernelstate-effects st3) 42 nil nil nil nil t))
+                  (svc/uikernelstate-effects st3) 42 nil nil nil nil t (map)))
          (sv0 (res/ok-val (uisvc/os-ui-service-k-boot (uisvc/os-ui-service-new) st-cp)))
          (sv1 (res/ok-val (uisvc/os-ui-service-bind-endpoint sv0 "ep-pic" 1 6 1 8)))
          (ex-badp (uisvc/os-ui-service-k-exec sv1 (uisvc/make-uienvelope "ep-pic" 1 p5 1 "{\"op\":\"clock_now\",\"args\":[]}" 0 nil)))
@@ -557,7 +557,7 @@
                      (svc/uikernelstate-tile-resident st-cp) (svc/uikernelstate-inspector-grants st-cp)
                      (svc/uikernelstate-next-id st-cp) (svc/uikernelstate-dom-names st-cp)
                      (svc/uikernelstate-op-gens st-cp) (svc/uikernelstate-ref-state st-cp)
-                     (svc/uikernelstate-effects st-cp) 42 nil nil nil nil t))
+                     (svc/uikernelstate-effects st-cp) 42 nil nil nil nil t (map)))
          (sv-lk (uisvc/os-ui-service-update-kst (uisvc/uiexecout-svc ex-rr) st-cp-lk))
          (kr-rr-lk (uisvc/os-ui-service-k-read sv-lk "ep-pic" 1 p6 2))
          ;; Opus H-B / Neon #2 REGRESSION: ui_media_recv via OsDriver rejects missing indicator & accepts live indicator!
@@ -584,7 +584,7 @@
                        (svc/uikernelstate-preps st-w6) (svc/uikernelstate-tile-jobs st-w6) (svc/uikernelstate-tile-resident st-w6)
                        (svc/uikernelstate-inspector-grants st-w6) (svc/uikernelstate-next-id st-w6)
                        (svc/uikernelstate-dom-names st-w6) (svc/uikernelstate-op-gens st-w6) (svc/uikernelstate-ref-state st-w6)
-                       (svc/uikernelstate-effects st-w6) 42 nil nil nil nil t))
+                       (svc/uikernelstate-effects st-w6) 42 nil nil nil nil t (map)))
          (mr-noind (uis/svc-ui-media-recv drv st-m-noind p6 (caps/uicapminted-handle cm6)))
          (st-m-ind (svc/os-ui-svc-record-presentation st-m-noind 5 1000 (list (med/SENSOR-CAMERA)) t))
          (mr-ok (uis/svc-ui-media-recv drv st-m-ind p6 (caps/uicapminted-handle cm6)))
