@@ -605,7 +605,7 @@ cc -O2 host.c -L. -lcalc -Wl,-rpath,'$ORIGIN' -pthread -o host_shared
 
 Wasm direct calls pass typed scalar operands and native stack results for fixed multi-value functions with explicit returns (including IPA return-SROA clones), while closure thunks and tail forwarding keep the multi-value convention and `export-c` signatures stay unchanged.
 
-The emitter drops unreferenced functions and unused signatures and emits a `name` custom section by default (omit with `--wasm-strip`); Wasm does not accept `-g` or emit DWARF.
+The emitter performs automatic AIR-level user shaking, deferred thunk slot pruning, and closed-world runtime dead-stripping (deriving BigInt and `f64` needs from shaken constructors and recursive quote scans, omitting unreferenced runtime/user functions, unused signatures, and dead `xa_exports_table` entries, and using a compact single-threaded interner/HAMT and lazy BSS CRC32C) and emits a `name` custom section by default (omit with `--wasm-strip`); Wasm does not accept `-g` or emit DWARF.
 
 ### WebAssembly Freestanding & Embedded Output Flags
 

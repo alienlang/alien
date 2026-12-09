@@ -7,8 +7,9 @@
 ;;;   3. Wall-time state (TimeState), floor policy (BUILD_FLOOR_MS, dynamic floor raised only by quality >= 2,
 ;;;      persisted at most once per minute, read-only T0/T1 rule, dynamic floor never bounds quality >= 2),
 ;;;      sample acceptance/merge/widening strictly through Roots 9-13 of os_dev_access, and holdover expiry.
-;;;   4. AOSTP1 time page codec (120-byte LE layout) and single-writer seqlock protocol model (Typed Alien-S
-;;;      shared-memory atomics are not yet available; the codec and seqlock model enforce every B.3 invariant).
+;;;   4. AOSTP1 time page codec (120-byte LE layout) and single-writer seqlock protocol model (D4b Typed
+;;;      Alien-S shared-memory seqlock read/publish is implemented and verified; native SMP Arm64 weak-memory
+;;;      stress remains host-gated).
 ;;;   5. TimeCap requests (READ-MONO, READ-WALL, SET) with Root 28 consent binding and command-free outcomes.
 ;;; Pure (--caps none), imports result, os_dev_access, os_hal_core and os_hal_types only.
 
@@ -676,7 +677,8 @@
     (utc-lo-ms i64) (utc-hi-ms i64) (floor-ms i64) (drift-ppm i64) (quality i64) (epoch i64)
     (valid-until-mono-us i64) (coarse-quantum-us i64) (reserved i64) (coarse-now-us i64))
 
-  ;; Single-writer seqlock page slot model (Typed Alien-S shared-memory atomics are not yet available).
+  ;; Single-writer seqlock page slot model (D4b Typed Alien-S shared-memory seqlock read/publish is verified
+  ;; in tests/run_alienhal_brokers_test.aln; native SMP Arm64 weak-memory stress remains host-gated).
   (struct TimePageSlot
     (page-class i64) (seq i64) (seq-hi i64) (bytes str) (retired bool) (in-update bool))
 

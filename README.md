@@ -30,7 +30,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#1-language">1. Language</a></strong> (<a href="docs/language-intro.md">Intro</a> · <a href="docs/language-guide.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A pure, zero-libc native language for fast, provably correct code across 10 targets.<br>
-      • <strong>8.3x-50.9x</strong> faster compiles (~46 ms), <strong>1.2x-6.1x</strong> faster than C/Rust, <strong>663.1k req/s</strong> HTTP/1.1, <strong>0</strong> static hazards.
+      • <strong>9.2x-58.1x</strong> faster compiles (~40 ms), <strong>1.3x-5.6x</strong> faster than C/Rust, <strong>679.6k req/s</strong> HTTP/1.1, <strong>0</strong> static hazards.
     </td>
   </tr>
   <tr>
@@ -123,19 +123,19 @@ Alien is a pure, zero-libc native language compiling S-expression ASTs through *
 Green actors, gradual-to-strict types, machine-checked proofs, and 9-language rendering come built in.
 
 - **Fast Compilation & Native Speed:**
-  - Compiles **8.3x-50.9x faster** than C `-O2` / Rust `-O` (**~46 ms** cold)
-  - Beats C `-O2` (**1.2x-2.7x**), Rust `-O` (**1.9x-6.1x**), Go, Node, Erlang, and Python on [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)
+  - Compiles **9.2x-58.1x faster** than C `-O2` / Rust `-O` (**~40 ms** cold)
+  - Beats C `-O2` (**1.3x-2.8x**), Rust `-O` (**2.0x-5.6x**), Go, Node, Erlang, and Python on [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)
 - **Zero Syntax Overhead & Lowest Token Cost:**
   - **1.5x–1.9x fewer LLM tokens** (**12.0k** vs 18.3k–22.5k) than Go, Rust, and C
   - **2.0x–2.5x fewer LOC** than Go, Rust, and C
 - **Lock-Free Parallelism & Green Actors (`--acr` · [ACR](docs/ACR.md) · [Benchmarks](bench/acr/conc_bench/README.md)):**
-  - **663.1k req/s** HTTP/1.1 keep-alive (**1.19x** C `epoll` and Rust)
-  - **0.68 KB/actor** at 50k actors (**34.77 ms** fan-out)
-  - **70.0 ns/hop** actor ping-pong
-  - Beats Go **1.9x–3.3x**, Erlang **2.6x–7.7x**, and Node **1.2x–5.3x**
+  - **679.6k req/s** HTTP/1.1 keep-alive (**1.11x** C `epoll`; Rust `std` leads at `758.4k`)
+  - **0.61 KB/actor** at 50k actors (**37.37 ms** fan-out)
+  - **71.0 ns/hop** ping-pong & **95.5 ns/hop** 1,000-actor ring
+  - Beats Go **2.0x-3.2x**, Erlang **2.8x-7.4x**, and Node **1.6x-6.9x**
 - **Compact Standalone Native Binaries:**
-  - Emits **355-363 KB** static zero-libc ELF64 executables with no VM or runtime dependencies ([binary footprint](docs/benchmarks.md#72-code--compiled-binary-footprint)).
-  - **16x** smaller than Go (`5.65 MB`) and **30x** smaller than Rust (`10.78 MB`), second only to dynamic C (`66 KB`).
+  - Emits **363-371 KB** static zero-libc ELF64 executables with no VM or runtime dependencies ([binary footprint](docs/benchmarks.md#72-code--compiled-binary-footprint)).
+  - **15x** smaller than Go (`5.65 MB`) and **29x** smaller than Rust (`10.84 MB`), second only to dynamic C (`65 KB`).
 - **Machine-Checked Safety & Self-Hosting:**
   - **0** static hazards (vs **146** Rust, **968** C11) via `--verify-native` and automatic proofs ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)).
   - **195-module** compiler (**175** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
@@ -159,20 +159,20 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 <summary>Full 7-language headline breakdown</summary>
 
 <!-- BENCH:HEADLINE_TABLE:START -->
-- **Cold Compile:** **Alien -O1 / -O2 45.8 / 94.1 ms**
-  - C -O0 / -O2: 156.3 / 783.4 ms · Rust -O0 / -O: 548.8 / 2,331.2 ms · Go (go1.27.3): 80.8 ms · Erlang (BEAM OTP 26): 815.5 ms
-- **Runtime: parse-audit (2.89M nodes):** **Alien -O1 / -O2 272.8 / 169.4 ms**
-  - C: 447.2 / 200.0 ms · Rust: 1,544.2 / 387.5 ms · Go: 195.5 ms · Node.js (v24): 341.8 ms · Erlang: 1,002.0 ms · Python (CPython 3.14): 2,317.5 ms
-- **Runtime: eval-symbolic (50k TCO + HAMT):** **Alien -O1 / -O2 10.8 / 10.2 ms**
-  - C: 22.9 / 13.5 ms · Rust: 74.0 / 19.3 ms · Go: 22.7 ms · Node.js: 85.5 ms · Erlang: 171.3 ms · Python: 335.5 ms
-- **Runtime: parallel-batch (72 files, 6.13M nodes):** **Alien -O1 / -O2 29.4 / 26.0 ms**
-  - C: 204.9 / 69.4 ms · Rust: 583.9 / 160.0 ms · Go: 98.8 ms · Node.js: 283.8 ms · Erlang: 549.6 ms · Python: 1,212.8 ms
-- **Runtime: live-codegen (20 fns x 50k)<sup>1</sup>:** **Alien 29.0 ms** *(1-shot 47.3 ms)*
-  - C: 730.9 / 771.3 ms · Rust: 4,003.6 / 3,259.0 ms · Go: 9,260.8 ms · Node.js: 62.8 ms · Erlang: 364.2 ms · Python: 169.5 ms
+- **Cold Compile:** **Alien -O1 / -O2 39.6 / 104.1 ms**
+  - C -O0 / -O2: 185.5 / 962.1 ms · Rust -O0 / -O: 484.4 / 2,303.8 ms · Go (go1.27.3): 72.0 ms · Erlang (BEAM OTP 27): 797.6 ms
+- **Runtime: parse-audit (2.95M nodes):** **Alien -O1 / -O2 292.7 / 152.4 ms**
+  - C: 426.1 / 196.4 ms · Rust: 1,447.9 / 353.0 ms · Go: 176.3 ms · Node.js (v22): 454.6 ms · Erlang: 960.0 ms · Python (CPython 3.14): 2,286.9 ms
+- **Runtime: eval-symbolic (50k TCO + HAMT):** **Alien -O1 / -O2 10.1 / 9.5 ms**
+  - C: 22.2 / 12.3 ms · Rust: 72.9 / 18.7 ms · Go: 22.4 ms · Node.js: 159.0 ms · Erlang: 127.1 ms · Python: 327.1 ms
+- **Runtime: parallel-batch (72 files, 6.13M nodes):** **Alien -O1 / -O2 27.8 / 25.0 ms**
+  - C: 190.3 / 68.6 ms · Rust: 467.4 / 140.6 ms · Go: 80.3 ms · Node.js: 322.3 ms · Erlang: 396.1 ms · Python: 1,018.0 ms
+- **Runtime: live-codegen (20 fns x 50k)<sup>1</sup>:** **Alien 26.6 ms** *(1-shot 38.5 ms)*
+  - C: 703.4 / 707.1 ms · Rust: 2,714.2 / 2,697.3 ms · Go: 9,723.8 ms · Node.js: 110.2 ms · Erlang: 273.8 ms · Python: 132.9 ms
 - **Lean 4 Verify (7 thms / hyps / hazards):** **Alien 103 LOC / 1 / 0**
   - C: 524 LOC / 53 / 968 · Rust: manual / 146 · Go: no verifier / 342 · Node.js: no verifier / 526 · Erlang: no verifier / 2 · Python: no verifier / 106
-- **Code Tokens / LOC / Binary:** **Alien 12.0k tok / 1,177 LOC / 355–363 KB static ELF64** *(compact native vs Go/Rust; 2nd only to C+libc)*
-  - C: 22.5k tok / 2,558 LOC / 66 KB (dynamic libc) · Rust: 22.1k tok / 2,327 LOC / 10.78 MB · Go: 18.3k tok / 2,969 LOC / 5.65 MB · Node.js: 17.5k tok / 1,754 LOC · Erlang: 15.5k tok / 1,498 LOC / 38 KB (.beam + BEAM VM) · Python: 12.3k tok / 1,356 LOC
+- **Code Tokens / LOC / Binary:** **Alien 12.0k tok / 1,177 LOC / 363–371 KB static ELF64** *(compact native vs Go/Rust; 2nd only to C+libc)*
+  - C: 22.5k tok / 2,558 LOC / 65 KB (dynamic libc) · Rust: 22.1k tok / 2,327 LOC / 10.84 MB · Go: 18.3k tok / 2,969 LOC / 5.65 MB · Node.js: 17.5k tok / 1,754 LOC · Erlang: 15.5k tok / 1,498 LOC / 38 KB (.beam + BEAM VM) · Python: 12.3k tok / 1,356 LOC
 <!-- BENCH:HEADLINE_TABLE:END -->
 
 <sup>1</sup> *`live-codegen` measures dynamic-codegen latency rather than AOT compiler throughput: Alien uses its W^X JIT, Erlang `compile:forms`, Node `new Function`, Python `exec`, and C/Rust/Go fork external compilers.*
@@ -502,7 +502,7 @@ fun view(s: State): Any? {
 
 ## 4. Machine Learning (Alien-ML)
 
-**Alien-ML (`lib/ml/`, 260 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML (`lib/ml/`, 262 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **Single-GPU Llama-3 1B/3B/8B inference (A100-80GB):**
   - Faster than PyTorch `gpt-fast` across 60 configs (**0** PyTorch wins, 7 ties within 3%; full numerical parity).
@@ -860,9 +860,9 @@ ORDER BY region ASC;
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames)
   - Runs identically across the reference kernel, scoped POSIX adapter, and a **511 KiB** (**207 KiB** gz, **1 MiB** initial memory) zero-import Wasm32 browser kernel
 - **Formally verified & hardened:**
-  - **2,127 public (2,366 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
+  - **2,128 public (2,367 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
   - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **227** public (**258** total) extracted S1, unified_x64, and SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
-  - **1,634** public decision-kernel proofs across AlienFS, Boot, HW-HAL, Desktop, and AlienNet
+  - **1,635** public decision-kernel proofs across AlienFS, Boot, HW-HAL, Desktop, and AlienNet
   - **106** extracted Layer-0 declarations (**0 `sorry`**)
   - **1,668** negative MIR exploit tests (`1,055` x86-64 + `613` AArch64)
   - **200k-step** differential fuzzer

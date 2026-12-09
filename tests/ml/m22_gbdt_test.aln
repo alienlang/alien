@@ -250,6 +250,63 @@
                 "soft logistic labels in [0, 1] fit and split cleanly")))
     0))
 
+;; Test 5b: Mirror underflow seal (w=1e-50/1e-100 with y=1e-300), w=1.7e308 pow2-ceil cap,
+;; one-sided residual margin fit near 1e307, and exact power-of-two weight scaling bit-identity.
+(def test-underflow-and-scale-pins () -> i64
+  (let* ((x4 (mk-f64 (list 0.0 0.0 1.0 1.0)))
+         (y01 (mk-f64 (list 0.0 0.0 1.0 1.0)))
+         (cfg-z (gb/make-gbdtcfg 1 1 4 0.5 0.0 0.0 1.0 1 7))
+         ;; 1. Mirror underflow: small weights w=1e-50 / 1e-100 with tiny labels y=1e-300 still learn exact Newton values.
+         (y-tiny (mk-f64 (list 0.0 0.0 1e-300 1e-300)))
+         (w-m50 (mk-f64 (list 1e-50 1e-50 1e-50 1e-50)))
+         (p-u50l (gb/gbdt-predict-leafwise (gb/gbdt-fit-leafwise x4 y-tiny w-m50 4 1 2 cfg-z) x4 4))
+         (p-u50o (gb/gbdt-predict (gb/gbdt-fit x4 y-tiny w-m50 4 1 cfg-z) x4 4))
+         (_1 (assert-near (f64-vec-ref p-u50l 0) 2.5e-301 1e-312 "w=1e-50 y=1e-300 leafwise left Newton"))
+         (_2 (assert-near (f64-vec-ref p-u50l 2) 7.5e-301 1e-312 "w=1e-50 y=1e-300 leafwise right Newton"))
+         (_3 (assert-near (f64-vec-ref p-u50o 0) 2.5e-301 1e-312 "w=1e-50 y=1e-300 oblivious left Newton"))
+         (_4 (assert-near (f64-vec-ref p-u50o 2) 7.5e-301 1e-312 "w=1e-50 y=1e-300 oblivious right Newton"))
+         (w-m100 (mk-f64 (list 1e-100 1e-100 1e-100 1e-100)))
+         (p-u100 (gb/gbdt-predict (gb/gbdt-fit x4 y-tiny w-m100 4 1 cfg-z) x4 4))
+         (_5 (assert-near (f64-vec-ref p-u100 0) 2.5e-301 1e-312 "w=1e-100 y=1e-300 oblivious left Newton"))
+         (_6 (assert-near (f64-vec-ref p-u100 2) 7.5e-301 1e-312 "w=1e-100 y=1e-300 oblivious right Newton"))
+         ;; 2. pow2-ceil cap above 2^1023: w=1.7e308 stays finite and learns exact Newton values.
+         (w-max (mk-f64 (list 1.7e308 1.7e308 1.7e308 1.7e308)))
+         (p-wml (gb/gbdt-predict-leafwise (gb/gbdt-fit-leafwise x4 y01 w-max 4 1 2 cfg-z) x4 4))
+         (p-wmo (gb/gbdt-predict (gb/gbdt-fit x4 y01 w-max 4 1 cfg-z) x4 4))
+         (_7 (assert-near (f64-vec-ref p-wml 0) 0.25 1e-12 "w=1.7e308 leafwise left Newton"))
+         (_8 (assert-near (f64-vec-ref p-wml 2) 0.75 1e-12 "w=1.7e308 leafwise right Newton"))
+         (_9 (assert-near (f64-vec-ref p-wmo 0) 0.25 1e-12 "w=1.7e308 oblivious left Newton"))
+         (_10 (assert-near (f64-vec-ref p-wmo 2) 0.75 1e-12 "w=1.7e308 oblivious right Newton"))
+         ;; 3. One-sided residual margin fit near 1e307 (all f - y > 0, gmin=0) stays finite and exact.
+         (y-os (mk-f64 (list -1e307 -1e307 -5e306 -5e306)))
+         (bm-os (mk-f64 (list 1e307 1e307 1e307 1e307)))
+         (w1 (mk-f64 (list 1.0 1.0 1.0 1.0)))
+         (cfg-os (gb/make-gbdtcfg 2 1 4 0.5 0.0 0.0 1.0 1 7))
+         (p-osl (gb/gbdt-predict-leafwise-margin (gb/gbdt-fit-leafwise-margin x4 y-os w1 4 1 bm-os 2 cfg-os) x4 4 bm-os))
+         (p-oso (gb/gbdt-predict-margin (gb/gbdt-fit-margin x4 y-os w1 4 1 bm-os cfg-os) x4 4 bm-os))
+         (_11 (assert-true (and (f64-finite-p (f64-vec-ref p-osl 0)) (f64-finite-p (f64-vec-ref p-osl 2)))
+                "one-sided 1e307 margin leafwise stays finite"))
+         (_12 (assert-near (f64-vec-ref p-osl 0) -5e306 1e295 "one-sided 1e307 margin leafwise left exact"))
+         (_13 (assert-near (f64-vec-ref p-osl 2) -1.25e306 1e295 "one-sided 1e307 margin leafwise right exact"))
+         (_14 (assert-near (f64-vec-ref p-oso 0) -5e306 1e295 "one-sided 1e307 margin oblivious left exact"))
+         (_15 (assert-near (f64-vec-ref p-oso 2) -1.25e306 1e295 "one-sided 1e307 margin oblivious right exact"))
+         ;; 4. Exact power-of-two weight scaling bit-identity for max-w > 1 (guards against non-pow2 divide).
+         (y4 (mk-f64 (list 0.0 0.0 4.0 4.0)))
+         (w-gt1 (mk-f64 (list 1.0 2.0 1.0 3.0)))
+         (w-ref (mk-f64 (list 0.25 0.5 0.25 0.75)))
+         (cfg-a (gb/make-gbdtcfg 3 1 4 0.3 2.0 0.0 1.0 1 7))
+         (cfg-b (gb/make-gbdtcfg 3 1 4 0.3 0.5 0.0 1.0 1 7))
+         (pa-ob (gb/gbdt-predict (gb/gbdt-fit x4 y4 w-gt1 4 1 cfg-a) x4 4))
+         (pb-ob (gb/gbdt-predict (gb/gbdt-fit x4 y4 w-ref 4 1 cfg-b) x4 4))
+         (pa-lw (gb/gbdt-predict-leafwise (gb/gbdt-fit-leafwise x4 y4 w-gt1 4 1 2 cfg-a) x4 4))
+         (pb-lw (gb/gbdt-predict-leafwise (gb/gbdt-fit-leafwise x4 y4 w-ref 4 1 2 cfg-b) x4 4))
+         (_16 (assert-true (and (f64= (f64-vec-ref pa-ob 0) (f64-vec-ref pb-ob 0))
+                                (f64= (f64-vec-ref pa-ob 2) (f64-vec-ref pb-ob 2))
+                                (f64= (f64-vec-ref pa-lw 0) (f64-vec-ref pb-lw 0))
+                                (f64= (f64-vec-ref pa-lw 2) (f64-vec-ref pb-lw 2)))
+                "power-of-two weight scaling preserves exact bit-identity for max-w=3.0")))
+    0))
+
 ;; Assert that a 0-arg thunk raises an error whose message starts with expected prefix.
 (def assert-err-prefix ((name str) (prefix str) (thunk any)) -> i64 !try
   (let ((r (xa-try thunk)))
@@ -293,16 +350,32 @@
          ;; 4. GbdtCfg bounds (n-trees, depth, loss, lr, l2, min-h, col-subsample).
          (_6 (assert-err-prefix "cfg-neg-trees" "gbdt-fit: n-trees must be in 0..65536"
                (lambda () (gb/gbdt-fit x4 y4 w4 4 1 (gb/make-gbdtcfg -1 1 4 0.5 1.0 0.0 1.0 1 7)))))
+         (_6b (assert-err-prefix "cfg-too-many-trees" "gbdt-fit: n-trees must be in 0..65536"
+                (lambda () (gb/gbdt-fit x4 y4 w4 4 1 (gb/make-gbdtcfg 65537 1 4 0.5 1.0 0.0 1.0 1 7)))))
          (_7 (assert-err-prefix "cfg-bad-depth" "gbdt-fit: invalid depth (1..10)"
                (lambda () (gb/gbdt-fit x4 y4 w4 4 1 (gb/make-gbdtcfg 1 0 4 0.5 1.0 0.0 1.0 1 7)))))
          (_8 (assert-err-prefix "cfg-bad-loss" "gbdt-fit: loss must be 0 (logistic) or 1 (MSE)"
                (lambda () (gb/gbdt-fit x4 y4 w4 4 1 (gb/make-gbdtcfg 1 1 4 0.5 1.0 0.0 1.0 2 7)))))
          (_9 (assert-err-prefix "cfg-neg-lr" "gbdt-fit: lr must be finite and non-negative"
                (lambda () (gb/gbdt-fit x4 y4 w4 4 1 (gb/make-gbdtcfg 1 1 4 -0.1 1.0 0.0 1.0 1 7)))))
+         (_9b (assert-err-prefix "cfg-nan-lr" "gbdt-fit: lr must be finite and non-negative"
+                (lambda () (gb/gbdt-fit x4 y4 w4 4 1 (gb/make-gbdtcfg 1 1 4 nan 1.0 0.0 1.0 1 7)))))
+         (_9c (assert-err-prefix "cfg-inf-lr" "gbdt-fit: lr must be finite and non-negative"
+                (lambda () (gb/gbdt-fit x4 y4 w4 4 1 (gb/make-gbdtcfg 1 1 4 pinf 1.0 0.0 1.0 1 7)))))
          (_10 (assert-err-prefix "cfg-nan-l2" "gbdt-fit: l2-reg must be finite and non-negative"
                 (lambda () (gb/gbdt-fit x4 y4 w4 4 1 (gb/make-gbdtcfg 1 1 4 0.5 nan 0.0 1.0 1 7)))))
+         (_10b (assert-err-prefix "cfg-neg-l2" "gbdt-fit: l2-reg must be finite and non-negative"
+                 (lambda () (gb/gbdt-fit x4 y4 w4 4 1 (gb/make-gbdtcfg 1 1 4 0.5 -1.0 0.0 1.0 1 7)))))
+         (_10c (assert-err-prefix "cfg-neg-minh" "gbdt-fit: min-child-hess must be finite and non-negative"
+                 (lambda () (gb/gbdt-fit x4 y4 w4 4 1 (gb/make-gbdtcfg 1 1 4 0.5 1.0 -1.0 1.0 1 7)))))
+         (_10d (assert-err-prefix "cfg-nan-minh" "gbdt-fit: min-child-hess must be finite and non-negative"
+                 (lambda () (gb/gbdt-fit x4 y4 w4 4 1 (gb/make-gbdtcfg 1 1 4 0.5 1.0 nan 1.0 1 7)))))
          (_11 (assert-err-prefix "cfg-bad-colsub" "gbdt-fit: col-subsample must be in (0, 1]"
                 (lambda () (gb/gbdt-fit x4 y4 w4 4 1 (gb/make-gbdtcfg 1 1 4 0.5 1.0 0.0 0.0 1 7)))))
+         (_11b (assert-err-prefix "cfg-gt1-colsub" "gbdt-fit: col-subsample must be in (0, 1]"
+                 (lambda () (gb/gbdt-fit x4 y4 w4 4 1 (gb/make-gbdtcfg 1 1 4 0.5 1.0 0.0 1.5 1 7)))))
+         (_11c (assert-err-prefix "cfg-nan-colsub" "gbdt-fit: col-subsample must be in (0, 1]"
+                 (lambda () (gb/gbdt-fit x4 y4 w4 4 1 (gb/make-gbdtcfg 1 1 4 0.5 1.0 0.0 nan 1 7)))))
          ;; 5. Negative weights, non-finite y/w/base-margin, and logistic labels outside [0, 1].
          (_12 (assert-err-prefix "neg-weight" "gbdt-fit: non-finite or negative sample weight w"
                 (lambda () (gb/gbdt-fit x4 y4 (mk-f64 (list -1.0 1.0 1.0 1.0)) 4 1 cfg-mse))))
@@ -335,5 +408,6 @@
          (_3 (test-base-margin-and-determinism))
          (_4 (test-leafwise-gbdt))
          (_5 (test-numerical-hardening))
+         (_5b (test-underflow-and-scale-pins))
          (_6 (test-validation-and-bounds)))
     "M22_GBDT_OK"))
