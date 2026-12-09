@@ -8,6 +8,8 @@
 (import webp_pixels :as wp)
 (import webp_transform :as wt)
 (import webp_lossless :as webp)
+(import webp_encode :as we)
+(import webp_encode_huff :as weh)
 (import media_decode :as md)
 (import media_frame :as mf)
 (import bmp :as bmp)
@@ -730,6 +732,178 @@
                      (match (webp/webp-lossless-decode (mk-vp8l-solid 5 1 9 8 7 255)) ((res/Ok im) (fx= (img/image-width im) 5)) ((res/Err _) nil)))))
     (and rb-ok sing-ok lut-ok math-ok pal-oob-ok pal1x1-ok non-widen-ok tr-ok sh-ok)))
 
+;; Deterministic LCG for Wave 9 encoder corpus fixtures.
+(def- w9-lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))
+
+;; Alpha-zero-normalizes an RGBA8 byte buffer (zeros R, G, B wherever A == 0) for exact=nil verification.
+(def- w9-zero-alpha-rgb ((src u8-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n)
+    out
+    (let* ((v (u8-vec-u32-at src (fxshl i 2)))
+           (nv (if (fx= (fxand v 4278190080) 0) 0 v)))
+      (w9-zero-alpha-rgb src (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) nv)))))
+
+;; Verifies bit-exact RGBA SHA-256 round-trip for one Image under (preset, palette, exact) with limits lim.
+(def- w9-check-rt ((im img/Image) (preset i64) (pal bool) (exact bool) (lim c/CodecLimits)) -> bool
+  (let* ((ref0 (ok (c/rgba8 im lim)))
+         (n (fx* (img/image-width ref0) (img/image-height ref0)))
+         (ref-bytes (if exact
+                      (img/image-bytes ref0)
+                      (w9-zero-alpha-rgb (img/image-bytes ref0) 0 n (u8-vec-make (fxshl n 2) 0))))
+         (opts (webp/webp-encode-opts preset pal exact 0 0)))
+    (match (webp/webp-lossless-encode-with-opts im opts lim)
+      ((res/Err _) nil)
+      ((res/Ok raw)
+       (match (webp/webp-lossless-decode-opts raw lim)
+         ((res/Err _) nil)
+         ((res/Ok dec)
+          (and (fx= (img/image-width dec) (img/image-width im))
+               (fx= (img/image-height dec) (img/image-height im))
+               (equal (crypto/sha256-hex (c/u8-string (img/image-bytes dec)))
+                      (crypto/sha256-hex (c/u8-string ref-bytes))))))))))
+
+;; Checks all presets 0..6 x palette {t, nil} x exact {t, nil} for a small fixture image.
+(def- w9-check-all-presets ((im img/Image) (p i64) (lim c/CodecLimits)) -> bool
+  (if (fx> p 6)
+    t
+    (and (w9-check-rt im p t t lim)
+         (w9-check-rt im p nil t lim)
+         (w9-check-rt im p t nil lim)
+         (w9-check-rt im p nil nil lim)
+         (w9-check-all-presets im (fx+ p 1) lim))))
+
+;; Generates a w*h smooth gradient + alpha-zero RGB fixture.
+(def- w9-mk-grad ((w i64) (h i64) (i i64) (n i64) (out !u8-vec)) -> img/Image
+  (if (fx>= i n)
+    (ok (img/image-make w h 4 8 out))
+    (let* ((y (fx/ i w)) (x (fx- i (fx* y w)))
+           (r (fxand (fx+ (fx* x 7) (fx* y 3)) 255))
+           (g (fxand (fx+ (fx* x 3) (fx* y 11)) 255))
+           (b (fxand (fx+ (fx* x 5) (fx* y 5)) 255))
+           (a (if (fx= (fxand (fx+ x y) 7) 0) 0 (fxand (fx+ 128 (fx* x 13)) 255)))
+           (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24))))))
+      (w9-mk-grad w h (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+;; Generates a w*h pseudorandom incompressible noise RGBA image.
+(def- w9-mk-noise ((w i64) (h i64) (i i64) (n i64) (st i64) (out !u8-vec)) -> img/Image
+  (if (fx>= i n)
+    (ok (img/image-make w h 4 8 out))
+    (let ((st1 (w9-lcg st)))
+      (w9-mk-noise w h (fx+ i 1) n st1 (u8-vec-set-u32 out (fxshl i 2) st1)))))
+
+;; Generates a 16x16 Cross-Color edge-coefficient image hitting -128 and 127 in g2r/g2b/r2b.
+(def- w9-mk-cc-edge ((i i64) (n i64) (out !u8-vec)) -> img/Image
+  (if (fx>= i n)
+    (ok (img/image-make 32 16 4 8 out))
+    (let* ((y (fx/ i 32)) (x (fx- i (fx* y 32)))
+           (g (fxand (fx+ (fx* x 9) (fx* y 5)) 255))
+           (gs (fx- (fxxor g 128) 128))
+           (coeff (if (fx< x 16) -128 127))
+           (r (fxand (fx+ g (fxshr (fx* coeff gs) 5)) 255))
+           (rs (fx- (fxxor (fxand (fx- r g) 255) 128) 128))
+           (b (fxand (fx+ g (fx+ (fxshr (fx* coeff gs) 5) (fxshr (fx* coeff rs) 5))) 255))
+           (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl 255 24))))))
+      (w9-mk-cc-edge (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+;; Tests 1-symbol Normal (s=256), gapped {l[0]=1, l[260]=1}, and equal-length-with-repeats (256x8) Huffman trees.
+(def- w9-huff-oracle-tests () -> bool
+  (let* (;; (a) Normal singleton at symbol 256 (RLE needs 18+1 -> 2 CL symbols, zero-bit target singleton)
+         (l-sing (u8-vec-set (u8-vec-make 280 0) 256 1))
+         (s-sing (weh/bitw-finish (weh/write-huff-tree (weh/bitw-new 1024) l-sing 280)))
+         (ok-sing (match (wh/read-tree (wh/make-bitinput s-sing (fxshl (len s-sing) 3)) 0 280)
+                    ((res/Ok pr) (fx= (wh/huff-single (car pr)) 256))
+                    ((res/Err _) nil)))
+         ;; (b) Gapped normal alphabet {l[0]=1, l[260]=1}
+         (l-gap (u8-vec-set (u8-vec-set (u8-vec-make 280 0) 0 1) 260 1))
+         (s-gap (weh/bitw-finish (weh/write-huff-tree (weh/bitw-new 1024) l-gap 280)))
+         (ok-gap (match (wh/read-tree (wh/make-bitinput s-gap (fxshl (len s-gap) 3)) 0 280)
+                   ((res/Ok pr)
+                    (let* ((h (car pr))
+                           (bi0 (wh/make-bitinput (bytes-byte 0) 8))
+                           (bi1 (wh/make-bitinput (bytes-byte 1) 8)))
+                      (and (fx= (fxand (wh/read-symbol bi0 0 h) 4095) 0)
+                           (fx= (fxand (wh/read-symbol bi1 0 h) 4095) 260))))
+                   ((res/Err _) nil)))
+         ;; (c) Equal-length-with-repeats: all 256 symbols length 8 (singleton CL sym 16 + 2-bit repeat extras!)
+         (l-eq8 (u8-vec-make 256 8))
+         (s-eq8 (weh/bitw-finish (weh/write-huff-tree (weh/bitw-new 1024) l-eq8 256)))
+         (ok-eq8 (match (wh/read-tree (wh/make-bitinput s-eq8 (fxshl (len s-eq8) 3)) 0 256)
+                   ((res/Ok pr) (fx= (wh/huff-root-bits (car pr)) 8))
+                   ((res/Err _) nil))))
+    (and ok-sing ok-gap ok-eq8)))
+
+;; Tests 1D distance & ring-wraparound boundary on 1024x1025 (> 1,048,576 px): d = 1,048,456 valid, 1,048,457 rejected.
+(def- w9-1d-dist-boundary () -> bool
+  (let* ((w 1024) (h 1025) (n (fx* w h))
+         ((buf !u8-vec) (u8-vec-make (fxshl n 2) 0))
+         ;; Place distinct 4-pixel pattern at pos 0, repeat at pos 1,048,456 (exact max 1D dist),
+         ;; and place a second pattern at pos 10, repeat at pos 1,048,467 (d = 1,048,457, must be rejected for 1D).
+         ((b1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 buf 0 4278255377) 4 4278321186) 8 4278386995) 12 4278452804))
+         (o1 (fxshl 1048456 2))
+         ((b2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 b1 o1 4278255377) (fx+ o1 4) 4278321186) (fx+ o1 8) 4278386995) (fx+ o1 12) 4278452804))
+         ((b3 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 b2 40 4278518613) 44 4278584422))
+         (o2 (fxshl 1048467 2))
+         (b4 (u8-vec-set-u32 (u8-vec-set-u32 b3 o2 4278518613) (fx+ o2 4) 4278584422))
+         (im (ok (img/image-make w h 4 8 b4)))
+         (lim (c/codec-default-limits)))
+    (w9-check-rt im 3 nil t lim)))
+
+;; Tests Wave 9 W9-C VP8L encoder: holdout corpus across presets 0..6 x exact {t, nil}, 16-bit & CMYK inputs,
+;; Huffman singletons/CL/repeats, Cross-Color -128/127, Fibonacci-hash goldens, and 1024x1025 1D boundary.
+(def- vp8l-w9-encoder-tests () -> str
+  (let* ((lim (c/codec-default-limits))
+         ;; Pinned Fibonacci-hash bucket goldens (including 0xFFFFFFFF -> 391)
+         (fib-ok (and (fx= (we/fib-hash-bucket 0) 0)
+                      (fx= (we/fib-hash-bucket 1) 632)
+                      (fx= (we/fib-hash-bucket 4294967295) 391)
+                      (fx= (we/fib-hash-bucket -1) 391)))
+         ;; Holdout shapes: 1x1, 1x17, 17x1, 2x2, 3x3, 7x5 (rightmost TR), 64x64 (Meta-Huffman active at p5..6)
+         (im-1x1 (w9-mk-grad 1 1 0 1 (u8-vec-make 4 0)))
+         (im-1x17 (w9-mk-grad 1 17 0 17 (u8-vec-make 68 0)))
+         (im-17x1 (w9-mk-grad 17 1 0 17 (u8-vec-make 68 0)))
+         (im-2x2 (w9-mk-grad 2 2 0 4 (u8-vec-make 16 0)))
+         (im-3x3 (w9-mk-grad 3 3 0 9 (u8-vec-make 36 0)))
+         (im-7x5 (w9-mk-grad 7 5 0 35 (u8-vec-make 140 0)))
+         (im-64 (w9-mk-grad 64 64 0 4096 (u8-vec-make 16384 0)))
+         (im-noise (w9-mk-noise 64 64 0 4096 98765 (u8-vec-make 16384 0)))
+         (im-cc (w9-mk-cc-edge 0 512 (u8-vec-make 2048 0)))
+         ;; 16-bit RGBA and 8-bit / 16-bit 'cmyk legacy-wrapper regressions
+         (im-16rgba (ok (img/image-make 4 4 4 16 (u8-vec-make 128 171))))
+         (im-16rgb (ok (img/image-make 4 4 3 16 (u8-vec-make 96 85))))
+         (im-16g (ok (img/image-make 4 4 1 16 (u8-vec-make 32 200))))
+         (im-16ga (ok (img/image-make 4 4 2 16 (u8-vec-make 64 123))))
+         (im-cmyk8 (ok (img/image-make-cs 4 4 4 8 'cmyk (u8-vec-make 64 90))))
+         (im-cmyk16 (ok (img/image-make-cs 4 4 4 16 'cmyk (u8-vec-make 128 140))))
+         (cmyk-ok (and (img/image-equal? (ok (c/rgba8 im-cmyk8 lim))
+                                         (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode im-cmyk8)))))
+                       (img/image-equal? (ok (c/rgba8 im-cmyk16 lim))
+                                         (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-opts im-cmyk16 t lim)))))
+                       (img/image-equal? (ok (c/rgba8 im-cmyk8 lim))
+                                         (ok (webp/webp-lossless-decode (ok (we/encode im-cmyk8 nil lim)))))))
+         (rle-im (ok (img/image-make 32 32 4 8 (u8-vec-make 4096 77)))))
+    (cond
+      ((not fib-ok) "fib")
+      ((not (w9-huff-oracle-tests)) "huff-oracle")
+      ((not cmyk-ok) "cmyk")
+      ((not (w9-check-all-presets im-1x1 0 lim)) "1x1")
+      ((not (w9-check-all-presets im-1x17 0 lim)) "1x17")
+      ((not (w9-check-all-presets im-17x1 0 lim)) "17x1")
+      ((not (w9-check-all-presets im-2x2 0 lim)) "2x2")
+      ((not (w9-check-all-presets im-3x3 0 lim)) "3x3")
+      ((not (w9-check-all-presets im-7x5 0 lim)) "7x5")
+      ((not (w9-check-all-presets im-64 0 lim)) "64x64")
+      ((not (w9-check-rt im-noise 0 nil t lim)) "noise-p0")
+      ((not (w9-check-rt im-noise 6 nil t lim)) "noise-p6")
+      ((not (w9-check-all-presets im-cc 4 lim)) "cc-edge")
+      ((not (w9-check-rt im-16rgba 0 t t lim)) "16rgba")
+      ((not (w9-check-rt im-16rgb 3 t t lim)) "16rgb")
+      ((not (w9-check-rt im-16g 6 t t lim)) "16g")
+      ((not (w9-check-rt im-16ga 2 nil t lim)) "16ga")
+      ((not (w9-check-all-presets rle-im 0 lim)) "rle")
+      ((not (w9-1d-dist-boundary)) "1d-dist")
+      (t ""))))
+
 ;; Runs all self-contained cases with a deterministic encoder-byte digest for target parity.
 (def main () -> str
   (cond ((not (netpbm-cases)) "FAIL: Netpbm P1-P6")
@@ -745,4 +919,5 @@
         ((not (vp8l-cache-and-2d)) "FAIL: VP8L color cache")
         ((not (chunked-encoders)) "FAIL: chunked image encoders")
         ((not (vp8l-w7-regressions)) "FAIL: Wave 7 VP8L regressions")
+        ((not (equal (vp8l-w9-encoder-tests) "")) (cat "FAIL: Wave 9 VP8L encoder: " (vp8l-w9-encoder-tests)))
         (t (cat "ALL_TESTS_PASSED " (crypto/sha256-hex (cat (gif-encoded-fixture) (webp-encoded-fixture)))))))
