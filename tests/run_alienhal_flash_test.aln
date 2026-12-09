@@ -99,9 +99,9 @@
            ((b1 fro/FlashRoBus) (fro/flash-ro-step-checked reg tk bus (sim/simflasheval-ev evr))))
       (run-ro-checked reg tk b1 (sim/simflasheval-model evr) (fx+ iter 1)))))
 
-;; Convenience helper initializing one RamFs from a fresh RamFsClock.
+;; Convenience helper initializing one RamFs from a fresh RamFsClock with a non-zero boot nonce.
 (def- init-one-fs ((mid str) (pid i64) (g sim/FsGeom) (lo i64) (hi i64)) -> sim/RamFs
-  (let (((clk sim/RamFsClock) (sim/ramfs-init (sim/ramfs-clock-init) mid pid g lo hi)))
+  (let (((clk sim/RamFsClock) (sim/ramfs-init (sim/ramfs-clock-init 101 202) mid pid g lo hi)))
     (res/ok-val (sim/ramfs-clock-fs clk))))
 
 ;; Standard valid NOR-3B partition table for os_hal_flash_ro.
@@ -774,11 +774,32 @@
     (cat "(import os_hal_sim_flash :as sim)\n"
          "(def xa-cli-main () -> i64\n"
          "  (let* ((g (sim/make-fsgeom 4096 512 32768 (sim/FS-EV-TWO-PHASE) (sim/FS-CTRL-TWO-PHASE) nil t))\n"
-         "         ((c0 sim/RamFsClock) (sim/ramfs-clock-init))\n"
+         "         ((c0 sim/RamFsClock) (sim/ramfs-clock-init 101 202))\n"
          "         ((c1 sim/RamFsClock) (sim/ramfs-init c0 \"RAMFS-MEDIA-0099\" 1 g 1 2))\n"
          "         ((c2 sim/RamFsClock) (sim/ramfs-init c0 \"RAMFS-MEDIA-0099\" 1 g 1 2)))\n"
          "    (if (fx= (sim/ramfs-clock-seq c1) (sim/ramfs-clock-seq c2)) 0 1)))\n")
     "Uniqueness error"))
+
+;; Probe that make-ramfs is not exported so external callers cannot forge RamFs incarnations.
+(def- check-make-ramfs-unexported () -> bool (!fs !fs-ro !exec)
+  (compile-neg-probe
+    "no-mk-rfs"
+    (cat "(import os_hal_sim_flash :as sim)\n"
+         "(def xa-cli-main () -> i64\n"
+         "  (let ((fs (sim/make-ramfs \"RAMFS-MEDIA-0001\" 1 nil 1 1 1 1 1 0 nil 0 nil 0\n"
+         "                            (map) (map) nil nil nil nil (map) (map) 0 nil 0 0)))\n"
+         "    (sim/ramfs-attach-gen fs)))\n")
+    "not exported"))
+
+;; Probe that make-erasetok is not exported so external callers cannot forge EraseTok values.
+(def- check-make-erasetok-unexported () -> bool (!fs !fs-ro !exec)
+  (compile-neg-probe
+    "no-mk-etok"
+    (cat "(import os_hal_sim_flash :as sim)\n"
+         "(def xa-cli-main () -> i64\n"
+         "  (let ((et (sim/make-erasetok 1 2 3)))\n"
+         "    (sim/erasetok-seq et)))\n")
+    "not exported"))
 
 ;; Test cancel keeping ownership until verified cleanup, checked begin on os_hal_flash, and alias ban.
 (def- test-section-8 () -> (vec i64) (!io !fs !fs-ro !exec)
@@ -826,7 +847,9 @@
          (alias-ro-ref (check-affine-alias-refused))
          (alias-fl-ref (check-affine-fl-alias-refused))
          (raw-vec-ref (check-raw-vec-bus-refused))
-         (clk-reuse-ref (check-clock-reuse-refused)))
+         (clk-reuse-ref (check-clock-reuse-refused))
+         (no-mk-rfs (check-make-ramfs-unexported))
+         (no-mk-etok (check-make-erasetok-unexported)))
     (section "8. raw-flash cancel cleanup, checked begin & opaque affine bus"
              (list (ck "cancel retains lock & sets retiring (ro)" (and c-locked c-retiring))
                    (ck "read-begin refused ERR_STATE 0 ops while retiring"
@@ -848,7 +871,9 @@
                    (ck "dual read-begin on same FlashRoBus statically rejected" alias-ro-ref)
                    (ck "dual read-begin on same FlashBus statically rejected" alias-fl-ref)
                    (ck "raw (vec ...) passed as FlashRoBus statically rejected by nominal newtype" raw-vec-ref)
-                   (ck "reusing RamFsClock twice statically rejected by affine newtype" clk-reuse-ref)))))
+                   (ck "reusing RamFsClock twice statically rejected by affine newtype" clk-reuse-ref)
+                   (ck "make-ramfs is not exported by os_hal_sim_flash" no-mk-rfs)
+                   (ck "make-erasetok is not exported by os_hal_sim_flash" no-mk-etok)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Section 9: RAM FsBackend regressions (erase evidence, gen bump, flush, wipe)
@@ -971,12 +996,54 @@
 ;; Section 10: Incarnation uniqueness, stale-flush preservation & volatile durability
 ;; ---------------------------------------------------------------------------
 
+;; Verify per-boot nonce rejection of (0,0), cross-boot independent-clock token rejection
+;; (two independent clocks with distinct boot nonces and identical backend inputs), and both-half mixing.
+(def- check-cross-boot-incarnation ((g-tp sim/FsGeom)) -> (list (pair str bool))
+  (let* (((cz0 sim/RamFsClock) (sim/ramfs-clock-init 0 0))
+         (cz-ok (sim/ramfs-clock-ok-p cz0))
+         (cz-err (match (sim/ramfs-clock-fs cz0) ((res/Err e) e) (_ "")))
+         ((cz1 sim/RamFsClock) (sim/ramfs-init cz0 "RAMFS-SAME-00001" 42 g-tp 7777 8888))
+         (cz-init-err (match (sim/ramfs-clock-fs cz1) ((res/Err e) e) (_ "")))
+         ;; Two independent clocks with distinct per-boot nonces & identical backend inputs
+         ((ca0 sim/RamFsClock) (sim/ramfs-init (sim/ramfs-clock-init 11111 22222) "RAMFS-SAME-00001" 42 g-tp 7777 8888))
+         (fs-boot-a (res/ok-val (sim/ramfs-clock-fs ca0)))
+         ((cb0 sim/RamFsClock) (sim/ramfs-init (sim/ramfs-clock-init 33333 44444) "RAMFS-SAME-00001" 42 g-tp 7777 8888))
+         (fs-boot-b (res/ok-val (sim/ramfs-clock-fs cb0)))
+         ;; Changing either boot-lo or boot-hi alone perturbs BOTH incarnation halves
+         ((cl0 sim/RamFsClock) (sim/ramfs-init (sim/ramfs-clock-init 11112 22222) "RAMFS-SAME-00001" 42 g-tp 7777 8888))
+         (fs-dlo (res/ok-val (sim/ramfs-clock-fs cl0)))
+         ((ch0 sim/RamFsClock) (sim/ramfs-init (sim/ramfs-clock-init 11111 22223) "RAMFS-SAME-00001" 42 g-tp 7777 8888))
+         (fs-dhi (res/ok-val (sim/ramfs-clock-fs ch0)))
+         (mix-both (and (not (fx= (sim/ramfs-inc-lo fs-boot-a) (sim/ramfs-inc-lo fs-dlo)))
+                        (not (fx= (sim/ramfs-inc-hi fs-boot-a) (sim/ramfs-inc-hi fs-dlo)))
+                        (not (fx= (sim/ramfs-inc-lo fs-boot-a) (sim/ramfs-inc-lo fs-dhi)))
+                        (not (fx= (sim/ramfs-inc-hi fs-boot-a) (sim/ramfs-inc-hi fs-dhi)))))
+         ;; Boot A erases block 2 (seq 1); Boot B erases block 3 (seq 1) then block 2 (seq 2)
+         (a-rw (sim/ramfsres-fs (sim/ramfs-promote-rw (sim/ramfsres-fs (sim/ramfs-open-ro fs-boot-a 10)) 10 1)))
+         (b-rw (sim/ramfsres-fs (sim/ramfs-promote-rw (sim/ramfsres-fs (sim/ramfs-open-ro fs-boot-b 10)) 10 1)))
+         (ea2 (sim/ramfs-erase a-rw 10 2))
+         (eb1 (sim/ramfs-erase b-rw 10 3))
+         (eb2 (sim/ramfs-erase (sim/ramfsres-fs eb1) 10 2))
+         (b-after (sim/ramfsres-fs eb2))
+         (et-a2 (sim/ramfsres-etok ea2))
+         (et-b1 (sim/ramfsres-etok eb1))
+         (et-b2 (sim/ramfsres-etok eb2)))
+    (list (ck "ramfs-clock-init (0, 0) fails closed with ERR_ARG on clock and ramfs-init"
+              (and (not cz-ok) (equal cz-err "ERR_ARG") (equal cz-init-err "ERR_ARG")))
+          (ck "boot-lo and boot-hi each perturb both incarnation halves" mix-both)
+          (ck "cross-boot independent clock: B rejects A's seq-1 block-2 token in erase-completed"
+              (not (sim/ramfs-erase-completed b-after et-a2)))
+          (ck "cross-boot independent clock: B rejects A's token in wipe-physical-p"
+              (not (sim/ramfs-wipe-physical-p b-after et-a2 et-b2)))
+          (ck "cross-boot independent clock: B accepts its own local (etB1, etB2) in wipe-physical-p"
+              (sim/ramfs-wipe-physical-p b-after et-b1 et-b2)))))
+
 ;; Verify identical-input incarnation uniqueness, stale old-gen flush preserving gen-2 writes,
 ;; and volatile-cache separation of flush-wait completion from FLUSH durability.
 (def- test-section-10 () -> (vec i64) !io
   (let* ((g-tp (sim/make-fsgeom 4096 512 32768 (sim/FS-EV-TWO-PHASE) (sim/FS-CTRL-TWO-PHASE) nil t))
          ;; 1. Identical-input ramfs-init on one RamFsClock yields distinct incarnations & rejects cross-wipe
-         ((c0 sim/RamFsClock) (sim/ramfs-clock-init))
+         ((c0 sim/RamFsClock) (sim/ramfs-clock-init 1111 2222))
          ((c1 sim/RamFsClock) (sim/ramfs-init c0 "RAMFS-SAME-00001" 42 g-tp 7777 8888))
          (fs-a (res/ok-val (sim/ramfs-clock-fs c1)))
          ((c2 sim/RamFsClock) (sim/ramfs-init c1 "RAMFS-SAME-00001" 42 g-tp 7777 8888))
@@ -1014,7 +1081,8 @@
          (f-m2-fc (sim/ramfsres-fs (sim/ramfs-flush-complete f-m2-fi)))
          (cut-post-flush (sim/ramfs-power-cut f-m2-fc 0)))
     (section "10. incarnation uniqueness, stale-flush preservation & volatile durability"
-             (list (ck "identical-input ramfs-init on RamFsClock produces distinct incarnations" inc-distinct)
+             (append (check-cross-boot-incarnation g-tp)
+                     (list (ck "identical-input ramfs-init on RamFsClock produces distinct incarnations" inc-distinct)
                    (ck "identical-input backend B rejects foreign block-2 token from A in wipe-physical-p"
                        (not cross-wipe))
                    (ck "stale gen-1 flush-complete returns DevErrIndeterminate ERR_STALE"
@@ -1033,7 +1101,7 @@
                        (equal (sub (sim/ramfs-durable-block cut-pre-flush 0) 0 512) (rep-byte 255 512)))
                    (ck "flush-issue + flush-complete posts 1 FLUSH cmd and survives zero-mask power cut"
                        (and (fx= cmds-after-issue 1)
-                            (equal (sub (sim/ramfs-durable-block cut-post-flush 0) 0 512) pat-v)))))))
+                            (equal (sub (sim/ramfs-durable-block cut-post-flush 0) 0 512) pat-v))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Entrypoint

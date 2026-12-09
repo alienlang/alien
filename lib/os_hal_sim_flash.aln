@@ -33,19 +33,19 @@
     FS-ERASE-IDLE FS-ERASE-ZERO-PASS FS-ERASE-ZERO-FLUSHED FS-ERASE-FF-PASS
     FsGeom make-fsgeom fsgeom-p fsgeom-erase-blk fsgeom-prog-unit fsgeom-usable-bytes
     fsgeom-signed-ev fsgeom-ctrl-ev-mask fsgeom-media-retains-erased fsgeom-volatile-cache
-    EraseTok make-erasetok erasetok-p erasetok-inc-lo erasetok-inc-hi erasetok-seq
+    EraseTok erasetok-p erasetok-inc-lo erasetok-inc-hi erasetok-seq
     RamWrite make-ramwrite ramwrite-p ramwrite-wseq ramwrite-agen ramwrite-blk ramwrite-off
     ramwrite-payload ramwrite-issued ramwrite-wstate
     ActiveErase make-activeerase activeerase-p activeerase-active activeerase-blk activeerase-phase
     activeerase-etok activeerase-agen activeerase-issued
     ActiveFlush make-activeflush activeflush-p activeflush-frontier activeflush-agen
     activeflush-waited activeflush-issued activeflush-cmd-free activeflush-covered-outs
-    RamFs make-ramfs ramfs-p ramfs-media-id ramfs-part-id ramfs-geom ramfs-attach-gen
+    RamFs ramfs-p ramfs-media-id ramfs-part-id ramfs-geom ramfs-attach-gen
     ramfs-inc-lo ramfs-inc-hi ramfs-bound-mtok ramfs-mounted-ro ramfs-ro-open-gen
     ramfs-mounted-rw ramfs-rw-gen
     ramfs-pending ramfs-volatile-completed ramfs-erase-state ramfs-flush-state
     ramfs-ecc-corr-count ramfs-power-fail ramfs-media-writes ramfs-flush-cmds
-    RamFsClock ramfs-clock-init ramfs-clock-fs ramfs-clock-seq
+    RamFsClock ramfs-clock-init ramfs-clock-ok-p ramfs-clock-fs ramfs-clock-seq
     RamFsRes make-ramfsres ramfsres-p ramfsres-fs ramfsres-out ramfsres-etok ramfsres-report
     ramfs-geom-ok-p ramfs-ctrl-qualifies-p ramfs-init ramfs-attachment-generation
     ramfs-open-ro ramfs-promote-rw ramfs-unmount ramfs-bump-generation ramfs-publish-authority
@@ -380,8 +380,10 @@
     (completed-erases (map i64 (vec i64))) (blk-ecc (map i64 i64)) (ecc-corr-count i64)
     (power-fail bool) (media-writes i64) (flush-cmds i64))
 
-  ;; Nominal opaque affine monotonic incarnation clock: #(next-seq last-init-result).
-  ;; Guarantees strictly distinct incarnations across identical-input ramfs-init calls under --caps none.
+  ;; Nominal opaque affine per-boot monotonic incarnation clock:
+  ;; #(next-seq last-init-result boot-lo boot-hi ok-p).
+  ;; Single per-boot instance initialized from a non-zero 128-bit boot CSPRNG nonce (boot-lo, boot-hi);
+  ;; guarantees strictly distinct incarnations across identical-input ramfs-init calls and across boots.
   (newtype RamFsClock (!vec any))
 
   ;; Unified result record for RamFs operations.
@@ -395,6 +397,10 @@
   ;; Exact positive 52-bit identifier.
   (def- id52-p ((x i64)) -> bool
     (and (fx>= x 1) (fx<= x 4503599627370495)))
+
+  ;; Exact non-negative 52-bit integer.
+  (def- nat52-p ((x i64)) -> bool
+    (and (fx>= x 0) (fx<= x 4503599627370495)))
 
   ;; Empty erase token sentinel.
   (def- zero-etok () -> EraseTok
@@ -475,9 +481,16 @@
       (let ((nxt (fxand (fx+ (fx* acc 131) (fx+ (byte s i) 17)) 4503599627370495)))
         (mix-str-52 s (fx+ i 1) nxt))))
 
-  ;; Create a fresh affine monotonic incarnation clock starting at sequence 1.
-  (def ramfs-clock-init () -> RamFsClock
-    (make-ramfsclock (vec 1 (res/Err "ERR_STATE"))))
+  ;; Create the single per-boot affine monotonic incarnation clock seeded by a non-zero 128-bit
+  ;; boot CSPRNG nonce (boot-lo, boot-hi). Rejects (0, 0) or out-of-range nonces with ERR_ARG.
+  (def ramfs-clock-init ((boot-lo i64) (boot-hi i64)) -> RamFsClock
+    (if (and (nat52-p boot-lo) (nat52-p boot-hi) (or (fx> boot-lo 0) (fx> boot-hi 0)))
+      (make-ramfsclock (vec 1 (res/Err "ERR_STATE") boot-lo boot-hi t))
+      (make-ramfsclock (vec 1 (res/Err "ERR_ARG") 0 0 nil))))
+
+  ;; True iff clk was initialized with a valid non-zero 128-bit per-boot nonce.
+  (def ramfs-clock-ok-p ((clk &RamFsClock)) -> bool
+    (at (ramfsclock-val clk) 4))
 
   ;; Borrow the Result of the most recent ramfs-init call on clk without consuming clk.
   (def ramfs-clock-fs ((clk &RamFsClock)) -> (res/Result RamFs str)
@@ -487,29 +500,39 @@
   (def ramfs-clock-seq ((clk &RamFsClock)) -> i64
     (at (ramfsclock-val clk) 0))
 
-  ;; Derive a fresh non-zero 52-bit incarnation half bound to media-id, part-id, geometry, seed and monotonic seq.
-  (def- derive-inc-half ((media-id str) (part-id i64) (g FsGeom) (seed i64) (seq i64) (salt i64)) -> i64
-    (let* ((h0 (mix-str-52 media-id 0 (fxxor seed (fx+ (fx* seq 1000003) salt))))
+  ;; Derive a fresh non-zero 52-bit incarnation half bound to media-id, part-id, geometry,
+  ;; caller seed, both 128-bit per-boot nonce halves (boot-lo, boot-hi) and monotonic seq.
+  (def- derive-inc-half ((media-id str) (part-id i64) (g FsGeom) (seed i64)
+                         (boot-lo i64) (boot-hi i64) (seq i64) (salt i64)) -> i64
+    (let* ((b0 (fxand (fx+ (fx* boot-lo 104723) (fx+ (fx* boot-hi 1299721) salt)) 4503599627370495))
+           (h0 (mix-str-52 media-id 0 (fxxor (fxxor seed b0) (fx+ (fx* seq 1000003) salt))))
            (h1 (fxand (fx+ (fx* h0 65537) (fx+ (fx* part-id 257) (fx* seq 4099))) 4503599627370495))
-           (h2 (fxand (fx+ (fx* h1 31) (fx+ (fsgeom-erase-blk g) (fsgeom-usable-bytes g)))
+           (h2 (fxand (fx+ (fx* h1 31)
+                           (fx+ (fsgeom-erase-blk g)
+                                (fx+ (fsgeom-usable-bytes g) (fxxor boot-lo (fx* boot-hi 37)))))
                       4503599627370495)))
       (fxor 1 h2)))
 
   ;; Construct a fresh RAM FsBackend with all blocks initially erased (0xFF) and a strictly unique
-  ;; incarnation drawn from affine monotonic clock clk (identical inputs always get distinct incarnations).
+  ;; incarnation drawn from the per-boot affine monotonic clock clk (identical inputs across calls
+  ;; or across boots with distinct per-boot nonces always get distinct incarnations).
   (def ramfs-init ((clk RamFsClock) (media-id str) (part-id i64) (g FsGeom) (inc-lo i64) (inc-hi i64))
       -> RamFsClock
     (let* (((v (!vec any)) (ramfsclock-val clk))
            (seq (at v 0))
+           (blo (at v 2))
+           (bhi (at v 3))
+           (okp (at v 4))
            ((v1 (!vec any)) (vec-set v 0 (fx+ seq 1)))
            (r (cond
+                ((not okp) (res/Err "ERR_ARG"))
                 ((not (fx= (len media-id) 16)) (res/Err "ERR_ARG"))
                 ((not (id52-p part-id)) (res/Err "ERR_ARG"))
                 ((not (and (id52-p inc-lo) (id52-p inc-hi))) (res/Err "ERR_ARG"))
                 ((not (ramfs-geom-ok-p g)) (res/Err "ERR_ARG"))
                 (t
-                 (let ((ilo (derive-inc-half media-id part-id g inc-lo seq 104729))
-                       (ihi (derive-inc-half media-id part-id g inc-hi seq 1299709)))
+                 (let ((ilo (derive-inc-half media-id part-id g inc-lo blo bhi seq 104729))
+                       (ihi (derive-inc-half media-id part-id g inc-hi bhi blo seq 1299709)))
                    (res/Ok (make-ramfs media-id part-id g 1 ilo ihi 1 1 0 nil 0 nil 0
                                        (map) (map) nil nil (idle-erase) (idle-flush)
                                        (map) (map) 0 nil 0 0)))))))
