@@ -1,0 +1,65 @@
+;;; tests/ml_mobile/rt_ffi_e2e.aln -- Native Alien executable testing lib/ml_mobile/rt.aln FFI bindings
+;;; linked against build/ml_mobile/libampk.a (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 7.10).
+;;; Usage: rt_ffi_e2e <pkg-path> <threads>
+
+(import ml_mobile.rt :as rt)
+
+;; Format nonnegative i64 as 8-char lowercase hex.
+(def- hex32 ((u i64)) -> str (hex32-loop u 7 nil))
+
+;; Hex loop.
+(def- hex32-loop ((u i64) (nib i64) (acc (list str))) -> str
+  (if (fx< nib 0)
+    (bytes-concat (reverse acc))
+    (let* ((d (fxand (fxshr u (fx* nib 4)) 15)) (hx "0123456789abcdef"))
+      (hex32-loop u (fx- nib 1) (cons (sub hx d (fx+ d 1)) acc)))))
+
+;; Build the 68-token prompt `(i * 17 + 3) mod 256` matching runtime_harness.c.
+(def- make-prompt ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (make-prompt (fx+ i 1) n (cons (fxmod (fx+ (fx* i 17) 3) 256) acc))))
+
+;; Simple deterministic FNV-1a-style 32-bit digest of logits raw binary32 bits for parity reporting.
+(def- logits-xor ((h i64) (i i64) (v i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i v)
+    acc
+    (logits-xor h (fx+ i 1) v (fxand (fx* (fxxor acc (rt/rt-logit-bits h i)) 16777619) 4294967295))))
+
+;; Parse positive decimal digits.
+(def- parse-pos ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s)) acc (parse-pos s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+;; Entry point: opens AMPK via rt-open, runs prefill(68) + 3 decodes + token-bytes + reset(0) + replay!
+(def main () -> i64 (!io !ffi)
+  (let* ((argv (sys-argv))
+         (pkg (car (cdr argv)))
+         (thr (parse-pos (car (cdr (cdr argv))) 0 0))
+         (h (rt/rt-open pkg 0 0 thr 268435456 t)))
+    (if (or (fx< h 1) (fx> h 64))
+      (let ((er (rt/rt-last-error)))
+        (print-err (cat "[FAIL] rt-open handle=" (cat (str h) (cat " err=" (cat (str (car er)) (cat " " (cdr er)))))))
+        1)
+      (let* ((prompt (make-prompt 0 68 nil))
+             (rc1 (rt/rt-prefill h prompt))
+             (v1 (rt/rt-vocab h))
+             (lx1 (logits-xor h 0 v1 2166136261))
+             (d0 (rt/rt-decode h 0.7 40 0.9 0.05 1.15 2596069104 305419896))
+             (d1 (rt/rt-decode h 0.7 40 0.9 0.05 1.15 2596069104 305419896))
+             (d2 (rt/rt-decode h 0.7 40 0.9 0.05 1.15 2596069104 305419896))
+             (tb (rt/rt-token-bytes h 65))
+             (tb-ok (and (not (null tb)) (equal tb "A")))
+             ;; Reset(0) and replay: must produce identical logits digest and identical decoded tokens!
+             (rc2 (rt/rt-reset h 0))
+             (rc3 (rt/rt-prefill h prompt))
+             (lx2 (logits-xor h 0 v1 2166136261))
+             (e0 (rt/rt-decode h 0.7 40 0.9 0.05 1.15 2596069104 305419896))
+             (e1 (rt/rt-decode h 0.7 40 0.9 0.05 1.15 2596069104 305419896))
+             (e2 (rt/rt-decode h 0.7 40 0.9 0.05 1.15 2596069104 305419896))
+             (_cl (rt/rt-close h))
+             (ok (and (fx= rc1 0) (fx= rc2 0) (fx= rc3 0) (fx= v1 256) tb-ok
+                      (fx= lx1 lx2) (fx>= d0 0) (fx= d0 e0) (fx= d1 e1) (fx= d2 e2))))
+        (if ok
+          (progn (print (cat "[PASS] rt-ffi-e2e handle=" (cat (str h) (cat " lxor=" (cat (hex32 lx1)
+                             (cat " dec=" (cat (str d0) (cat "," (cat (str d1) (cat "," (str d2)))))))))))
+                 0)
+          (progn (print-err (cat "[FAIL] rt-ffi-e2e mismatch rc=" (cat (str rc1) (cat "," (cat (str rc2) (cat "," (str rc3)))))))
+                 1))))))
