@@ -125,6 +125,9 @@ static int g_test_svc_ready_kill_slot = -1;
 static int g_test_svc_ready_post_store_kill_slot = -1;
 static int g_test_revoke_before_step3 = -1;
 static int g_test_spawn_parked = 0;
+static int g_test_spawn_cut1_kill_slot = -1;
+static int g_test_spawn_saw_dying_before_inval = 0;
+static void cut1_end_locked(unsigned d, int why, int code);
 #endif
 
 static struct cap_snapshot g_snaps[CAP_MAX_SNAPS];
@@ -565,6 +568,22 @@ static i64 spawn_from_snapshot(u32 dom_id, int parent_slot) {
 
     /* Shared atomic publication cut under SchedLock checking full transitive AOSI1 closure. */
     u32 all = (1u << ncpu) - 1;
+#ifdef CAPSTONE_W1_TESTS
+    if (g_test_spawn_cut1_kill_slot >= 0) {
+        unsigned ks = (unsigned)g_test_spawn_cut1_kill_slot;
+        g_test_spawn_cut1_kill_slot = -1;
+        rf = spin_lock_irqsave(&sched_lock);
+        u32 prev_st = g32(st, ST_DOM(ks) + D_STATE);
+        __atomic_store_n((u32 *)(st + ST_DOM(ks) + D_STATE), DS_DYING, __ATOMIC_SEQ_CST);
+        int files_s = find_live_slot_by_dom_id(DOM_FILES);
+        if (files_s >= 0 && __atomic_load_n(&doms[files_s].svc_ready, __ATOMIC_SEQ_CST) == 1 &&
+            g32(st, ST_DOM(slot) + D_STATE) == DS_FREE && !transitive_deps_ready(dom_id, 0))
+            g_test_spawn_saw_dying_before_inval = 1;
+        __atomic_store_n((u32 *)(st + ST_DOM(ks) + D_STATE), prev_st, __ATOMIC_SEQ_CST);
+        cut1_end_locked(ks, END_FAULT, -1);
+        spin_unlock_irqrestore(&sched_lock, rf);
+    }
+#endif
     rf = spin_lock_irqsave(&sched_lock);
     if (dom_id != DOM_INIT && !transitive_deps_ready(dom_id, 0)) {
         spin_unlock_irqrestore(&sched_lock, rf);
@@ -696,6 +715,8 @@ static void cut1_end_locked(unsigned d, int why, int code) {
     if ((int)d == g_init_slot) {
         g_init_exit_code = (why == END_EXIT) ? code : 1;
         __atomic_store_n(&g_init_done, 1, __ATOMIC_RELEASE);
+        __atomic_store_n((u64 *)(st + ST_STOP), 1, __ATOMIC_RELEASE);
+        for (unsigned k = 0; k < ncpu; ++k) kick_cpu(k);
     }
 }
 
@@ -2139,6 +2160,7 @@ int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f) {
 
 #ifdef CAPSTONE_W1_TESTS
 #include "kcapstone_w1_tests.inc"
+#include "kcapstone_w2_tests.inc"
 #endif
 
 /* ---- Boot Stage 1: full verified boot from AOSC -> AOSSLOT1 -> Ed25519 -> AOSU1 -> AOSB1 -> vdev_reset -> init ---- */
@@ -2382,6 +2404,8 @@ _Noreturn void capstone_boot_stage1(void) {
     print("\n");
 
 #ifdef CAPSTONE_W1_TESTS
+    if (bi->test_mode == 134 || (bi->test_mode >= 141 && bi->test_mode <= 153))
+        capstone_run_w2_test(bi->test_mode);
     if (bi->test_mode >= 132 && bi->test_mode <= 183) capstone_run_w1_test(bi->test_mode);
 #else
     if (bi->test_mode >= 132 && bi->test_mode <= 183) boot_err("ERR_NOSYS", "test_mode_disabled");
