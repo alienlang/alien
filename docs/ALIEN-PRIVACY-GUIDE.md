@@ -33,7 +33,9 @@ That single declaration automatically powers **four layers**:
 1. **Runtime projection (`mvc-privacy-project-row`)**: Derives `owner-id` authoritatively from the DB row (`creator-id`, never from client input) and strips undeclared or unauthorized fields (deny-by-default).
 2. **Sync, Warehouse, ML & AI gates**: `mvc-privacy-guard-sync-delta`, `mvc-dw-derive-schema` / `mvc-dw-project-snap`, `mvc-ml-validate-feature-spec`, and `mvc-ai-build-chat-prompt` all call the exact same extracted decision kernel.
 3. **Startup sink audits (`mvc-privacy-audit-sink`)**: Rejects view/CDC/ML/AI field lists that reference disallowed fields before serving traffic.
-4. **Free Lean 4 proofs (`privacy-emit-lean-cert` + `make verify-mvc`)**: `build/alien-lean` mechanically extracts the real executable checker from `lib/privacy/policy.aln` into `bench/verify/privacy/PrivacyPolicyExtracted.lean`. `bench/verify/privacy/PrivacySafety.lean` proves universal theorems (`P1`-`P10`) directly over that extracted Alien code, and `privacy-emit-lean-cert` emits concrete, named Lean 4 theorems for your app's own fields with **zero Lean written by you** (see [`bench/verify/privacy/AlienPicPrivacyCert.lean`](../bench/verify/privacy/AlienPicPrivacyCert.lean)).
+4. **Free Lean 4 proofs (`privacy-emit-lean-cert` + `make verify-mvc`)**:
+   - `build/alien-lean` mechanically extracts the real executable checker from `lib/privacy/policy.aln` into `bench/verify/privacy/PrivacyPolicyExtracted.lean`, and `bench/verify/privacy/PrivacySafety.lean` proves universal theorems (`P1`-`P10`) directly over that extracted Alien code.
+   - `privacy-emit-lean-cert` emits concrete, named Lean 4 theorems for your app's own fields with **zero Lean written by you** (see [`bench/verify/privacy/AlienPicPrivacyCert.lean`](../bench/verify/privacy/AlienPicPrivacyCert.lean)).
 
 ---
 
@@ -135,5 +137,6 @@ Run `make verify-mvc` to re-extract `PrivacyPolicyExtracted.lean` byte-for-byte,
 - **No differential privacy or statistical re-identification defense** on public aggregate sums or counts.
 - **No hermetic OS / side-channel / timing / compromised-root defense**.
 - **Logical deletion vs physical reclamation**: Tombstones and `ALNDVD1` delete vectors immediately exclude erased subjects from live queries, sync, and ML; physical reclamation of historical stripes, WAL segments, backups, already-downloaded client copies, and already-trained model weights is out of scope.
-- **AI free-text inputs**: `mvc-ai-build-chat-prompt` certifies structured record-field projection only; arbitrary free-text `system-prompt` and `user-instruction` strings remain caller-controlled. Record-field names and values are neutralized before templating (every `<|` special-token opener is broken and CR/LF fold to spaces), so stored record text cannot open or close a Llama-3/ChatML turn or forge another `field: value` context line.
+- **AI free-text inputs**: `mvc-ai-build-chat-prompt` certifies structured record-field projection only; arbitrary free-text `system-prompt` and `user-instruction` strings remain caller-controlled.
+  - Record-field names and values are neutralized before templating (every `<|` special-token opener is broken and CR/LF fold to spaces), so stored record text cannot open or close a Llama-3/ChatML turn or forge another `field: value` context line.
 - **Policy certificates prove the decision rules** over the extracted kernel; sink audits and integration tests verify controllers invoke the gates.
