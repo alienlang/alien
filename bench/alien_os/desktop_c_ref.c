@@ -139,6 +139,132 @@ static void render_strip_matched(uint8_t *buf, int w, int sh) {
   draw_text_clipped(buf, w, sh, cx + 4, 12, "12:00", pack_rgba(210, 220, 236), cx, 0, w, sh);
 }
 
+static inline void rgba_to_bytes(uint32_t rgba, uint8_t out[4]) {
+  out[0] = (uint8_t)((rgba >> 24) & 255U);
+  out[1] = (uint8_t)((rgba >> 16) & 255U);
+  out[2] = (uint8_t)((rgba >> 8) & 255U);
+  out[3] = 255U;
+}
+
+static inline void fill_row_span(uint8_t *row, int x0, int count, const uint8_t px[4]) {
+  uint8_t *dst = row + (size_t)x0 * 4;
+  for (int i = 0; i < count; i++) memcpy(dst + (size_t)i * 4, px, 4);
+}
+
+/* Delta-skipping 1-row glyph overwriter matching lib/os_display_paint.aln (draw-row-ow-full! + write-glyph-delta!).
+ * Each 5x8 glyph is < 2^40, so (packed >> (sh + 5)) is 0 on row 0 and the prior row's 5-bit mask on rows 1..7. */
+static inline void draw_text_delta_1row(uint8_t *row, int x, const char *s, int sh,
+                                        const uint8_t fg[4], const uint8_t bg[4]) {
+  for (int ci = 0; s[ci]; ci++) {
+    uint8_t ch = (uint8_t)s[ci];
+    if (ch == 32) continue;
+    int idx = (ch >= 32 && ch <= 126) ? (int)(ch - 32) : 31;
+    uint64_t packed = k_font_bits[idx];
+    unsigned b5 = (unsigned)((packed >> sh) & 31ULL);
+    unsigned diff = b5 ^ (unsigned)((packed >> (sh + 5)) & 31ULL);
+    if (diff == 0) continue;
+    uint8_t *cell = row + (size_t)(x + ci * 8) * 4;
+    if (diff & 16U) memcpy(cell + 4, (b5 & 16U) ? fg : bg, 4);
+    if (diff & 8U)  memcpy(cell + 8, (b5 & 8U) ? fg : bg, 4);
+    if (diff & 4U)  memcpy(cell + 12, (b5 & 4U) ? fg : bg, 4);
+    if (diff & 2U)  memcpy(cell + 16, (b5 & 2U) ? fg : bg, 4);
+    if (diff & 1U)  memcpy(cell + 20, (b5 & 1U) ? fg : bg, 4);
+  }
+}
+
+/* Algorithm-matched 1-row L1 scratch strip verifier mirroring lib/os_display_paint.aln (os-paint-strip-verify).
+ * Rasterizes every row 0..sh-1 into caller-owned w*4-byte scratch row and compares all w*sh*4 bytes via memcmp. */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, noipa))
+#else
+__attribute__((noinline))
+#endif
+int verify_strip_1row(const uint8_t *fb, uint8_t *row, int w, int sh) {
+  const int btn_w = 40;
+  const int slot_w = 136;
+  const int clock_w = 64;
+  if (w < btn_w + 3 * slot_w + clock_w || sh < 40) return 0;
+  const int lx = btn_w;
+  const int lw = w - (btn_w + 3 * slot_w + clock_w);
+  const int sx0 = btn_w + lw;
+  const int sx1 = sx0 + slot_w;
+  const int sx2 = sx1 + slot_w;
+  const int cx = w - clock_w;
+  const size_t rbytes = (size_t)w * 4;
+
+  uint8_t px_bg[4], px_btn[4], px_s0[4], px_idle[4];
+  uint8_t px_white[4], px_r1[4], px_r2[4], px_own[4], px_clk[4];
+  rgba_to_bytes(pack_rgba(18, 24, 34), px_bg);
+  rgba_to_bytes(pack_rgba(40, 90, 156), px_btn);
+  rgba_to_bytes(pack_rgba(186, 44, 44), px_s0);
+  rgba_to_bytes(pack_rgba(26, 32, 42), px_idle);
+  rgba_to_bytes(pack_rgba(255, 255, 255), px_white);
+  rgba_to_bytes(pack_rgba(248, 250, 255), px_r1);
+  rgba_to_bytes(pack_rgba(164, 196, 238), px_r2);
+  rgba_to_bytes(pack_rgba(255, 245, 224), px_own);
+  rgba_to_bytes(pack_rgba(210, 220, 236), px_clk);
+
+  /* Border rows: 0, 1, sh-2, sh-1 */
+  fill_row_span(row, 0, w, px_bg);
+  fill_row_span(row, 0, btn_w, px_btn);
+  if (memcmp(fb, row, rbytes) != 0) return 0;
+  if (memcmp(fb + rbytes, row, rbytes) != 0) return 0;
+  if (memcmp(fb + (size_t)(sh - 2) * rbytes, row, rbytes) != 0) return 0;
+  if (memcmp(fb + (size_t)(sh - 1) * rbytes, row, rbytes) != 0) return 0;
+
+  /* Pure body rows: row 2 and rows 37..sh-3 */
+  fill_row_span(row, sx0, slot_w - 2, px_s0);
+  fill_row_span(row, sx1, slot_w - 2, px_idle);
+  fill_row_span(row, sx2, slot_w - 2, px_idle);
+  if (memcmp(fb + 2 * rbytes, row, rbytes) != 0) return 0;
+  for (int y = 37; y < sh - 2; y++) {
+    if (memcmp(fb + (size_t)y * rbytes, row, rbytes) != 0) return 0;
+  }
+
+  /* Text-bearing rows 3..10 (mid1 only, 2x vertical glyph pairs) */
+  for (int y = 3; y <= 9; y += 2) {
+    int sh1 = 5 * (7 - ((y - 3) >> 1));
+    draw_text_delta_1row(row, lx + 8, "Keys: AlienPic", sh1, px_r1, px_bg);
+    draw_text_delta_1row(row, sx0 + 4, "C camera", sh1, px_white, px_s0);
+    if (memcmp(fb + (size_t)y * rbytes, row, rbytes) != 0) return 0;
+    if (memcmp(fb + (size_t)(y + 1) * rbytes, row, rbytes) != 0) return 0;
+  }
+
+  /* Text-bearing rows 11..28 (interleaved mid1/mid2 and button/clock ends) */
+  for (int y = 11; y <= 28; y++) {
+    if (y == 19) {
+      fill_row_span(row, lx + 8, 14 * 8, px_bg);
+      fill_row_span(row, sx0, slot_w - 2, px_s0);
+    } else if (y == 28) {
+      fill_row_span(row, 16, 8, px_btn);
+      fill_row_span(row, cx + 4, 5 * 8, px_bg);
+    } else if ((y & 1) == 0) {
+      int she = 5 * (7 - ((y - 12) >> 1));
+      draw_text_delta_1row(row, 16, "A", she, px_white, px_btn);
+      draw_text_delta_1row(row, cx + 4, "12:00", she, px_clk, px_bg);
+    } else if (y < 19) {
+      int sh1 = 5 * (7 - ((y - 3) >> 1));
+      draw_text_delta_1row(row, lx + 8, "Keys: AlienPic", sh1, px_r1, px_bg);
+      draw_text_delta_1row(row, sx0 + 4, "C camera", sh1, px_white, px_s0);
+    } else {
+      int sh2 = 5 * (7 - ((y - 21) >> 1));
+      draw_text_delta_1row(row, lx + 8, "app", sh2, px_r2, px_bg);
+      draw_text_delta_1row(row, sx0 + 4, "AlienPic", sh2, px_own, px_s0);
+    }
+    if (memcmp(fb + (size_t)y * rbytes, row, rbytes) != 0) return 0;
+  }
+
+  /* Text-bearing rows 29..36 (mid2 only, 2x vertical glyph pairs) */
+  for (int y = 29; y <= 35; y += 2) {
+    int sh2 = 5 * (7 - ((y - 21) >> 1));
+    draw_text_delta_1row(row, lx + 8, "app", sh2, px_r2, px_bg);
+    draw_text_delta_1row(row, sx0 + 4, "AlienPic", sh2, px_own, px_s0);
+    if (memcmp(fb + (size_t)y * rbytes, row, rbytes) != 0) return 0;
+    if (memcmp(fb + (size_t)(y + 1) * rbytes, row, rbytes) != 0) return 0;
+  }
+  return 1;
+}
+
 /* Exact 52-bit FNV-1a digest matching paint/os-paint-fb-digest-fnv. */
 static uint64_t fnv_digest_52(const uint8_t *buf, size_t n) {
   uint64_t h = 2166136261ULL;
@@ -163,8 +289,13 @@ static inline int in_range(int64_t x, int64_t lo, int64_t hi) {
 }
 
 /* Exact 29-argument Root 6 predicate from lib/os_ui_access.aln (os-ui-commit-allowed-core).
- * Non-static + noinline prevents IPA-CP constant folding across call sites. */
+ * Non-static + noinline/noipa prevents GCC IPA-CP from cloning root6_commit_ok.constprop.0
+ * and folding 23 of the 29 arguments into constants across the benchmark call site. */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, noipa))
+#else
 __attribute__((noinline))
+#endif
 int root6_commit_ok(int64_t cap_active, int64_t tgt_dead, int64_t anc_alive,
                     int64_t cap_boot, int64_t live_boot, int64_t cap_owner, int64_t caller_dom,
                     int64_t cap_gen, int64_t caller_gen, int64_t cap_tgt_ep, int64_t live_tgt_ep,
@@ -207,8 +338,7 @@ int root6_commit_ok(int64_t cap_active, int64_t tgt_dead, int64_t anc_alive,
 }
 
 int main(void) {
-  const int W = 1280, H = 800, SH = 40, SURF100_H = H - SH - 4;
-  const int ITERS = 60;
+  enum { W = 1280, H = 800, SH = 40, SURF100_H = H - SH - 4, ITERS = 60 };
   uint8_t *fb = (uint8_t *)calloc((size_t)W * H * 4, 1);
   uint8_t *surf10 = (uint8_t *)malloc(400 * 256 * 4);
   uint8_t *surf100 = (uint8_t *)malloc((size_t)W * SURF100_H * 4);
@@ -276,13 +406,38 @@ int main(void) {
   }
   qsort(c100, ITERS, sizeof(uint64_t), cmp_u64);
 
-  /* 4. Matched strip render into fresh scratch buffer + full 204,800-byte self-check */
-  uint64_t st[60];
+  /* 4a. Algorithm-matched 1-row L1 scratch strip verifier (primary strip_us, checks all 204,800 bytes) */
+  uint64_t st[ITERS];
+  uint8_t row_scratch[W * 4];
   render_strip_matched(fb, W, SH);
+  const size_t probe_offs[7] = {
+    0, (size_t)2 * W * 4 + 100, (size_t)12 * W * 4 + 68, (size_t)19 * W * 4 + 200,
+    (size_t)28 * W * 4 + 68, (size_t)36 * W * 4 + 200, (size_t)39 * W * 4 + (size_t)W * 4 - 1
+  };
+  for (int p = 0; p < 7; p++) {
+    fb[probe_offs[p]] ^= 1U;
+    if (verify_strip_1row(fb, row_scratch, W, SH) != 0) return 6;
+    fb[probe_offs[p]] ^= 1U;
+  }
+  for (int i = 0; i < 5; i++) {
+    if (!verify_strip_1row(fb, row_scratch, W, SH)) return 2;
+  }
+  for (int i = 0; i < ITERS; i++) {
+    uint64_t t0 = now_ns();
+    int eq = verify_strip_1row(fb, row_scratch, W, SH);
+    uint64_t t1 = now_ns();
+    if (!eq) return 3;
+    g_sink ^= (uint64_t)eq;
+    st[i] = t1 - t0;
+  }
+  qsort(st, ITERS, sizeof(uint64_t), cmp_u64);
+
+  /* 4b. Full 204,800-byte scratch alloc + render + memcmp baseline (strip_full_us) */
+  uint64_t st_full[ITERS];
   for (int i = 0; i < 5; i++) {
     uint8_t *sc = (uint8_t *)calloc((size_t)W * SH * 4, 1);
     render_strip_matched(sc, W, SH);
-    if (memcmp(fb, sc, (size_t)W * SH * 4) != 0) return 2;
+    if (memcmp(fb, sc, (size_t)W * SH * 4) != 0) return 7;
     free(sc);
   }
   for (int i = 0; i < ITERS; i++) {
@@ -292,21 +447,23 @@ int main(void) {
     int eq = memcmp(fb, sc, (size_t)W * SH * 4) == 0;
     free(sc);
     uint64_t t1 = now_ns();
-    if (!eq) return 3;
+    if (!eq) return 8;
     g_sink ^= (uint64_t)eq;
-    st[i] = t1 - t0;
+    st_full[i] = t1 - t0;
   }
-  qsort(st, ITERS, sizeof(uint64_t), cmp_u64);
+  qsort(st_full, ITERS, sizeof(uint64_t), cmp_u64);
 
   printf("{\"root6_ns\":{\"p50\":%llu,\"p99\":%llu},"
          "\"comp10_us\":{\"p50\":%.2f,\"p99\":%.2f},"
          "\"comp100_us\":{\"p50\":%.2f,\"p99\":%.2f},"
          "\"strip_us\":{\"p50\":%.2f,\"p99\":%.2f},"
+         "\"strip_full_us\":{\"p50\":%.2f,\"p99\":%.2f},"
          "\"strip_fnv\":%llu}\n",
          (unsigned long long)r6[ITERS / 2], (unsigned long long)r6[ITERS - 1],
          c10[ITERS / 2] / 1000.0, c10[ITERS - 1] / 1000.0,
          c100[ITERS / 2] / 1000.0, c100[ITERS - 1] / 1000.0,
          st[ITERS / 2] / 1000.0, st[ITERS - 1] / 1000.0,
+         st_full[ITERS / 2] / 1000.0, st_full[ITERS - 1] / 1000.0,
          (unsigned long long)strip_fnv);
   free(fb); free(surf10); free(surf100); free(strip_ref);
   return 0;

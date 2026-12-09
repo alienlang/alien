@@ -1367,20 +1367,23 @@ verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_alienhal_integration_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_hal_capstone_a64_test.aln
 
-# Verify the AlienOS desktop decision kernel (Track osh-1): runtime witnesses, the AOSD1 golden vector and the
-# Lean 4 gate over OsUiAccessExtracted/Safety/Obligations (docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Section 4.5).
+# Verify the AlienOS desktop decision kernel (Track osh-1) and R1+R2 wrapper state machines: runtime witnesses,
+# AOSD1 golden vector, and Lean 4 gates over OsUiAccess* + AlienOsDesktopCert + OsUiHwSm*.
 verify-os-ui: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	build/alien-run --lib-dir lib tests/run_os_ui_access_test.aln --require-lean
+	build/alien-run --lib-dir lib tests/run_os_ui_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/run_os_ui_hw_sm_test.aln --require-lean
 
-# Run the AlienOS desktop suite (runtime checks; the Lean gate runs when lean is installed).
+# Run the AlienOS desktop suite (runtime checks; Lean and KVM gates run when lean / /dev/kvm are available).
 test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_os_ui_access_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_ui_hw_sm_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_desktop_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_desktop_svc_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_desktop_hw_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_desktop_hw_kvm_test.aln; \
 	build/alien-run --lib-dir lib examples/alien_os/desktop/apps/test_desktop_apps.aln; \
 	d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
 	ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib examples/alien_os/desktop/build_desktop.aln; \

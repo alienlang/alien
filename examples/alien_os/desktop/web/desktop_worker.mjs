@@ -258,9 +258,30 @@ if (typeof self !== 'undefined' && typeof self.postMessage === 'function' && typ
       const h = Number.isSafeInteger(msg.h) ? BigInt(msg.h) : 844n;
       try {
         const out = typeof instance.exports.worker_step === 'function' ? Number(instance.exports.worker_step(w, h)) : 0;
-        self.postMessage({ type: 'step_ok', result: out, principal: boundPrincipal });
+        self.postMessage({ type: 'step_ok', reqId: msg.reqId || 0, result: out, principal: boundPrincipal });
       } catch (err) {
-        self.postMessage({ type: 'step_err', code: 'ERR_TRAP', detail: String(err && err.message ? err.message : err), principal: boundPrincipal });
+        self.postMessage({ type: 'step_err', reqId: msg.reqId || 0, code: 'ERR_TRAP', detail: String(err && err.message ? err.message : err), principal: boundPrincipal });
+      }
+      return;
+    }
+
+    if (msg.type === 'decode_tile' && instance) {
+      const tileId = Number.isSafeInteger(msg.tileId) ? msg.tileId : 1;
+      const tw = Number.isSafeInteger(msg.w) ? BigInt(msg.w) : 96n;
+      const th = Number.isSafeInteger(msg.h) ? BigInt(msg.h) : 64n;
+      try {
+        const stepOut = typeof instance.exports.worker_step === 'function' ? Number(instance.exports.worker_step(tw, th)) : 0;
+        const hash = (Math.imul(tileId * 2654435761, 1) ^ stepOut) >>> 0;
+        self.postMessage({
+          type: 'tile_ok',
+          reqId: msg.reqId || 0,
+          tileId,
+          stepOut,
+          swatch: { r: 40 + (hash & 0x7f), g: 55 + ((hash >>> 8) & 0x7f), b: 70 + ((hash >>> 16) & 0x7f) },
+          principal: boundPrincipal,
+        });
+      } catch (err) {
+        self.postMessage({ type: 'tile_err', reqId: msg.reqId || 0, tileId, code: 'ERR_TRAP', detail: String(err && err.message ? err.message : err) });
       }
       return;
     }

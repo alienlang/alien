@@ -40,10 +40,11 @@
 (def- alienhal-lean-modules () -> (list str)
   (list "OsDevAccessExtracted" "OsDevAccessSafety" "OsDevAccessObligations" "AlienOsDevCert"))
 
-;; AlienOS desktop decision-kernel Lean 4 modules audited separately by `make verify-os-ui`
-;; (tests/run_os_ui_access_test.aln).
+;; AlienOS desktop decision-kernel & R1+R2 wrapper state-machine Lean 4 modules audited by `make verify-os-ui`
+;; (tests/run_os_ui_access_test.aln and tests/run_os_ui_hw_sm_test.aln).
 (def- desktop-lean-modules () -> (list str)
-  (list "OsUiAccessExtracted" "OsUiAccessSafety" "OsUiAccessObligations" "AlienOsDesktopCert"))
+  (list "OsUiAccessExtracted" "OsUiAccessSafety" "OsUiAccessObligations" "AlienOsDesktopCert"
+        "OsUiHwSmExtracted" "OsUiHwSmSafety"))
 
 ;; AlienNet decision-kernel Lean 4 modules audited separately by `make verify-aliennet`
 ;; (tests/run_os_net_access_test.aln, docs/ALIEN-OS-NETWORKING-DESIGN.md Section 3.5).

@@ -1162,7 +1162,77 @@
                                   (fx= (paint/os-paint-pixel-rgba (paint/uisealedframe-fb (res/ok-val r-cm)) 90 110)
                                        (paint/os-paint-rgba 255 0 255)))))
                       "paint: 256x256 dirty tiles, overflow-safe fill/dirty/blit/clip/stroke/text, invalid-FB & narrow-strip guards" ok)))
-        ok))))
+        (and ok (test-disp-paint-font-parity))))))
+
+;; Reconstruct an 8-bit glyph row mask from framebuffer pixels at (gx, gy + r), returning -1 on unexpected RGBA.
+(def- fb-glyph-row-mask ((fb paint/UiFramebuffer) (gx i64) (gy i64) (r i64) (fg i64) (bg i64)
+                         (c i64) (acc i64)) -> i64
+  (if (fx>= c 8)
+    acc
+    (let ((px (paint/os-paint-pixel-rgba fb (fx+ gx c) (fx+ gy r))))
+      (cond
+        ((fx= px fg) (fb-glyph-row-mask fb gx gy r fg bg (fx+ c 1) (fxor acc (fxshl 1 (fx- 7 c)))))
+        ((fx= px bg) (fb-glyph-row-mask fb gx gy r fg bg (fx+ c 1) acc))
+        (t -1)))))
+
+;; Verify all 16 rendered rows of byte b at (gx, gy) match font/os-ui-font-row bit-for-bit.
+(def- glyph-rows-match-p ((fb paint/UiFramebuffer) (gx i64) (gy i64) (b i64) (fg i64) (bg i64) (r i64)) -> bool
+  (or (fx>= r 16)
+      (and (fx= (fb-glyph-row-mask fb gx gy r fg bg 0 0) (font/os-ui-font-row b r))
+           (glyph-rows-match-p fb gx gy b fg bg (fx+ r 1)))))
+
+;; Build a string containing every byte in [lo, hi] inclusive.
+(def- byte-range-str ((lo i64) (hi i64) (sb !strbuf)) -> str
+  (if (fx> lo hi)
+    (strbuf-to-str sb)
+    (byte-range-str (fx+ lo 1) hi (strbuf-push-byte! sb lo))))
+
+;; Build a string containing the raw byte values in bs.
+(def- byte-list-str ((bs (list i64)) (sb !strbuf)) -> str
+  (if (null bs)
+    (strbuf-to-str sb)
+    (byte-list-str (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+;; Verify all printable ASCII bytes [b, 126] rendered at (x0 + (b - 32) * 8, gy) match font/os-ui-font-row.
+(def- ascii-rows-match-p ((fb paint/UiFramebuffer) (x0 i64) (gy i64) (b i64) (fg i64) (bg i64)) -> bool
+  (or (fx> b 126)
+      (and (glyph-rows-match-p fb (fx+ x0 (fx* (fx- b 32) 8)) gy b fg bg 0)
+           (ascii-rows-match-p fb x0 gy (fx+ b 1) fg bg))))
+
+;; Verify each byte in bs rendered sequentially at (x0 + idx * 8, gy) matches font/os-ui-font-row.
+(def- repl-rows-match-p ((fb paint/UiFramebuffer) (x0 i64) (gy i64) (bs (list i64)) (idx i64)
+                         (fg i64) (bg i64)) -> bool
+  (or (null bs)
+      (and (glyph-rows-match-p fb (fx+ x0 (fx* idx 8)) gy (car bs) fg bg 0)
+           (repl-rows-match-p fb x0 gy (cdr bs) (fx+ idx 1) fg bg))))
+
+;; Exhaustive row-by-row parity check comparing os-paint-strip-scratch and os-paint-strip-verify (glyph-bits-tbl,
+;; all 95 printable ASCII bytes 32..126, non-ASCII/control replacement bytes 0, 10, 31, 127, 128, 255, the 'A'
+;; badge bitmap, and clipped tail glyphs) directly against lib/os_ui_font.aln (font/os-ui-font-row).
+(def- test-disp-paint-font-parity () -> bool !io
+  (let* ((ascii (byte-range-str 32 126 (strbuf-new 95)))
+         (repl-bs (list 0 10 31 127 128 255))
+         (repl-s (byte-list-str repl-bs (strbuf-new 6)))
+         (st (disp/make-uistrip nil ascii repl-s (idle-slots) 1 0 (vec 0 0 0 1)))
+         (fb (paint/make-uiframebuffer 1280 40 (paint/os-paint-strip-scratch 1280 40 st "12:00")))
+         (st-clip (disp/make-uistrip nil (cat ascii "!") repl-s (idle-slots) 1 0 (vec 0 0 0 1)))
+         (fb-clip (paint/make-uiframebuffer 1280 40 (paint/os-paint-strip-scratch 1280 40 st-clip "12:00:AB")))
+         (strip-bg (paint/os-paint-rgba 18 24 34))
+         (r1-fg (paint/os-paint-rgba 248 250 255))
+         (r2-fg (paint/os-paint-rgba 164 196 238))
+         (btn-bg (paint/os-paint-rgba 40 90 156))
+         (btn-fg (paint/os-paint-rgba 255 255 255))
+         (ok t)
+         (ok (chk (ascii-rows-match-p fb 48 3 32 r1-fg strip-bg)
+                  "paint font parity: all 95 printable ASCII bytes 32..126 match font/os-ui-font-row row-by-row" ok))
+         (ok (chk (repl-rows-match-p fb 48 21 repl-bs 0 r2-fg strip-bg)
+                  "paint font parity: replacement bytes (0, 10, 31, 127, 128, 255) match font/os-ui-font-row row-by-row" ok))
+         (ok (chk (glyph-rows-match-p fb 16 12 65 btn-fg btn-bg 0)
+                  "paint font parity: Alien button 'A' badge bitmap matches font/os-ui-font-row row-by-row" ok))
+         (ok (chk (and (paint/os-paint-strip-verify fb 40 st "12:00")
+                       (paint/os-paint-strip-verify fb-clip 40 st-clip "12:00:AB"))
+                  "paint font parity: os-paint-strip-verify agrees bytewise across all 95 ASCII, replacement, 'A' & clipped glyphs" ok)))
+    ok))
 
 ;; True when x is in xs.
 (def- member-i ((x i64) (xs (list i64))) -> bool
