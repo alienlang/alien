@@ -39,11 +39,15 @@
                       (set! rspins (+ rspins 1))))
                   (if (= rwp_ok 0) (return -2)))
                 (if (or (= (bit-and (mmio-load-u32 gicr (+ frame 65664)) 1) 0)
+                        (!= (bit-and (mmio-load-u32 gicr (+ frame 68864)) 1) 0)
+                        (!= (bit-and (mmio-load-u32 gicr (+ frame 66560)) 255) 128)
                         (= (bit-and (mmio-load-u32 gicr (+ frame 65792)) 1) 0))
                   (return -3))
                 (return 0)))
             (if (!= (bit-and typer_lo 16) 0) (return -4))
-            (set! frame (+ frame 131072))))
+            (let ((stride i64 (if (!= (bit-and typer_lo 2) 0) 262144 131072)))
+              (if (> (+ frame stride) (len gicr)) (return -4))
+              (set! frame (+ frame stride)))))
         (return -4)))
 
     ;; Enables GICv3 Distributor Group 1 NS via staged RWP-polled GICD_CTLR transitions:
@@ -181,10 +185,10 @@
     (def hal_a64_gic_ack () -> i64
       (return (bit-and (a64-mrs ICC_IAR1_EL1) 16777215)))
 
-    ;; Completes interrupt intid via ICC_EOIR1_EL1[23:0] and ISB; filters negative and special
-    ;; INTIDs (>= 1020, covering 1020..1023) as a no-op returning 0.
+    ;; Completes interrupt intid via ICC_EOIR1_EL1[23:0] and ISB; filters negative, special
+    ;; INTIDs (1020..1023), and out-of-range (>= 16777216) values as a no-op returning 0.
     (def hal_a64_gic_eoi ((intid i64)) -> i64
-      (if (or (< intid 0) (>= intid 1020)) (return 0))
+      (if (or (< intid 0) (and (>= intid 1020) (<= intid 1023)) (>= intid 16777216)) (return 0))
       (a64-msr! ICC_EOIR1_EL1 (bit-and intid 16777215))
       (a64-isb)
       (return 0))
