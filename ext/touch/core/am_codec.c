@@ -8,6 +8,9 @@
  * consumption, rejects reserved flags/padding, range-checks I_MOB, and
  * validates UTF-8 strictly. Freestanding C11 (am_mem.h only).
  */
+#ifdef AM_WASM_OUTLINE_HELPERS
+#define AM_WASM_OUTLINE_IMPL
+#endif
 #include "am_runtime.h"
 
 /* ========================================================================= */
