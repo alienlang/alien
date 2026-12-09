@@ -1,8 +1,8 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # ext/db_mobile/android/build_android_so.sh -- Build arm64-v8a libaliendb_mobile.so with 16 KiB ELF page alignment.
-# Prints [SKIP] and exits 0 when Android NDK is absent.
+# Prints [SKIP] and exits 0 when Android NDK is absent or adm_core.h is not yet present.
 
-set -eu
+set -euo pipefail
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../../.." && pwd)"
@@ -14,19 +14,22 @@ OUT_SO="$REPO_ROOT/build/android/arm64-v8a/libaliendb_mobile.so"
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --profile)
+            [ "$#" -ge 2 ] || { printf "build_android_so: --profile requires a value\n" >&2; exit 2; }
             PROFILE="$2"
             shift 2
             ;;
         --api)
+            [ "$#" -ge 2 ] || { printf "build_android_so: --api requires a value\n" >&2; exit 2; }
             ANDROID_API="$2"
             shift 2
             ;;
         --out)
+            [ "$#" -ge 2 ] || { printf "build_android_so: --out requires a value\n" >&2; exit 2; }
             OUT_SO="$2"
             shift 2
             ;;
         -h|--help)
-            printf "Usage: %s [--profile core|search|full] [--api 26..35] [--out path]\n" "$0"
+            printf "Usage: %s [--profile core|search|full] [--api 26..35] [--out path/libaliendb_mobile.so]\n" "$0"
             exit 0
             ;;
         *)
@@ -44,12 +47,23 @@ case "$PROFILE" in
         ;;
 esac
 
+if [[ ! "$ANDROID_API" =~ ^[0-9]+$ ]] || [ "$ANDROID_API" -lt 26 ] || [ "$ANDROID_API" -gt 99 ]; then
+    printf "build_android_so: invalid --api '%s' (expected integer 26..99)\n" "$ANDROID_API" >&2
+    exit 2
+fi
+
+if [ -z "$OUT_SO" ] || [ "$OUT_SO" = "/" ] || [ "$OUT_SO" = "." ] || [ "$OUT_SO" = ".." ] || [[ "$OUT_SO" != *.so ]]; then
+    printf "build_android_so: invalid --out '%s' (expected path ending in .so)\n" "$OUT_SO" >&2
+    exit 2
+fi
+
 find_ndk_clang() {
-    CC_NAME="aarch64-linux-android${ANDROID_API}-clang"
+    local CC_NAME="aarch64-linux-android${ANDROID_API}-clang"
     if command -v "$CC_NAME" >/dev/null 2>&1; then
         command -v "$CC_NAME"
         return 0
     fi
+    local NDK_BASE HOST_DIR CAND
     for NDK_BASE in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}" "${NDK_HOME:-}"; do
         if [ -n "$NDK_BASE" ] && [ -d "$NDK_BASE/toolchains/llvm/prebuilt" ]; then
             for HOST_DIR in "$NDK_BASE/toolchains/llvm/prebuilt/"*; do
@@ -70,16 +84,16 @@ if ! NDK_CLANG="$(find_ndk_clang)"; then
     exit 0
 fi
 
-ALIEN_BIN="$REPO_ROOT/build/alien"
-if [ ! -x "$ALIEN_BIN" ]; then
-    printf "[FAIL] build_android_so: %s not found (run make build first)\n" "$ALIEN_BIN" >&2
-    exit 1
-fi
-
 CORE_DIR="$REPO_ROOT/ext/db_mobile/core"
 if [ ! -f "$CORE_DIR/adm_core.h" ]; then
     printf "[SKIP] build_android_so: %s/adm_core.h not present yet\n" "$CORE_DIR"
     exit 0
+fi
+
+ALIEN_BIN="$REPO_ROOT/build/alien"
+if [ ! -x "$ALIEN_BIN" ]; then
+    printf "[FAIL] build_android_so: %s not found (run make build first)\n" "$ALIEN_BIN" >&2
+    exit 1
 fi
 
 ENTRY_ALN="$REPO_ROOT/lib/db_mobile/profile_${PROFILE}_native.aln"
@@ -89,7 +103,7 @@ if [ ! -f "$ENTRY_ALN" ]; then
 fi
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/adm-android-so.XXXXXX")"
-trap 'rm -rf "$WORK_DIR"' EXIT INT TERM
+trap 'rm -rf -- "$WORK_DIR"' EXIT INT TERM
 
 "$ALIEN_BIN" \
     --target aarch64-linux-android \
@@ -102,18 +116,17 @@ trap 'rm -rf "$WORK_DIR"' EXIT INT TERM
     --file "$ENTRY_ALN" \
     --out-obj "$WORK_DIR/adm_engine.o"
 
-CFLAGS="-std=c11 -O2 -fPIC -Wall -Wextra -Werror -fvisibility=hidden -I$CORE_DIR"
+CFLAGS=(
+    -std=c11 -O2 -fPIC -Wall -Wextra -Werror -fvisibility=hidden
+    "-I$CORE_DIR"
+)
 
-# shellcheck disable=SC2086
-"$NDK_CLANG" $CFLAGS -c "$CORE_DIR/adm_crc32c.c" -o "$WORK_DIR/adm_crc32c.o"
-# shellcheck disable=SC2086
-"$NDK_CLANG" $CFLAGS -c "$CORE_DIR/adm_store_posix.c" -o "$WORK_DIR/adm_store_posix.o"
-# shellcheck disable=SC2086
-"$NDK_CLANG" $CFLAGS -c "$CORE_DIR/adm_core.c" -o "$WORK_DIR/adm_core.o"
-# shellcheck disable=SC2086
-"$NDK_CLANG" $CFLAGS -c "$SCRIPT_DIR/adm_jni.c" -o "$WORK_DIR/adm_jni.o"
+"$NDK_CLANG" "${CFLAGS[@]}" -c "$CORE_DIR/adm_crc32c.c" -o "$WORK_DIR/adm_crc32c.o"
+"$NDK_CLANG" "${CFLAGS[@]}" -c "$CORE_DIR/adm_store_posix.c" -o "$WORK_DIR/adm_store_posix.o"
+"$NDK_CLANG" "${CFLAGS[@]}" -c "$CORE_DIR/adm_core.c" -o "$WORK_DIR/adm_core.o"
+"$NDK_CLANG" "${CFLAGS[@]}" -c "$SCRIPT_DIR/adm_jni.c" -o "$WORK_DIR/adm_jni.o"
 
-mkdir -p "$(dirname -- "$OUT_SO")"
+mkdir -p -- "$(dirname -- "$OUT_SO")"
 
 # Link with -Wl,-z,max-page-size=16384 for Android 15 (SDK 35) 16 KiB ELF page alignment.
 "$NDK_CLANG" \

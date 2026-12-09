@@ -117,7 +117,7 @@ public indirect enum ADMQValue: Sendable, Equatable {
 }
 
 /// Thread-confined Swift actor owning an AlienDB Mobile native shell and database handle.
-/// All methods execute on a dedicated single-pthread SerialExecutor so OS-thread handles never hop.
+/// All native operations execute on a dedicated single-pthread SerialExecutor so OS-thread handles never hop.
 public actor AlienDB {
     /// Maximum ADMQ request payload size (16 MiB, design section 5.5).
     public static let maxRequestBytes = 16 * 1024 * 1024
@@ -128,6 +128,9 @@ public actor AlienDB {
     /// Maximum database name length (120 ASCII bytes, storage design section 6.6).
     public static let maxDatabaseNameBytes = 120
 
+    /// Maximum coalesced live-generation entries tracked per handle.
+    public static let maxLiveGenerationEntries = 256
+
     /// Default per-process memory budget (64 MiB).
     public static let defaultProcessBudgetBytes: UInt64 = 64 * 1024 * 1024
 
@@ -137,19 +140,74 @@ public actor AlienDB {
     /// Relative storage root inside the app's own private container (no shared App Group containers).
     public static let relativeStorageRoot = "Library/Application Support/AlienDB-Mobile-v1"
 
-    private final class DurabilityCallbackBox: @unchecked Sendable {
-        let onEvent: @Sendable (AlienDBDurabilityLossEvent) -> Void
-        init(onEvent: @escaping @Sendable (AlienDBDurabilityLossEvent) -> Void) {
-            self.onEvent = onEvent
+    /// Thread-safe synchronous delivery hub for durability-lost callbacks so events fired during
+    /// adm_db_close reach still-open observers before observation streams are finished.
+    private final class DurabilityHub: @unchecked Sendable {
+        private let lock = NSLock()
+        private var observers: [UUID: AsyncStream<AlienDBDurabilityLossEvent>.Continuation] = [:]
+        private var lastLoss: AlienDBDurabilityLossEvent?
+
+        func addObserver(_ id: UUID, continuation: AsyncStream<AlienDBDurabilityLossEvent>.Continuation) {
+            lock.lock()
+            observers[id] = continuation
+            lock.unlock()
+        }
+
+        func removeObserver(_ id: UUID) {
+            lock.lock()
+            observers.removeValue(forKey: id)
+            lock.unlock()
+        }
+
+        func deliver(_ event: AlienDBDurabilityLossEvent) {
+            lock.lock()
+            if let prev = lastLoss {
+                lastLoss = AlienDBDurabilityLossEvent(
+                    fromLsn: min(prev.fromLsn, event.fromLsn),
+                    toLsn: max(prev.toLsn, event.toLsn)
+                )
+            } else {
+                lastLoss = event
+            }
+            let targets = Array(observers.values)
+            lock.unlock()
+
+            for continuation in targets {
+                continuation.yield(event)
+            }
+        }
+
+        func takeLastLoss() -> AlienDBDurabilityLossEvent? {
+            lock.lock()
+            let val = lastLoss
+            lastLoss = nil
+            lock.unlock()
+            return val
+        }
+
+        func finishAll() {
+            lock.lock()
+            let targets = Array(observers.values)
+            observers.removeAll()
+            lock.unlock()
+
+            for continuation in targets {
+                continuation.finish()
+            }
         }
     }
 
     private let executor: AlienDBSerialExecutor
     private let ownsExecutor: Bool
+    private let rootPath: String
+    private let containerPath: String
+    private let processBudgetBytes: UInt64
+    private let maxOpenSlots: UInt32
+    private var isShutdown = false
     private var shell: OpaquePointer?
     private var handle: OpaquePointer?
-    private var durabilityCallbackBox: DurabilityCallbackBox?
-    private var durabilityObservers: [UUID: AsyncStream<AlienDBDurabilityLossEvent>.Continuation] = [:]
+    private var responseBuffer: [UInt8] = []
+    private let durabilityHub = DurabilityHub()
     private var liveObservers: [UUID: (queryTag: String, continuation: AsyncStream<AlienDBLiveHint>.Continuation)] = [:]
     private var liveGenerations: [String: UInt64] = [:]
     private let bridgeEmitter = AlienDBBridgeEmitter()
@@ -174,23 +232,45 @@ public actor AlienDB {
         try AlienDBIntegerLimits.validate(value)
     }
 
-    /// Initialize an AlienDB Mobile shell bound to a dedicated POSIX thread executor.
+    /// Initialize an AlienDB Mobile instance strictly scoped to the app's private container.
+    /// Native shell creation runs lazily on the dedicated executor pthread.
     public init(
-        rootDirectory: URL? = nil,
-        containerDirectory: URL? = nil,
         processBudgetBytes: UInt64 = defaultProcessBudgetBytes,
         maxOpenSlots: UInt32 = defaultMaxOpenSlots,
         executor: AlienDBSerialExecutor? = nil
     ) throws {
         let defaults = Self.defaultStoragePaths()
-        let resolvedRoot = rootDirectory ?? defaults.rootDir
-        let resolvedContainer = containerDirectory ?? defaults.containerDir
+        try self.init(
+            rootDirectory: defaults.rootDir,
+            containerDirectory: defaults.containerDir,
+            processBudgetBytes: processBudgetBytes,
+            maxOpenSlots: maxOpenSlots,
+            executor: executor
+        )
+    }
 
-        // Reject shared App Group container paths (holding a database lock across suspension can terminate the app).
-        let rootPath = resolvedRoot.path
-        if rootPath.contains("/GroupContainers/") || rootPath.contains("/Shared/AppGroup/") {
+    /// Test-only initializer permitting explicit root/container paths while still rejecting shared App Group containers.
+    internal init(
+        rootDirectory: URL,
+        containerDirectory: URL,
+        processBudgetBytes: UInt64 = defaultProcessBudgetBytes,
+        maxOpenSlots: UInt32 = defaultMaxOpenSlots,
+        executor: AlienDBSerialExecutor? = nil
+    ) throws {
+        let resolvedRoot = rootDirectory.standardizedFileURL.path
+        let resolvedContainer = containerDirectory.standardizedFileURL.path
+
+        if Self.isForbiddenSharedContainerPath(resolvedRoot) || Self.isForbiddenSharedContainerPath(resolvedContainer) {
             throw AlienDBError.badArg
         }
+        guard !resolvedRoot.isEmpty && !resolvedContainer.isEmpty && maxOpenSlots > 0 else {
+            throw AlienDBError.badArg
+        }
+
+        self.rootPath = resolvedRoot
+        self.containerPath = resolvedContainer
+        self.processBudgetBytes = processBudgetBytes
+        self.maxOpenSlots = maxOpenSlots
 
         if let provided = executor {
             self.executor = provided
@@ -199,10 +279,50 @@ public actor AlienDB {
             self.executor = AlienDBSerialExecutor()
             self.ownsExecutor = true
         }
+    }
 
+    deinit {
+        let leakedHandle = handle
+        let leakedShell = shell
+        handle = nil
+        shell = nil
+        let hub = durabilityHub
+        let exec = executor
+        let shouldShutdown = ownsExecutor
+
+        if leakedHandle != nil || leakedShell != nil {
+            _ = exec.scheduleCleanup {
+                if let h = leakedHandle {
+                    _ = adm_db_set_durability_lost_cb(h, nil, nil)
+                    _ = adm_db_close(h)
+                }
+                if let s = leakedShell {
+                    _ = adm_shell_destroy(s)
+                }
+                hub.finishAll()
+            }
+        } else {
+            hub.finishAll()
+        }
+        if shouldShutdown {
+            exec.shutdown()
+        }
+    }
+
+    private static func isForbiddenSharedContainerPath(_ path: String) -> Bool {
+        path.contains("/GroupContainers/")
+            || path.contains("/Group Containers/")
+            || path.contains("/Shared/AppGroup/")
+    }
+
+    private func ensureShell() throws -> OpaquePointer {
+        guard !isShutdown else { throw AlienDBError.poisoned }
+        if let existing = shell {
+            return existing
+        }
         var createdShell: OpaquePointer?
         let status: Int32 = rootPath.withCString { cRoot in
-            resolvedContainer.path.withCString { cContainer in
+            containerPath.withCString { cContainer in
                 var cfg = AdmConfig(
                     root_dir: cRoot,
                     container_dir: cContainer,
@@ -218,21 +338,12 @@ public actor AlienDB {
             throw AlienDBError.io
         }
         self.shell = validShell
+        return validShell
     }
 
-    deinit {
-        if let h = handle {
-            _ = adm_db_set_durability_lost_cb(h, nil, nil)
-            _ = adm_db_close(h)
-            handle = nil
-        }
-        if let s = shell {
-            _ = adm_shell_destroy(s)
-            shell = nil
-        }
-        durabilityCallbackBox = nil
-        if ownsExecutor {
-            executor.shutdown()
+    private func ensureResponseBuffer() {
+        if responseBuffer.count != Self.maxResponseBytes {
+            responseBuffer = [UInt8](repeating: 0, count: Self.maxResponseBytes)
         }
     }
 
@@ -243,17 +354,17 @@ public actor AlienDB {
         heapBudgetBytes: UInt64 = 32 * 1024 * 1024,
         createRequest: Data
     ) async throws -> Data {
-        guard let s = shell else { throw AlienDBError.poisoned }
+        let s = try ensureShell()
         try validateDatabaseName(name)
         guard !createRequest.isEmpty && createRequest.count <= Self.maxRequestBytes else {
             throw AlienDBError.requestTooLarge(createRequest.count)
         }
 
-        var respBuf = [UInt8](repeating: 0, count: Self.maxResponseBytes)
+        ensureResponseBuffer()
         var respLen: Int = 0
         let status: Int32 = name.withCString { cName in
             createRequest.withUnsafeBytes { reqPtr in
-                respBuf.withUnsafeMutableBufferPointer { dstPtr in
+                responseBuffer.withUnsafeMutableBufferPointer { dstPtr in
                     let reqBase = reqPtr.bindMemory(to: UInt8.self).baseAddress
                     return adm_db_create(
                         s,
@@ -273,12 +384,12 @@ public actor AlienDB {
         guard respLen <= Self.maxResponseBytes else {
             throw AlienDBError.responseTooLarge(respLen)
         }
-        return Data(respBuf[0..<respLen])
+        return Data(responseBuffer[0..<respLen])
     }
 
     /// Open an existing database and attach the durability-lost observation callback.
     public func open(name: String, requireWritable: Bool = true) async throws -> AlienDBOpenResult {
-        guard let s = shell else { throw AlienDBError.poisoned }
+        let s = try ensureShell()
         guard handle == nil else { throw AlienDBError.locked }
         try validateDatabaseName(name)
 
@@ -293,19 +404,14 @@ public actor AlienDB {
             throw AlienDBError.io
         }
         self.handle = opened
+        _ = durabilityHub.takeLastLoss()
 
-        let box = DurabilityCallbackBox { [weak self] event in
-            Task { [weak self] in
-                await self?.dispatchDurabilityLoss(event)
-            }
-        }
-        self.durabilityCallbackBox = box
-        let rawBox = Unmanaged.passUnretained(box).toOpaque()
+        let rawHub = Unmanaged.passUnretained(durabilityHub).toOpaque()
         _ = adm_db_set_durability_lost_cb(opened, { ctx, fromLsn, toLsn in
             guard let ctx = ctx else { return }
-            let target = Unmanaged<DurabilityCallbackBox>.fromOpaque(ctx).takeUnretainedValue()
-            target.onEvent(AlienDBDurabilityLossEvent(fromLsn: fromLsn, toLsn: toLsn))
-        }, rawBox)
+            let target = Unmanaged<DurabilityHub>.fromOpaque(ctx).takeUnretainedValue()
+            target.deliver(AlienDBDurabilityLossEvent(fromLsn: fromLsn, toLsn: toLsn))
+        }, rawHub)
 
         return AlienDBOpenResult(
             writable: outWritable != 0,
@@ -315,15 +421,16 @@ public actor AlienDB {
 
     /// Execute one framed ADMQ request on the open database handle and return the ADMR response.
     public func execRaw(_ request: Data) async throws -> Data {
+        guard !isShutdown else { throw AlienDBError.poisoned }
         guard let h = handle else { throw AlienDBError.notOpen }
         guard !request.isEmpty && request.count <= Self.maxRequestBytes else {
             throw AlienDBError.requestTooLarge(request.count)
         }
 
-        var respBuf = [UInt8](repeating: 0, count: Self.maxResponseBytes)
+        ensureResponseBuffer()
         var respLen: Int = 0
         let status: Int32 = request.withUnsafeBytes { reqPtr in
-            respBuf.withUnsafeMutableBufferPointer { dstPtr in
+            responseBuffer.withUnsafeMutableBufferPointer { dstPtr in
                 let reqBase = reqPtr.bindMemory(to: UInt8.self).baseAddress
                 return adm_db_exec_raw(
                     h,
@@ -335,27 +442,34 @@ public actor AlienDB {
                 )
             }
         }
+        if status == Int32(ADM_ERR_DURABILITY_LOST) {
+            let loss = durabilityHub.takeLastLoss()
+            throw AlienDBError.durabilityLost(fromLsn: loss?.fromLsn ?? 0, toLsn: loss?.toLsn ?? 0)
+        }
         try AlienDBError.throwIfError(status)
         guard respLen <= Self.maxResponseBytes else {
             throw AlienDBError.responseTooLarge(respLen)
         }
-        return Data(respBuf[0..<respLen])
+        return Data(responseBuffer[0..<respLen])
     }
 
-    /// Run the clean close fence on the open database handle and finish observation streams.
+    /// Run the clean close fence on the open database handle, keeping the durability-lost callback
+    /// registered across adm_db_close so final-flush failures reach still-open observers before streams finish.
     public func close() async throws {
         guard let h = handle else { return }
-        _ = adm_db_set_durability_lost_cb(h, nil, nil)
         let status = adm_db_close(h)
         self.handle = nil
-        self.durabilityCallbackBox = nil
+        let loss = durabilityHub.takeLastLoss()
         finishAllStreams()
+        if status == Int32(ADM_ERR_DURABILITY_LOST) {
+            throw AlienDBError.durabilityLost(fromLsn: loss?.fromLsn ?? 0, toLsn: loss?.toLsn ?? 0)
+        }
         try AlienDBError.throwIfError(status)
     }
 
     /// Destroy a database by name under lifecycle exclusion (S9).
     public func destroy(name: String) async throws {
-        guard let s = shell else { throw AlienDBError.poisoned }
+        let s = try ensureShell()
         try validateDatabaseName(name)
         let status: Int32 = name.withCString { cName in
             adm_db_destroy(s, cName)
@@ -365,7 +479,7 @@ public actor AlienDB {
 
     /// Detect the platform durability class for the configured storage root.
     public func detectDurabilityClass() async throws -> AlienDBDurabilityClass {
-        guard let s = shell else { throw AlienDBError.poisoned }
+        let s = try ensureShell()
         var cls: Int32 = 0
         let status = adm_shell_detect_class(s, &cls)
         try AlienDBError.throwIfError(status)
@@ -374,7 +488,7 @@ public actor AlienDB {
 
     /// Query available free space bytes for the configured storage root.
     public func freeSpaceBytes() async throws -> UInt64 {
-        guard let s = shell else { throw AlienDBError.poisoned }
+        let s = try ensureShell()
         var bytes: UInt64 = 0
         let status = adm_shell_free_space(s, &bytes)
         try AlienDBError.throwIfError(status)
@@ -383,19 +497,22 @@ public actor AlienDB {
 
     /// Return the compiled engine profile level (1=core, 2=search, 3=full).
     public func profileLevel() async -> Int32 {
-        guard let s = shell else { return 0 }
+        guard let s = try? ensureShell() else { return 0 }
         return adm_db_profile_level(s)
     }
 
     /// Observe durability-lost flush failures until the database handle closes.
     public func durabilityLossEvents() -> AsyncStream<AlienDBDurabilityLossEvent> {
         let id = UUID()
+        let hub = durabilityHub
         return AsyncStream(bufferingPolicy: .bufferingNewest(16)) { continuation in
-            durabilityObservers[id] = continuation
-            continuation.onTermination = { [weak self] _ in
-                Task { [weak self] in
-                    await self?.removeDurabilityObserver(id)
-                }
+            if isShutdown {
+                continuation.finish()
+                return
+            }
+            hub.addObserver(id, continuation: continuation)
+            continuation.onTermination = { _ in
+                hub.removeObserver(id)
             }
         }
     }
@@ -404,6 +521,10 @@ public actor AlienDB {
     public func observeLiveHints(queryTag: String) -> AsyncStream<AlienDBLiveHint> {
         let id = UUID()
         return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            guard !isShutdown, (try? AlienDBBridgeEmitter.validateQueryTag(queryTag)) != nil else {
+                continuation.finish()
+                return
+            }
             liveObservers[id] = (queryTag: queryTag, continuation: continuation)
             continuation.onTermination = { [weak self] _ in
                 Task { [weak self] in
@@ -415,10 +536,16 @@ public actor AlienDB {
 
     /// Emit a validated touch.bridge.db.v1 hint to matching live-query observers and the bridge emitter.
     public func notifyLiveHint(storeId: String, queryTag: String, generation: UInt64) throws {
+        guard !isShutdown else { throw AlienDBError.poisoned }
         try bridgeEmitter.emitHint(storeId: storeId, queryTag: queryTag, generation: generation)
         let key = "\(storeId)\u{0}\(queryTag)"
         let prev = liveGenerations[key] ?? 0
         guard generation >= prev else { return }
+        if liveGenerations[key] == nil && liveGenerations.count >= Self.maxLiveGenerationEntries {
+            if let oldest = liveGenerations.min(by: { $0.value < $1.value })?.key {
+                liveGenerations.removeValue(forKey: oldest)
+            }
+        }
         liveGenerations[key] = generation
         let hint = AlienDBLiveHint(storeId: storeId, queryTag: queryTag, generation: generation)
         for (_, entry) in liveObservers where entry.queryTag == queryTag {
@@ -435,27 +562,21 @@ public actor AlienDB {
             } catch {
                 closeErr = error
             }
+        } else {
+            finishAllStreams()
         }
         if let s = shell {
             let rc = adm_shell_destroy(s)
             shell = nil
-            if closeErr == nil {
-                try AlienDBError.throwIfError(rc)
+            if closeErr == nil && rc != Int32(ADM_OK) {
+                closeErr = AlienDBError.fromStatus(rc)
             }
         }
+        responseBuffer.removeAll(keepingCapacity: false)
+        isShutdown = true
         if let err = closeErr {
             throw err
         }
-    }
-
-    private func dispatchDurabilityLoss(_ event: AlienDBDurabilityLossEvent) {
-        for (_, continuation) in durabilityObservers {
-            continuation.yield(event)
-        }
-    }
-
-    private func removeDurabilityObserver(_ id: UUID) {
-        durabilityObservers.removeValue(forKey: id)
     }
 
     private func removeLiveObserver(_ id: UUID) {
@@ -463,10 +584,7 @@ public actor AlienDB {
     }
 
     private func finishAllStreams() {
-        for (_, continuation) in durabilityObservers {
-            continuation.finish()
-        }
-        durabilityObservers.removeAll()
+        durabilityHub.finishAll()
         for (_, entry) in liveObservers {
             entry.continuation.finish()
         }

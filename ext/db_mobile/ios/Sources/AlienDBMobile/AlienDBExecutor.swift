@@ -7,44 +7,72 @@ import Glibc
 
 /// Dedicated single-pthread SerialExecutor ensuring AlienDB actor jobs never hop OS threads.
 public final class AlienDBSerialExecutor: SerialExecutor, @unchecked Sendable {
+    private enum QueueItem {
+        case swiftJob(UnownedJob)
+        case cleanup(@Sendable () -> Void)
+    }
+
     private final class JobNode {
-        let job: UnownedJob
+        let item: QueueItem
         var next: JobNode?
 
-        init(job: UnownedJob) {
-            self.job = job
+        init(item: QueueItem) {
+            self.item = item
         }
     }
 
     private final class QueueState {
-        var mutex = pthread_mutex_t()
-        var cond = pthread_cond_t()
+        let mutex: UnsafeMutablePointer<pthread_mutex_t>
+        let cond: UnsafeMutablePointer<pthread_cond_t>
         var head: JobNode?
         var tail: JobNode?
         var stopped = false
-        var joined = false
+        var reaped = false
         var workerThread: pthread_t?
         let threadName: String
-        unowned(unsafe) var executorRef: AlienDBSerialExecutor?
+        weak var executorRef: AlienDBSerialExecutor?
 
         init(threadName: String) {
             self.threadName = threadName
-            pthread_mutex_init(&mutex, nil)
-            pthread_cond_init(&cond, nil)
+            self.mutex = UnsafeMutablePointer<pthread_mutex_t>.allocate(capacity: 1)
+            self.cond = UnsafeMutablePointer<pthread_cond_t>.allocate(capacity: 1)
+            pthread_mutex_init(self.mutex, nil)
+            pthread_cond_init(self.cond, nil)
         }
 
         deinit {
-            pthread_cond_destroy(&cond)
-            pthread_mutex_destroy(&mutex)
+            pthread_cond_destroy(cond)
+            cond.deallocate()
+            pthread_mutex_destroy(mutex)
+            mutex.deallocate()
         }
 
-        func enqueue(_ job: UnownedJob) {
-            let node = JobNode(job: job)
-            pthread_mutex_lock(&mutex)
+        func enqueueJob(_ job: UnownedJob) {
+            let node = JobNode(item: .swiftJob(job))
+            pthread_mutex_lock(mutex)
             if stopped {
-                pthread_mutex_unlock(&mutex)
-                return
+                pthread_mutex_unlock(mutex)
+                preconditionFailure("AlienDBSerialExecutor: cannot enqueue job after shutdown")
             }
+            appendLocked(node)
+            pthread_cond_signal(cond)
+            pthread_mutex_unlock(mutex)
+        }
+
+        func enqueueCleanup(_ work: @escaping @Sendable () -> Void) -> Bool {
+            let node = JobNode(item: .cleanup(work))
+            pthread_mutex_lock(mutex)
+            if stopped {
+                pthread_mutex_unlock(mutex)
+                return false
+            }
+            appendLocked(node)
+            pthread_cond_signal(cond)
+            pthread_mutex_unlock(mutex)
+            return true
+        }
+
+        private func appendLocked(_ node: JobNode) {
             if let currentTail = tail {
                 currentTail.next = node
                 tail = node
@@ -52,8 +80,6 @@ public final class AlienDBSerialExecutor: SerialExecutor, @unchecked Sendable {
                 head = node
                 tail = node
             }
-            pthread_cond_signal(&cond)
-            pthread_mutex_unlock(&mutex)
         }
 
         func runLoop() {
@@ -63,53 +89,70 @@ public final class AlienDBSerialExecutor: SerialExecutor, @unchecked Sendable {
             }
             #endif
             while true {
-                pthread_mutex_lock(&mutex)
+                pthread_mutex_lock(mutex)
                 while head == nil && !stopped {
-                    pthread_cond_wait(&cond, &mutex)
+                    pthread_cond_wait(cond, mutex)
                 }
                 if let node = head {
                     head = node.next
                     if head == nil {
                         tail = nil
                     }
-                    pthread_mutex_unlock(&mutex)
-                    guard let exec = executorRef else { continue }
-                    let unownedExec = exec.asUnownedSerialExecutor()
-                    #if canImport(Darwin)
-                    autoreleasepool {
-                        node.job.runSynchronously(on: unownedExec)
-                    }
-                    #else
-                    node.job.runSynchronously(on: unownedExec)
-                    #endif
+                    pthread_mutex_unlock(mutex)
+                    runItem(node.item)
                 } else {
-                    pthread_mutex_unlock(&mutex)
+                    pthread_mutex_unlock(mutex)
                     break
                 }
             }
         }
 
-        func stopAndJoin() {
-            pthread_mutex_lock(&mutex)
-            stopped = true
-            let threadToJoin = joined ? nil : workerThread
-            if threadToJoin != nil {
-                joined = true
+        private func runItem(_ item: QueueItem) {
+            #if canImport(Darwin)
+            autoreleasepool {
+                executeItem(item)
             }
-            pthread_cond_broadcast(&cond)
-            pthread_mutex_unlock(&mutex)
+            #else
+            executeItem(item)
+            #endif
+        }
 
-            if let th = threadToJoin {
-                if pthread_equal(pthread_self(), th) == 0 {
-                    _ = pthread_join(th, nil)
+        private func executeItem(_ item: QueueItem) {
+            switch item {
+            case let .swiftJob(job):
+                guard let exec = executorRef else { return }
+                job.runSynchronously(on: exec.asUnownedSerialExecutor())
+            case let .cleanup(work):
+                work()
+            }
+        }
+
+        func stopAndJoin() {
+            pthread_mutex_lock(mutex)
+            stopped = true
+            let candidate = reaped ? nil : workerThread
+            if let th = candidate {
+                if pthread_equal(pthread_self(), th) != 0 {
+                    reaped = true
+                    pthread_cond_broadcast(cond)
+                    pthread_mutex_unlock(mutex)
+                    _ = pthread_detach(th)
+                    return
                 }
+                reaped = true
+            }
+            pthread_cond_broadcast(cond)
+            pthread_mutex_unlock(mutex)
+
+            if let th = candidate {
+                _ = pthread_join(th, nil)
             }
         }
 
         func isCurrentThread() -> Bool {
-            pthread_mutex_lock(&mutex)
+            pthread_mutex_lock(mutex)
             let th = workerThread
-            pthread_mutex_unlock(&mutex)
+            pthread_mutex_unlock(mutex)
             guard let worker = th else { return false }
             return pthread_equal(pthread_self(), worker) != 0
         }
@@ -131,9 +174,9 @@ public final class AlienDBSerialExecutor: SerialExecutor, @unchecked Sendable {
         }, retained)
 
         if rc == 0, let created = th {
-            pthread_mutex_lock(&self.state.mutex)
+            pthread_mutex_lock(self.state.mutex)
             self.state.workerThread = created
-            pthread_mutex_unlock(&self.state.mutex)
+            pthread_mutex_unlock(self.state.mutex)
         } else {
             // Thread creation failed: balance the retained reference to avoid leaking QueueState.
             Unmanaged<QueueState>.fromOpaque(retained).release()
@@ -145,9 +188,15 @@ public final class AlienDBSerialExecutor: SerialExecutor, @unchecked Sendable {
         state.stopAndJoin()
     }
 
-    /// Enqueue an actor job onto the dedicated POSIX thread.
-    public func enqueue(_ job: consuming ExecutorJob) {
-        state.enqueue(UnownedJob(job))
+    /// Enqueue a runtime-retained UnownedJob onto the dedicated POSIX thread (Swift 5.9 SerialExecutor contract).
+    public func enqueue(_ job: UnownedJob) {
+        state.enqueueJob(job)
+    }
+
+    /// Schedule an internal native cleanup closure on the dedicated POSIX thread.
+    @discardableResult
+    internal func scheduleCleanup(_ work: @escaping @Sendable () -> Void) -> Bool {
+        state.enqueueCleanup(work)
     }
 
     /// Return the UnownedSerialExecutor handle for actor unownedExecutor pinning.
@@ -160,7 +209,7 @@ public final class AlienDBSerialExecutor: SerialExecutor, @unchecked Sendable {
         state.isCurrentThread()
     }
 
-    /// Drain pending jobs and join the dedicated OS thread cleanly.
+    /// Drain pending jobs and join (or detach if called on worker) the dedicated OS thread cleanly.
     public func shutdown() {
         state.stopAndJoin()
     }
