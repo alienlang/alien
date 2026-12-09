@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 173 fns, 0 structs | 32 effectful]
+// [Alien pure view (js) | 193 fns, 0 structs | 35 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -629,9 +629,9 @@ function xaXaoRunBaseWaves(forms, baseMset, startId, passNum, allowPre, left) {
   }
 }
 
-/** Expand module-private macros inside their defining XAO unit before exporting the unit's macros to sibling units. */
+/** Expand module-private macros inside their defining XAO unit with optional sibling pure helpers (`sib-forms`) bound. */
 /** @caps !jit */
-function xaXaoExpandPrivModMacs(um, modExps) {
+function xaXaoExpandPrivModMacsWith(um, modExps, sibForms) {
   const sp = xaXaoSplitUnitMacs(um, modExps, null, null, null);
   const pmacs = nth(0n, sp);
   const emacs = nth(1n, sp);
@@ -643,9 +643,10 @@ function xaXaoExpandPrivModMacs(um, modExps) {
     if ((al_or(xaUmacMentionsAny(emacs, pmset), () => xaUmacMentionsAny(others, pmset)) === null)) {
       return um;
     } else {
-      const startId = (xaUmacMaxMgLoop([um], 0n) + 1n);
-      const comb = xaAppendFast(pmacs, cons([sym("__xa_xao_unit_sep__")], xaAppendFast(others, emacs)));
-      const res = xaXaoRunBaseWaves(comb, pmset, startId, 0n, null, xaUmacTotalFuel());
+      const startId = (xaUmacMaxMgLoop([sibForms, um], 0n) + 1n);
+      const pre = ((sibForms === null) ? pmacs : xaAppendFast(sibForms, pmacs));
+      const comb = xaAppendFast(pre, cons([sym("__xa_xao_unit_sep__")], xaAppendFast(others, emacs)));
+      const res = xaXaoRunBaseWaves(comb, pmset, startId, 0n, al_bool((!(sibForms === null))), xaUmacTotalFuel());
       if ((head(res) === null)) {
         throw new Error(("Macro expansion error: " + tail(res)));
       } else {
@@ -654,6 +655,12 @@ function xaXaoExpandPrivModMacs(um, modExps) {
       }
     }
   }
+}
+
+/** Expand module-private macros inside their defining XAO unit before exporting the unit's macros to sibling units. */
+/** @caps !jit */
+function xaXaoExpandPrivModMacs(um, modExps) {
+  return xaXaoExpandPrivModMacsWith(um, modExps, null);
 }
 
 /** Index one XAO unit's mangled `def`/`struct`/`data` helpers and raw alias metadata for cross-unit macro prelude construction. */
@@ -845,9 +852,100 @@ function xaXaoUnitDefinesModP(forms, mnm) {
   }
 }
 
-/** Pass 1 of XAO macro-prelude extraction: normalize, expand modules and private macros, and collect per-unit/public mangling maps. */
-/** @caps !jit */
-function xaXaoPass1Units(units, uid, pubRmap, uinfoAcc, outerTypes, outerMods) {
+/** Collect alpha-renamed module-private `defmacro` definitions from one XAO unit as `(uid . form)` pairs. */
+function xaXaoCollectUnitPrivMacs(forms, uid, modExps, rmap, acc) {
+  if ((forms === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(forms);
+    if ((al_truthy(xaUmacFormIsDefmacroP(f)) &&
+      al_truthy(xaProperListP(f)) &&
+      (xaListLen(f) >= 4n) &&
+      symbolp(nth(1n, f)) &&
+      (xaXaoMacExportedP(f, modExps) === null))) {
+      return xaXaoCollectUnitPrivMacs(tail(forms), uid, modExps, rmap, cons(cons(uid, xaXaoArwMacForm(f, rmap)), acc));
+    } else {
+      return xaXaoCollectUnitPrivMacs(tail(forms), uid, modExps, rmap, acc);
+    }
+  }
+}
+
+/** Keep only tagged `(uid . form)` helpers owned by a unit other than `self-uid`. */
+function xaXaoFilterOtherUid(tforms, selfUid, acc) {
+  if ((tforms === null)) {
+    return reverse(acc);
+  } else {
+    const it = head(tforms);
+    return xaXaoFilterOtherUid(tail(tforms), selfUid, (al_equal(head(it), selfUid) ? acc : cons(it, acc)));
+  }
+}
+
+/** Extract the raw `def` form from each `(xao-pre-alias uid name form)` record. */
+function xaXaoStripAliasDefs(aliases, acc) {
+  if ((aliases === null)) {
+    return reverse(acc);
+  } else {
+    return xaXaoStripAliasDefs(tail(aliases), cons(nth(3n, head(aliases)), acc));
+  }
+}
+
+/** Deduplicate `(uid . form)` helper entries by `(kind:uid:name)` (separating type and value namespaces) in order. */
+function xaXaoDedupTaggedHelpers(tforms, seen, acc) {
+  if ((tforms === null)) {
+    return cons(seen, reverse(acc));
+  } else {
+    const it = head(tforms);
+    const uid = head(it);
+    const hf = tail(it);
+    const hhd = ((pairp(hf) && symbolp(head(hf))) ? stringDowncase(al_str(head(hf))) : "");
+    const kind = (
+      (al_equal(hhd, "struct") ||
+        al_equal(hhd, "defstruct") ||
+        al_equal(hhd, "data") ||
+        al_equal(hhd, "type"))
+        ? "T:"
+        : "V:"
+    );
+    const hnm0 = (
+      (pairp(hf) && pairp(tail(hf)))
+        ? (() => {
+          const h1 = nth(1n, hf);
+          return stringDowncase(al_str((pairp(h1) ? head(h1) : h1)));
+        })()
+        : ""
+    );
+    const k = (kind + (al_str(uid) + (":" + hnm0)));
+    if ((!(xaAvlGet(k, seen) === null))) {
+      return xaXaoDedupTaggedHelpers(tail(tforms), seen, acc);
+    } else {
+      return xaXaoDedupTaggedHelpers(tail(tforms), xaAvlPut(k, true, seen), cons(it, acc));
+    }
+  }
+}
+
+/** Compute raw sibling pure helper defs + forwarding aliases needed by unit `uid`'s private macros `pmacs`. */
+function xaXaoSibFormsForUnit(uid, pmacs, hmap, tmap, pubRaw) {
+  if ((pmacs === null)) {
+    return null;
+  } else {
+    const mmap = xaXaoIndexMacMap(pmacs, null);
+    const todo = xaXaoSeedMacSyms(pmacs, hmap, tmap, null);
+    const h0 = xaXaoReachAll(todo, hmap, tmap, mmap, cons(null, null), cons(null, null), null, null);
+    const sibH = xaXaoFilterOtherUid(h0, uid, null);
+    if ((sibH === null)) {
+      return null;
+    } else {
+      const pal = tail(xaXaoCollectPubAliases(sibH, pubRaw, null, null));
+      return xaAppendFast(xaXaoStripTags(sibH, null), xaXaoStripAliasDefs(pal, null));
+    }
+  }
+}
+
+/**
+ * Pass 1a of XAO macro-prelude extraction: normalize, module-flatten, and collect initial mangling maps without
+ * expanding private module macros yet (so sibling pure helpers from all units can be indexed first).
+ */
+function xaXaoPass1aUnits(units, uid, pubRmap, uinfoAcc, outerTypes, outerMods) {
   if ((units === null)) {
     return cons(pubRmap, reverse(uinfoAcc));
   } else {
@@ -867,10 +965,287 @@ function xaXaoPass1Units(units, uid, pubRmap, uinfoAcc, outerTypes, outerMods) {
         ? xaModEnforcePrivs(xaExpandModulesWithModsOpt(u0, outerTypes, seedMods, null))
         : u0
     );
-    const um = (al_truthy(hasm) ? xaXaoExpandPrivModMacs(um0, modExps) : um0);
-    const privRmap = xaXaoCollectPrivRmap(um, uid, null);
-    const pubRmap1 = xaXaoCollectPubRmap(um, uid, pubRmap);
-    return xaXaoPass1Units(tail(units), (uid + 1n), pubRmap1, cons([uid, modExps, um, privRmap], uinfoAcc), outerTypes, outerMods);
+    const privRmap = xaXaoCollectPrivRmap(um0, uid, null);
+    const pubRmap1 = xaXaoCollectPubRmap(um0, uid, pubRmap);
+    return xaXaoPass1aUnits(tail(units), (uid + 1n), pubRmap1, cons([uid, modExps, um0, privRmap, hasm], uinfoAcc), outerTypes, outerMods);
+  }
+}
+
+/** Index pure helpers across all Pass-1a flattened units so private macros can call imported sibling pure helpers. */
+function xaXaoIndexPass1a(uinfos, pubRmap, hmap, tmap, pubRaw) {
+  if ((uinfos === null)) {
+    return [hmap, tmap, pubRaw];
+  } else {
+    const ui = head(uinfos);
+    const uid = nth(0n, ui);
+    const um0 = nth(2n, ui);
+    const rmap = xaXaoMergeAvl(nth(3n, ui), pubRmap);
+    const hr = xaXaoIndexUnitHelpers(um0, uid, rmap, hmap, tmap, null, pubRaw);
+    return xaXaoIndexPass1a(tail(uinfos), pubRmap, nth(0n, hr), nth(1n, hr), tail(nth(2n, hr)));
+  }
+}
+
+/** Collect unit ids whose pure helpers are reached by any other unit's macros (exported or private). */
+function xaXaoMarkUids(tforms, selfUid, acc) {
+  if ((tforms === null)) {
+    return acc;
+  } else {
+    const u = head(head(tforms));
+    return xaXaoMarkUids(tail(tforms), selfUid, (al_equal(u, selfUid) ? acc : xaAvlPut(al_str(u), true, acc)));
+  }
+}
+
+/** Collect every unit id that either exports a macro or supplies a pure helper reached by another unit's macro. */
+function xaXaoPass1bNeededUids(uinfos, pubRmap0, hmap, tmap, acc) {
+  if ((uinfos === null)) {
+    return acc;
+  } else {
+    const ui = head(uinfos);
+    const uid = nth(0n, ui);
+    const modExps = nth(1n, ui);
+    const um0 = nth(2n, ui);
+    const rmap = xaXaoMergeAvl(nth(3n, ui), pubRmap0);
+    const sp = xaXaoSplitUnitMacs(um0, modExps, null, null, null);
+    const emacsRaw = nth(1n, sp);
+    const acc1 = ((emacsRaw === null) ? acc : xaAvlPut(al_str(uid), true, acc));
+    const pmacs = xaXaoCollectUnitPrivMacs(um0, uid, modExps, rmap, null);
+    const emacs = xaXaoArwMacList(emacsRaw, uid, rmap, null);
+    const allm = xaAppendFast(pmacs, emacs);
+    if ((allm === null)) {
+      return xaXaoPass1bNeededUids(tail(uinfos), pubRmap0, hmap, tmap, acc1);
+    } else {
+      const mmap = xaXaoIndexMacMap(allm, null);
+      const todo = xaXaoSeedMacSyms(allm, hmap, tmap, null);
+      const h0 = xaXaoReachAll(todo, hmap, tmap, mmap, cons(null, null), cons(null, null), null, null);
+      return xaXaoPass1bNeededUids(tail(uinfos), pubRmap0, hmap, tmap, xaXaoMarkUids(h0, uid, acc1));
+    }
+  }
+}
+
+/** Alpha-rename a list of `defmacro` forms under `rmap` and tag each with `uid`. */
+function xaXaoArwMacList(ms, uid, rmap, acc) {
+  if ((ms === null)) {
+    return reverse(acc);
+  } else {
+    return xaXaoArwMacList(tail(ms), uid, rmap, cons(cons(uid, xaXaoArwMacForm(head(ms), rmap)), acc));
+  }
+}
+
+/** True if any tagged helper in `tforms` is owned by a unit still pending expansion in `pending` (other than `self-uid`). */
+function xaXaoHasPendingSibP(tforms, selfUid, pending) {
+  if ((tforms === null)) {
+    return null;
+  } else if (((!(al_equal(head(head(tforms)), selfUid))) &&
+    (!(xaAvlGet(al_str(head(head(tforms))), pending) === null)))) {
+    return true;
+  } else {
+    return xaXaoHasPendingSibP(tail(tforms), selfUid, pending);
+  }
+}
+
+/** Return the subset of `need-uids` whose units actually have module-private macros requiring Pass-1b expansion. */
+function xaXaoPass1bPendingInit(uinfos, needUids, acc) {
+  if ((uinfos === null)) {
+    return acc;
+  } else {
+    const ui = head(uinfos);
+    const uid = nth(0n, ui);
+    const modExps = nth(1n, ui);
+    const um0 = nth(2n, ui);
+    const hasm = nth(4n, ui);
+    const hasPm = (
+      al_truthy(hasm)
+        ? (
+          al_bool((!(xaAvlGet(al_str(uid), needUids) === null))) &&
+          al_bool((!(nth(0n, xaXaoSplitUnitMacs(um0, modExps, null, null, null)) === null)))
+        )
+        : null
+    );
+    return xaXaoPass1bPendingInit(tail(uinfos), needUids, (al_truthy(hasPm) ? xaAvlPut(al_str(uid), true, acc) : acc));
+  }
+}
+
+/**
+ * One wave of Pass 1b: expand every pending unit whose sibling helpers are already expanded (or all remaining if `force`).
+ * Returns `(list uinfos2 new-pending changed-p)`.
+ */
+/** @caps !jit */
+function xaXaoPass1bWave(uinfos, pubRmap0, hmap, tmap, pubRaw, pending, force_2, pendAcc, chg, acc) {
+  if ((uinfos === null)) {
+    return [reverse(acc), pendAcc, chg];
+  } else {
+    const ui = head(uinfos);
+    const uid = nth(0n, ui);
+    const modExps = nth(1n, ui);
+    const um0 = nth(2n, ui);
+    const privRmap0 = nth(3n, ui);
+    const hasm = nth(4n, ui);
+    if ((xaAvlGet(al_str(uid), pending) === null)) {
+      return xaXaoPass1bWave(tail(uinfos), pubRmap0, hmap, tmap, pubRaw, pending, force_2, pendAcc, chg, cons(ui, acc));
+    } else {
+      const rmap = xaXaoMergeAvl(privRmap0, pubRmap0);
+      const pmacs = xaXaoCollectUnitPrivMacs(um0, uid, modExps, rmap, null);
+      const mmap = xaXaoIndexMacMap(pmacs, null);
+      const todo = xaXaoSeedMacSyms(pmacs, hmap, tmap, null);
+      const h0 = xaXaoReachAll(todo, hmap, tmap, mmap, cons(null, null), cons(null, null), null, null);
+      const blocked = ((force_2 === null) ? xaXaoHasPendingSibP(h0, uid, pending) : null);
+      if (al_truthy(blocked)) {
+        return xaXaoPass1bWave(tail(uinfos), pubRmap0, hmap, tmap, pubRaw, pending, force_2, xaAvlPut(al_str(uid), true, pendAcc), chg, cons(ui, acc));
+      } else {
+        const sibH = xaXaoFilterOtherUid(h0, uid, null);
+        const sibForms = (
+          (sibH === null)
+            ? null
+            : (() => {
+              const pal = tail(xaXaoCollectPubAliases(sibH, pubRaw, null, null));
+              return xaAppendFast(xaXaoStripTags(sibH, null), xaXaoStripAliasDefs(pal, null));
+            })()
+        );
+        const um = xaXaoExpandPrivModMacsWith(um0, modExps, sibForms);
+        const privRmap1 = (al_eq(um, um0) ? privRmap0 : xaXaoCollectPrivRmap(um, uid, null));
+        return xaXaoPass1bWave(tail(uinfos), pubRmap0, hmap, tmap, pubRaw, pending, force_2, pendAcc, true, cons([uid, modExps, um, privRmap1, hasm], acc));
+      }
+    }
+  }
+}
+
+/** Rebuild the shared public mangling map across all units after Pass 1b waves finish. */
+function xaXaoPass1bFinish(uinfos, pubRmap, acc) {
+  if ((uinfos === null)) {
+    return cons(pubRmap, reverse(acc));
+  } else {
+    const ui = head(uinfos);
+    const uid = nth(0n, ui);
+    const um = nth(2n, ui);
+    return xaXaoPass1bFinish(tail(uinfos), xaXaoCollectPubRmap(um, uid, pubRmap), cons([uid, nth(1n, ui), um, nth(3n, ui)], acc));
+  }
+}
+
+/**
+ * Iterate Pass-1b waves in dependency order, re-indexing expanded supplier helpers between waves so a private macro
+ * can call a sibling helper whose own body relies on that sibling's private macro.
+ */
+/** @caps !jit */
+function xaXaoPass1bFixpt(uinfos, pubRmap0, hmap, tmap, pubRaw, pending, round) {
+  if (((pending === null) || (round >= 16n))) {
+    return uinfos;
+  } else {
+    const w = xaXaoPass1bWave(uinfos, pubRmap0, hmap, tmap, pubRaw, pending, null, null, null, null);
+    const uinfos1 = nth(0n, w);
+    const pend1 = nth(1n, w);
+    const chg = nth(2n, w);
+    if ((pend1 === null)) {
+      return uinfos1;
+    } else if ((chg === null)) {
+      return nth(0n, xaXaoPass1bWave(uinfos, pubRmap0, hmap, tmap, pubRaw, pending, true, null, null, null));
+    } else {
+      const pub1 = head(xaXaoPass1bFinish(uinfos1, null, null));
+      const idx1 = xaXaoIndexPass1a(uinfos1, pub1, null, null, null);
+      return xaXaoPass1bFixpt(uinfos1, pub1, nth(0n, idx1), nth(1n, idx1), nth(2n, idx1), pend1, (round + 1n));
+    }
+  }
+}
+
+/**
+ * Pass 1 of XAO macro-prelude extraction: normalize, expand modules and needed private macros in dependency order
+ * (with cross-unit pure helpers visible), and collect per-unit/public mangling maps.
+ */
+/** @caps !jit */
+function xaXaoPass1Units(units, uid, pubRmap, uinfoAcc, outerTypes, outerMods) {
+  const p1a = xaXaoPass1aUnits(units, uid, pubRmap, null, outerTypes, outerMods);
+  const pub0 = head(p1a);
+  const uinfos0 = tail(p1a);
+  const idx = xaXaoIndexPass1a(uinfos0, pub0, null, null, null);
+  const needUids = xaXaoPass1bNeededUids(uinfos0, pub0, nth(0n, idx), nth(1n, idx), null);
+  const pending0 = xaXaoPass1bPendingInit(uinfos0, needUids, null);
+  const uinfos1 = xaXaoPass1bFixpt(uinfos0, pub0, nth(0n, idx), nth(1n, idx), nth(2n, idx), pending0, 0n);
+  const fin = xaXaoPass1bFinish(uinfos1, pubRmap, null);
+  return cons(head(fin), xaAppendFast(reverse(uinfoAcc), tail(fin)));
+}
+
+/** Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s. */
+function xaXaoCollectPrivExtHelpers(uinfos, rmaps, hmap, tmap, seen, acc) {
+  if ((uinfos === null)) {
+    return acc;
+  } else {
+    const ui = head(uinfos);
+    const uid = nth(0n, ui);
+    const modExps = nth(1n, ui);
+    const um = nth(2n, ui);
+    const rhit = xaAvlGet(al_str(uid), rmaps);
+    const rmap = ((rhit === null) ? null : tail(rhit));
+    const pmacs = xaXaoCollectUnitPrivMacs(um, uid, modExps, rmap, null);
+    if ((pmacs === null)) {
+      return xaXaoCollectPrivExtHelpers(tail(uinfos), rmaps, hmap, tmap, seen, acc);
+    } else {
+      const mmap = xaXaoIndexMacMap(pmacs, null);
+      const todo = xaXaoSeedMacSyms(pmacs, hmap, tmap, null);
+      const h0 = xaXaoReachAll(todo, hmap, tmap, mmap, cons(null, null), cons(null, null), null, null);
+      const sibH = xaXaoFilterOtherUid(h0, uid, null);
+      const dd = xaXaoDedupTaggedHelpers(sibH, seen, null);
+      return xaXaoCollectPrivExtHelpers(tail(uinfos), rmaps, hmap, tmap, head(dd), xaAppendFast(acc, tail(dd)));
+    }
+  }
+}
+
+/**
+ * Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers) in one unit,
+ * plus whether the unit has an unqualified `(import M)` alongside non-empty references; returns `(cons ext-refs need-full)`.
+ */
+function xaXaoPrivMacExtRefs(u0, typesAvl) {
+  const um0 = xaExpandModulesWithModsOpt(u0, typesAvl, null, true);
+  const modExps = xaXaoUnitModExports(u0, null);
+  const hr = xaXaoIndexUnitHelpers(um0, 0n, null, null, null, null, null);
+  const hmap = nth(0n, hr);
+  const tmap = nth(1n, hr);
+  const pmacs = xaXaoCollectUnitPrivMacs(um0, 0n, modExps, null, null);
+  if ((pmacs === null)) {
+    return cons(null, null);
+  } else {
+    const mmap = xaXaoIndexMacMap(pmacs, null);
+    const todo = xaXaoSeedMacSyms(pmacs, hmap, tmap, null);
+    const helpers = xaXaoReachAll(todo, hmap, tmap, mmap, cons(null, null), cons(null, null), null, null);
+    const ext0 = xaXaoCollectTodoExtRefs(todo, hmap, tmap, mmap, null);
+    const extRefs = xaXaoCollectHelpersExtRefs(helpers, hmap, tmap, mmap, ext0);
+    const needFull = ((!(extRefs === null)) ? xaXaoUnitHasUnqualImportStk([u0]) : null);
+    return cons(extRefs, needFull);
+  }
+}
+
+/** Tail-recursively test whether a unit contains any unqualified `(import M)` (without `:as` alias). */
+function xaXaoUnitHasUnqualImportStk(stk) {
+  if ((stk === null)) {
+    return null;
+  } else if ((pairp(head(stk)) === null)) {
+    return xaXaoUnitHasUnqualImportStk(tail(stk));
+  } else {
+    const f = head(head(stk));
+    const rest = tail(head(stk));
+    if ((pairp(f) && symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), "import"))) {
+      if (al_truthy(xaXaoImpHasAsP(tail(tail(f))))) {
+        return xaXaoUnitHasUnqualImportStk(cons(rest, tail(stk)));
+      } else {
+        return true;
+      }
+    } else if ((pairp(f) &&
+      symbolp(head(f)) &&
+      al_equal(stringDowncase(al_str(head(f))), "module") &&
+      pairp(tail(f)))) {
+      return xaXaoUnitHasUnqualImportStk(cons(tail(tail(f)), cons(rest, tail(stk))));
+    } else {
+      return xaXaoUnitHasUnqualImportStk(cons(rest, tail(stk)));
+    }
+  }
+}
+
+/** True when an `(import M ...)` option list carries `:as`. */
+function xaXaoImpHasAsP(opts) {
+  if ((pairp(opts) === null)) {
+    return null;
+  } else if ((symbolp(head(opts)) && al_equal(stringDowncase(al_str(head(opts))), ":as"))) {
+    return true;
+  } else {
+    return xaXaoImpHasAsP(tail(opts));
   }
 }
 
@@ -1414,7 +1789,10 @@ function xaXaoMacroPrelude(units) {
   }
 }
 
-/** Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds. */
+/**
+ * Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds,
+ * including cross-unit pure helpers called by module-private `defmacro`s.
+ */
 /** @caps !jit */
 function xaXaoMacroPreludeWithTypes(units, outerTypes, outerMods) {
   const p1 = xaXaoPass1Units(units, 0n, null, null, outerTypes, outerMods);
@@ -1428,12 +1806,18 @@ function xaXaoMacroPreludeWithTypes(units, outerTypes, outerMods) {
   const privRaw = head(rawPair);
   const pubRaw = tail(rawPair);
   const rmaps = nth(4n, p2);
-  if ((tmacs0 === null)) {
+  const privExtH = xaXaoCollectPrivExtHelpers(uinfos, rmaps, hmap, tmap, null, null);
+  if (((tmacs0 === null) && (privExtH === null))) {
     return null;
   } else {
     const mmap0 = xaXaoIndexMacMap(tmacs0, null);
     const todo0 = xaXaoSeedMacSyms(tmacs0, hmap, tmap, null);
-    const helpers0 = xaXaoReachAll(todo0, hmap, tmap, mmap0, cons(null, null), cons(null, null), null, null);
+    const helpers0a = xaXaoReachAll(todo0, hmap, tmap, mmap0, cons(null, null), cons(null, null), null, null);
+    const helpers0 = (
+      (privExtH === null)
+        ? helpers0a
+        : tail(xaXaoDedupTaggedHelpers(xaAppendFast(helpers0a, privExtH), null, null))
+    );
     const mgset = xaXaoMacgenSet(tmacs0, null);
     if ((mgset === null)) {
       const pal = xaXaoCollectPubAliases(helpers0, pubRaw, null, null);
@@ -1449,7 +1833,12 @@ function xaXaoMacroPreludeWithTypes(units, outerTypes, outerMods) {
       const tmacs1 = ((extraTmacs === null) ? tmacs0 : xaAppendFast(tmacs0, reverse(extraTmacs)));
       const mmap1 = xaXaoIndexMacMap(tmacs1, null);
       const todo1 = xaRevPrepend(alTodo, xaXaoSeedMacSyms(tmacs1, hmap, tmap, null));
-      const helpers1 = xaXaoReachAll(todo1, hmap, tmap, mmap1, cons(null, null), cons(null, null), null, null);
+      const helpers1a = xaXaoReachAll(todo1, hmap, tmap, mmap1, cons(null, null), cons(null, null), null, null);
+      const helpers1 = (
+        (privExtH === null)
+          ? helpers1a
+          : tail(xaXaoDedupTaggedHelpers(xaAppendFast(helpers1a, privExtH), null, null))
+      );
       const mgSeen = xaXaoAliasNamesSet(mgAliases, null);
       const pal = xaXaoCollectPubAliases(helpers1, pubRaw, mgSeen, null);
       const items = xaXaoWrapPreItems(xaAppendFast(helpers1, tmacs1), null);

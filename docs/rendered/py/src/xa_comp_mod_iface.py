@@ -4063,7 +4063,8 @@ def xa_xao_unit_prelude_slice(uforms, uid_str):
     if (xa_umac_has_defmacro_p(u0) is None):
         return [[sym("xao-unit-pre"), types, mods, None, None, None, pub_defs, None]]
     elif (xa_xao_unit_has_exp_mac_p(u0) is None):
-        return [[sym("xao-unit-pre"), types, mods, None, None, None, pub_defs, None]]
+        pr = xa_xao_priv_mac_ext_refs(u0, types_avl)
+        return [[sym("xao-unit-pre"), types, mods, None, None, tail(pr), pub_defs, head(pr)]]
     elif al_truthy(xa_xao_unit_has_import_p(u0)):
         return [[sym("xao-unit-pre"), types, mods, True, None, True, pub_defs, None]]
     else:

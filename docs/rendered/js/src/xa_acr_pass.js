@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 131 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 137 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2214,6 +2214,97 @@ function xaAcrCfgKnownTrapP(lbl) {
   );
 }
 
+/** Scan forward from `i` while characters of `s` are lowercase hex digits (`0-9`, `a-f`). */
+// local
+function xaAcrPSkipHex(s, i, n) {
+  if ((i >= n)) {
+    return i;
+  } else {
+    const c = al_at(s, i);
+    if ((((c >= 48n) && (c <= 57n)) || ((c >= 97n) && (c <= 102n)))) {
+      return xaAcrPSkipHex(s, (i + 1n), n);
+    } else {
+      return i;
+    }
+  }
+}
+
+/** Scan forward from `i` while characters of `s` are ASCII digits (`0-9`). */
+// local
+function xaAcrPSkipDigits(s, i, n) {
+  if ((i >= n)) {
+    return i;
+  } else {
+    const c = al_at(s, i);
+    if (((c >= 48n) && (c <= 57n))) {
+      return xaAcrPSkipDigits(s, (i + 1n), n);
+    } else {
+      return i;
+    }
+  }
+}
+
+/** True iff `s` matches `tag` starting at byte offset `off`. */
+// local
+function xaAcrPMatchAtP(s, off, tag) {
+  const n = al_len(s);
+  const m = al_len(tag);
+  return (
+    al_bool((off >= 0n)) &&
+    (al_bool((n >= (off + m))) && al_equal(al_sub(s, off, (off + m)), tag))
+  );
+}
+
+/**
+ * True iff label string `s` is `<objpfx><tag><rest>` where `<objpfx>` is empty, `std_`, `_p<digits>_`, or
+ * `o<hex>[_<digits>]_`. Strictly anchored after the object prefix so user `xfn:`/`xclo:` labels never match.
+ */
+// local
+function xaAcrPObjLblP(s, tag) {
+  if ((!stringp(s))) {
+    return null;
+  } else {
+    const n = al_len(s);
+    if (al_truthy(xaAcrPStartsWithP(s, tag))) {
+      return true;
+    } else if ((al_truthy(xaAcrPStartsWithP(s, "std_")) && al_truthy(xaAcrPMatchAtP(s, 4n, tag)))) {
+      return true;
+    } else if (((n > 3n) && al_truthy(xaAcrPStartsWithP(s, "_p")))) {
+      const e = xaAcrPSkipDigits(s, 2n, n);
+      return (
+        (e > 2n)
+          ? ((e < n) ? ((al_at(s, e) === 95n) ? xaAcrPMatchAtP(s, (e + 1n), tag) : null) : null)
+          : null
+      );
+    } else if (((n > 2n) && (al_at(s, 0n) === 111n))) {
+      const e1 = xaAcrPSkipHex(s, 1n, n);
+      if (((e1 > 1n) && (e1 < n) && (al_at(s, e1) === 95n))) {
+        return al_or(
+          xaAcrPMatchAtP(s, (e1 + 1n), tag),
+          () => (() => {
+            const e2 = xaAcrPSkipDigits(s, (e1 + 1n), n);
+            return (
+              (e2 > (e1 + 1n))
+                ? ((e2 < n) ? ((al_at(s, e2) === 95n) ? xaAcrPMatchAtP(s, (e2 + 1n), tag) : null) : null)
+                : null
+            );
+          })()
+        );
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True iff label string `s` names a switch jump table (`xjtbl_*` or anchored XAO `<objpfx>xjtbl_*`). */
+// local
+function xaAcrPJtblLblP(s) {
+  return xaAcrPObjLblP(s, "xjtbl_");
+}
+
 /**
  * Update jump-table register tracking state across one non-terminating instruction using a strict
  * whitelist matching xa-be-x64-emit-switch-jtbl so no clobber can spoof a jump-table dispatch.
@@ -2223,7 +2314,7 @@ function xaAcrCfgStepJtbl(op, ins, jst) {
   if ((op === 15n)) {
     const r = nth(1n, ins);
     const lbl = nth(2n, ins);
-    if ((stringp(lbl) && al_truthy(xaAcrPStartsWithP(lbl, "xjtbl_")))) {
+    if (al_truthy(xaAcrPJtblLblP(lbl))) {
       return [sym("lea"), r, lbl];
     } else {
       return null;
@@ -2530,6 +2621,18 @@ function xaAcrCfgLblsHasPfxP(lbls, pfx) {
   }
 }
 
+/** True iff any label in lbls matches `<objpfx><tag>*` (for `xjta_`/`xjtd_` jump-table target labels). */
+// local
+function xaAcrCfgLblsHasObjTagP(lbls, tag) {
+  if ((lbls === null)) {
+    return null;
+  } else if (al_truthy(xaAcrPObjLblP(head(lbls), tag))) {
+    return true;
+  } else {
+    return xaAcrCfgLblsHasObjTagP(tail(lbls), tag);
+  }
+}
+
 /**
  * Collect local block IDs for one switch jump table starting immediately after its jmp-r block:
  * contiguous xjta_* trampoline blocks up through the switch's xjtd_* default block.
@@ -2540,9 +2643,9 @@ function xaAcrCfgScanLocalJtbl(rawVec, i, nb, acc) {
     return reverse(acc);
   } else {
     const lbls = nth(6n, al_at(rawVec, i));
-    if (al_truthy(xaAcrCfgLblsHasPfxP(lbls, "xjta_"))) {
+    if (al_truthy(xaAcrCfgLblsHasObjTagP(lbls, "xjta_"))) {
       return xaAcrCfgScanLocalJtbl(rawVec, al_wrap((i + 1n)), nb, cons(i, acc));
-    } else if (al_truthy(xaAcrCfgLblsHasPfxP(lbls, "xjtd_"))) {
+    } else if (al_truthy(xaAcrCfgLblsHasObjTagP(lbls, "xjtd_"))) {
       return reverse(cons(i, acc));
     } else if (al_truthy(xaAcrCfgLblsHasPfxP(lbls, ".Lswdr_"))) {
       return xaAcrCfgScanLocalJtbl(rawVec, al_wrap((i + 1n)), nb, acc);
@@ -2559,7 +2662,8 @@ function xaAcrCfgAllJtblTargets(rawVec, i, nb, acc) {
     return reverse(acc);
   } else {
     const lbls = nth(6n, al_at(rawVec, i));
-    if ((al_truthy(xaAcrCfgLblsHasPfxP(lbls, "xjta_")) || al_truthy(xaAcrCfgLblsHasPfxP(lbls, "xjtd_")))) {
+    if ((al_truthy(xaAcrCfgLblsHasObjTagP(lbls, "xjta_")) ||
+      al_truthy(xaAcrCfgLblsHasObjTagP(lbls, "xjtd_")))) {
       return xaAcrCfgAllJtblTargets(rawVec, al_wrap((i + 1n)), nb, cons(i, acc));
     } else {
       return xaAcrCfgAllJtblTargets(rawVec, al_wrap((i + 1n)), nb, acc);
@@ -2589,10 +2693,7 @@ function xaAcrExtractJtbls(cur, stopTail, tgts, acc) {
     const op = ((pairp(it) && numberp(head(it))) ? head(it) : -1n);
     if (((op === 47n) && pairp(tail(it)) && stringp(nth(1n, it)))) {
       return xaAcrExtractJtbls(tail(cur), stopTail, cons(nth(1n, it), tgts), acc);
-    } else if (((op === 0n) &&
-      pairp(tail(it)) &&
-      stringp(nth(1n, it)) &&
-      al_truthy(xaAcrPStartsWithP(nth(1n, it), "xjtbl_")))) {
+    } else if (((op === 0n) && pairp(tail(it)) && al_truthy(xaAcrPJtblLblP(nth(1n, it))))) {
       return xaAcrExtractJtbls(tail(cur), stopTail, null, xaSbPut(nth(1n, it), tgts, acc));
     } else {
       return xaAcrExtractJtbls(tail(cur), stopTail, null, acc);
@@ -2707,8 +2808,8 @@ function xaAcrCfgLblsGlobalP(lbls) {
   if ((lbls === null)) {
     return null;
   } else if (((!al_truthy(xaAcrCfgLocalLblP(head(lbls)))) &&
-    (!(al_truthy(xaAcrPStartsWithP(head(lbls), "xjta_")))) &&
-    (!(al_truthy(xaAcrPStartsWithP(head(lbls), "xjtd_")))))) {
+    (!(al_truthy(xaAcrPObjLblP(head(lbls), "xjta_")))) &&
+    (!(al_truthy(xaAcrPObjLblP(head(lbls), "xjtd_")))))) {
     return true;
   } else {
     return xaAcrCfgLblsGlobalP(tail(lbls));
@@ -2796,7 +2897,8 @@ function xaAcrCfgCheckJtblCovered(rawVec, i, nb, hasIn, fnName) {
     return true;
   } else {
     const lbls = nth(6n, al_at(rawVec, i));
-    if (((al_truthy(xaAcrCfgLblsHasPfxP(lbls, "xjta_")) || al_truthy(xaAcrCfgLblsHasPfxP(lbls, "xjtd_"))) &&
+    if (((al_truthy(xaAcrCfgLblsHasObjTagP(lbls, "xjta_")) ||
+        al_truthy(xaAcrCfgLblsHasObjTagP(lbls, "xjtd_"))) &&
       (!(al_truthy(xaSbHasP(i, hasIn)))))) {
       throw new Error(xaCat4("acr-cfg: unclaimed jump-table target in ", fnName, " at block ", al_str(i)));
     } else {

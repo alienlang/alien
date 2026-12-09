@@ -581,9 +581,9 @@ pub fn xal_xme_load_fstats(entries: Vec<Val>, secret: String, idx: i64, paths_re
 /// Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear.
 pub fn xal_upre_path(cache_dir: String, comp_key: String, idx: i64, src_sha: String, may_mac: bool) -> String {
     let parts = if al_truthy(&(may_mac)) {
-        vec![comp_key, "xpu2", idx.to_string(), src_sha]
+        vec![comp_key, "xpu3", idx.to_string(), src_sha]
     } else {
-        vec![comp_key, "xpu2", src_sha]
+        vec![comp_key, "xpu3", src_sha]
     };
     xal_path_join(cache_dir, concat("xpu_", xal_sha256_multi_hex(parts), ".xpu"))
 }
@@ -877,7 +877,7 @@ pub fn xal_upre_load_merge(entries: Val, secret: Val, tmap: Val, mseen: Val, mod
         } else {
             xal_upre_types_list(xal_sort_str_list(map_keys(tmap)), tmap, None)
         };
-        let hit_pub = (if al_truthy(&(has_exp)) { xal_upre_refs_hit_pub_p(map_keys(ext_set), pub_set) } else { None });
+        let hit_pub = xal_upre_refs_hit_pub_p(map_keys(ext_set), pub_set);
         if (al_truthy(&(need_full)) || al_truthy(&(hit_pub))) {
             (sym("full"), "", None)
         } else if (!al_truthy(&(has_exp))) {
