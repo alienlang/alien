@@ -17,8 +17,8 @@ function wasmPath() {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'alien-offline-'));
   const out = path.join(tmp, 'offline.wasm');
   const r = spawnSync('build/alien', ['--target', 'wasm32', '--lib', '--caps', 'none', '--strict-types', '-O2',
-    '--wasm-strip', '--wasm-min-pages', '16', '--lib-dir', 'lib', '--file', 'examples/db/offline_wasm_app.aln',
-    '--out-obj', out], { encoding: 'utf8', timeout: 120000 });
+    '--wasm-strip', '--wasm-compact', '--wasm-no-eh', '--wasm-min-pages', '16', '--lib-dir', 'lib',
+    '--file', 'examples/db/offline_wasm_app.aln', '--out-obj', out], { encoding: 'utf8', timeout: 120000 });
   assert.equal(r.status, 0, `build failed: ${r.stdout}${r.stderr}`);
   return out;
 }
@@ -59,6 +59,8 @@ function openApp(file) {
     init: (gen) => bytes((k) => e.ofl_init(BigInt(gen), k)),
     put: (lsn, id, done, cost, title) =>
       withCStr(title, (p) => bytes((k) => e.ofl_put(BigInt(lsn), BigInt(id), done ? 1n : 0n, BigInt(cost), p, k))),
+    putRaw: (lsn, id, done, cost, title) =>
+      withCStr(title, (p) => e.ofl_put(BigInt(lsn), BigInt(id), done ? 1n : 0n, BigInt(cost), p, -1n)),
     del: (lsn, id) => bytes((k) => e.ofl_del(BigInt(lsn), BigInt(id), k)),
     checkpoint: (gen, log, newGen) =>
       withCStr(hex(log), (p) => bytes((k) => e.ofl_checkpoint(BigInt(gen), p, BigInt(newGen), k))),
@@ -153,10 +155,31 @@ function main() {
   step('anti-rollback: stale generation 1 rejected under generation 2',
     app.query(2, stale, 0) === -1 && app.query(1, s.log, 0) === -1);
 
-  // 8. Life goes on in the new generation.
+  // 8. Life goes on in the new generation, and out-of-range task costs are rejected fail-closed.
   store.append('wal-2', app.put(7, 4, true, 80, 'Order nozzles'));
   s = reload(app, store);
   step('post-checkpoint commit: lsn 7, 1 open task costing 120', s.lsn === 7 && s.open === 1 && s.openCost === 120);
+  step('bounds: negative and oversized costs rejected so sentinels never collide and sums never overflow i61',
+    app.putRaw(8, 5, false, -3, 'Bad cost') === -1n && app.putRaw(8, 5, false, -1, 'Bad cost') === -1n &&
+    app.putRaw(8, 5, false, 1000000000001, 'Too huge') === -1n && app.putRaw(8, 5, false, 1000000000000, 'Max ok') > 0n);
+
+  // 9. Regression: committed logs > 33 KiB (> 65536 hex chars) replay and checkpoint cleanly.
+  const longTitle = 'T'.repeat(200);
+  for (let i = 0; i < 140; i++) {
+    store.append('wal-2', app.put(8 + i, 100 + (i % 4), false, 10, longTitle));
+  }
+  const bigLog = store.read('wal-2');
+  assert(bigLog.length > 33792, `expected > 33 KiB log, got ${bigLog.length} B`);
+  s = reload(app, store);
+  step(`large log (>33 KiB): ${bigLog.length} B (${bigLog.length * 2} hex) replays cleanly at lsn 147`,
+    s.lsn === 147 && s.tasks === 7 && s.open === 5 && s.openCost === 160);
+  const bigCk = app.checkpoint(2, s.log, 3);
+  store.append('wal-3', bigCk);
+  store.publish(3);
+  store.drop('wal-2');
+  s = reload(app, store);
+  step(`large log checkpoint: generation 3 (${bigCk.length} B vs ${bigLog.length} B) preserves lsn 147 and all tasks`,
+    s.gen === 3 && s.lsn === 147 && s.tasks === 7 && s.open === 5 && s.openCost === 160 && bigCk.length < bigLog.length);
 }
 
 let code = 0;

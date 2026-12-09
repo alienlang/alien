@@ -114,16 +114,26 @@
              (fx= (len indexed) 1) (fx= (d/dbrow-pk (car indexed)) 4)
              (equal (at (replay s 5 (cat raw (bytes (w/wasm-wal-append-batch s 5 nil)))) 1) 5)) 0 1)))
 
-;; Exhaustive cuts and byte corruptions of each append opcode, including an interior frame.
+;; Build a string of n zero bytes for torn-tail regression checks.
+(def- zero-bytes ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (zero-bytes (fx- n 1) (cat acc (bytes-byte 0)))))
+
+;; Exhaustive cuts and byte corruptions of each append opcode, including an interior frame and all-zero tails.
 (def w13-cuts () -> i64
   (let* ((s (template)) (b (bytes (w/wasm-wal-init s 42 5)))
          (p (bytes (w/wasm-wal-append-put s 1 7 (row 1)))) (bp (cat b p))
          (d (bytes (w/wasm-wal-append-del s 2 7 1))) (bpd (cat bp d))
          (tx (bytes (w/wasm-wal-append-batch s 3 (list (w/WalPut 7 (row 2)) (w/WalPut 8 (row 3))))))
-         (empty (bytes (w/wasm-wal-append-batch s 4 nil))))
-    (if (and (cuts? s b p 0 (replay s 5 b)) (cuts? s bp d 0 (replay s 5 bp))
+         (empty (bytes (w/wasm-wal-append-batch s 4 nil)))
+         (z20 (zero-bytes 20 "")) (z64 (zero-bytes 64 ""))
+         (want-bp (replay s 5 bp)))
+    (if (and (cuts? s b p 0 (replay s 5 b)) (cuts? s bp d 0 want-bp)
              (cuts? s bpd tx 0 (replay s 5 bpd))
              (cuts? s (cat bpd tx) empty 0 (replay s 5 (cat bpd tx)))
+             (prefix? s (cat bp z20) want-bp)
+             (prefix? s (cat bp z64) want-bp)
+             (bad? s (cat bp z20 (bytes-byte 1)))
+             (bad? s (cat bp z64 d))
              (corruptions? s b p 0) (corruptions? s bp d 0) (corruptions? s bpd tx 0) (corruptions? s (cat bpd tx) empty 0)
              (bad? s (cat b (flip p 25) d tx))) 0 1)))
 
