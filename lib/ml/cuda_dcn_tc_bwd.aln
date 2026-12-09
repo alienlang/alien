@@ -137,6 +137,10 @@
                   (list "p_dout" "p_x0" "p_dy"))))
       (append
        (list (ins "mov.u32 %r3, %ntid.x") (ins (cat "setp.ne.u32 " pt ", %r3, 256"))
+             (ins "mov.u32 %r3, %ntid.y") (ins (cat "setp.ne.u32 " ps ", %r3, 1"))
+             (ins (cat "or.pred " pt ", " pt ", " ps))
+             (ins "mov.u32 %r3, %ntid.z") (ins (cat "setp.ne.u32 " ps ", %r3, 1"))
+             (ins (cat "or.pred " pt ", " pt ", " ps))
              (ins "mov.u32 %r3, %nctaid.z") (ins (cat "setp.ne.u32 " ps ", %r3, 1"))
              (ins (cat "or.pred " pt ", " pt ", " ps))
              (ins "mov.u32 %r3, %nctaid.y") (ins (cat "setp.eq.u32 " ps ", %r3, 0"))
