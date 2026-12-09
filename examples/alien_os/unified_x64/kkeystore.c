@@ -1344,7 +1344,13 @@ i64 kkeystore_syscall(unsigned caller_slot, u32 caller_dom, u64 caller_gen,
         const u8 *pend_root = g_ks_req_buf + 16;
         u32 mirror_lba = ks_le32(g_ks_req_buf + 48);
         u32 rsv = ks_le32(g_ks_req_buf + 52);
-        if (rsv != 0u || ks_is_zero(pend_root, 32) || mirror_lba >= 256u) {
+        int mirror_bad = (mirror_lba < 3u || mirror_lba >= 256u);
+        if (!mirror_bad) {
+            u64 mbit = 1ULL << (mirror_lba & 63u);
+            if (((g_r3_live_bitmap[mirror_lba >> 6] | g_tx_alloc_bitmap[mirror_lba >> 6]) & mbit) != 0ULL)
+                mirror_bad = 1;
+        }
+        if (rsv != 0u || ks_is_zero(pend_root, 32) || mirror_bad) {
             ks_zero(g_ks_req_buf, 56); ks_mutex_unlock(); return AOS_EINVAL;
         }
         if (tok == 0 || tok != g_aosk_tx_token || caller_dom != g_aosk_owner_dom ||
@@ -1587,6 +1593,7 @@ void kkeystore_run_v21_test(u64 test_mode, u64 rel_svn) {
         ks_zero(stage_in, 56);
         ks_wr_le64(stage_in + 0, tok); ks_wr_le64(stage_in + 8, 2ULL);
         aosk_compute_manifest_root(2ULL, blk_buf + 0x30, NULL, 0u, stage_in + 16);
+        ks_wr_le32(stage_in + 48, 250u); /* free mirror LBA in [3..255] */
         /* M3: Unsealing future-generation block before COMMIT must fail AOS_EAOSK_STALE. */
         if (kkeystore_syscall(ST_ND, 3u, 1ULL, files_cap, KS_OP_AOSK_UNSEAL_BLOCK, 0, 0, (u64)blk_buf, 4096, &rdx) != AOS_EAOSK_STALE)
             ks_test_halt(0, "w2_unseal_future_reject");
@@ -1623,7 +1630,13 @@ void kkeystore_run_v21_test(u64 test_mode, u64 rel_svn) {
         ks_wr_le32(stage_in + 48, 300u); /* bogus mirror_lba >= 256 -> AOS_EINVAL */
         if (kkeystore_syscall(ST_ND, 3u, 1ULL, files_cap, KS_OP_AOSK_STAGE_ROOT, 0, 0, (u64)stage_in, 56, &rdx) != AOS_EINVAL)
             ks_test_halt(0, "w2_r3_bogus_mirror_lba");
-        ks_wr_le32(stage_in + 48, 1u);
+        ks_wr_le32(stage_in + 48, 1u); /* reserved genesis LBA < 3 -> AOS_EINVAL */
+        if (kkeystore_syscall(ST_ND, 3u, 1ULL, files_cap, KS_OP_AOSK_STAGE_ROOT, 0, 0, (u64)stage_in, 56, &rdx) != AOS_EINVAL)
+            ks_test_halt(0, "w2_r3_reserved_mirror_lba");
+        ks_wr_le32(stage_in + 48, g_tx_sealed_lba[5]); /* mirror colliding with newly sealed LBA -> AOS_EINVAL */
+        if (kkeystore_syscall(ST_ND, 3u, 1ULL, files_cap, KS_OP_AOSK_STAGE_ROOT, 0, 0, (u64)stage_in, 56, &rdx) != AOS_EINVAL)
+            ks_test_halt(0, "w2_r3_sealed_mirror_lba");
+        ks_wr_le32(stage_in + 48, 251u); /* free mirror LBA */
         if (kkeystore_syscall(ST_ND, 3u, 1ULL, files_cap, KS_OP_AOSK_STAGE_ROOT, 0, 0, (u64)stage_in, 56, &rdx) != 0)
             ks_test_halt(0, "w2_r3_stage3");
         ks_wr_le64(com_in, tok3); ks_wr_le64(com_in + 8, 3ULL);
@@ -1645,7 +1658,7 @@ void kkeystore_run_v21_test(u64 test_mode, u64 rel_svn) {
             ks_test_halt(0, "w2_r3_seal4_b5");
         ks_zero(stage_in, 56); ks_wr_le64(stage_in, tok4); ks_wr_le64(stage_in + 8, 4ULL);
         aosk_compute_manifest_root(4ULL, new_b5 + 0x30, NULL, 0u, stage_in + 16);
-        ks_wr_le32(stage_in + 48, 2u);
+        ks_wr_le32(stage_in + 48, 252u);
         if (kkeystore_syscall(ST_ND, 3u, 1ULL, files_cap, KS_OP_AOSK_STAGE_ROOT, 0, 0, (u64)stage_in, 56, &rdx) != 0)
             ks_test_halt(0, "w2_r3_stage4");
         ks_wr_le64(com_in, tok4); ks_wr_le64(com_in + 8, 4ULL);
@@ -1705,7 +1718,7 @@ void kkeystore_run_v21_test(u64 test_mode, u64 rel_svn) {
         u32 lba_b7 = g_tx_sealed_lba[7];
         ks_zero(stage_in, 56); ks_wr_le64(stage_in, tok5); ks_wr_le64(stage_in + 8, 5ULL);
         aosk_compute_manifest_root(5ULL, b7 + 0x30, NULL, 0u, stage_in + 16);
-        ks_wr_le32(stage_in + 48, 1u);
+        ks_wr_le32(stage_in + 48, 253u);
         if (kkeystore_syscall(ST_ND, 3u, 1ULL, files_cap, KS_OP_AOSK_STAGE_ROOT, 0, 0, (u64)stage_in, 56, &rdx) != 0)
             ks_test_halt(0, "w2_r3_stage5");
         /* Simulate crash before COMMIT: wipe ALL RAM state including token & bitmaps, then RECONCILE! */
