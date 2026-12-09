@@ -22,6 +22,8 @@
 (import ml.cuda_dcn_fused :as dcn)
 (import ml.plan_recsys_wire :as prw)
 (import ml.ptx_emit :as ptx)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
 (import ml.runtime :as rt)
 (import ml.tensor :as ten)
 (import ml.exec_rt :as xr)
@@ -90,7 +92,7 @@
     t))
 
 ;; Verifies dcn-f32-nn-p threshold, _flat/_2d dispatch, direct GEMM emission, LT_GEMM_ACC dX, and 1D/2D f32 fwd grid.
-(def- gate-plan-structure! () -> bool !io
+(def- gate-plan-structure! () -> bool (!io !try)
   (let* ((c-wide-inf (pdf/make-dcncfg 'f32 'f32 'f32 2048 2048 16 nil 'f32 nil))
          (c-wide-tr (pdf/make-dcncfg 'f32 'f32 'f32 2048 2048 16 t 'f32 nil))
          (c-1024 (pdf/make-dcncfg 'f32 'f32 'f32 2048 1024 4 t 'f32 nil))
@@ -120,6 +122,15 @@
     (check "wide train uses 15 LT_GEMM_ACC ops (dX)" (fx= (count-prefix l-tr "LT_GEMM_ACC none" 0) 15))
     (check "f32 fwd grid is 1D for cols=64" (and (fx> (car g1d) 1) (fx= (cadr g1d) 1) (fx= (at g1d 2) 1)))
     (check "f32 fwd grid is 2D with gy > 1 for cols=2048" (and (fx= (car g2d) 16) (fx> (cadr g2d) 1) (fx= (at g2d 2) 1)))
+    ;; Fail-closed dcn-fused-plan checks: prevent silent transpose kernel-ID aliasing & invalid cfgs.
+    (let ((r-short-tr (xa-try (lambda () (pdf/dcn-fused-plan c-narrow (list 1 2 3 4)))))
+          (r-short-inf (xa-try (lambda () (pdf/dcn-fused-plan (pdf/make-dcncfg 'f32 'f32 'f32 64 512 2 nil 'f32 nil) (list 1)))))
+          (r-bad-kid (xa-try (lambda () (pdf/dcn-fused-plan c-wide-tr (list 1 2 0 4)))))
+          (r-bad-cfg (xa-try (lambda () (pdf/dcn-fused-plan (pdf/make-dcncfg 'f32 'f32 'f32 1 128 2 nil 'f32 nil) (list 1 2))))))
+      (check "dcn-fused-plan rejects missing transpose kid (train cols<1024)" (eq (at r-short-tr 0) 'err))
+      (check "dcn-fused-plan rejects missing transpose kid (infer cols<1024)" (eq (at r-short-inf 0) 'err))
+      (check "dcn-fused-plan rejects non-positive kid" (eq (at r-bad-kid 0) 'err))
+      (check "dcn-fused-plan rejects invalid DcnCfg" (eq (at r-bad-cfg 0) 'err)))
     (print "[PASS] Gate 1b: strict-f32 plan structure (no transpose >= 1024, _flat/_2d fwd, direct GEMM, LT_GEMM_ACC dX)")
     t))
 
@@ -575,11 +586,139 @@
          (sanitize-tool! dir bin cs "racecheck")))
     t))
 
+;; Builds a deterministic f64 list of length n in [-0.5, 0.5] for CPU SIMT/PTX differential checks.
+(def- mk-sim-vals ((n i64) (seed i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) (reverse acc)
+    (let* ((s2 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (v (f64* 0.5 (f64- (f64* 2.0 (f64/ (f64 s2) 2147483647.0)) 1.0))))
+      (mk-sim-vals (fx- n 1) s2 (cons v acc)))))
+
+;; Maximum absolute difference between two equal-length f64 lists.
+(def- max-diff-ls ((a (list f64)) (b (list f64)) (mx f64)) -> f64
+  (if (or (null a) (null b)) mx
+    (max-diff-ls (cdr a) (cdr b) (max64 mx (abs64 (f64- (car a) (car b)))))))
+
+;; Pure-f64 reference for DCN cross forward element act(x0 * (y + b) + x).
+(def- ref-cross-act ((act sym) (v f64)) -> f64
+  (cond
+    ((eq act 'relu) (max64 v 0.0))
+    ((eq act 'silu) (f64/ v (f64+ 1.0 (mp/exp (f64- 0.0 v)))))
+    (t v)))
+
+;; Pure-f64 reference list for DCN cross forward across [rows, cols].
+(def- ref-cross-fwd-ls ((x0 (list f64)) (y (list f64)) (b (list f64)) (x (list f64))
+                        (biased bool) (act sym) (cols i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (null x0) (reverse acc)
+    (let* ((yb (if biased (f64+ (car y) (nth (fxmod i cols) b)) (car y)))
+           (v (ref-cross-act act (f64+ (f64* (car x0) yb) (car x)))))
+      (ref-cross-fwd-ls (cdr x0) (cdr y) b (cdr x) biased act cols (fx+ i 1) (cons v acc)))))
+
+;; Differential SIMT + PTX (sm_80/sm_90) + pure-f64 check for one f32 DCN forward kernel shape.
+(def- diff-fwd-f32-one! ((rows i64) (cols i64) (biased bool) (act sym)) -> bool !io
+  (let* ((ast (dcn/dcn-cross-fwd-ast 'f32 biased act cols))
+         (gir (ok "fwd-gir" (prw/wired-gir ast)))
+         (p80 (ok "fwd-p80" (ptx/emit-ptx gir 'sm_80)))
+         (p90 (ok "fwd-p90" (ptx/emit-ptx gir 'sm_90)))
+         (grid (dcn/dcn-cross-fwd-grid 'f32 rows cols))
+         (n (fx* rows cols))
+         (x0l (mk-sim-vals n 11 nil)) (yl (mk-sim-vals n 22 nil))
+         (bl (mk-sim-vals cols 33 nil)) (xl (mk-sim-vals n 44 nil))
+         (ref (ref-cross-fwd-ls x0l yl bl xl biased act cols 0 nil))
+         (args (append (list (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-from-list x0l) 1))
+                             (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-from-list yl) 2)))
+                       (if biased (list (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-from-list bl) 3))) nil)
+                       (list (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-from-list xl) 4))
+                             (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make n 999.0) 5))
+                             (sim/sim-arg-scalar 'i32 rows)
+                             (sim/sim-arg-scalar 'i32 cols))))
+         (rs (ok "fwd-sim" (sim/sim-launch gir grid args 5000000)))
+         (r8 (ok "fwd-p80-run" (pi/ptx-launch-for-kernel p80 gir grid args 5000000)))
+         (r9 (ok "fwd-p90-run" (pi/ptx-launch-for-kernel p90 gir grid args 5000000)))
+         (os (sim/buf-f32-to-list (get (nth 1 rs) "out")))
+         (o8 (sim/buf-f32-to-list (get (nth 1 r8) "out")))
+         (o9 (sim/buf-f32-to-list (get (nth 1 r9) "out")))
+         (tol (if (eq act 'silu) 1e-5 1e-6)))
+    (check "fwd sim err-flag == 0" (fx= (car rs) 0))
+    (check "fwd sim == p80" (equal os o8))
+    (check "fwd sim == p90" (equal os o9))
+    (check (cat "fwd f64 parity " (str rows) "x" (str cols)) (not (f64> (max-diff-ls os ref 0.0) tol)))
+    t))
+
+;; Pure-f64 reference dy = g * x0 list.
+(def- ref-dy-ls ((g (list f64)) (x0 (list f64)) (acc (list f64))) -> (list f64)
+  (if (null g) (reverse acc) (ref-dy-ls (cdr g) (cdr x0) (cons (f64* (car g) (car x0)) acc))))
+
+;; Sums db_part[0..sp-1, c] into column c.
+(def- sum-bp-col ((bp (list f64)) (sp i64) (cols i64) (c i64) (s i64) (acc f64)) -> f64
+  (if (fx>= s sp) acc (sum-bp-col bp sp cols c (fx+ s 1) (f64+ acc (nth (fx+ (fx* s cols) c) bp)))))
+
+;; Reduces [sp, cols] db_part into [cols] f64 list.
+(def- reduce-bp ((bp (list f64)) (sp i64) (cols i64) (c i64) (acc (list f64))) -> (list f64)
+  (if (fx>= c cols) (reverse acc) (reduce-bp bp sp cols (fx+ c 1) (cons (sum-bp-col bp sp cols c 0 0.0) acc))))
+
+;; Differential SIMT + PTX (sm_80/sm_90) + pure-f64 check for 2x-unrolled pdf_dcn_dy_f32.
+(def- diff-dy-f32-one! ((rows i64) (cols i64)) -> bool !io
+  (let* ((ast (pdf/dcn-dy-kernel-ast 'f32 cols))
+         (gir (ok "dy-gir" (prw/wired-gir ast)))
+         (p80 (ok "dy-p80" (ptx/emit-ptx gir 'sm_80)))
+         (p90 (ok "dy-p90" (ptx/emit-ptx gir 'sm_90)))
+         (sp (dcn/dcn-bwd-splits rows cols))
+         (tr (dcn/dcn-bwd-tile-rows rows sp))
+         (grid (list (fx/ (fx+ cols 127) 128) sp 1))
+         (n (fx* rows cols))
+         (gl (mk-sim-vals n 55 nil)) (x0l (mk-sim-vals n 66 nil))
+         (ref-dy (ref-dy-ls gl x0l nil))
+         (ref-db (reduce-bp ref-dy rows cols 0 nil))
+         (args (list (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-from-list gl) 1))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-from-list x0l) 2))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make n 999.0) 3))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make (fx* sp cols) 888.0) 4))
+                     (sim/sim-arg-scalar 'i32 rows)
+                     (sim/sim-arg-scalar 'i32 cols)
+                     (sim/sim-arg-scalar 'i32 tr)))
+         (rs (ok "dy-sim" (sim/sim-launch gir grid args 5000000)))
+         (r8 (ok "dy-p80-run" (pi/ptx-launch-for-kernel p80 gir grid args 5000000)))
+         (r9 (ok "dy-p90-run" (pi/ptx-launch-for-kernel p90 gir grid args 5000000)))
+         (dys (sim/buf-f32-to-list (get (nth 1 rs) "dy")))
+         (dy8 (sim/buf-f32-to-list (get (nth 1 r8) "dy")))
+         (dy9 (sim/buf-f32-to-list (get (nth 1 r9) "dy")))
+         (bps (sim/buf-f32-to-list (get (nth 1 rs) "db_part")))
+         (bp8 (sim/buf-f32-to-list (get (nth 1 r8) "db_part")))
+         (bp9 (sim/buf-f32-to-list (get (nth 1 r9) "db_part")))
+         (got-db (reduce-bp bps sp cols 0 nil)))
+    (check "dy sim err-flag == 0" (fx= (car rs) 0))
+    (check "dy sim == p80" (equal dys dy8))
+    (check "dy sim == p90" (equal dys dy9))
+    (check "bp sim == p80" (equal bps bp8))
+    (check "bp sim == p90" (equal bps bp9))
+    (check (cat "dy f64 parity " (str rows) "x" (str cols)) (not (f64> (max-diff-ls dys ref-dy 0.0) 1e-6)))
+    (check (cat "db f64 parity " (str rows) "x" (str cols)) (not (f64> (max-diff-ls got-db ref-db 0.0) 1e-5)))
+    t))
+
+;; Gate 1d (CPU): SIMT + PTX (sm_80/sm_90) + pure-f64 differential checks on new 2D/flat fwd & 2x-unrolled dy kernels.
+(def- gate-simt-diff! () -> bool !io
+  (diff-fwd-f32-one! 1 128 t 'none)
+  (diff-fwd-f32-one! 17 131 t 'none)
+  (diff-fwd-f32-one! 17 131 t 'relu)
+  (diff-fwd-f32-one! 17 131 t 'silu)
+  (diff-fwd-f32-one! 17 131 nil 'none)
+  (diff-fwd-f32-one! 9 225 t 'none)
+  (diff-fwd-f32-one! 5 64 t 'none)
+  (diff-fwd-f32-one! 5 127 t 'none)
+  (diff-dy-f32-one! 1 131)
+  (diff-dy-f32-one! 8 128)
+  (diff-dy-f32-one! 16 128)
+  (diff-dy-f32-one! 17 131)
+  (diff-dy-f32-one! 25 225)
+  (print "[PASS] Gate 1d: CPU simt_sim == ptx_interp(sm_80/sm_90) == f64 ref across 13 2D/flat fwd & 2x-unrolled dy shapes")
+  t)
+
 ;; Runs all gates inside dir (invoked under xa-try so main always cleans up dir).
 (def- run-all! ((dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((_1 (gate-caps! dir))
          (_2 (gate-plan-structure!))
          (_3 (gate-ptxas! dir))
+         (_4 (gate-simt-diff!))
          (req-cuda (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1"))
          (bin (resolve-daemon!))
          (probe (rt/rt-start bin "cuda")))
