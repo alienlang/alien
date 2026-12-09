@@ -656,6 +656,72 @@ public final class AmProtocol {
         }
     }
 
+    /** Zero-allocation bounded UTF-8 byte-length check matching StandardCharsets.UTF_8 exactly
+     * (unpaired surrogates -> 1 byte '?', valid surrogate pairs -> 4 bytes).
+     * Since every UTF-16 code unit encodes to >= 1 byte, length > maxBytes rejects in O(1). */
+    public static boolean utf8Exceeds(CharSequence cs, int start, int end, int maxBytes) {
+        if (maxBytes < 0) return true;
+        if (cs == null || end <= start) return false;
+        if (end - start > maxBytes) return true;
+        long st = countUtf8Seg(cs, start, end, 0L, (long) maxBytes);
+        long bytes = st & Long.MAX_VALUE;
+        long pend = (st < 0L) ? 1L : 0L;
+        return (bytes + pend) > (long) maxBytes;
+    }
+
+    /** Zero-allocation bounded UTF-8 check for replacing dest[dstart..dend] with source[start..end],
+     * carrying pending high-surrogate state in bit 63 and unsigned 63-bit byte count in bits 0..62. */
+    public static boolean utf8EditExceeds(CharSequence dest, int dstart, int dend,
+                                          CharSequence source, int start, int end, int maxBytes) {
+        if (maxBytes < 0) return true;
+        int leftLen = Math.max(0, dstart);
+        int midLen = Math.max(0, end - start);
+        int rightLen = (dest != null) ? Math.max(0, dest.length() - dend) : 0;
+        long lim = (long) maxBytes;
+        if ((long) leftLen + (long) midLen + (long) rightLen > lim) return true;
+        long st = countUtf8Seg(dest, 0, leftLen, 0L, lim);
+        if ((st & Long.MAX_VALUE) > lim) return true;
+        st = countUtf8Seg(source, start, end, st, lim);
+        if ((st & Long.MAX_VALUE) > lim) return true;
+        st = countUtf8Seg(dest, dend, (dest != null) ? dest.length() : 0, st, lim);
+        long bytes = st & Long.MAX_VALUE;
+        long pend = (st < 0L) ? 1L : 0L;
+        return (bytes + pend) > lim;
+    }
+
+    private static long countUtf8Seg(CharSequence cs, int start, int end, long state, long maxBytes) {
+        if (cs == null || end <= start) return state;
+        long bytes = state & Long.MAX_VALUE;
+        boolean pendHi = (state < 0L);
+        for (int i = start; i < end; i++) {
+            char c = cs.charAt(i);
+            if (pendHi) {
+                if (Character.isLowSurrogate(c)) {
+                    bytes += 4L;
+                    pendHi = false;
+                    if (bytes > maxBytes) break;
+                    continue;
+                }
+                bytes += 1L; /* previous high surrogate was unpaired -> '?' (1 byte) */
+                pendHi = false;
+                if (bytes > maxBytes) break;
+            }
+            if (c < 0x80) {
+                bytes += 1L;
+            } else if (c < 0x800) {
+                bytes += 2L;
+            } else if (Character.isHighSurrogate(c)) {
+                pendHi = true;
+            } else if (Character.isLowSurrogate(c)) {
+                bytes += 1L; /* unpaired low surrogate -> '?' (1 byte) */
+            } else {
+                bytes += 3L;
+            }
+            if (bytes > maxBytes) break;
+        }
+        return (pendHi ? Long.MIN_VALUE : 0L) | (bytes & Long.MAX_VALUE);
+    }
+
     public static byte[] encodeUtf8(String s) {
         return (s == null || s.isEmpty()) ? EMPTY_BYTES : s.getBytes(StandardCharsets.UTF_8);
     }
