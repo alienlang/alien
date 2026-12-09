@@ -1,10 +1,11 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100 RecSys/Tabular/Cross/Loss/Attn/E2E/Emb/MMoE SVGs.
+;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100 RecSys/Tabular/Cross/Loss/Attn/E2E/Emb/MMoE/GBDT SVGs.
 ;;;
-;;; Emits up to 36 responsive Light/Dark panel SVGs under docs/assets/bench/:
+;;; Emits up to 40 responsive Light/Dark panel SVGs under docs/assets/bench/:
 ;;;   - ml-recsys-{1..4} (8, 386x416) from bench/ml/results_a100_recsys.json
 ;;;   - ml-tabular-{1..2} (4, 386x330) from bench/ml/results_a100_tabular.json
 ;;;   - ml-tabular-{3..4} (4, 386x330) from bench/ml/results_a100_recsys_cross.json
+;;;   - ml-tabular-{5..6} (4, 386x330) from bench/ml/results_a100_gbdt_oblivious.json
 ;;;   - ml-recsys-loss-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_loss.json
 ;;;   - ml-recsys-attn-{1..2} (4, 386x330) from bench/ml/results_a100_listwise_attn.json
 ;;;   - ml-recsys-e2e-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_e2e.json
@@ -75,8 +76,8 @@
                   (if tie-p (fx+ ti 1) ti)
                   (if (and (not tie-p) (f64> a p)) (fx+ lo 1) lo)))))
 
-;; Emits SVG elements for one dual-bar row at vertical offset y.
-(def- emit-row ((label str) (a f64) (b f64) (mx f64) (y f64)) -> str
+;; Emits SVG elements for one dual-bar row at vertical offset y with explicit unit suffix.
+(def- emit-row-u ((label str) (a f64) (b f64) (mx f64) (y f64) (unit str)) -> str
   (let* ((ys (fmt-us y))
          (yb1 (fmt-us (f64+ y 6.5)))
          (yb2 (fmt-us (f64+ y 16.0)))
@@ -86,23 +87,23 @@
       "  <text x=\"16.0\" y=\"" ys "\" font-size=\"14.5\" font-weight=\"700\" fill=\"#1f2328\">" label "</text>\n"
       "  <text x=\"370.0\" y=\"" ys "\" text-anchor=\"end\" font-size=\"14.0\" font-weight=\"500\" fill=\"#57606a\">"
       "<tspan font-weight=\"700\" fill=\"#0f766e\">" (fmt-us a) "</tspan> vs "
-      "<tspan font-weight=\"600\" fill=\"#d97706\">" (fmt-us b) " us</tspan></text>\n"
+      "<tspan font-weight=\"600\" fill=\"#d97706\">" (fmt-us b) " " unit "</tspan></text>\n"
       "  <rect x=\"16.0\" y=\"" yb1 "\" width=\"354.0\" height=\"7.5\" rx=\"3.5\" fill=\"#eaeef2\"/>\n"
       "  <rect x=\"16.0\" y=\"" yb2 "\" width=\"354.0\" height=\"7.5\" rx=\"3.5\" fill=\"#eaeef2\"/>\n"
       "  <rect x=\"16.0\" y=\"" yb1 "\" width=\"" wa "\" height=\"7.5\" rx=\"3.5\" fill=\"#0f766e\"/>\n"
       "  <rect x=\"16.0\" y=\"" yb2 "\" width=\"" wb "\" height=\"7.5\" rx=\"3.5\" fill=\"#d97706\"/>\n")))
 
-;; Emits all rows starting at y0 with configurable row stride.
-(def- emit-rows-s ((rows (list any)) (mx f64) (y f64) (stride f64) (acc (list str))) -> str
+;; Emits all rows starting at y0 with configurable row stride and value unit suffix.
+(def- emit-rows-su ((rows (list any)) (mx f64) (y f64) (stride f64) (unit str) (acc (list str))) -> str
   (if (null rows)
     (bytes-concat (reverse acc))
     (let ((r (car rows)))
-      (emit-rows-s (cdr rows) mx (f64+ y stride) stride
-                   (cons (emit-row (at r 0) (at r 1) (at r 2) mx y) acc)))))
+      (emit-rows-su (cdr rows) mx (f64+ y stride) stride unit
+                    (cons (emit-row-u (at r 0) (at r 1) (at r 2) mx y unit) acc)))))
 
-;; Renders a complete Light-mode panel SVG with configurable height, row stride, and legend subtitle.
-(def- render-panel-h ((title str) (desc str) (legend str) (rows (list any)) (b1 str) (b2 str)
-                      (h i64) (stride f64)) -> str
+;; Renders a complete Light-mode panel SVG with configurable unit, subtitle, height, and stride.
+(def- render-panel-u ((title str) (desc str) (legend str) (sub str) (unit str) (rows (list any))
+                      (b1 str) (b2 str) (h i64) (stride f64)) -> str
   (let* ((mx (max-row rows 1.0))
          (hs (str h))
          (ch (fmt-us (f64 (fx- h 4))))
@@ -118,12 +119,17 @@
       "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"" ch "\" rx=\"10\" fill=\"#f6f8fa\" stroke=\"#d0d7de\" stroke-width=\"1\"/>\n"
       "  <text x=\"16.0\" y=\"29.0\" font-size=\"16.5\" font-weight=\"700\" fill=\"#1f2328\">" title "</text>\n"
       "  <text x=\"16.0\" y=\"48.0\" font-size=\"13.5\" fill=\"#57606a\">" legend "</text>\n"
-      "  <text x=\"16.0\" y=\"65.0\" font-size=\"13.5\" fill=\"#57606a\">Lower is better (median us)</text>\n"
-      (emit-rows-s rows mx 89.0 stride nil)
+      "  <text x=\"16.0\" y=\"65.0\" font-size=\"13.5\" fill=\"#57606a\">" sub "</text>\n"
+      (emit-rows-su rows mx 89.0 stride unit nil)
       "  <rect x=\"16.0\" y=\"" bys "\" width=\"354.0\" height=\"48.0\" rx=\"6\" fill=\"#ccfbf1\" stroke=\"#5eead4\" stroke-width=\"0.9\"/>\n"
       "  <text x=\"193.0\" y=\"" bt1 "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\"#0f766e\">" b1 "</text>\n"
       "  <text x=\"193.0\" y=\"" bt2 "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\"#0f766e\">" b2 "</text>\n"
       "</svg>\n")))
+
+;; Renders a complete Light-mode microsecond panel SVG with configurable height, row stride, and legend.
+(def- render-panel-h ((title str) (desc str) (legend str) (rows (list any)) (b1 str) (b2 str)
+                      (h i64) (stride f64)) -> str
+  (render-panel-u title desc legend "Lower is better (median us)" "us" rows b1 b2 h stride))
 
 ;; Renders a complete 386x416 Light-mode panel SVG matching docs/assets/bench/ml-a100-*.svg.
 (def- render-panel ((title str) (desc str) (rows (list any)) (b1 str) (b2 str)) -> str
@@ -460,6 +466,54 @@
         (append (bresp/emit-pair bdir "ml-recsys-mmoe-1" gp1)
                 (bresp/emit-pair bdir "ml-recsys-mmoe-2" gp2))))))
 
+;; Extracts a validated cell row and scales both latencies by divisor (e.g. 1000.0 for us -> ms).
+(def- pick-cell-div ((m (map str any)) (src str) (cell str) (lbl str) (ak str) (pk str) (div f64)) -> any
+  (let ((r (pick-cell m src cell lbl ak pk)))
+    (vec (at r 0) (f64/ (at r 1) div) (f64/ (at r 2) div))))
+
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_gbdt_oblivious.json when present.
+(def- build-gbdt-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
+  (let ((gpath (sh/path-join root "bench/ml/results_a100_gbdt_oblivious.json")))
+    (if (not (sh/file-p gpath))
+      nil
+      (let* ((src "results_a100_gbdt_oblivious.json")
+             (gm (load-cell-map gpath src))
+             (trn-cg (list (pick-cell-div gm src "gbdt_train_n100k_f128_b32_d6" "N100K B32 d6" "alien_us" "pt_cudagraph_us" 1000.0)
+                           (pick-cell-div gm src "gbdt_train_n500k_f128_b32_d6" "N500K B32 d6" "alien_us" "pt_cudagraph_us" 1000.0)
+                           (pick-cell-div gm src "gbdt_train_n1m_f128_b64_d6" "N1M B64 d6" "alien_us" "pt_cudagraph_us" 1000.0)
+                           (pick-cell-div gm src "gbdt_train_n5m_f128_b32_d6" "N5M B32 d6" "alien_us" "pt_cudagraph_us" 1000.0)))
+             (trn-all-cg (cons (pick-cell-div gm src "gbdt_train_n1m_f128_b32_d6" "m" "alien_us" "pt_cudagraph_us" 1000.0) trn-cg))
+             (trn-all-eg (list (pick-cell gm src "gbdt_train_n100k_f128_b32_d6" "a" "alien_us" "pt_eager_us")
+                               (pick-cell gm src "gbdt_train_n500k_f128_b32_d6" "b" "alien_us" "pt_eager_us")
+                               (pick-cell gm src "gbdt_train_n1m_f128_b32_d6" "c" "alien_us" "pt_eager_us")
+                               (pick-cell gm src "gbdt_train_n5m_f128_b32_d6" "d" "alien_us" "pt_eager_us")
+                               (pick-cell gm src "gbdt_train_n1m_f128_b64_d6" "e" "alien_us" "pt_eager_us")))
+             (inf-cg (list (pick-cell gm src "gbdt_infer_n100k_f128_t100_d6" "N100K 100T d6" "alien_us" "pt_cudagraph_us")
+                           (pick-cell gm src "gbdt_infer_n1m_f128_t100_d6" "N1M 100T d6" "alien_us" "pt_cudagraph_us")))
+             (inf-eg (list (pick-cell gm src "gbdt_infer_n100k_f128_t100_d6" "a" "alien_us" "pt_eager_us")
+                           (pick-cell gm src "gbdt_infer_n1m_f128_t100_d6" "b" "alien_us" "pt_eager_us")))
+             (st-cg (rows-stats trn-all-cg 0.0 0.0 0 0 0))
+             (st-eg (rows-stats trn-all-eg 0.0 0.0 0 0 0))
+             (si-cg (rows-stats inf-cg 0.0 0.0 0 0 0))
+             (si-eg (rows-stats inf-eg 0.0 0.0 0 0 0))
+             (leg "Teal: Alien-ML · Amber: PyTorch 2.8 CG")
+             (tp5 (render-panel-u
+                    "A100-40GB: GBDT Train (ms)"
+                    "Alien-ML 1-CUDA-Graph depth-6 oblivious GBDT training vs PyTorch 2.8 Manual CUDAGraph."
+                    leg "Lower is better (median ms; 5 configs)" "ms" trn-cg
+                    (cat (fmt-x (at st-cg 0)) "-" (fmt-x (at st-cg 1)) " vs PT CG (" (fmt-wtl st-cg) ")")
+                    (cat (fmt-x (at st-eg 0)) "-" (fmt-x (at st-eg 1)) " vs PT Eager (" (fmt-wtl st-eg) ")")
+                    330 44.5))
+             (tp6 (render-panel-h
+                    "A100-40GB: GBDT Infer (us)"
+                    "Alien-ML branchless 100-tree depth-6 oblivious GBDT inference vs PyTorch 2.8 Manual CUDAGraph."
+                    leg inf-cg
+                    (cat (fmt-x (at si-cg 0)) "-" (fmt-x (at si-cg 1)) " vs PT CG (" (fmt-wtl si-cg) ")")
+                    (cat (fmt-x (at si-eg 0)) "-" (fmt-x (at si-eg 1)) " vs PT Eager (" (fmt-wtl si-eg) ")")
+                    330 44.5)))
+        (append (bresp/emit-pair bdir "ml-tabular-5" tp5)
+                (bresp/emit-pair bdir "ml-tabular-6" tp6))))))
+
 ;; Converts a JSON array of result objects into a name -> object map.
 (def- index-rows ((arr any) (i i64) (n i64) (acc (map str any))) -> (map str any)
   (index-by arr "name" i n acc))
@@ -614,7 +668,7 @@
                         (append (bresp/emit-pair bdir "ml-recsys-3" p3)
                                 (bresp/emit-pair bdir "ml-recsys-4" p4))))))))
 
-;; Reads A100 RecSys/Tabular/Cross/Loss/Attn/E2E/Emb/MMoE JSONs and writes (or --check verifies) up to 36 SVGs.
+;; Reads A100 RecSys/Tabular/Cross/Loss/Attn/E2E/Emb/MMoE/GBDT JSONs and writes (or --check verifies) up to 40 SVGs.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
   (let* ((argv (sys-argv))
          (check-p (has-flag-p "--check" argv))
@@ -623,14 +677,15 @@
          (pairs (append (build-recsys-pairs root bdir)
                         (append (build-tabular-pairs root bdir)
                                 (append (build-cross-pairs root bdir)
-                                        (append (build-loss-pairs root bdir)
-                                                (append (build-attn-pairs root bdir)
-                                                        (append (build-e2e-pairs root bdir)
-                                                                (append (build-emb-pairs root bdir)
-                                                                        (build-mmoe-pairs root bdir)))))))))
+                                        (append (build-gbdt-pairs root bdir)
+                                                (append (build-loss-pairs root bdir)
+                                                        (append (build-attn-pairs root bdir)
+                                                                (append (build-e2e-pairs root bdir)
+                                                                        (append (build-emb-pairs root bdir)
+                                                                                (build-mmoe-pairs root bdir))))))))))
          (ntot (len pairs)))
     (sync-all! pairs check-p)
     (print (if check-p
-             (cat "[OK] All " (str ntot) " A100 RecSys/Tabular/Cross/Loss/Attn/E2E/Emb/MMoE SVG charts are up to date.")
-             (cat "[OK] Generated " (str ntot) " A100 RecSys/Tabular/Cross/Loss/Attn/E2E/Emb/MMoE Light/Dark SVG charts under docs/assets/bench/.")))
+             (cat "[OK] All " (str ntot) " A100 RecSys/Tabular/Cross/Loss/Attn/E2E/Emb/MMoE/GBDT SVG charts are up to date.")
+             (cat "[OK] Generated " (str ntot) " A100 RecSys/Tabular/Cross/Loss/Attn/E2E/Emb/MMoE/GBDT Light/Dark SVG charts under docs/assets/bench/.")))
     0))
