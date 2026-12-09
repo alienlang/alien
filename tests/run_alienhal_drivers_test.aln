@@ -1333,6 +1333,48 @@
          (not (nvme/nvmematchres-ok m-d8-bogus)) (nvme/nvmequeuestate-quarantined (nvme/nvmematchres-q m-d8-bogus))
          (nvme/nvmematchres-ok m-d4-ok) (not (nvme/nvmequeuestate-quarantined (nvme/nvmematchres-q m-d4-ok))))))
 
+;; Regression: replaying a stale pre-submit copy of a live queue MUST fail ERR_STALE on all three
+;; submission paths (admit-write, erase-submit-seg, flush-submit) while the advanced queue succeeds.
+(def- test-stale-queue-copy-replay () -> bool
+  (let* ((c14 (sim/sim-nvme-ctrl-v14))
+         (q14 (nvme/nvme-qualify-partition (decode-ctrl-id c14) 0 64 (nvme/NVME-EVIDENCE-ATOMIC-UNIT)))
+         (fs0 (nvme/nvme-fs-init q14 1 10 1001 2002))
+         (fs-rw (nvme/nvmefsres-state (nvme/nvme-fs-promote-rw (nvme/nvmefsres-state (nvme/nvme-fs-open-ro fs0 55)) 55 10)))
+         (fs-rdy (nvme/nvmefsres-state (nvme/nvme-fs-mark-blank-verified fs-rw 1 (sim/sim-fill-bytes 4096 255))))
+         ((al1 nvme/NvmeQueueAlloc) (nvme/nvme-fs-create-queue (nvme/nvme-q-alloc-init) fs-rdy 1 8))
+         (fs2 (nvme/nvme-q-alloc-state al1)) (qa (nvme/nvme-q-alloc-queue al1))
+         (pl1 (mk-plan q14 65536 1)) (pl8 (mk-plan q14 131072 8))
+         ;; 1. First write on qa succeeds at spos=0, advancing min-next-pos to 1.
+         (w1 (nvme/nvme-fs-admit-write fs2 qa 8 1 pl1 t))
+         (st-w1 (nvme/nvmefsiores-state w1)) (q-adv (nvme/nvmefsiores-q w1))
+         ;; 2. Replaying stale qa on admit-write MUST fail ERR_STALE.
+         (w2-stale (nvme/nvme-fs-admit-write st-w1 qa 9 1 pl1 t))
+         ;; 3. Replaying stale qa on erase-submit-seg MUST fail ERR_STALE.
+         (be (nvme/nvme-fs-begin-erase st-w1 0)) (et (nvme/nvmefsres-val be))
+         (dma-ff (put (map) 131072 (sim/sim-fill-bytes 4096 255)))
+         (es-stale (nvme/nvme-fs-erase-submit-seg (nvme/nvmefsres-state be) qa 0 et t 0 pl8 t dma-ff))
+         ;; 4. Replaying stale qa on flush-submit (both pre-drain and post-drain) MUST fail ERR_STALE.
+         (fl-stale-1 (nvme/nvme-fs-flush-submit st-w1 qa 1))
+         (reg0 (mk-nvme-halreg))
+         (c-w1 (sim/sim-nvme-write-dma c14 65536 (sim/sim-fill-bytes 512 99)))
+         (io-w1 (sim/sim-nvme-submit-sqe c-w1 1 (nvme/nvmequeuestate-sq-tail q-adv) 1 (nvme/nvmefsiores-sqe w1) nil))
+         (qr-w1 (nvme/nvme-q-on-io-result q-adv reg0 5 1 (sim/simnvmectrl-csts (sim/simnvmeiores-ctrl io-w1))
+                  (sim/simnvmeiores-lost io-w1) (sim/simnvmeiores-cqe io-w1)))
+         (st-c1 (nvme/nvmefsres-state (nvme/nvme-fs-complete-write st-w1 1 10
+                  (nvme/nvmematchres-proof (car qr-w1)) nil nil)))
+         (q-c1 (nvme/nvmematchres-q (car qr-w1)))
+         (fl-stale-2 (nvme/nvme-fs-flush-submit st-c1 qa 1))
+         ;; 5. Meanwhile, the properly advanced queue q-c1 succeeds on flush-submit and admit-write.
+         (fl-ok (nvme/nvme-fs-flush-submit st-c1 q-c1 1))
+         (w2-ok (nvme/nvme-fs-admit-write (nvme/nvmefsiores-state fl-ok) (nvme/nvmefsiores-q fl-ok) 9 1 pl1 t)))
+    (and (fx= (ht/dev-outcome-tag (nvme/nvmefsiores-out w1)) 0)
+         (equal (ht/dev-outcome-token (nvme/nvmefsiores-out w2-stale)) "ERR_STALE")
+         (equal (ht/dev-outcome-token (nvme/nvmefsiores-out es-stale)) "ERR_STALE")
+         (equal (ht/dev-outcome-token (nvme/nvmefsiores-out fl-stale-1)) "ERR_STALE")
+         (equal (ht/dev-outcome-token (nvme/nvmefsiores-out fl-stale-2)) "ERR_STALE")
+         (fx= (ht/dev-outcome-tag (nvme/nvmefsiores-out fl-ok)) 0)
+         (fx= (ht/dev-outcome-tag (nvme/nvmefsiores-out w2-ok)) 0))))
+
 ;; Verify depth-1 SQ cap, CQE matching, SQ-head window, wrapped OOO CQEs, unified fault->HalReg quarantine,
 ;; strict retirement order & delayed DMA.
 (def- test-nvme-cqe-and-dma () -> (list (pair str bool))
@@ -1428,7 +1470,8 @@
                                            (nvme/nvme-q-can-reuse-p qd2)))
       (ck "delayed-dma-without-barrier-hits-freed" (fx= (at d-no-bar 0) 1))
       (ck "delayed-dma-with-barrier-blocked" (and (fx= (at d-bar-unmapped 0) 0) (fx= (at d-bar-unmapped 2) 1)))
-      (ck "delayed-dma-remapped-never-hits-freed" (and (fx= (at d-bar-remapped 0) 0) (fx= (at d-bar-remapped 1) 1))))))
+      (ck "delayed-dma-remapped-never-hits-freed" (and (fx= (at d-bar-remapped 0) 0) (fx= (at d-bar-remapped 1) 1)))
+      (ck "stale-queue-copy-replay-refused-write-erase-flush" (test-stale-queue-copy-replay)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 8. Section 7: Joint NIC LinkBackend & Fault-Join Suite (Sections 7.7, 7.8)
