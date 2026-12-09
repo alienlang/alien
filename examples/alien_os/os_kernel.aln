@@ -7,7 +7,7 @@
   (export os-boot os-audit-push os-format-rights os-cap-check os-cap-derive
           os-cap-revoke-obj os-cap-revoke-slot os-frame-alloc os-ipc-send-move
           os-frame-read os-crash-domain os-fs-read os-fs-write os-tick
-          os-domain-has-cap-p os-vec-take-last os-as-i64 os-as-str
+          os-as-i64 os-as-str
           os-domain-specs os-object-specs os-root-cap-specs os-cap-validities os-valid-ramfs-p
           os-max-derive-depth os-cap-depth os-text-safe-p)
 
@@ -23,16 +23,17 @@
   (def os-as-str ((v any) (defv str)) -> str
     (if (stringp v) v defv))
 
-  ;; Return the last `lim` entries of vector `xs` as a new vector.
-  (def os-vec-take-last ((xs (vec any)) (lim i64)) -> (vec any)
-    (let ((n (len xs)))
-      (if (fx<= n lim)
-        xs
-        (os-vec-slice-loop xs (fx- n lim) n nil))))
+  ;; Read a bounded i64 field from `m` with fallback `defv`.
+  (def- gi ((m (map str any)) (k str) (defv i64)) -> i64
+    (os-as-i64 (get-or m k defv) defv))
 
-  ;; Copy slice `[i, n)` of `xs` into a list and build a vector.
-  (def- os-vec-slice-loop ((xs (vec any)) (i i64) (n i64) (acc (list any))) -> (vec any)
-    (if (fx>= i n) (apply vec (reverse acc)) (os-vec-slice-loop xs (fx+ i 1) n (cons (at xs i) acc))))
+  ;; Read a string field from `m`, defaulting to `""`.
+  (def- gs ((m (map str any)) (k str)) -> str
+    (os-as-str (get-or m k "") ""))
+
+  ;; Read a nested map field from `m`, defaulting to an empty map.
+  (def- gm ((m (map str any)) (k str)) -> (map str any)
+    (get-or m k (map)))
 
   ;; Append to a fresh bounded vector without materializing or reversing temporary list cells.
   (def- os-vec-append-cap ((xs (vec any)) (x any) (lim i64)) -> (vec any)
@@ -96,7 +97,7 @@
 
   ;; Record a timestamped audit line in `st["audit"]` (bounded to 40 entries, <= 256 display-safe UTF-8 bytes each).
   (def os-audit-push ((st (map str any)) (msg str)) -> (map str any)
-    (let* ((tk (os-as-i64 (get-or st "tick" 0) 0))
+    (let* ((tk (gi st "tick" 0))
            (cur (get st "audit"))
            (raw (cat "[t=" (str tk) "] " msg))
            (line (if (fx> (len raw) 256) (cat (sub raw 0 (utf8-safe-cut raw 253)) "...") raw)))
@@ -285,7 +286,7 @@
                (domain-cap-loop (cdr ks) caps dom oid epoch req)))))
 
   ;; Return true if `dom` holds at least one valid capability to `oid` with rights `req`.
-  (def os-domain-has-cap-p ((st (map str any)) (dom str) (oid str) (req i64)) -> bool
+  (def- domain-has-cap-p ((st (map str any)) (dom str) (oid str) (req i64)) -> bool
     (let ((o (get-or (get st "objects") oid nil)) (caps (get st "caps")))
       (and (mapp o) (json/json-true-p (get o "active"))
            (domain-cap-loop (map-keys caps) caps dom oid (get o "epoch") req))))
@@ -307,46 +308,52 @@
   ;; Return true when `dom` exists in `doms` as a live running domain descriptor.
   (def- dom-running-p ((doms (map str any)) (dom str)) -> bool
     (let ((d (get-or doms dom nil)))
-      (and (mapp d) (equal (os-as-str (get-or d "status" "") "") "running"))))
+      (and (mapp d) (equal (gs d "status") "running"))))
+
+  ;; Validate that `dom` exists and is running in `doms`, returning "" on success or an ERR_DOMAIN message.
+  (def- dom-err ((doms (map str any)) (dom str)) -> str
+    (cond ((not (has doms dom)) (cat "ERR_DOMAIN: unknown domain " dom))
+          ((not (dom-running-p doms dom)) (cat "ERR_DOMAIN: domain " dom " is not running"))
+          (t "")))
+
+  ;; Push `msg` to the kernel audit log and return `(vec updated-state msg)`.
+  (def- audit-reply ((st (map str any)) (msg str)) -> (vec any)
+    (vec (os-audit-push st msg) msg))
 
   ;; Mint the attenuated child slot once every precondition of `os-cap-derive` has passed.
   (def- mint-derived ((st (map str any)) (parent-cid str) (to-dom str) (mask i64) (nid i64)) -> (vec any)
-    (let* ((caps (get-or st "caps" (map)))
+    (let* ((caps (gm st "caps"))
            (pc (get caps parent-cid))
-           (pr (os-as-i64 (get-or pc "rights" 0) 0))
+           (pr (gi pc "rights" 0))
            (cr (fxand pr mask))
            (ncid (cat "c" (str nid)))
            (nc (put (mk-cap ncid (get pc "obj_id") (get pc "obj_epoch") to-dom cr 1)
                     "parent" parent-cid))
            (st1 (put (put st "caps" (put caps ncid nc)) "next_cap" (fx+ nid 1)))
-           (msg (cat "GRANT OK: minted " ncid " for " to-dom " on " (os-as-str (get-or pc "obj_id" "") "")
+           (msg (cat "GRANT OK: minted " ncid " for " to-dom " on " (gs pc "obj_id")
                      " rights=" (os-format-rights cr) " (attenuated from " (str pr) " & " (str mask) ")")))
-      (vec (os-audit-push st1 msg) msg)))
+      (audit-reply st1 msg)))
 
   ;; Derive a child capability from `parent-cid` for `to-dom` with monotonically attenuated rights `parent & mask`.
   ;; Enforces 0..255 mask bounds, the 9-digit snapshot slot ID bound and the depth-8 delegation limit (ERR_LIMIT
   ;; results leave the audit log untouched); returns `(vec new-state msg)`.
   (def os-cap-derive ((st (map str any)) (parent-cid str) (to-dom str) (mask i64)) -> (vec any)
-    (let ((doms (get-or st "domains" (map)))
-          (nid (os-as-i64 (get-or st "next_cap" 8) 8)))
-      (cond
-        ((not (has doms to-dom))
-         (vec st (cat "ERR_DOMAIN: unknown domain " to-dom)))
-        ((not (dom-running-p doms to-dom))
-         (vec st (cat "ERR_DOMAIN: domain " to-dom " is not running")))
-        ((or (fx< mask 0) (fx> mask 255))
-         (vec st (cat "ERR_ARG: rights mask outside 0..255 (got " (str mask) ")")))
-        ((or (fx< nid 8) (fx>= nid 1000000000))
-         (vec st "ERR_LIMIT: capability slot table exhausted"))
-        (t
-         (let ((chk (os-cap-check st parent-cid 32)))
-           (cond
-             ((not (at chk 0))
-              (vec (os-audit-push st (cat "DENY grant from " parent-cid ": " (at chk 1)))
-                   (cat "GRANT DENIED (requires GRANT bit 32): " (at chk 1))))
-             ((fx>= (os-cap-depth (get st "caps") (get (get st "caps") parent-cid)) (os-max-derive-depth))
-              (vec st (cat "ERR_LIMIT: delegation depth " (str (os-max-derive-depth)) " reached at " parent-cid)))
-             (t (mint-derived st parent-cid to-dom mask nid))))))))
+    (let* ((doms (gm st "domains"))
+           (nid (gi st "next_cap" 8))
+           (derr (dom-err doms to-dom))
+           (err (cond ((not (equal derr "")) derr)
+                      ((or (fx< mask 0) (fx> mask 255)) (cat "ERR_ARG: rights mask outside 0..255 (got " (str mask) ")"))
+                      ((or (fx< nid 8) (fx>= nid 1000000000)) "ERR_LIMIT: capability slot table exhausted")
+                      (t ""))))
+      (if (not (equal err "")) (vec st err)
+        (let ((chk (os-cap-check st parent-cid 32)))
+          (cond
+            ((not (at chk 0))
+             (vec (os-audit-push st (cat "DENY grant from " parent-cid ": " (at chk 1)))
+                  (cat "GRANT DENIED (requires GRANT bit 32): " (at chk 1))))
+            ((fx>= (os-cap-depth (get st "caps") (get (get st "caps") parent-cid)) (os-max-derive-depth))
+             (vec st (cat "ERR_LIMIT: delegation depth " (str (os-max-derive-depth)) " reached at " parent-cid)))
+            (t (mint-derived st parent-cid to-dom mask nid)))))))
 
   ;; Advance an object's generation or permanently retire it if the demo counter is exhausted.
   (def- invalidate-object ((obj (map str any))) -> (map str any)
@@ -355,7 +362,7 @@
 
   ;; O(1) per-object revoke-all: invalidate every slot on the object's old generation.
   (def os-cap-revoke-obj ((st (map str any)) (oid str)) -> (vec any)
-    (let ((objs (get-or st "objects" (map))))
+    (let ((objs (gm st "objects")))
       (if (not (has objs oid))
         (vec st (cat "ERR_OBJ_MISSING: unknown object " oid))
         (let* ((o (get objs oid))
@@ -367,44 +374,40 @@
                       (cat "REVOKE-OBJ O(1): retired " oid " at the epoch limit")
                       (cat "REVOKE-OBJ O(1): bumped " oid " epoch " (str ep) " -> " (str nep)
                            " (all root & derived caps on " oid " now stale)"))))
-          (vec (os-audit-push st1 msg) msg)))))
+          (audit-reply st1 msg)))))
 
   ;; O(1) single-slot revoke: deactivates `cid` and bumps its `slot_epoch` without affecting siblings.
   (def os-cap-revoke-slot ((st (map str any)) (cid str)) -> (vec any)
-    (let ((caps (get-or st "caps" (map))))
+    (let ((caps (gm st "caps")))
       (if (not (has caps cid))
         (vec st (cat "ERR_CAP_UNKNOWN: unknown cap " cid))
         (let* ((c (get caps cid))
-               (sep (os-as-i64 (get-or c "slot_epoch" 1) 1))
+               (sep (gi c "slot_epoch" 1))
                (next-ep (bump-counter sep))
                (c1 (put (put c "active" (json/json-false)) "slot_epoch" next-ep))
                (st1 (put st "caps" (put caps cid c1)))
                (msg (cat "REVOKE-SLOT O(1): revoked " cid " and descendants (slot_epoch=" (str next-ep)
                          ", sibling caps unaffected)")))
-          (vec (os-audit-push st1 msg) msg)))))
+          (audit-reply st1 msg)))))
 
   ;; Allocate a fresh 4 KiB physical frame owned by domain `dom`, enforcing label, payload and snapshot ID bounds.
   (def os-frame-alloc ((st (map str any)) (dom str) (label str) (payload str)) -> (vec any)
-    (let ((doms (get-or st "domains" (map)))
-          (nf (os-as-i64 (get-or st "next_frame" 8) 8)))
-      (cond
-        ((not (has doms dom))
-         (vec st (cat "ERR_DOMAIN: unknown domain " dom)))
-        ((not (dom-running-p doms dom))
-         (vec st (cat "ERR_DOMAIN: domain " dom " is not running")))
-        ((or (fx< (len label) 1) (fx> (len label) 64) (not (os-text-safe-p label nil)))
-         (vec st "ERR_ARG: frame label must be 1..64 bytes of display-safe UTF-8"))
-        ((fx> (len payload) 4096)
-         (vec st "ERR_SIZE: frame payload exceeds 4096 bytes"))
-        ((or (fx< nf 8) (fx>= nf 1000000000))
-         (vec st "ERR_LIMIT: physical frame table exhausted"))
-        (t
-         (let* ((fid (cat "f" (str nf)))
-                (fr (mk-frame fid dom label payload))
-                (frames (put (get-or st "frames" (map)) fid fr))
-                (st1 (put (put st "frames" frames) "next_frame" (fx+ nf 1)))
-                (msg (cat "ALLOC 4KiB: frame " fid " assigned to " dom " (" label ")")))
-           (vec (os-audit-push st1 msg) msg))))))
+    (let* ((doms (gm st "domains"))
+           (nf (gi st "next_frame" 8))
+           (derr (dom-err doms dom))
+           (err (cond ((not (equal derr "")) derr)
+                      ((or (fx< (len label) 1) (fx> (len label) 64) (not (os-text-safe-p label nil)))
+                       "ERR_ARG: frame label must be 1..64 bytes of display-safe UTF-8")
+                      ((fx> (len payload) 4096) "ERR_SIZE: frame payload exceeds 4096 bytes")
+                      ((or (fx< nf 8) (fx>= nf 1000000000)) "ERR_LIMIT: physical frame table exhausted")
+                      (t ""))))
+      (if (not (equal err "")) (vec st err)
+        (let* ((fid (cat "f" (str nf)))
+               (fr (mk-frame fid dom label payload))
+               (frames (put (gm st "frames") fid fr))
+               (st1 (put (put st "frames" frames) "next_frame" (fx+ nf 1)))
+               (msg (cat "ALLOC 4KiB: frame " fid " assigned to " dom " (" label ")")))
+          (audit-reply st1 msg)))))
 
   ;; Return true if string `dom` appears in frame tombstone vector `ts`.
   (def- vec-has-str-p ((ts any) (dom str) (i i64)) -> bool
@@ -420,80 +423,71 @@
   ;; Zero-copy linear IPC transfer of physical frame `fid` from `src` to `dst` with SEND+RECV cap checks,
   ;; self-send rejection, multi-hop tombstones, and TLB/IOMMU quiescence audit.
   (def os-ipc-send-move ((st (map str any)) (src str) (dst str) (fid str)) -> (vec any)
-    (let ((doms (get st "domains"))
-          (frames (get st "frames")))
+    (let* ((doms (get st "domains"))
+           (frames (get st "frames"))
+           (nid (gi st "next_ipc" 1)))
       (cond
         ((or (not (dom-running-p doms src)) (not (dom-running-p doms dst)))
          (vec st (cat "ERR_DOMAIN: invalid src/dst (" src " -> " dst ")")))
         ((equal src dst)
-         (let ((msg (cat "ERR_SELF_SEND: domain " src " cannot linearly transfer frame " fid " to itself")))
-           (vec (os-audit-push st msg) msg)))
+         (audit-reply st (cat "ERR_SELF_SEND: domain " src " cannot linearly transfer frame " fid " to itself")))
         ((not (has frames fid))
          (vec st (cat "ERR_FRAME: unknown frame " fid)))
-        ((fx>= (os-as-i64 (get-or st "next_ipc" 1) 1) 1000000000000)
+        ((fx>= nid 1000000000000)
          (vec st "ERR_LIMIT: IPC sequence exhausted"))
         (t
          (let* ((fr (get frames fid))
                 (own (get fr "owner"))
                 (ts (get fr "tombstones"))
                 (prev (get fr "prev_owner"))
-                (cur-mv (os-as-i64 (get-or fr "moves" 0) 0))
-                (rights (ipc-rights st src dst)))
+                (cur-mv (gi fr "moves" 0))
+                (rights (ipc-rights st src dst))
+                (deny (cond ((fx= (fxand rights 8) 0)
+                             (cat "IPC DENIED: domain " src " lacks valid IPC_SEND (8) cap on o2"))
+                            ((fx= (fxand rights 16) 0)
+                             (cat "IPC DENIED: destination domain " dst " lacks valid IPC_RECV (16) cap on o2"))
+                            ((and (not (equal own src)) (or (equal prev src) (vec-has-str-p ts src 0)))
+                             (cat "ERR_MOVED: domain " src " attempted second send of moved linear frame " fid))
+                            ((or (equal (get fr "state") "reclaimed") (not (equal own src)))
+                             (cat "ERR_PERM: domain " src " has no live mapping for frame " fid))
+                            (t ""))))
            (cond
-             ((fx= (fxand rights 8) 0)
-              (let ((msg (cat "IPC DENIED: domain " src " lacks valid IPC_SEND (8) cap on o2")))
-                (vec (os-audit-push st msg) msg)))
-             ((fx= (fxand rights 16) 0)
-              (let ((msg (cat "IPC DENIED: destination domain " dst " lacks valid IPC_RECV (16) cap on o2")))
-                (vec (os-audit-push st msg) msg)))
-             ((and (not (equal own src)) (or (equal prev src) (vec-has-str-p ts src 0)))
-              (let ((msg (cat "ERR_MOVED: domain " src " attempted second send of moved linear frame " fid)))
-                (vec (os-audit-push st msg) msg)))
-             ((or (equal (get fr "state") "reclaimed") (not (equal own src)))
-              (let ((msg (cat "ERR_PERM: domain " src " has no live mapping for frame " fid)))
-                (vec (os-audit-push st msg) msg)))
-             ((fx>= cur-mv 1000000000000)
-              (vec st "ERR_LIMIT: frame move count exhausted"))
+             ((not (equal deny "")) (audit-reply st deny))
+             ((fx>= cur-mv 1000000000000) (vec st "ERR_LIMIT: frame move count exhausted"))
              (t
               (let* ((mv (bump-counter cur-mv))
                      (ts1 (remember-owner ts src))
                      (fr1 (put (put (put (put (put fr "owner" dst) "prev_owner" src) "tombstones" ts1)
                                     "state" "moved") "moves" mv))
-                     (nid (os-as-i64 (get-or st "next_ipc" 1) 1))
                      (rec (map "seq" nid "src" src "dst" dst "frame" fid "bytes" 4096))
                      (ipc1 (os-vec-append-cap (get st "ipc") rec 20))
                      (st1 (put (put (put st "frames" (put frames fid fr1)) "ipc" ipc1) "next_ipc" (fx+ nid 1)))
                      (msg (cat "IPC MOVE #" (str nid) ": 0-copy transfer " fid " (" src " -> " dst
                                ", unmapped+TLB/IOMMU shootdown, sender tombstone=ERR_MOVED)")))
-                (vec (os-audit-push st1 msg) msg)))))))))
+                (audit-reply st1 msg)))))))))
 
   ;; Read physical frame `fid` from domain `dom`, rejecting unknown or non-running domains
   ;; before frame lookups and trapping ERR_MOVED for any prior owner across multi-hop transfers.
   (def os-frame-read ((st (map str any)) (dom str) (fid str)) -> (vec any)
-    (let ((doms (get-or st "domains" (map)))
-          (frames (get-or st "frames" (map))))
+    (let* ((doms (gm st "domains"))
+           (frames (gm st "frames"))
+           (derr (dom-err doms dom)))
       (cond
-        ((not (has doms dom))
-         (vec st (cat "ERR_DOMAIN: unknown domain " dom)))
-        ((not (dom-running-p doms dom))
-         (vec st (cat "ERR_DOMAIN: domain " dom " is not running")))
-        ((not (has frames fid))
-         (vec st (cat "ERR_FRAME: unknown frame " fid)))
+        ((not (equal derr "")) (vec st derr))
+        ((not (has frames fid)) (vec st (cat "ERR_FRAME: unknown frame " fid)))
         (t
          (let* ((fr (get frames fid))
-                (own (os-as-str (get-or fr "owner" "") ""))
-                (prev (os-as-str (get-or fr "prev_owner" "") ""))
+                (own (gs fr "owner"))
+                (prev (gs fr "prev_owner"))
                 (ts (get-or fr "tombstones" (vec))))
            (cond
              ((and (equal own dom) (not (equal (get fr "state") "reclaimed")))
-              (vec st (cat "READ OK [" fid " owned by " dom "]: " (os-as-str (get-or fr "data" "") ""))))
+              (vec st (cat "READ OK [" fid " owned by " dom "]: " (gs fr "data"))))
              ((or (and (not (equal prev "")) (equal prev dom)) (vec-has-str-p ts dom 0))
-              (let ((msg (cat "TRAP ERR_MOVED: domain " dom " touched linear frame " fid
-                              " after zero-copy transfer to " own " (MMU tombstone fault)")))
-                (vec (os-audit-push st msg) msg)))
+              (audit-reply st (cat "TRAP ERR_MOVED: domain " dom " touched linear frame " fid
+                                   " after zero-copy transfer to " own " (MMU tombstone fault)")))
              (t
-              (let ((msg (cat "TRAP ERR_PERM: domain " dom " denied access to frame " fid " (owner=" own ")")))
-                (vec (os-audit-push st msg) msg)))))))))
+              (audit-reply st (cat "TRAP ERR_PERM: domain " dom " denied access to frame " fid " (owner=" own ")")))))))))
 
   ;; Return a crashed domain's frames to kernel custody, retaining tombstones but clearing payloads.
   (def- reclaim-frames-loop ((ks (list str)) (frames (map str any)) (dom str) (cnt i64)) -> (vec any)
@@ -501,7 +495,7 @@
       (vec frames cnt)
       (let* ((fid (car ks))
              (fr (get frames fid)))
-        (if (equal (os-as-str (get-or fr "owner" "") "") dom)
+        (if (equal (gs fr "owner") dom)
           (let* ((ts (remember-owner (get fr "tombstones") dom))
                  (fr1 (put (put (put (put (put fr "owner" "kernel") "prev_owner" dom)
                                      "state" "reclaimed") "tombstones" ts) "data" "")))
@@ -514,9 +508,9 @@
       (vec caps cnt)
       (let* ((cid (car ks))
              (c (get caps cid)))
-        (if (and (equal (os-as-str (get-or c "owner" "") "") dom)
+        (if (and (equal (gs c "owner") dom)
                  (json/json-true-p (get-or c "active" (json/json-false))))
-          (let* ((sep (os-as-i64 (get-or c "slot_epoch" 1) 1))
+          (let* ((sep (gi c "slot_epoch" 1))
                  (c1 (put (put c "active" (json/json-false)) "slot_epoch"
                           (bump-counter sep))))
             (revoke-domain-caps-loop (cdr ks) (put caps cid c1) dom (fx+ cnt 1)))
@@ -531,43 +525,43 @@
 
   ;; Fault a domain, revoke its slots and object handles, and restart with a fresh frame under init.
   (def os-crash-domain ((st (map str any)) (dom str)) -> (vec any)
-    (let ((doms (get-or st "domains" (map)))
-          (nf (os-as-i64 (get-or st "next_frame" 8) 8)))
-      (cond
-        ((not (has doms dom)) (vec st (cat "ERR_DOMAIN: unknown domain " dom)))
-        ((not (dom-running-p doms dom)) (vec st (cat "ERR_DOMAIN: domain " dom " is not running")))
-        ((or (equal dom "kernel") (equal dom "init"))
-         (vec st (cat "REFUSED: cannot inject driver crash into protected domain " dom)))
-        ((let ((cur-r (os-as-i64 (get-or (get doms dom) "restarts" 0) -1)))
-           (or (fx< cur-r 0) (fx>= cur-r 1000000000000)))
-         (vec st "ERR_LIMIT: domain generation exhausted for respawn"))
-        ((or (fx< nf 8) (fx>= nf 1000000000))
-         (vec st "ERR_LIMIT: physical frame table exhausted for respawn"))
-        (t
-         (let* ((d (get doms dom))
-                (restarts (bump-counter (get d "restarts")))
-                (rf (reclaim-frames-loop (map-keys (get-or st "frames" (map))) (get-or st "frames" (map)) dom 0))
-                (rc (revoke-domain-caps-loop (map-keys (get st "caps")) (get st "caps") dom 0))
-                (objs (get st "objects"))
-                (live-objs (invalidate-domain-objects (map-keys objs) objs dom))
-                (new-fid (cat "f" (str nf)))
-                (frames1 (put (at rf 0) new-fid (mk-frame new-fid dom (cat dom "-respawn-" (str restarts))
-                                                  (cat "clean state after supervisor restart #" (str restarts)))))
-                (d1 (put (put d "restarts" restarts) "status" "running"))
-                (st1 (put (put (put (put (put st "domains" (put doms dom d1)) "frames" frames1)
-                                    "caps" (at rc 0)) "next_frame" (fx+ nf 1)) "objects" live-objs))
-                (st2 (os-audit-push st1
-                       (cat "FAULT: domain " dom " crashed! Layer-0 halted threads + IOMMU DMA quiesced")))
-                (st3 (os-audit-push st2
-                       (cat "RECLAIM: reclaimed " (str (at rf 1)) " frames & revoked "
-                            (str (at rc 1)) " cap slots for " dom "; invalidated its object handles")))
-                (st4 (os-audit-push st3
-                       (cat "SUPERVISOR(init): restarted " dom " (restart #" (str restarts)
-                            ", fresh frame " new-fid "); sibling domains still running")))
-                (msg (cat "CRASH+RECOVERY OK: " dom " fault isolated (reclaimed " (str (at rf 1))
-                          " frames, revoked " (str (at rc 1)) " cap slots, restarted #" (str restarts)
-                          " with " new-fid "; sibling domains still running)")))
-           (vec st4 msg))))))
+    (let* ((doms (gm st "domains"))
+           (nf (gi st "next_frame" 8))
+           (derr (dom-err doms dom))
+           (err (cond ((not (equal derr "")) derr)
+                      ((or (equal dom "kernel") (equal dom "init"))
+                       (cat "REFUSED: cannot inject driver crash into protected domain " dom))
+                      ((let ((cur-r (gi (get doms dom) "restarts" -1)))
+                         (or (fx< cur-r 0) (fx>= cur-r 1000000000000)))
+                       "ERR_LIMIT: domain generation exhausted for respawn")
+                      ((or (fx< nf 8) (fx>= nf 1000000000)) "ERR_LIMIT: physical frame table exhausted for respawn")
+                      (t ""))))
+      (if (not (equal err "")) (vec st err)
+        (let* ((d (get doms dom))
+               (restarts (bump-counter (get d "restarts")))
+               (frs (gm st "frames"))
+               (rf (reclaim-frames-loop (map-keys frs) frs dom 0))
+               (rc (revoke-domain-caps-loop (map-keys (get st "caps")) (get st "caps") dom 0))
+               (objs (get st "objects"))
+               (live-objs (invalidate-domain-objects (map-keys objs) objs dom))
+               (new-fid (cat "f" (str nf)))
+               (frames1 (put (at rf 0) new-fid (mk-frame new-fid dom (cat dom "-respawn-" (str restarts))
+                                                 (cat "clean state after supervisor restart #" (str restarts)))))
+               (d1 (put (put d "restarts" restarts) "status" "running"))
+               (st1 (put (put (put (put (put st "domains" (put doms dom d1)) "frames" frames1)
+                                   "caps" (at rc 0)) "next_frame" (fx+ nf 1)) "objects" live-objs))
+               (st2 (os-audit-push st1
+                      (cat "FAULT: domain " dom " crashed! Layer-0 halted threads + IOMMU DMA quiesced")))
+               (st3 (os-audit-push st2
+                      (cat "RECLAIM: reclaimed " (str (at rf 1)) " frames & revoked "
+                           (str (at rc 1)) " cap slots for " dom "; invalidated its object handles")))
+               (st4 (os-audit-push st3
+                      (cat "SUPERVISOR(init): restarted " dom " (restart #" (str restarts)
+                           ", fresh frame " new-fid "); sibling domains still running")))
+               (msg (cat "CRASH+RECOVERY OK: " dom " fault isolated (reclaimed " (str (at rf 1))
+                         " frames, revoked " (str (at rc 1)) " cap slots, restarted #" (str restarts)
+                         " with " new-fid "; sibling domains still running)")))
+          (vec st4 msg)))))
 
   ;; The demo RamFS uses the same limits for snapshots and kernel writes.
   (def- fs-file-limit () -> i64 65536)
@@ -610,57 +604,45 @@
 
   ;; Read RamFS file `path` as domain `dom`, checking live running domain, READ (1) cap and canonical path.
   (def os-fs-read ((st (map str any)) (dom str) (path str)) -> (vec any)
-    (let ((doms (get-or st "domains" (map)))
-          (fs (get-or st "fs" (map))))
+    (let* ((doms (gm st "domains"))
+           (fs (gm st "fs"))
+           (derr (dom-err doms dom)))
       (cond
-        ((not (has doms dom))
-         (vec st (cat "ERR_DOMAIN: unknown domain " dom)))
-        ((not (dom-running-p doms dom))
-         (vec st (cat "ERR_DOMAIN: domain " dom " is not running")))
-        ((not (os-domain-has-cap-p st dom "o1" 1))
-         (let ((msg (cat "ERR_CAP_DENIED: domain " dom " lacks valid READ (1) cap on ramfs (o1)")))
-           (vec (os-audit-push st msg) msg)))
-        ((not (v/os-vfs-canon-p path))
-         (vec st (cat "ERR_PATH: non-canonical path " path)))
-        ((equal path "/")
-         (vec st "ERR_ARG: root is list-only"))
-        ((not (has fs path)) (vec st (cat "ERR_ENOENT: " path)))
-        (t (vec st (os-as-str (get fs path) ""))))))
+        ((not (equal derr "")) (vec st derr))
+        ((not (domain-has-cap-p st dom "o1" 1))
+         (audit-reply st (cat "ERR_CAP_DENIED: domain " dom " lacks valid READ (1) cap on ramfs (o1)")))
+        (t
+         (vec st (cond ((not (v/os-vfs-canon-p path)) (cat "ERR_PATH: non-canonical path " path))
+                       ((equal path "/") "ERR_ARG: root is list-only")
+                       ((not (has fs path)) (cat "ERR_ENOENT: " path))
+                       (t (os-as-str (get fs path) ""))))))))
 
   ;; Write RamFS file `path` as domain `dom`, preserving canonical paths, file/dir shape and RamFS quotas.
   (def os-fs-write ((st (map str any)) (dom str) (path str) (text str)) -> (vec any)
-    (let ((doms (get-or st "domains" (map)))
-          (fs (get-or st "fs" (map))))
+    (let* ((doms (gm st "domains"))
+           (fs (gm st "fs"))
+           (derr (dom-err doms dom)))
       (cond
-        ((not (has doms dom))
-         (vec st (cat "ERR_DOMAIN: unknown domain " dom)))
-        ((not (dom-running-p doms dom))
-         (vec st (cat "ERR_DOMAIN: domain " dom " is not running")))
-        ((not (os-domain-has-cap-p st dom "o1" 2))
-         (let ((msg (cat "ERR_CAP_DENIED: domain " dom " lacks valid WRITE (2) cap on ramfs (o1)")))
-           (vec (os-audit-push st msg) msg)))
-        ((not (v/os-vfs-canon-p path))
-         (vec st (cat "ERR_PATH: non-canonical path " path)))
-        ((equal path "/")
-         (vec st "ERR_ARG: root is list-only"))
-        ((fs-shape-conflict-p (map-keys fs) path)
-         (vec st (cat "ERR_EXIST: " path " conflicts with a directory or file")))
-        ((fx> (len text) (fs-file-limit))
-         (vec st "ERR_QUOTA: file exceeds 65536 bytes"))
-        ((and (not (has fs path)) (fx>= (map-len fs) (fs-count-limit)))
-         (vec st "ERR_QUOTA: ramfs exceeds 256 files"))
-        ((fx> (fx+ (fs-total-bytes-excluding (map-keys fs) fs path 0) (len text)) (fs-total-limit))
-         (vec st "ERR_QUOTA: ramfs exceeds 524288 bytes total"))
+        ((not (equal derr "")) (vec st derr))
+        ((not (domain-has-cap-p st dom "o1" 2))
+         (audit-reply st (cat "ERR_CAP_DENIED: domain " dom " lacks valid WRITE (2) cap on ramfs (o1)")))
         (t
-         (let* ((fs1 (put fs path text))
-                (st1 (put st "fs" fs1))
-                (msg (cat "RAMFS WRITE OK (" dom "): " path " (" (str (len text)) " bytes)")))
-           (vec (os-audit-push st1 msg) msg))))))
+         (let ((err (cond ((not (v/os-vfs-canon-p path)) (cat "ERR_PATH: non-canonical path " path))
+                          ((equal path "/") "ERR_ARG: root is list-only")
+                          ((fs-shape-conflict-p (map-keys fs) path) (cat "ERR_EXIST: " path " conflicts with a directory or file"))
+                          ((fx> (len text) (fs-file-limit)) "ERR_QUOTA: file exceeds 65536 bytes")
+                          ((and (not (has fs path)) (fx>= (map-len fs) (fs-count-limit))) "ERR_QUOTA: ramfs exceeds 256 files")
+                          ((fx> (fx+ (fs-total-bytes-excluding (map-keys fs) fs path 0) (len text)) (fs-total-limit))
+                           "ERR_QUOTA: ramfs exceeds 524288 bytes total")
+                          (t ""))))
+           (if (not (equal err "")) (vec st err)
+             (audit-reply (put st "fs" (put fs path text))
+                          (cat "RAMFS WRITE OK (" dom "): " path " (" (str (len text)) " bytes)"))))))))
 
   ;; Advance the kernel tick counter by bounded `n` ticks (`1 <= n <= 1000000`, saturating monotonically at 10^12).
   (def os-tick ((st (map str any)) (n i64)) -> (vec any)
     (let* ((d (cond ((fx< n 1) 1) ((fx> n 1000000) 1000000) (t n)))
-           (cur (os-as-i64 (get-or st "tick" 1) 1))
+           (cur (gi st "tick" 1))
            (nt (if (fx>= cur (fx- 1000000000000 d)) 1000000000000 (fx+ cur d)))
            (st1 (put st "tick" nt)))
       (vec (os-audit-push st1 (cat "TIMER: advanced +" (str (fx- nt cur)) " ticks -> t=" (str nt)))

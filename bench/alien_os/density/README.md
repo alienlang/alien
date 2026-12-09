@@ -49,17 +49,26 @@ The executable arguments must be absolute paths without `=`. Use four consecutiv
 
 READY measures each implementation's launch, not `exec` to READY or a matched spawn microbenchmark. Full-batch and one-worker handoff ACR start inside the green coordinator after scheduler initialization. Four-worker handoff ACR starts in native main before its first spawn. Go starts after Go runtime startup. In the four-worker handoff, ACR installs grants asynchronously and drains READY in windows of 32 per shard. Go sends unbuffered grants and waits on each endpoint's READY before proceeding in that shard. The launch pacing differs; the timed handoff sweeps still use the same one-in-flight limit per shard and the same checks. In the separate full batch, ACR installs checked grants while the Go channel control sends phase tokens without grant installation.
 
-### W9-2 pinned rerun
+### Equal-width pinned rerun
 
-The [equal-width matrix](acr_go_results.json) was measured on `3108207b0`, which includes ACR Wave 12D. It retains 220 samples (11 rounds per profile and workload), with exact flags, matched-sweep checksums, placement probes, and executable fingerprints. Both runtimes used the same CPU mask at each width. This is a different CPU slot from W8-5, so the before/after medians are not a paired attribution test.
+The [equal-width matrix](acr_go_results.json) retains 220 samples (11 rounds per profile and workload, plus 1 discarded warmup round per workload) pinned to CPU `72` (1-worker arms) and CPUs `72-75` (4-worker arms) on a 192-CPU AMD EPYC-Genoa host (Linux 6.16.1; `run_acr_go.aln` read `/proc/loadavg` twice, before and after the workloads, returning `31.10 34.18 40.93` on both reads because the run finished within a single 5-second Linux `LOAD_FREQ` tick), with exact flags, matched-sweep checksums, placement probes, and executable fingerprints. Both runtimes used the same CPU mask at each width. All headline ratios below compare against the **fastest Go profile** on each row, with both `Go default` and `Go GOGC=off` medians listed explicitly.
 
-- **Compact PSS:** Full batch fell from 2,256 to 1,760 KiB at one worker and from 3,016 to 2,472 KiB at four (22% and 18%). Matched handoff fell from 2,256 to 1,504 KiB at one worker but rose from 2,660 to 2,944 KiB at four. Go default used 1.83x to 3.39x the compact ACR PSS across these four rows. These are whole-process READY snapshots, not bytes per parked image.
-- **READY:** Compact ACR led default Go by 1.33x and 1.06x in the full batch at one and four workers, and by 1.51x in the one-worker handoff. Default Go led compact ACR at four-worker handoff (1.308 vs 1.346 ms). Hot four-worker full-batch READY fell 5.1% from W8-5 (11.034 to 10.473 ms) but still trailed Go's 1.634 ms. The full-batch coordinator is a green actor, so its fan-in does not take the native-main lane.
-- **Sweep:** Hot ACR beat the faster Go profile by 1.20x and 1.75x on the matched handoffs. Default ACR was fastest at one-worker full batch (0.307 vs the fastest Go profile's 0.416 ms, 1.36x). **Default Go still won the four-worker full batch**, 0.512 ms vs 0.684 ms for default ACR and 0.737 ms for hot ACR. Default ACR's four-worker handoff saw two to four distinct shard threads before warmup and three to four after the sweep; its 0.544 ms median trailed both Go profiles. No ACR profile won all three metrics at once.
+- **Compact PSS:** Compact ACR uses **1,700 KiB** (1w) and **2,468 KiB** (4w) on `density_1000`, and **1,432 KiB** (1w) and **2,876 KiB** (4w) on matched handoffs. Even against the smaller Go profile on each row (`5,080` to `5,392 KiB`), Go uses **1.87x to 3.55x** as much READY PSS (Go default `5,084` to `5,392 KiB`, `1.87x` to `3.56x`; Go `GOGC=off` `5,080` to `5,396 KiB`, `1.88x` to `3.55x`). These are whole-process READY snapshots, not bytes per parked image.
+- **READY:** Compact ACR leads the fastest Go profile on 3 of 4 workloads and matches it on the fourth:
+  - 1-worker full batch (`density_1000`): **1.081 ms** vs fastest Go **1.425 ms** (`Go default`, **1.32x** faster; `Go GOGC=off` **1.437 ms**, **1.33x**).
+  - 4-worker full batch (`density_1000`): **1.552 ms** vs fastest Go **1.683 ms** (`Go GOGC=off`, **1.08x** faster; `Go default` **1.762 ms**, **1.14x**).
+  - 1-worker matched handoff (`density_matched_1`): **1.030 ms** vs fastest Go **1.449 ms** (`Go default`, **1.41x** faster; `Go GOGC=off` **1.479 ms**, **1.44x**).
+  - 4-worker matched handoff (`density_matched_4`): **1.399 ms** vs fastest Go **1.380 ms** (`Go GOGC=off`, **0.99x** / within 1.4%) and `Go default` **1.392 ms** (**0.99x** / within 0.5%).
+  - Default and hot ACR retain resident actor pages and trail Go on READY launch (`4.953` to `8.929 ms`).
+- **Sweep:**
+  - 1-worker full batch (`density_1000`): hot ACR wins at **0.302 ms** (**1.38x** faster than fastest Go `Go default` **0.417 ms**; `Go GOGC=off` **0.420 ms**, **1.39x**; default ACR **0.310 ms**, **1.35x**).
+  - 1-worker matched handoff (`density_matched_1`): hot ACR wins at **0.295 ms** (**1.40x** faster than fastest Go `Go default` **0.412 ms**; `Go GOGC=off` **0.422 ms**, **1.43x**; default ACR **0.322 ms**, **1.28x**).
+  - 4-worker matched handoff (`density_matched_4`): hot ACR led on median in this capture at **0.266 ms** (IQR `[0.239..0.491] ms`, **1.44x** faster than fastest Go `Go GOGC=off` **0.383 ms** IQR `[0.358..0.399] ms`; `Go default` **0.390 ms** IQR `[0.332..0.415] ms`, **1.47x**; default ACR **0.322 ms** IQR `[0.226..0.517] ms`, **1.19x** vs fastest Go). Note that the 4-worker IQRs overlap under host load ~31 (an earlier capture on the same CPUs showed parity), whereas both 1-worker sweeps have disjoint IQRs (`[0.268..0.307]` vs `[0.404..0.426]` ms on full batch; `[0.285..0.331]` vs `[0.410..0.443]` ms on matched handoff).
+  - **4-worker full batch (`density_1000`):** **Go still leads**, **0.531 ms** (`Go default`, fastest Go) and **0.556 ms** (`Go GOGC=off`) vs **0.797 ms** for default ACR (**1.50x** slower than fastest Go) and **0.804 ms** for hot ACR (**1.51x** slower; compact ACR **1.026 ms**, **1.93x** slower). As a **code-inspection hypothesis** (not an isolated perf-counter attribution), [`src/xa_acr_runtime_sched.aln`](../../../src/xa_acr_runtime_sched.aln) (`rt_acr_wake_actor_locked`, lines 280-294) offloads wakes to peer workers whenever `nworkers > 1` and `cur_w.runq_len >= 64` (messages 64..999 of the single-coordinator 1,000-actor burst), adding per-message peer handoff locking and 4-thread contention as replies return to the coordinator mailbox. No ACR profile wins all three metrics at once.
 
-A separate 21-round `perf stat` comparison found hot ACR took 45.97 ms of total CPU time, 37.27M user cycles and 6,447 minor faults per four-worker batch, vs 18.12 ms, 20.00M cycles and 1,220 faults for default Go. Hot ACR retired fewer user instructions (11.14M vs 13.53M). These counters include setup and teardown, not just the timed sweep.
+In a **historical W9 21-round `perf stat` capture** (prior run, not the CPU 72-75 capture above), hot ACR took 45.97 ms of total CPU time, 37.27M user cycles and 6,447 minor faults per four-worker batch, vs 18.12 ms, 20.00M cycles and 1,220 faults for default Go. Hot ACR retired fewer user instructions (11.14M vs 13.53M). These counters include setup and teardown, not just the timed sweep.
 
-A separate 30-round probe split the timed sweep after the last send. Hot ACR spent **0.681 ms dispatching and 0.062 ms draining**, vs **0.286 and 0.241 ms** for default Go (separate phase medians). Default ACR dispatched in 0.489 ms and drained in 0.200 ms. The gap was in dispatch, not reply draining. ACR's single green coordinator routes and wakes 1,000 distinct PIDs; Go uses per-endpoint channels. Dispatch overlaps receiver execution, so this does not isolate individual lookup, queue, or wake costs.
+In a **historical W9 30-round dispatch/drain probe** (prior run), splitting the timed sweep after the last send showed hot ACR spent **0.681 ms dispatching and 0.062 ms draining**, vs **0.286 and 0.241 ms** for default Go (separate phase medians). Default ACR dispatched in 0.489 ms and drained in 0.200 ms. The gap was in dispatch, not reply draining. ACR's single green coordinator routes and wakes 1,000 distinct PIDs; Go uses per-endpoint channels. Dispatch overlaps receiver execution, so this does not isolate individual lookup, queue, or wake costs.
 
 The historical main-suite JSON ([`../density_results.json`](../density_results.json)) and SVG charts above (`docs/assets/bench/os-den-{1..4}-{light,dark}.svg` and `docs/assets/bench-os-density.svg`) are separate from this software-only matrix and were **not** regenerated for the post-hardening rerun below (they remain the historical W7-6b snapshot). In an **uncommitted local 11-round verification run** on AMD EPYC Genoa nested KVM (`ALIEN_DENSITY_CPU_BASE=16`: CPUs `16-19` for `density_1000`, `rpc_pipeline`, `fault_storm_100`, and `density_matched_4`; single CPU `16` for `density_matched_1`; `host_loadavg_before = "9.98 7.19 6.45"` to `host_loadavg_after = "8.06 7.10 6.46"`, vs a matched pre-optimization 7-round baseline on the same CPUs `16-19` measured at ~6-8 1-minute host loadavg) after switching KVM Ring-3 transitions from `IRETQ`/`INT 0x80` to canonical/page-pinned `SYSRETQ`/`SYSCALL` (with `cld; rep stosq` frame scrubbing, `IA32_FMASK = 0x57700`, host `KVM_GET_MSRS` SYSCALL/SYSENTER attestation, pass-by-pointer supervisor dispatch, and build-time ELF64 PHDR W^X + fail-closed 9/9 MIR export-parity gates):
 
@@ -67,43 +76,43 @@ The historical main-suite JSON ([`../density_results.json`](../density_results.j
 - **AlienOS L2 / ACR (uncommitted local verification)**: **1.071 ms** READY launch and **1,504 KiB** (`1.47 MiB`) live PSS on `density_1000` (1 worker, `TC_CACHE=0`, CPUs `16-19`: **1.49x** faster launch and **3.48x** lower PSS than Go `GOMAXPROCS=4` at `1.594 ms` / `5,236 KiB`), **2,640,664 req/s** on 4-stage RPC (1 worker, `TC_CACHE=1024`, CPUs `16-19`: `p50 = 0.331 us`, `p99 = 0.421 us`; **2.17x** Go `1,218,734 req/s`), **1.145 ms** fault-storm recovery (1 worker, `TC_CACHE=1024`, CPUs `16-19`; **25.3x** faster than Linux `29.001 ms`), and matched handoff sweeps of **0.305 ms** (1 worker on CPU `16`, `TC_CACHE=1024`, vs Go `GOMAXPROCS=1` `0.461 ms`, **1.51x**) and **0.211 ms** (4 workers on CPUs `16-19`, `TC_CACHE=1024`, vs Go `GOMAXPROCS=4` `0.309 ms`, **1.46x**).
 
 <details>
-<summary>Median READY / PSS / sweep (ms / KiB / ms)</summary>
+<summary>Median READY / PSS / sweep (ms / KiB / ms, CPUs 72 and 72-75)</summary>
 
 **Matched handoffs**
 
 - **ACR default:**
-  - **1 worker:** 5.430 / 17224 / 0.366
-  - **4 workers:** 10.779 / 17448 / 0.544
+  - **1 worker:** 5.345 / 17156 / 0.322
+  - **4 workers:** 8.106 / 17324 / 0.322
 - **Go default:**
-  - **1 worker:** 1.485 / 5092 / 0.427
-  - **4 workers:** 1.308 / 5384 / 0.388
+  - **1 worker:** 1.449 / 5092 / 0.412
+  - **4 workers:** 1.392 / 5392 / 0.390
 - **ACR compact:**
-  - **1 worker:** 0.984 / 1504 / 1.644
-  - **4 workers:** 1.346 / 2944 / 1.187
+  - **1 worker:** 1.030 / 1432 / 1.168
+  - **4 workers:** 1.399 / 2876 / 1.381
 - **ACR hot:**
-  - **1 worker:** 5.412 / 17224 / 0.357
-  - **4 workers:** 10.256 / 17696 / 0.218
+  - **1 worker:** 5.529 / 17152 / 0.295
+  - **4 workers:** 8.066 / 17564 / 0.266
 - **Go `GOGC=off`:**
-  - **1 worker:** 1.491 / 5092 / 0.453
-  - **4 workers:** 1.365 / 5372 / 0.383
+  - **1 worker:** 1.479 / 5088 / 0.422
+  - **4 workers:** 1.380 / 5396 / 0.383
 
 **Full batch**
 
 - **ACR default:**
-  - **1 worker:** 5.006 / 17224 / 0.307
-  - **4 workers:** 10.764 / 17360 / 0.684
+  - **1 worker:** 4.953 / 17164 / 0.310
+  - **4 workers:** 8.424 / 17300 / 0.797
 - **Go default:**
-  - **1 worker:** 1.382 / 5076 / 0.421
-  - **4 workers:** 1.634 / 5248 / 0.512
+  - **1 worker:** 1.425 / 5084 / 0.417
+  - **4 workers:** 1.762 / 5288 / 0.531
 - **ACR compact:**
-  - **1 worker:** 1.038 / 1760 / 1.028
-  - **4 workers:** 1.545 / 2472 / 0.946
+  - **1 worker:** 1.081 / 1700 / 1.027
+  - **4 workers:** 1.552 / 2468 / 1.026
 - **ACR hot:**
-  - **1 worker:** 5.178 / 17224 / 0.321
-  - **4 workers:** 10.473 / 17412 / 0.737
+  - **1 worker:** 5.071 / 17168 / 0.302
+  - **4 workers:** 8.929 / 17352 / 0.804
 - **Go `GOGC=off`:**
-  - **1 worker:** 1.313 / 5084 / 0.416
-  - **4 workers:** 1.677 / 5256 / 0.517
+  - **1 worker:** 1.437 / 5080 / 0.420
+  - **4 workers:** 1.683 / 5244 / 0.556
 
 </details>
 
