@@ -7,6 +7,7 @@
  * Strictly opt-in: ext/touch/core has ZERO references to ampk_* symbols (0 B core bloat).
  */
 #include "AMUIKitMockRuntime.h"
+#include "ampk.h"
 #include "ampk_kernels.h"
 #include "ampk_format.h"
 #include "ampk_plan.h"
@@ -17,6 +18,28 @@
 #include <string.h>
 
 ADSP_DECLARE_KERNEL(adsp_studio_shutter);
+ADSP_DECLARE_KERNEL(adsp_w6_comp_lim);
+
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+} StudioMemReader;
+
+static int studio_read_at(void *ctx, uint64_t off, uint8_t *dst, size_t n, size_t *out_n) {
+    const StudioMemReader *m = (const StudioMemReader *)ctx;
+    if (off >= m->len) { *out_n = 0u; return 0; }
+    size_t avail = m->len - (size_t)off;
+    size_t take = (n < avail) ? n : avail;
+    memcpy(dst, m->data + off, take);
+    *out_n = take;
+    return 0;
+}
+
+static int studio_size(void *ctx, uint64_t *out_size) {
+    const StudioMemReader *m = (const StudioMemReader *)ctx;
+    *out_size = (uint64_t)m->len;
+    return 0;
+}
 
 static void need(bool ok, const char *msg) {
     if (!ok) {
@@ -251,6 +274,59 @@ int main(int argc, char **argv) {
         free(raw_slab);
     }
 
+    /* 4c. Wave 2 audio_rt adsp_w6_comp_lim: stereo 32-frame lookahead compressor + brickwall limiter. */
+    {
+        need(adsp_w6_comp_lim_abi_version() == ADSP_ABI_VERSION_V1, "w6_comp_lim ABI v1");
+        uint32_t lb = adsp_w6_comp_lim_slab_bytes();
+        uint32_t la = adsp_w6_comp_lim_slab_align();
+        need(lb > 0U && lb <= 262144U && la >= 8U && (la & (la - 1U)) == 0U, "w6_comp_lim slab bounds");
+        uint8_t *raw_l = (uint8_t *)calloc(1, (size_t)lb + (size_t)la);
+        need(raw_l != NULL, "alloc w6_comp_lim slab");
+        uintptr_t lmask = (uintptr_t)(la - 1U);
+        void *lslab = (void *)(((uintptr_t)raw_l + lmask) & ~lmask);
+        need(adsp_w6_comp_lim_init(lslab, 48000U) == ADSP_OK, "w6_comp_lim init 48kHz");
+        need(adsp_w6_comp_lim_prefault(lslab) == ADSP_OK, "w6_comp_lim prefault");
+        float hot_l[128], hot_r[128], lim_l[128], lim_r[128];
+        for (uint32_t i = 0; i < 128U; ++i) {
+            hot_l[i] = 2.0f; /* +6 dBFS peak burst */
+            hot_r[i] = -2.0f;
+        }
+        const float *lins[2] = { hot_l, hot_r };
+        float *louts[2] = { lim_l, lim_r };
+        need(adsp_w6_comp_lim_process(lslab, lins, louts, 128U) == ADSP_OK, "w6_comp_lim block 1");
+        need(adsp_w6_comp_lim_process(lslab, lins, louts, 128U) == ADSP_OK, "w6_comp_lim block 2");
+        float max_abs = 0.0f;
+        for (uint32_t i = 0; i < 128U; ++i) {
+            need(isfinite(lim_l[i]) && isfinite(lim_r[i]), "w6_comp_lim finite output");
+            float a = fabsf(lim_l[i]);
+            float b = fabsf(lim_r[i]);
+            if (a > max_abs) max_abs = a;
+            if (b > max_abs) max_abs = b;
+        }
+        need(max_abs > 0.05f && max_abs <= 1.01f, "w6_comp_lim brickwall clamped +6 dB peak <= 1.01");
+        free(raw_l);
+    }
+
+    /* 4d. Track 5 ext/ml_mobile/ampk.h streaming XXH64 hash & tamper-rejection verification. */
+    if (argc >= 3) {
+        FILE *af = fopen(argv[2], "rb");
+        need(af != NULL, "open studio_tagger.ampk for Track 5 ampk_verify_hash");
+        need(fseek(af, 0, SEEK_END) == 0, "fseek ampk");
+        long alen = ftell(af);
+        need(alen > 64 && alen < (4L << 20), "ampk length bounds");
+        rewind(af);
+        uint8_t *abuf = (uint8_t *)malloc((size_t)alen);
+        need(abuf != NULL && fread(abuf, 1, (size_t)alen, af) == (size_t)alen, "read ampk");
+        fclose(af);
+        StudioMemReader mr = { abuf, (size_t)alen };
+        ampk_reader rd = { studio_read_at, NULL, studio_size, &mr };
+        ampk_err aerr = { 0, NULL };
+        need(ampk_verify_hash(&rd, &aerr) == AMPK_OK, "Track 5 ampk_verify_hash passes on intact package");
+        abuf[(size_t)alen - 1U] ^= 0x01U; /* flip 1 bit at tail */
+        need(ampk_verify_hash(&rd, &aerr) != AMPK_OK, "Track 5 ampk_verify_hash rejects 1-bit tamper");
+        free(abuf);
+    }
+
     /* 5. Deliver classification result back into AlienTouch State via AM_EV_EFFECT_RESULT! */
     const char *tag = WORLD_NAMES[top_world];
     need(am_ios_host_send_effect_result(h, eff_id, AM_OK, code_epoch,
@@ -262,7 +338,7 @@ int main(int argc, char **argv) {
          "AlienTouch UI updated atomically to Mars");
 
     am_ios_host_destroy(h);
-    printf("[PASS] AlienPic Studio v3 E2E (ml_mobile tier=%s + audio_rt 48kHz/128f): tap -> AM_EFF_NATIVE -> A8_32/Q8_0 dot (%.3f vs f32 %.3f) + shutter DSP (L=0.70/R=0.50) -> UI updated to 'Mars'\n",
+    printf("[PASS] AlienPic Studio v5 E2E (ml_mobile tier=%s + Track5 ampk_verify_hash + audio_rt shutter + W2 adsp_w6_comp_lim): tap -> AM_EFF_NATIVE -> A8_32/Q8_0 dot (%.3f vs f32 %.3f) -> UI updated to 'Mars'\n",
            tier->name, best_q8, best_f32);
     return 0;
 }

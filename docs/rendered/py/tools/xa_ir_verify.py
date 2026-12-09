@@ -82,6 +82,7 @@ def xav_print_help():
     print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)")
     print("  --compiler <path>   Compiler binary (default: next to this executable)")
     print("  --legacy-dump       Accept historical -v1 MIR dump roots (reserved; no gate passes it)")
+    print("  --strict-binding    Reject an AArch64 csp-v1 AIR binding the post-emission passes left inconsistent")
     print("  --image <exe>       Verify linked x86-64 ELF against --air-file <dump> (rt-air-v1) or inspect layout with --x64-edge-table")
     print("  --x64-edge-table    Print the x86-64 lowering edge table and check that every row is well formed")
     print("  --verbose, -v       Print per-target verification details")
@@ -273,6 +274,8 @@ def xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> tuple[bool, Any]:
                 return xav_parse_args_loop(tail(rem), map_put(cfg, "compiler", head(rem)))
         elif al_equal(a, "--legacy-dump"):
             return xav_parse_args_loop(rem, map_put(cfg, "legacy-dump", True))
+        elif al_equal(a, "--strict-binding"):
+            return xav_parse_args_loop(rem, map_put(cfg, "strict-binding", True))
         elif al_equal(a, "--image"):
             if ((rem is None) or al_truthy(cfg.get("image"))):
                 return cons(None, "expected one --image <exe>")
@@ -756,7 +759,9 @@ def xa_cli_main():
             return xav_run_ct_mode(cfg, t0)
         elif (not (cfg.get("air-file") is None)):
             ap = cfg.get("air-file")
-            rt_tbls = xav_make_rt_tables_opts(cfg.get("strict-unpriv"))
+            rt0 = xav_make_rt_tables_opts(cfg.get("strict-unpriv"))
+            rt1 = (xav_a64_csp_legacy_tbls(rt0) if al_truthy(cfg.get("legacy-dump")) else rt0)
+            rt_tbls = (xav_a64_csp_strict_tbls(rt1) if al_truthy(cfg.get("strict-binding")) else rt1)
             ok, msg, af, mf, mi = xav_a64_verify_air_file_rt(ap, rt_tbls)
             if al_truthy(ok):
                 return xav_finish(None, t0, True, ("air-file=" + ap + " air_fns=" + str(af) + " mir_fns=" + str(mf) + " mir_insts=" + str(mi)))

@@ -163,6 +163,8 @@ int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *opts, 
 int ampk_validate_tokenizer(const ampk_prefix_info *pi, const uint8_t *sec, uint64_t sec_size,
                             uint8_t *rank_bmp, uint64_t rank_bmp_size, ampk_tok_info *out, ampk_err *e);
 int ampk_init_roles(ampk_model *m, ampk_err *e);
+typedef int (*ampk_tok_iter_fn)(const void *ctx, uint32_t idx, int32_t *out);
+int ampk_prefill_iter(ampk_model *m, int32_t n, ampk_tok_iter_fn iter, const void *ctx, ampk_err *e);
 
 /* Text STEP executor (ampk_ops_text.c). */
 int ampk_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal);
