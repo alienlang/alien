@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 650" width="390" height="650" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="AlienOS Capstone 4-vCPU KVM benchmark">
+<rect x="0.5" y="0.5" width="389" height="649" rx="12" fill="#0d1117" stroke="#30363d"/>
+<text x="18" y="30" font-size="18" font-weight="700" fill="#f0f6fc">AlienOS Capstone (4-vCPU KVM)</text>
+<text x="18" y="50" font-size="13.5" fill="#9ca3af">Median of 15 runs, pinned CPUs 72,73,74,75.</text>
+<text x="18" y="68" font-size="13.5" fill="#9ca3af">Load 39.87 (--allow-noisy), no PPM I/O.</text>
+<line x1="18" y1="82" x2="372" y2="82" stroke="#30363d" stroke-width="1"/>
+<text x="18" y="104" font-size="16.5" font-weight="700" fill="#f0f6fc">CAP-B1: Cold Boot to First Frame</text>
+<text x="18" y="122" font-size="13.5" fill="#9ca3af">Host CLOCK_MONOTONIC + guest clock_ns()</text>
+<text x="18" y="142" font-size="14.5" fill="#e6edf3">Wall-clock cold boot</text>
+<text x="372" y="142" font-size="14.5" font-weight="700" fill="#f0f6fc" text-anchor="end">75.25 ms</text>
+<rect x="18" y="147" width="354" height="10" rx="4" fill="#21262d"/>
+<rect x="18" y="147" width="354" height="10" rx="4" fill="#a78bfa"/>
+<text x="18" y="172" font-size="13.5" fill="#9ca3af">IQR 72.71 ms..77.07 ms, p95 81.45 ms</text>
+<text x="18" y="188" font-size="14.5" fill="#e6edf3">Guest: first dual flush</text>
+<text x="372" y="188" font-size="14.5" font-weight="700" fill="#f0f6fc" text-anchor="end">34.67 ms</text>
+<rect x="18" y="193" width="354" height="10" rx="4" fill="#21262d"/>
+<rect x="18" y="193" width="163" height="10" rx="4" fill="#38bdf8"/>
+<text x="18" y="218" font-size="13.5" fill="#9ca3af">IQR 32.27 ms..35.67 ms, p95 38.32 ms</text>
+<text x="18" y="234" font-size="14.5" fill="#e6edf3">Guest: Stage-1 verify</text>
+<text x="372" y="234" font-size="14.5" font-weight="700" fill="#f0f6fc" text-anchor="end">20.96 ms</text>
+<rect x="18" y="239" width="354" height="10" rx="4" fill="#21262d"/>
+<rect x="18" y="239" width="99" height="10" rx="4" fill="#34d399"/>
+<text x="18" y="264" font-size="13.5" fill="#9ca3af">IQR 19.75 ms..21.65 ms (Ed25519 + AOSB1)</text>
+<text x="18" y="280" font-size="14.5" fill="#e6edf3">Guest: domain spawn</text>
+<text x="372" y="280" font-size="14.5" font-weight="700" fill="#f0f6fc" text-anchor="end">12.14 ms</text>
+<rect x="18" y="285" width="354" height="10" rx="4" fill="#21262d"/>
+<rect x="18" y="285" width="57" height="10" rx="4" fill="#fbbf24"/>
+<text x="18" y="310" font-size="13.5" fill="#9ca3af">IQR 10.93 ms..13.11 ms (6 Ring-3 domains)</text>
+<line x1="18" y1="328" x2="372" y2="328" stroke="#30363d" stroke-width="1"/>
+<text x="18" y="350" font-size="16.5" font-weight="700" fill="#f0f6fc">CAP-B2: Signed App Vertical Slice</text>
+<text x="18" y="368" font-size="13.5" fill="#9ca3af">Single-clock guest clock_ns() (GPU+UDP+FS)</text>
+<text x="18" y="388" font-size="14.5" fill="#e6edf3">Total vertical slice</text>
+<text x="372" y="388" font-size="14.5" font-weight="700" fill="#f0f6fc" text-anchor="end">920.9 ms</text>
+<rect x="18" y="393" width="354" height="10" rx="4" fill="#21262d"/>
+<rect x="18" y="393" width="354" height="10" rx="4" fill="#a78bfa"/>
+<text x="18" y="418" font-size="13.5" fill="#9ca3af">IQR 920.42 ms..923.16 ms, p95 924.1 ms</text>
+<text x="18" y="434" font-size="14.5" fill="#e6edf3">Protected exposure</text>
+<text x="372" y="434" font-size="14.5" font-weight="700" fill="#f0f6fc" text-anchor="end">451.0 ms</text>
+<rect x="18" y="439" width="354" height="10" rx="4" fill="#21262d"/>
+<rect x="18" y="439" width="173" height="10" rx="4" fill="#fbbf24"/>
+<text x="18" y="464" font-size="13.5" fill="#9ca3af">IQR 450.86 ms..451.60 ms (Root 11 >=400 ms)</text>
+<text x="18" y="480" font-size="14.5" fill="#e6edf3">Elapsed excl. exposure</text>
+<text x="372" y="480" font-size="14.5" font-weight="700" fill="#f0f6fc" text-anchor="end">469.6 ms</text>
+<rect x="18" y="485" width="354" height="10" rx="4" fill="#21262d"/>
+<rect x="18" y="485" width="180" height="10" rx="4" fill="#34d399"/>
+<text x="18" y="510" font-size="13.5" fill="#9ca3af">IQR 469.34 ms..472.21 ms, p95 473.0 ms</text>
+<line x1="18" y1="528" x2="372" y2="528" stroke="#30363d" stroke-width="1"/>
+<text x="18" y="550" font-size="16.5" font-weight="700" fill="#f0f6fc">CAP-B3: Crash-Reclaim-Respawn</text>
+<text x="18" y="568" font-size="13.5" fill="#9ca3af">4-vCPU #PF, TLB shootdown, fpu_scrub, IPC</text>
+<text x="18" y="588" font-size="14.5" fill="#e6edf3">Fault -> reclaim -> reply</text>
+<text x="372" y="588" font-size="14.5" font-weight="700" fill="#f0f6fc" text-anchor="end">4.78 ms</text>
+<rect x="18" y="593" width="354" height="10" rx="4" fill="#21262d"/>
+<rect x="18" y="593" width="354" height="10" rx="4" fill="#38bdf8"/>
+<text x="18" y="618" font-size="13.5" fill="#9ca3af">IQR 4.72 ms..5.07 ms, p95 5.37 ms</text>
+</svg>

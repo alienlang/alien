@@ -52,14 +52,16 @@
 ;; Standard merged tokens + specials shared by Family 1/2/3 test models:
 ;;   256:"aa" 257:"aaaa" 258:"aaaaaaaa" 259:"aaaaaaaaaaaaaaaa" 260:"ab" 261:"abab"
 ;;   262:"he" 263:"ll" 264:"hell" 265:"hello" 266:"'s" 267:"'r" 268:"'re"
-;;   269:" h" 270:" hi" 271:"<|" (sp) 272:"<|a|>" (sp) 273:"<|begin_of_text|>" (sp) 274:"<|eot_id|>" (sp).
+;;   269:" h" 270:" hi" 271:"<|" (sp) 272:"<|a|>" (sp) 273:"<|begin_of_text|>" (sp) 274:"<|eot_id|>" (sp)
+;;   275:" j" 276:"eh" 277:" jeho" (whole-piece Llama 3 ignore_merges=true token unreachable via merges).
 (def- std-vocab () -> (list (pair str bool))
   (append (byte-vocab 0 nil)
           (list (cons "aa" nil) (cons "aaaa" nil) (cons "aaaaaaaa" nil) (cons "aaaaaaaaaaaaaaaa" nil)
                 (cons "ab" nil) (cons "abab" nil) (cons "he" nil) (cons "ll" nil) (cons "hell" nil)
                 (cons "hello" nil) (cons "'s" nil) (cons "'r" nil) (cons "'re" nil)
                 (cons " h" nil) (cons " hi" nil)
-                (cons "<|" t) (cons "<|a|>" t) (cons "<|begin_of_text|>" t) (cons "<|eot_id|>" t))))
+                (cons "<|" t) (cons "<|a|>" t) (cons "<|begin_of_text|>" t) (cons "<|eot_id|>" t)
+                (cons " j" nil) (cons "eh" nil) (cons " jeho" nil))))
 
 ;; Merge rules for std-vocab as (left right result rank): note non-monotonic key vs rank order!
 (def- std-merges () -> (list (list i64))
@@ -77,7 +79,9 @@
         (list 39 114 267 11)     ;; ' + r -> 'r (rank 11)
         (list 267 101 268 12)    ;; 'r + e -> 're (rank 12)
         (list 32 104 269 13)     ;; ' ' + h -> " h" (rank 13)
-        (list 269 105 270 14)))  ;; " h" + i -> " hi" (rank 14)
+        (list 269 105 270 14)    ;; " h" + i -> " hi" (rank 14)
+        (list 32 106 275 15)     ;; ' ' + j -> " j" (rank 15)
+        (list 101 104 276 16)))  ;; e + h -> "eh" (rank 16; " jeho" has no merge path!)
 
 ;; Hex pair for 0..254.
 (def- hex2 ((v i64)) -> str
@@ -152,7 +156,9 @@
             (list "f1 aaa leftmost" (rt/ref-bpe-piece r1 "aaa") (list 256 97))
             (list "f1 aaaaa leftmost" (rt/ref-bpe-piece r1 "aaaaa") (list 257 97))
             (list "f1 prefix specials <|z|>" (rt/ref-tokenize r1 "<|z|>" t) (list 271 122 124 62))
-            (list "f1 prefix specials <|a|>" (rt/ref-tokenize r1 "<|a|>" t) (list 272)))))
+            (list "f1 prefix specials <|a|>" (rt/ref-tokenize r1 "<|a|>" t) (list 272))
+            (list "f1 llama3 ignore_merges whole piece" (rt/ref-tokenize r1 " jeho" nil) (list 277))
+            (list "f2 qwen merges not ignored" (rt/ref-tokenize r2 " jeho" nil) (list 275 276 111)))))
     (check-exp-loop cases)))
 
 ;; Verify each (label got want) tuple.
@@ -226,6 +232,30 @@
                                 (ad/le32 (len sec)) (ad/le32 (len cases)) sec)
                           cases))))
 
+;; Encode one model block with explicit token flags (0=ordinary, 1=control, 2=user-defined).
+(def- enc-model-flags ((fam i64) (vocab (list (pair str i64))) (merges (list (list i64)))
+                       (rbytes str) (nranges i64) (cases (list str))) -> str
+  (let* ((sec-p (rt/build-tok-section-flags fam vocab merges rbytes nranges))
+         (sec (car sec-p))
+         (nm (car (cdr sec-p)))
+         (spb (cdr (cdr sec-p))))
+    (bytes-concat (append (list (ad/le32 fam) (ad/le32 (len vocab)) (ad/le32 nm) (ad/le32 spb)
+                                (ad/le32 (len sec)) (ad/le32 (len cases)) sec)
+                          cases))))
+
+;; Build 512 dense-prefix + duplicate ordinary tokens for Family 1 worst-case sorted-index regression.
+(def- build-dense-f1-vocab ((i i64) (acc (list (pair str bool)))) -> (list (pair str bool))
+  (if (fx>= i 512)
+    (append (std-vocab) (cons (cons " jeho" nil) (reverse acc))) ;; duplicate " jeho" -> lowest ID (277) must win!
+    (build-dense-f1-vocab (fx+ i 1)
+                          (cons (cons (cat "pppppppppppppppp_" (cat (hex2 (fxmod i 255)) (str i))) nil) acc))))
+
+;; Qwen3-style flagged vocab: 256 bytes + merged tokens + CONTROL "<|im_end|>" (1) + USER_DEFINED "<think>" (2).
+(def- qwen3-ud-vocab ((vs (list (pair str bool))) (acc (list (pair str i64)))) -> (list (pair str i64))
+  (if (null vs)
+    (append (reverse acc) (list (cons "<|im_end|>" 1) (cons "<think>" 2)))
+    (qwen3-ud-vocab (cdr vs) (cons (cons (car (car vs)) (if (cdr (car vs)) 1 0)) acc))))
+
 ;; Encode one negative tokenizer-validation model (n_cases = 0xFFFFFFFF -> must fail ampk_validate_tokenizer).
 (def- enc-bad-model ((fam i64) (vocab (list (pair str bool))) (merges (list (list i64)))
                      (rbytes str) (nranges i64)) -> str
@@ -250,12 +280,13 @@
          (r-sp (rt/init-reftok 1 spv nil rv nr))
          ;; Negative model A: text family with ranges == 0 must be rejected.
          ;; Negative model B: merge producing special token 271 ("<|" from '<'=60 + '|'=124) must be rejected.
-         (bad-merge-sp (append sm (list (list 60 124 271 15))))
+         (bad-merge-sp (append sm (list (list 60 124 271 17))))
          (c1 (list (enc-pos-case r1 "" nil)
                    (enc-pos-case r1 "aaa" nil)
                    (enc-pos-case r1 "aaaa" nil)
                    (enc-pos-case r1 "aaaaa" nil)
                    (enc-pos-case r1 "hello hi abababaa" nil)
+                   (enc-pos-case r1 " jeho" nil)
                    (enc-pos-case r1 "I'm don't WE'RE they've I'LL he'd 'S 'T 'RE 'VE 'M 'LL 'D" nil)
                    (enc-pos-case r1 (s-long-s) nil)
                    (enc-pos-case r1 "1 12 123 1234 1234567 2026-12-09" nil)
@@ -292,14 +323,28 @@
          (c-wh (list (enc-neg-case "hello" 0 16 4))) ;; Whisper family 4 -> AMPK_ERR_UNSUPPORTED (4)
          ;; Legacy / decode-only text package (ranges == 0): opens cleanly, token_bytes works, ampk_tokenize returns UNSUPPORTED (4).
          (c-dec (list (enc-neg-case "hello" 0 16 4)))
-         (bin (bytes-concat (list (ad/le32 1414482737) (ad/le32 7)
+         ;; Model 8: Qwen3 USER_DEFINED "<think>" (flag=2) + CONTROL "<|im_end|>" (flag=1) in BOTH flags=0 and flags=1!
+         (qv (qwen3-ud-vocab sv nil))
+         (rq (rt/init-reftok-flags 2 qv sm rv nr))
+         (cq (list (enc-pos-case rq "<think>hello<|im_end|>" nil)
+                   (enc-pos-case rq "<think>hello<|im_end|>" t)))
+         ;; Model 9: Family 1 dense-prefix + duplicate ordinary token stress (791 tokens -> O(V log V) sort + lowest-ID wins).
+         (dv (build-dense-f1-vocab 0 nil))
+         (rd (rt/init-reftok 1 dv sm rv nr))
+         (cd (list (enc-pos-case rd " jeho" nil)
+                   (enc-pos-case rd "pppppppppppppppp_000" nil)
+                   (enc-pos-case rd "pppppppppppppppp_ff511" nil)
+                   (enc-pos-case rd "pppppppppppppppp_missing" nil)))
+         (bin (bytes-concat (list (ad/le32 1414482737) (ad/le32 9)
                                   (enc-model 1 sv sm rb nr c1)
                                   (enc-model 2 sv sm rb nr c2)
                                   (enc-model 3 sv sm rb nr c3)
                                   (enc-model 1 spv nil rb nr c-sp)
                                   (enc-model 4 (byte-vocab 0 nil) nil "" 0 c-wh)
                                   (enc-model 1 sv nil "" 0 c-dec)
-                                  (enc-bad-model 1 sv bad-merge-sp rb nr)))))
+                                  (enc-bad-model 1 sv bad-merge-sp rb nr)
+                                  (enc-model-flags 2 qv sm rb nr cq)
+                                  (enc-model 1 dv sm rb nr cd)))))
     (write-file path bin)
     (list r1 r2 r3)))
 
