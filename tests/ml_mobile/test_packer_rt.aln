@@ -3,6 +3,7 @@
 ;;; planner, ml_mobile.rt Alien FFI E2E, models.json schema, and footprint size report test suite
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 4.3, 5.2, 6.3, 7.10, 7.11, 9.1, 10.2).
 
+(import ml_mobile.ampk_check :as ac)
 (import ml_mobile.ampk_defs :as ad)
 (import ml_mobile.gguf_pack_io :as pio)
 (import ml_mobile.gguf_stream :as gs)
@@ -134,6 +135,8 @@
          (k0-raw (if f32-qkv (make-f32-mat emb hd 12) (make-q8-0-rows hd emb 12)))
          (v0-dt (if f32-qkv 0 2))
          (v0-raw (if f32-qkv (make-f32-mat emb hd 13) (make-q4-0-rows hd emb 13)))
+         (o0-dt (if f32-qkv 0 2))
+         (o0-raw (if f32-qkv (make-f32-mat emb emb 14) (make-q4-0-rows emb emb 14)))
          (ts (list
                (gs/make-ggufwritetensor "token_embd.weight" (list emb vocab) 8 (make-q8-0-rows vocab emb 1))
                (gs/make-ggufwritetensor "output_norm.weight" (list emb) 30 (make-bf16-norms emb 2 nil))
@@ -143,7 +146,7 @@
                (gs/make-ggufwritetensor "blk.0.attn_q.weight" (list emb emb) q0-dt q0-raw)
                (gs/make-ggufwritetensor "blk.0.attn_k.weight" (list emb hd) k0-dt k0-raw)
                (gs/make-ggufwritetensor "blk.0.attn_v.weight" (list emb hd) v0-dt v0-raw)
-               (gs/make-ggufwritetensor "blk.0.attn_output.weight" (list emb emb) 2 (make-q4-0-rows emb emb 14))
+               (gs/make-ggufwritetensor "blk.0.attn_output.weight" (list emb emb) o0-dt o0-raw)
                (gs/make-ggufwritetensor "blk.0.ffn_norm.weight" (list emb) 1 (make-f16-norms emb 15 nil))
                (gs/make-ggufwritetensor "blk.0.ffn_gate.weight" (list emb ffn) 2 (make-q4-0-rows ffn emb 16))
                (gs/make-ggufwritetensor "blk.0.ffn_up.weight" (list emb ffn) 2 (make-q4-0-rows ffn emb 17))
@@ -206,27 +209,48 @@
                      " B (< 2624 B), overflow rejected, BF16/F16 exact, cos(1)=0x3f0a5140 & rope_freqs/2=0x3f60a940")))
          0))))
 
-;; Validate every model entry in models.json vec: status=="proposed", digests & source_revision == null.
-(def- check-model-entries ((ms any) (i i64) (n i64) (found-w1 bool)) -> (pair i64 bool) !io
+;; True when string is 64 lowercase hex chars.
+(def- hex64-p ((x str) (i i64)) -> bool
+  (cond
+    ((not (fx= (len x) 64)) nil)
+    ((fx>= i 64) t)
+    (t (let ((c (byte x i)))
+         (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)))
+           (hex64-p x (fx+ i 1))
+           nil)))))
+
+;; Validate every model entry in models.json vec (supports both proposed & verified states + Section 9.1 catalog).
+(def- check-model-entries ((ms any) (i i64) (n i64) (flags i64)) -> (pair i64 i64) !io
   (if (fx>= i n)
-    (cons 0 found-w1)
+    (cons 0 flags)
     (let* ((m (at ms i))
            (id (sj/jget-str m "id" ""))
            (st (sj/jget-str m "status" ""))
-           (gs-ok (and (mapp m) (sj/json-null-p (get m "gguf_sha256"))))
-           (as-ok (and (mapp m) (sj/json-null-p (get m "ampk_sha256"))))
-           (sr-ok (and (mapp m) (sj/json-null-p (get m "source_revision"))))
-           (bad-base (or (fx= (len id) 0) (not (equal st "proposed")) (not gs-ok) (not as-ok) (not sr-ok)))
+           (is-prop (equal st "proposed"))
+           (is-ver (equal st "verified"))
+           (prop-ok (and is-prop (mapp m) (sj/json-null-p (get m "gguf_sha256"))
+                         (sj/json-null-p (get m "ampk_sha256")) (sj/json-null-p (get m "source_revision"))))
+           (ver-ok (and is-ver (hex64-p (sj/jget-str m "gguf_sha256" "") 0)
+                        (hex64-p (sj/jget-str m "ampk_sha256" "") 0)
+                        (fx> (len (sj/jget-str m "source_revision" "")) 0)))
+           (bad-excl (equal id "qwen2.5-0.5b-instruct-q4_k_m"))
            (is-w1 (equal id "llama-3.2-1b-instruct-q4_0-pure"))
            (bad-w1 (and is-w1 (or (not (sj/jget-bool m "required_for_wave_exit" nil))
                                   (not (equal (sj/jget-str m "start_token" "") "<|begin_of_text|>"))
                                   (not (s/contains (sj/jget-str m "quantizer_command" "") "--pure"))
                                   (not (sj/jget-bool m "rope_freqs_required" nil))
-                                  (not (s/contains (sj/jget-str m "converter_command" "") "convert")))))
-           (rest (check-model-entries ms (fx+ i 1) n (or found-w1 is-w1))))
-      (cons (fx+ (if (or bad-base bad-w1) 1 0) (car rest)) (cdr rest)))))
+                                  (not (s/contains (sj/jget-str m "converter_command" "") "--outtype bf16")))))
+           (f1 (fxor flags (cond
+                             (is-w1 1)
+                             ((equal id "llama-3.2-1b-instruct-q4_k_m") 2)
+                             ((equal id "smollm2-360m-instruct-q4_0-pure") 4)
+                             ((equal id "siglip-base-patch16-224-f16") 8)
+                             (t 0))))
+           (bad (or (fx= (len id) 0) (not (or prop-ok ver-ok)) bad-excl bad-w1))
+           (rest (check-model-entries ms (fx+ i 1) n f1)))
+      (cons (fx+ (if bad 1 0) (car rest)) (cdr rest)))))
 
-;; Check 2: Strict parsed JSON schema validation of bench/ml_mobile/models.json.
+;; Check 2: Strict parsed JSON schema validation of bench/ml_mobile/models.json (Section 9.1/9.2/9.4/9.5).
 (def- test-models-json () -> i64 (!io !fs-ro)
   (let* ((txt (read-file (input-of "models-json")))
          (pr (sj/decode txt)))
@@ -235,14 +259,43 @@
       (let* ((root (cdr pr))
              (sv (sj/jget-int root "schema_version" 0))
              (ms (sj/jget-vec root "models" nil)))
-        (if (or (not (equal sv 1)) (null ms) (not (vecp ms)) (fx< (len ms) 10))
+        (if (or (not (equal sv 1)) (null ms) (not (vecp ms)) (fx< (len ms) 20))
           (progn (print-err "[FAIL] models.json bad schema_version or models array") 1)
-          (let ((r (check-model-entries ms 0 (len ms) nil)))
-            (if (and (fx= (car r) 0) (cdr r))
+          (let ((r (check-model-entries ms 0 (len ms) 0)))
+            (if (and (fx= (car r) 0) (fx= (cdr r) 15))
               (progn (print (cat "[PASS] models.json schema: " (cat (str (len ms))
-                                 " entries valid (all status=proposed, null digests/revisions, mandatory W1 Llama 3.2 1B --pure + start_token verified)")))
+                                 " entries valid (Section 9.1/9.2/9.4 catalog, proposed/verified rules, W1 Llama 3.2 1B --pure + --outtype bf16 verified)")))
                      0)
-              (progn (print-err "[FAIL] models.json entry schema/pinning check failed") 1))))))))
+              (progn (print-err "[FAIL] models.json entry schema/catalog check failed") 1))))))))
+
+;; Feed `data` into streaming XXH64 in chunks of size `step` and compare with builtin `bytes-xxh64`.
+(def- check-xxh-chunked ((data str) (step i64) (pos i64) (st pio/XxhState)) -> bool
+  (if (fx>= pos (len data))
+    (let* ((got (pio/xxh-final st))
+           (h (bytes-xxh64 data 0 (len data) 0))
+           (lo (mod h 4294967296))
+           (want (cat (ad/le32 lo) (ad/le32 (/ (- h lo) 4294967296)))))
+      (equal got want))
+    (let* ((end (fx+ pos step))
+           (lim (if (fx> end (len data)) (len data) end)))
+      (check-xxh-chunked data step lim (pio/xxh-update st (sub data pos lim))))))
+
+;; Check streaming XXH64 over all lengths and chunk sizes (including total < 32, == 32, and 8/4/1 tails).
+(def- test-stream-xxh64 () -> i64 !io
+  (let* ((lens (list 0 1 3 4 7 8 9 15 31 32 33 63 64 65))
+         (steps (list 1 3 7 31 32 33 100))
+         (ok (xxh-lens-loop lens steps)))
+    (if ok
+      (progn (print "[PASS] streaming XXH64: 98 length x chunk-split cases (0..65 B, tails 8/4/1) match builtin bytes-xxh64") 0)
+      (progn (print-err "[FAIL] streaming XXH64 mismatch against builtin bytes-xxh64") 1))))
+
+;; Loop over test lengths.
+(def- xxh-lens-loop ((ls (list i64)) (steps (list i64))) -> bool
+  (if (null ls) t (and (xxh-steps-loop (det-bytes (car ls) (fx+ 99 (car ls)) nil) steps) (xxh-lens-loop (cdr ls) steps))))
+
+;; Loop over chunk sizes for one input string.
+(def- xxh-steps-loop ((data str) (steps (list i64))) -> bool
+  (if (null steps) t (and (check-xxh-chunked data (car steps) 0 (pio/xxh-init)) (xxh-steps-loop data (cdr steps)))))
 
 ;; Narrow parsed GGUF header and invoke llama-plan-tasks.
 (def- plan-parsed ((hr (pair bool (pair str (? gs/GgufHeader)))) (l1 bool) (tcap i64)) -> (pair bool (pair str (? pp/LlamaJob)))
@@ -299,25 +352,35 @@
          ;; Missing tokenizer rejected (never fabricated!) & >256-byte token rejected
          (g-notok (gs/gguf-write-v3 (list (kv-str "general.architecture" "llama")
                                           (kv-u32 "llama.block_count" 1)
-                                          (kv-u32 "llama.embedding_length" 32)
+                                          (kv-u32 "llama.embedding_length" 64)
                                           (kv-u32 "llama.feed_forward_length" 64)
                                           (kv-u32 "llama.attention.head_count" 2)
                                           (kv-u32 "llama.attention.head_count_kv" 1)
                                           (kv-u32 "llama.context_length" 64)
-                                          (kv-u32 "llama.attention.key_length" 16))
-                                    (list (gs/make-ggufwritetensor "token_embd.weight" (list 32 256) 8 (make-q8-0-rows 256 32 1))
-                                          (gs/make-ggufwritetensor "output_norm.weight" (list 32) 0 (ad/zeros 128))
-                                          (gs/make-ggufwritetensor "blk.0.attn_norm.weight" (list 32) 0 (ad/zeros 128))
-                                          (gs/make-ggufwritetensor "blk.0.attn_q.weight" (list 32 32) 2 (make-q4-0-rows 32 32 1))
-                                          (gs/make-ggufwritetensor "blk.0.attn_k.weight" (list 32 16) 2 (make-q4-0-rows 16 32 1))
-                                          (gs/make-ggufwritetensor "blk.0.attn_v.weight" (list 32 16) 2 (make-q4-0-rows 16 32 1))
-                                          (gs/make-ggufwritetensor "blk.0.attn_output.weight" (list 32 32) 2 (make-q4-0-rows 32 32 1))
-                                          (gs/make-ggufwritetensor "blk.0.ffn_norm.weight" (list 32) 0 (ad/zeros 128))
-                                          (gs/make-ggufwritetensor "blk.0.ffn_gate.weight" (list 32 64) 2 (make-q4-0-rows 64 32 1))
-                                          (gs/make-ggufwritetensor "blk.0.ffn_up.weight" (list 32 64) 2 (make-q4-0-rows 64 32 1))
-                                          (gs/make-ggufwritetensor "blk.0.ffn_down.weight" (list 64 32) 2 (make-q4-0-rows 32 64 1)))))
+                                          (kv-u32 "llama.attention.key_length" 32))
+                                    (list (gs/make-ggufwritetensor "token_embd.weight" (list 64 256) 8 (make-q8-0-rows 256 64 1))
+                                          (gs/make-ggufwritetensor "output_norm.weight" (list 64) 0 (ad/zeros 256))
+                                          (gs/make-ggufwritetensor "blk.0.attn_norm.weight" (list 64) 0 (ad/zeros 256))
+                                          (gs/make-ggufwritetensor "blk.0.attn_q.weight" (list 64 64) 2 (make-q4-0-rows 64 64 1))
+                                          (gs/make-ggufwritetensor "blk.0.attn_k.weight" (list 64 32) 2 (make-q4-0-rows 32 64 1))
+                                          (gs/make-ggufwritetensor "blk.0.attn_v.weight" (list 64 32) 2 (make-q4-0-rows 32 64 1))
+                                          (gs/make-ggufwritetensor "blk.0.attn_output.weight" (list 64 64) 2 (make-q4-0-rows 64 64 1))
+                                          (gs/make-ggufwritetensor "blk.0.ffn_norm.weight" (list 64) 0 (ad/zeros 256))
+                                          (gs/make-ggufwritetensor "blk.0.ffn_gate.weight" (list 64 64) 2 (make-q4-0-rows 64 64 1))
+                                          (gs/make-ggufwritetensor "blk.0.ffn_up.weight" (list 64 64) 2 (make-q4-0-rows 64 64 1))
+                                          (gs/make-ggufwritetensor "blk.0.ffn_down.weight" (list 64 64) 2 (make-q4-0-rows 64 64 1)))))
          (h-notok (gs/gguf-parse-header g-notok))
          (p-notok (plan-parsed h-notok nil 0))
+         ;; Extra unreferenced Q5_0 tensor must still be rejected upfront naming 'extra.weight' (Section 9.1)
+         (g-extra (gs/gguf-write-v3 (list (kv-str "general.architecture" "llama")
+                                          (kv-u32 "llama.block_count" 1)
+                                          (kv-u32 "llama.embedding_length" 64)
+                                          (kv-u32 "llama.feed_forward_length" 64)
+                                          (kv-u32 "llama.attention.head_count" 2))
+                                    (list (gs/make-ggufwritetensor "token_embd.weight" (list 64 256) 2 (make-q4-0-rows 256 64 1))
+                                          (gs/make-ggufwritetensor "extra.weight" (list 64 32) 6 (ad/zeros 1408)))))
+         (h-extra (gs/gguf-parse-header g-extra))
+         (p-extra (plan-parsed h-extra nil 0))
          ;; > 256-byte token rejected upfront before pack returns success
          (long-toks (cons (bytes-concat (make-n-strs 257 nil)) (cdr (make-llama3-tokens 0 nil))))
          (g-longtok (gs/gguf-write-v3 (list (kv-str "general.architecture" "llama")
@@ -353,11 +416,13 @@
        (print-err "[FAIL] truncated GGUF did not return need-more-bytes") 1)
       ((or (car r-magic) (car r-ver) (car r-dupk) (car r-dupt) (car r-arr-al) (car r-badq4))
        (print-err "[FAIL] malformed GGUF accepted by parser") 1)
-      ((or (car p-huge) (car p-1d) (car p-notok) (car p-longtok))
-       (print-err "[FAIL] invalid Llama metadata/1D-embd/missing-or-long-tokenizer accepted") 1)
+      ((or (car p-huge) (car p-1d) (car p-notok) (not (s/contains (car (cdr p-notok)) "tokenizer")) (car p-longtok))
+       (print-err (cat "[FAIL] invalid Llama metadata/1D-embd/missing-or-long-tokenizer check: " (car (cdr p-notok)))) 1)
+      ((or (car p-extra) (not (s/contains (car (cdr p-extra)) "extra.weight")))
+       (print-err (cat "[FAIL] extra Q5_0 tensor not refused by name: " (car (cdr p-extra)))) 1)
       ((or (car p-q5) (not (s/contains (car (cdr p-q5)) "Q5_0")) (not (s/contains (car (cdr p-q5)) "blk.0.attn_q.weight")))
        (print-err (cat "[FAIL] Q5_0 refusal bad msg: " (car (cdr p-q5)))) 1)
-      (t (print (cat "[PASS] gguf negatives: 12 adversarial parser/packer cases rejected; Q5_0 msg='" (cat (car (cdr p-q5)) "'")))
+      (t (print (cat "[PASS] gguf negatives: 13 adversarial parser/packer cases rejected; Q5_0 msg='" (cat (car (cdr p-q5)) "'")))
          0))))
 
 ;; Build `n` dummy strings.
@@ -393,8 +458,106 @@
 (def- sum-mp-bufs ((pkg str) (off i64) (rem i64) (acc i64)) -> i64
   (if (fx<= rem 0) acc (sum-mp-bufs pkg (fx+ off 32) (fx- rem 1) (fx+ acc (ad/u64-at pkg (fx+ off 16))))))
 
+;; Encode dims list as little-endian u64s.
+(def- enc-sparse-dims ((ds (list i64)) (acc (list str))) -> str
+  (if (null ds) (bytes-concat (reverse acc)) (enc-sparse-dims (cdr ds) (cons (ad/le64 (car ds)) acc))))
+
+;; Encode one GGUF tensor descriptor at relative offset `roff` (for sparse large-file streaming test).
+(def- enc-sparse-desc ((nm str) (dims (list i64)) (dt i64) (roff i64)) -> str
+  (bytes-concat (list (ad/le64 (len nm)) nm (ad/le32 (len dims)) (enc-sparse-dims dims nil)
+                      (ad/le32 dt) (ad/le64 roff))))
+
+;; Build a sparse on-disk 1-layer GGUF with a 73.8 MiB token_embd.weight (> 64 MiB Alien string cap!)
+;; and an 18.8 MiB split gate+up (> 16 MiB tiled Layout-1 threshold!), stream-pack via `pio/pack-gguf-file`,
+;; and verify same-path/dir refusal & zero leftover temp files.
+(def- test-large-sparse-stream ((dir str)) -> i64 (!io !fs !fs-ro)
+  (let* ((emb 1024) (ffn 16384) (heads 8) (kvh 4) (hd 128) (vocab 128256)
+         (gpath (cat dir "/sparse_big.gguf"))
+         (opath (cat dir "/sparse_big.ampk"))
+         (toks (append (make-llama3-tokens 0 nil) (make-big-toks 258 vocab nil)))
+         (tt (append (make-llama3-tok-types 0 nil) (make-big-tt 258 vocab nil)))
+         (kvs (list (kv-str "general.architecture" "llama")
+                    (kv-u32 "llama.block_count" 1)
+                    (kv-u32 "llama.embedding_length" emb)
+                    (kv-u32 "llama.feed_forward_length" ffn)
+                    (kv-u32 "llama.attention.head_count" heads)
+                    (kv-u32 "llama.attention.head_count_kv" kvh)
+                    (kv-u32 "llama.context_length" 131072)
+                    (kv-u32 "llama.attention.key_length" hd)
+                    (kv-str "tokenizer.ggml.model" "gpt2")
+                    (kv-sarr "tokenizer.ggml.tokens" toks)
+                    (kv-iarr "tokenizer.ggml.token_type" tt)))
+         (specs (list (list "token_embd.weight" (list emb vocab) 2)
+                      (list "output_norm.weight" (list emb) 0)
+                      (list "blk.0.attn_norm.weight" (list emb) 0)
+                      (list "blk.0.attn_q.weight" (list emb emb) 2)
+                      (list "blk.0.attn_k.weight" (list emb (fx* kvh hd)) 2)
+                      (list "blk.0.attn_v.weight" (list emb (fx* kvh hd)) 2)
+                      (list "blk.0.attn_output.weight" (list emb emb) 2)
+                      (list "blk.0.ffn_norm.weight" (list emb) 0)
+                      (list "blk.0.ffn_gate.weight" (list emb ffn) 2)
+                      (list "blk.0.ffn_up.weight" (list emb ffn) 2)
+                      (list "blk.0.ffn_down.weight" (list ffn emb) 2)))
+         (td (lay-sparse-descs specs 0 nil))
+         (kv-b (sub (gs/gguf-write-v3 kvs nil) 24 (len (gs/gguf-write-v3 kvs nil))))
+         ;; Strip 32-byte alignment padding at end of empty-tensor write-v3: encode directly using exact kv bytes!
+         (hdr0 (bytes-concat (list "GGUF" (ad/le32 3) (ad/le64 (len specs)) (ad/le64 (len kvs)))))
+         (kv-end (find-kv-end kvs))
+         (hdr (bytes-concat (list hdr0 kv-end (car td))))
+         (doff (ad/align-up (len hdr) 32))
+         (total-sz (fx+ doff (cdr td)))
+         (fd (fd-open gpath 85 420)))
+    (if (fx< fd 0)
+      (progn (print-err "[FAIL] sparse big GGUF open failed") 1)
+      (let* ((_w (fd-pwrite fd hdr 0))
+             (_t (fd-ftruncate fd total-sz))
+             (_c (fd-close fd))
+             (r-same (pio/pack-gguf-file gpath gpath t 1 8 2 64))
+             (r-dir (pio/pack-gguf-file dir opath t 1 8 2 64))
+             (r-ok (pio/pack-gguf-file gpath opath t 1 8 2 64))
+             (ofd (if (car r-ok) (fd-open opath 64 0) -1))
+             (osz (if (fx>= ofd 0) (fd-size ofd) -1))
+             (p1152 (if (fx>= ofd 0) (fd-pread ofd 1152 0) ""))
+             (_oc (if (fx>= ofd 0) (fd-close ofd) 0))
+             (vpref (if (fx= (len p1152) 1152) (ac/check-prefix p1152 osz nil) (ac/v-bad 1 0)))
+             (tmp-left (sh/exists-p (cat opath ".ampk.tmp.0"))))
+        (cond
+          ((or (car r-same) (car r-dir) tmp-left)
+           (print-err "[FAIL] sparse big stream safety (same-path/dir/temp cleanup) failed") 1)
+          ((or (not (car r-ok)) (not (ac/v-ok-p vpref)))
+           (print-err (cat "[FAIL] sparse >64 MiB tensor stream pack failed: " (cdr r-ok))) 1)
+          (t (print (cat "[PASS] bounded-tile >64 MiB stream: 73.8 MiB embd (128256 vocab) + 18.8 MiB tiled Layout-1 gate+up streamed via fd-pread/fd-pwrite -> "
+                         (cat (str osz) " B valid AMPK; same-path/dir refused & 0 temp files left")))
+             0))))))
+
+;; Build remaining synthetic GPT-2 ordinary tokens `"a"` repeated (length <= 4) for 128,256 vocab.
+(def- make-big-toks ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc) (make-big-toks (fx+ i 1) n (cons "a" acc))))
+
+;; Build remaining NORMAL(1) token_type entries.
+(def- make-big-tt ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (make-big-tt (fx+ i 1) n (cons 1 acc))))
+
+;; Extract exact KV section bytes (unpadded) by writing an unaligned 1-byte-aligned empty GGUF.
+(def- find-kv-end ((kvs (list gs/GgufKv))) -> str
+  (let* ((kvs1 (cons (kv-u32 "general.alignment" 1) kvs))
+         (raw (gs/gguf-write-v3 kvs1 nil))
+         (full (sub raw 24 (len raw)))
+         (al-raw (gs/gguf-write-v3 (list (kv-u32 "general.alignment" 1)) nil))
+         (al-len (fx- (len al-raw) 24)))
+    (sub full al-len (len full))))
+
+;; Lay out sparse tensor descriptors at 32-byte alignment; returns (tdir-bytes . total-data-bytes).
+(def- lay-sparse-descs ((specs (list (list any))) (off i64) (acc (list str))) -> (pair str i64)
+  (if (null specs)
+    (cons (bytes-concat (reverse acc)) off)
+    (let* ((s0 (car specs)) (nm (car s0)) (dims (cadr s0)) (dt (car (cdr (cdr s0))))
+           (aoff (ad/align-up off 32))
+           (nb (gs/gguf-tensor-bytes dt dims)))
+      (lay-sparse-descs (cdr specs) (fx+ aoff nb) (cons (enc-sparse-desc nm dims dt aoff) acc)))))
+
 ;; Build isolated libampk.a + runtime_harness + native Alien rt_ffi_e2e and verify full bit-exact parity.
-(def- test-e2e-native ((dir str) (p0 str) (p1 str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+(def- test-e2e-native ((dir str) (p0 str) (p1 str) (plong str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let ((mk (sh/sys-which "make")) (cc (sh/sys-which "cc")))
     (cond
       ((null mk) (print "[SKIP] packer native E2E: make not found") (cons 0 1))
@@ -407,6 +570,7 @@
                 (eb0 (if (fx= (at hc 0) 0) (sh/exec-cmd (list hbin "e2e" p0 "2" "0" "path") "") (vec 1 "" "cc fail")))
                 (eb1 (if (fx= (at hc 0) 0) (sh/exec-cmd (list hbin "e2e" p1 "2" "0" "path") "") (vec 1 "" "cc fail")))
                 (ffir (if (fx= (at hc 0) 0) (sh/exec-cmd (list hbin "ffi" p1) "") (vec 1 "" "cc fail")))
+                (flong (if (fx= (at hc 0) 0) (sh/exec-cmd (list hbin "ffi-long" plong) "") (vec 1 "" "cc fail")))
                 (h0 (extract-field (at eb0 1) "hash=")) (h1 (extract-field (at eb1 1) "hash="))
                 (k0 (extract-field (at eb0 1) "kv=")) (k1 (extract-field (at eb1 1) "kv="))
                 (d0 (extract-field (at eb0 1) "dec=")) (d1 (extract-field (at eb1 1) "dec="))
@@ -428,12 +592,14 @@
                   (not (equal h0 h1)) (not (equal k0 k1)) (not (equal d0 d1)) (not (equal a0 a1)))
               (print-err (cat "[FAIL] layout0 vs layout1 parity failed: e0=" (cat (at eb0 2) (cat " e1=" (cat (at eb1 2) (cat " o0=" (cat (at eb0 1) (at eb1 1)))))))) (cons 1 0))
              ((not (fx= (at ffir 0) 0)) (print-err (cat "[FAIL] C harness ffi check: " (at ffir 2))) (cons 1 0))
+             ((not (fx= (at flong 0) 0)) (print-err (cat "[FAIL] C harness ffi-long check: " (at flong 2))) (cons 1 0))
              ((or (not (fx= (at al 0) 0)) (not (fx= (at ar 0) 0))
                   (not (equal ah h1)) (not (equal ad d1)) (not (equal aa a1)))
               (print-err (cat "[FAIL] ml_mobile.rt Alien FFI E2E mismatch vs C: " (cat (at ar 1) (at ar 2)))) (cons 1 0))
              (t (print (cat "[PASS] real-layout Llama 3.2 layout0 == layout1 parity: hash=" (cat h0
                             (cat " kv=" (cat k0 (cat " dec=" (cat d0 (cat " after=" a0))))))))
                 (print (s/trim (at ffir 1)))
+                (print (s/trim (at flong 1)))
                 (print (cat "[PASS] ml_mobile.rt Alien FFI E2E: " (cat (s/trim (at ar 1)) " (hash, dec & after match C bit-for-bit)")))
                 (cons 0 0))))))))
 
@@ -451,6 +617,7 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((f1 (test-planner-numerics))
          (f2 (test-models-json))
+         (f2b (test-stream-xxh64))
          (f3 (test-gguf-negatives))
          (dir (sh/mktemp-dir "mlm-packer")))
     (if (null dir)
@@ -469,27 +636,30 @@
              (p0 (cat dir "/llama3_l0.ampk"))
              (p1 (cat dir "/llama3_l1.ampk"))
              (p1-stream (cat dir "/llama3_l1_stream.ampk"))
+             (p-long (cat dir "/llama3_1040.ampk"))
              (st-r (pio/pack-gguf-file gpath p1-stream t 1 8 2 80))
+             (st-long (pio/pack-gguf-file gpath p-long t 1 64 2 1040))
              (stream-bytes (if (and (car st-r) (sh/file-p p1-stream)) (read-file p1-stream) ""))
              (f-pk (cond
                      ((or (not (car pk0)) (not (car pk1)))
                       (print-err (cat "[FAIL] pack-gguf-llama: " (cat (cdr pk0) (cat " / " (cdr pk1))))) 1)
                      ((not (car pk-f32))
-                      (print-err (cat "[FAIL] mixed-F32 pack-gguf-llama: " (cdr pk-f32))) 1)
-                     ((not (car st-r))
-                      (print-err (cat "[FAIL] fd-pread streaming pack-gguf-file: " (cdr st-r))) 1)
+                      (print-err (cat "[FAIL] mixed-F32 (incl. attn_output) pack-gguf-llama: " (cdr pk-f32))) 1)
+                     ((or (not (car st-r)) (not (car st-long)))
+                      (print-err (cat "[FAIL] fd-pread streaming pack-gguf-file: " (cat (cdr st-r) (cat " / " (cdr st-long))))) 1)
                      ((not (equal stream-bytes (cdr pk1)))
                       (print-err "[FAIL] fd-pread pack-gguf-file output != in-memory pack-gguf-llama bytes") 1)
                      ((not (check-packed-slab-reuse (cdr pk1)))
                       (print-err "[FAIL] packed 2-layer Llama static slab did not reuse transient buffers") 1)
                      (t (write-file p0 (cdr pk0))
                         (write-file p1 (cdr pk1))
-                        (print (cat "[PASS] real-layout Llama 3.2 pack + fd-pread stream: split gate+up, tied embd, rope_freqs, GPT-2 BPE+specials, BF16+F16 norms, F32-proj valid, slab reuse verified, fd-pread stream == in-memory byte-for-byte ("
+                        (print (cat "[PASS] real-layout Llama 3.2 pack + fd-pread stream: split gate+up, tied embd, rope_freqs, GPT-2 BPE+specials, BF16+F16 norms, F32-qkv+o valid, slab reuse verified, fd-pread stream == in-memory byte-for-byte ("
                                     (cat (str (len (cdr pk1))) " B)")))
                         0)))
-             (r-e2e (if (fx= f-pk 0) (test-e2e-native dir p0 p1-stream) (cons 0 0)))
+             (f-big (test-large-sparse-stream dir))
+             (r-e2e (if (fx= f-pk 0) (test-e2e-native dir p0 p1-stream p-long) (cons 0 0)))
              (r-sz (test-size-report))
-             (fails (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f-pk) (fx+ (car r-e2e) (car r-sz)))))
+             (fails (fx+ (fx+ (fx+ f1 f2) (fx+ f2b f3)) (fx+ (fx+ f-pk f-big) (fx+ (car r-e2e) (car r-sz)))))
              (skips (fx+ (cdr r-e2e) (cdr r-sz))))
         (sh/rm-rf dir)
         (cond

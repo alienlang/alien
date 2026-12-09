@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "ampk.h"
+#include "ampk_fenv.h"
 #include "ampk_kernels.h"
 #include "ampk_math.h"
 #include "ampk_rt_internal.h"
@@ -310,7 +311,9 @@ static int cmd_e2e(const char *pkg_path, int threads, int wmode, const char *ope
     }
     int32_t vocab = 0;
     const float *lg = ampk_logits(m, &vocab);
-    if (!lg || vocab < 256) { fprintf(stderr, "[FAIL] ampk_logits failed\n"); ampk_close(m); free(raw); return 1; }
+    if (!lg || (uint32_t)vocab != ampk_meta32(&m->pi, AMPK_M_VOCAB)) {
+        fprintf(stderr, "[FAIL] ampk_logits failed\n"); ampk_close(m); free(raw); return 1;
+    }
     uint64_t h_prefill = hash_f32_bits(lg, vocab);
     uint64_t h_kv_pre = ampk_test_model_kv_hash(m);
 
@@ -841,10 +844,25 @@ static int cmd_ffi(const char *path) {
     if (ampk_ffi_append(0, 1) >= 0 || ampk_ffi_close(0) >= 0 || ampk_ffi_logit_bits(0, 0) >= 0) {
         fprintf(stderr, "[FAIL] ffi handle 0 accepted\n"); return 1;
     }
+    /* sNaN in ampk_ffi_sample_bits must NOT touch MXCSR/FPCR before ampk_fenv_call! */
+    uint64_t fc0 = 0u, fs0 = 0u, fc1 = 0u, fs1 = 0u;
+    ampk_fenv_read(&fc0, &fs0);
+    if (ampk_ffi_sample_bits(0, 0x7f800001u, 0, 0x3f800000u, 0u, 0x3f800000u, 1u, 0u) >= 0) {
+        fprintf(stderr, "[FAIL] ffi sNaN handle 0 accepted\n"); return 1;
+    }
+    ampk_fenv_read(&fc1, &fs1);
+    if (fc0 != fc1 || fs0 != fs1) {
+        fprintf(stderr, "[FAIL] ffi sample_bits sNaN mutated FP env (%llx/%llx -> %llx/%llx)\n",
+                (unsigned long long)fc0, (unsigned long long)fs0, (unsigned long long)fc1, (unsigned long long)fs1);
+        return 1;
+    }
     int32_t h1 = ampk_ffi_open(path, 0u, 0u, 2u, 256ull * 1024ull * 1024ull, 1u);
     if (h1 <= 0) { fprintf(stderr, "[FAIL] ffi open1 failed (%d)\n", h1); return 1; }
-    /* Atomic prefill rejection: bad second token must not commit token 3. */
-    if (ampk_ffi_prefill_hex(h1, "000000037fffffff", 2) >= 0 || ampk_ffi_vocab(h1) != 0) {
+    /* Atomic prefill rejection: bad 2nd token, short hex, overlong hex must not commit partial state. */
+    if (ampk_ffi_prefill_hex(h1, "000000037fffffff", 2) >= 0 ||
+        ampk_ffi_prefill_hex(h1, "0000", 1) >= 0 ||
+        ampk_ffi_prefill_hex(h1, "00000003deadbeef00", 2) >= 0 ||
+        ampk_ffi_vocab(h1) != 0) {
         fprintf(stderr, "[FAIL] ffi atomic prefill committed partial state\n"); return 1;
     }
     if (ampk_ffi_prefill_hex(h1, "0000000300000007", 2) != 0 || ampk_ffi_vocab(h1) <= 0 || ampk_ffi_logit_bits(h1, 0) < 0) {
@@ -887,7 +905,47 @@ static int cmd_ffi(const char *path) {
         pthread_join(th, NULL);
         (void)ampk_ffi_close(hr);
     }
-    printf("[PASS] ffi handle-table: generation ABA, atomic prefill, error clearing, and 24-round concurrent close/append stress passed\n");
+    /* Single-transaction >1024-token prefill test when model supports eff_ctx >= 1025 (optional 2nd arg). */
+    printf("[PASS] ffi handle-table: generation ABA, atomic prefill, sNaN FP-env clean, error clearing, and 24-round concurrent close/append stress passed\n");
+    return 0;
+}
+
+static int cmd_ffi_long(const char *path) {
+    int32_t h = ampk_ffi_open(path, 0u, 0u, 2u, 256ull * 1024ull * 1024ull, 1u);
+    if (h <= 0) { fprintf(stderr, "[FAIL] ffi-long open failed (%d)\n", h); return 1; }
+    /* Build 1025-token hex string (crosses former 1024-chunk boundary!) with bad final token -> atomic 0 commit! */
+    char *hex = (char *)malloc(1025u * 8u + 1u);
+    if (!hex) { ampk_ffi_close(h); return 1; }
+    for (int i = 0; i < 1025; i++) snprintf(hex + i * 8, 9u, "%08x", (unsigned)((i * 13 + 1) % 256));
+    memcpy(hex + 1024 * 8, "7fffffff", 8u);
+    hex[1025 * 8] = '\0';
+    if (ampk_ffi_prefill_hex(h, hex, 1025) >= 0 || ampk_ffi_vocab(h) != 0) {
+        fprintf(stderr, "[FAIL] ffi-long bad 1025th token committed partial state\n");
+        free(hex); ampk_ffi_close(h); return 1;
+    }
+    /* Fix 1025th token and prefill all 1025 tokens in ONE single-transaction ampk_prefill_iter! */
+    memcpy(hex + 1024 * 8, "00000005", 8u);
+    if (ampk_ffi_prefill_hex(h, hex, 1025) != 0 || ampk_ffi_vocab(h) <= 0) {
+        fprintf(stderr, "[FAIL] ffi-long 1025-token prefill failed (%d)\n", ampk_ffi_last_err());
+        free(hex); ampk_ffi_close(h); return 1;
+    }
+    int64_t l0 = ampk_ffi_logit_bits(h, 0);
+    /* Verify reset(0) + two-part prefill(1024) + append(1) produces identical logit[0]! */
+    if (ampk_ffi_reset(h, 0) != 0) { free(hex); ampk_ffi_close(h); return 1; }
+    hex[1024 * 8] = '\0';
+    if (ampk_ffi_prefill_hex(h, hex, 1024) != 0 || ampk_ffi_append(h, 5) != 0) {
+        fprintf(stderr, "[FAIL] ffi-long 1024+1 comparison failed\n");
+        free(hex); ampk_ffi_close(h); return 1;
+    }
+    int64_t l1 = ampk_ffi_logit_bits(h, 0);
+    free(hex);
+    ampk_ffi_close(h);
+    if (l0 < 0 || l0 != l1) {
+        fprintf(stderr, "[FAIL] ffi-long 1025-token logit mismatch (%lld vs %lld)\n", (long long)l0, (long long)l1);
+        return 1;
+    }
+    printf("[PASS] ffi-long: single-transaction 1025-token prefill atomic + bit-exact with 1024+1 (logit0=%08llx)\n",
+           (unsigned long long)l0);
     return 0;
 }
 
@@ -902,5 +960,6 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "evidence") == 0 && argc == 3) return cmd_evidence(argv[2]);
     if (strcmp(argv[1], "negatives") == 0 && argc == 6) return cmd_negatives(argv[2], argv[3], argv[4], argv[5]);
     if (strcmp(argv[1], "ffi") == 0 && argc == 3) return cmd_ffi(argv[2]);
+    if (strcmp(argv[1], "ffi-long") == 0 && argc == 3) return cmd_ffi_long(argv[2]);
     return 2;
 }

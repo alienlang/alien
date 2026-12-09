@@ -1,7 +1,8 @@
 /* AMPK small-integer handle FFI shim for Alien's lib/ml_mobile/rt.aln (docs/ALIEN-ML-MOBILE-DESIGN.md,
  * Section 7.10). Encodes handles as `(generation << 7) | (slot + 1)` over a 64-slot table with
- * per-slot busy tracking so stale handles (ABA) and concurrent close/use on the same handle fail
- * closed with -AMPK_ERR_ARG (zero use-after-free, zero raw pointers exposed to Alien). Cold (-Os). */
+ * per-slot busy tracking and non-wrapping retired generations so stale handles (ABA) and concurrent
+ * close/use on the same handle fail closed with -AMPK_ERR_ARG (zero UAF, zero raw pointers).
+ * Note: freestanding/wasm32 builds omit pthreads and require single-threaded host access. Cold (-Os). */
 #define _DARWIN_C_SOURCE 1
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -39,6 +40,7 @@ typedef struct {
     ampk_model *model;
     uint32_t gen;
     uint32_t busy;
+    uint32_t retired;
 } ffi_slot;
 
 static ffi_slot g_slots[AMPK_FFI_MAX_HANDLES];
@@ -56,6 +58,35 @@ static int32_t ffi_record_msg(int rc, const char *msg) {
 
 static int32_t ffi_record_err(int rc, const ampk_err *e) {
     return ffi_record_msg(rc, (e && e->message) ? e->message : "");
+}
+
+/* Pure integer IEEE-754 binary32 -> binary64 widening (never executes FP instructions or touches MXCSR/FPCR). */
+static double ffi_f32_bits_to_f64_pure(uint32_t u) {
+    uint64_t sign = (uint64_t)(u >> 31) << 63;
+    uint32_t exp = (u >> 23) & 0xFFu;
+    uint32_t frac = u & 0x7FFFFFu;
+    uint64_t bits64 = 0u;
+    if (exp == 0u) {
+        if (frac == 0u) {
+            bits64 = sign;
+        } else {
+            uint32_t e = 1023u - 126u;
+            while ((frac & 0x800000u) == 0u) {
+                frac <<= 1;
+                e--;
+            }
+            frac &= 0x7FFFFFu;
+            bits64 = sign | ((uint64_t)e << 52) | ((uint64_t)frac << 29);
+        }
+    } else if (exp == 0xFFu) {
+        if (frac == 0u) bits64 = sign | (0x7FFull << 52);
+        else bits64 = sign | (0x7FFull << 52) | (1ull << 51) | ((uint64_t)frac << 29);
+    } else {
+        bits64 = sign | ((uint64_t)(exp + (1023u - 127u)) << 52) | ((uint64_t)frac << 29);
+    }
+    double d = 0.0;
+    AMPK_MEMCPY(&d, &bits64, sizeof(d));
+    return d;
 }
 
 /* Validate `(gen << 7) | (slot + 1)` and mark slot busy while the C call runs (prevents UAF & ABA). */
@@ -87,6 +118,7 @@ static void release_handle(int32_t slot) {
     FFI_UNLOCK();
 }
 
+int32_t ampk_ffi_set_arg_err(void) { return ffi_record_msg(AMPK_ERR_ARG, "argument out of range"); }
 int32_t ampk_ffi_last_err(void) { return g_last_err_code; }
 
 int32_t ampk_ffi_last_err_len(void) {
@@ -119,11 +151,10 @@ int32_t ampk_ffi_open(const char *path, uint32_t weights_mode, uint32_t max_ctx,
     FFI_LOCK();
     int32_t handle = 0;
     for (uint32_t i = 0u; i < AMPK_FFI_MAX_HANDLES; i++) {
-        if (!g_slots[i].model && g_slots[i].busy == 0u) {
-            uint32_t g = (g_slots[i].gen == 0u || g_slots[i].gen >= AMPK_FFI_GEN_MAX) ? 1u : (g_slots[i].gen + 1u);
-            g_slots[i].gen = g;
+        if (!g_slots[i].model && g_slots[i].busy == 0u && g_slots[i].retired == 0u) {
+            if (g_slots[i].gen == 0u) g_slots[i].gen = 1u;
             g_slots[i].model = m;
-            handle = (int32_t)((g << 7) | (i + 1u));
+            handle = (int32_t)((g_slots[i].gen << 7) | (i + 1u));
             break;
         }
     }
@@ -153,7 +184,8 @@ int32_t ampk_ffi_close(int32_t handle) {
     }
     ampk_model *m = s->model;
     s->model = NULL;
-    s->gen = (s->gen >= AMPK_FFI_GEN_MAX) ? 1u : (s->gen + 1u);
+    if (s->gen >= AMPK_FFI_GEN_MAX) s->retired = 1u;
+    else s->gen++;
     FFI_UNLOCK();
     ampk_close(m);
     ffi_clear_err();
@@ -178,41 +210,35 @@ static int parse_hex_u32(const char *p, uint32_t *out) {
     return 1;
 }
 
+static int hex_tok_iter(const void *ctx, uint32_t idx, int32_t *out) {
+    const char *hex = (const char *)ctx;
+    uint32_t v = 0u;
+    if (!parse_hex_u32(hex + 8u * (size_t)idx, &v) || v > 0x7FFFFFFFu) return 0;
+    *out = (int32_t)v;
+    return 1;
+}
+
+/* Single-transaction atomic prefill of arbitrary `count` tokens (1..131072) via ampk_prefill_iter:
+ * validates entire hex string + length + vocab upfront, runs terminal LOGITS only on the final chunk. */
 int32_t ampk_ffi_prefill_hex(int32_t handle, const char *hex, int32_t count) {
     if (!hex || count <= 0 || count > 131072) return ffi_record_msg(AMPK_ERR_ARG, "invalid prefill arguments");
     ampk_model *m = NULL;
     int32_t slot = 0;
     int32_t acq = acquire_handle(handle, &m, &slot);
     if (acq != AMPK_OK) return acq;
-    uint32_t vocab = ampk_meta32(&m->pi, AMPK_M_VOCAB);
-    if (m->state == AMPK_STATE_POISONED || (uint32_t)count > m->eff_ctx - m->committed_pos) {
-        release_handle(slot);
-        return ffi_record_msg(AMPK_ERR_ARG, "invalid prefill state or token count");
-    }
     for (int32_t i = 0; i < count; i++) {
         uint32_t tok = 0u;
-        if (!parse_hex_u32(hex + 8 * (size_t)i, &tok) || tok >= vocab) {
+        if (!parse_hex_u32(hex + 8 * (size_t)i, &tok)) {
             release_handle(slot);
-            return ffi_record_msg(AMPK_ERR_ARG, "invalid hex token or token id out of vocab range");
+            return ffi_record_msg(AMPK_ERR_ARG, "invalid hex token in prefill");
         }
     }
     if (hex[8 * (size_t)count] != '\0') {
         release_handle(slot);
         return ffi_record_msg(AMPK_ERR_ARG, "prefill hex length mismatch");
     }
-    int32_t buf[1024];
     ampk_err e = {0, NULL};
-    int rc = AMPK_OK;
-    for (int32_t done = 0; done < count && rc == AMPK_OK; ) {
-        int32_t chunk = (count - done > 1024) ? 1024 : (count - done);
-        for (int32_t i = 0; i < chunk; i++) {
-            uint32_t tok = 0u;
-            (void)parse_hex_u32(hex + 8 * (size_t)(done + i), &tok);
-            buf[i] = (int32_t)tok;
-        }
-        rc = ampk_prefill(m, buf, chunk, &e);
-        done += chunk;
-    }
+    int rc = ampk_prefill_iter(m, count, hex_tok_iter, hex, &e);
     release_handle(slot);
     if (rc != AMPK_OK) return ffi_record_err(rc, &e);
     ffi_clear_err();
@@ -258,26 +284,33 @@ int32_t ampk_ffi_decode(int32_t handle, double temp, int32_t top_k, double top_p
     return run_sample_or_decode(handle, &s, 1);
 }
 
-static float ffi_f32_from_bits(uint32_t u) {
-    float f = 0.0f;
-    AMPK_MEMCPY(&f, &u, sizeof(f));
-    return f;
+static int32_t run_sample_or_decode_bits(int32_t handle, uint32_t temp_b, int32_t top_k, uint32_t top_p_b,
+                                         uint32_t min_p_b, uint32_t rp_b, uint32_t seed_lo, uint32_t seed_hi,
+                                         int do_decode) {
+    ampk_model *m = NULL;
+    int32_t slot = 0;
+    int32_t acq = acquire_handle(handle, &m, &slot);
+    if (acq != AMPK_OK) return acq;
+    ampk_sampling s = {ffi_f32_bits_to_f64_pure(temp_b), top_k, ffi_f32_bits_to_f64_pure(top_p_b),
+                       ffi_f32_bits_to_f64_pure(min_p_b), ffi_f32_bits_to_f64_pure(rp_b),
+                       ((uint64_t)seed_hi << 32) | (uint64_t)seed_lo};
+    int32_t tok = -1;
+    ampk_err e = {0, NULL};
+    int rc = do_decode ? ampk_decode(m, &s, &tok, &e) : ampk_sample(m, &s, &tok, &e);
+    release_handle(slot);
+    if (rc != AMPK_OK) return ffi_record_err(rc, &e);
+    ffi_clear_err();
+    return tok;
 }
 
 int32_t ampk_ffi_sample_bits(int32_t handle, uint32_t temp_b, int32_t top_k, uint32_t top_p_b,
                              uint32_t min_p_b, uint32_t rp_b, uint32_t seed_lo, uint32_t seed_hi) {
-    ampk_sampling s = {(double)ffi_f32_from_bits(temp_b), top_k, (double)ffi_f32_from_bits(top_p_b),
-                       (double)ffi_f32_from_bits(min_p_b), (double)ffi_f32_from_bits(rp_b),
-                       ((uint64_t)seed_hi << 32) | (uint64_t)seed_lo};
-    return run_sample_or_decode(handle, &s, 0);
+    return run_sample_or_decode_bits(handle, temp_b, top_k, top_p_b, min_p_b, rp_b, seed_lo, seed_hi, 0);
 }
 
 int32_t ampk_ffi_decode_bits(int32_t handle, uint32_t temp_b, int32_t top_k, uint32_t top_p_b,
                              uint32_t min_p_b, uint32_t rp_b, uint32_t seed_lo, uint32_t seed_hi) {
-    ampk_sampling s = {(double)ffi_f32_from_bits(temp_b), top_k, (double)ffi_f32_from_bits(top_p_b),
-                       (double)ffi_f32_from_bits(min_p_b), (double)ffi_f32_from_bits(rp_b),
-                       ((uint64_t)seed_hi << 32) | (uint64_t)seed_lo};
-    return run_sample_or_decode(handle, &s, 1);
+    return run_sample_or_decode_bits(handle, temp_b, top_k, top_p_b, min_p_b, rp_b, seed_lo, seed_hi, 1);
 }
 
 int32_t ampk_ffi_reset(int32_t handle, int32_t keep_pos) {
