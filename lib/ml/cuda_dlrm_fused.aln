@@ -901,9 +901,20 @@
           (ins "mov.f32 %f0, 0.0") (ins "mov.f32 %f1, 0.0")
           (ins "mov.f32 %f2, 0.0") (ins "mov.f32 %f3, 0.0")
           (ins "mov.u32 %r28, %r21")
-          "L_K_LOOP:"
-          (ins "setp.ge.u32 %p7, %r28, %r82")
-          (ins "@%p7 bra L_K_DONE"))
+          (ins "shl.b32 %r46, %r37, 1")
+          (ins "setp.lt.u32 %p7, %r82, %r37")
+          (ins "@%p7 bra L_K_LOOP")
+          (ins "sub.u32 %r47, %r82, %r37")
+          "L_K_LOOP2:"
+          (ins "setp.ge.u32 %p7, %r28, %r47")
+          (ins "@%p7 bra L_K_LOOP"))
+        (emit-2x2-fma-step)
+        (emit-2x2-fma-step)
+        (list (ins "add.u32 %r28, %r28, %r46")
+              (ins "bra L_K_LOOP2")
+              "L_K_LOOP:"
+              (ins "setp.ge.u32 %p7, %r28, %r82")
+              (ins "@%p7 bra L_K_DONE"))
         (emit-2x2-fma-step)
         (list (ins "add.u32 %r28, %r28, %r37")
               (ins "bra L_K_LOOP")
