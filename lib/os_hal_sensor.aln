@@ -128,8 +128,7 @@
   ;; Push a little-endian u32 into sb.
   (def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf
     (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255))
-                                                              (fxand (fxshr v 8) 255))
-                                          (fxand (fxshr v 16) 255)) (fxand (fxshr v 24) 255)))
+      (fxand (fxshr v 8) 255)) (fxand (fxshr v 16) 255)) (fxand (fxshr v 24) 255)))
   ;; Push a little-endian u64 (52-bit non-negative) into sb.
   (def- push-u64-le ((sb !strbuf) (v i64)) -> !strbuf
     (push-u32-le (push-u32-le sb (fxand v 4294967295)) (fxand (fxshr v 32) 4294967295)))
@@ -153,20 +152,18 @@
   (struct CaptureTicket (power-epoch i64) (permit-gen i64) (qualified bool))
   ;; True iff every field of permit p lies inside its Appendix B.4 range.
   (def- permit-valid-p ((p SensorPermit)) -> bool
-    (and (natp (sensorpermit-seq p)) (natp (sensorpermit-boot-id p))
-         (natp (sensorpermit-sensor p)) (natp (sensorpermit-sess-id p))
-         (natp (sensorpermit-sess-epoch p)) (natp (sensorpermit-power-epoch p))
+    (and (natp (sensorpermit-seq p)) (natp (sensorpermit-boot-id p)) (natp (sensorpermit-sensor p))
+         (natp (sensorpermit-sess-id p)) (natp (sensorpermit-sess-epoch p)) (natp (sensorpermit-power-epoch p))
          (natp (sensorpermit-display-epoch p)) (natp (sensorpermit-expires-ms p))))
   ;; Encode SensorPermit p into its canonical 72-byte AOSCP1 little-endian layout.
   (def sensor-permit-encode ((p SensorPermit)) -> (res/Result str str)
     (if (not (permit-valid-p p)) (res/Err "ERR_ARG")
-      (res/Ok (strbuf-to-str
-                (push-u64-le (push-u64-le (push-u64-le (push-u64-le
-                  (push-u64-le (push-u64-le (push-u64-le (push-u64-le
-                    (push-u32-le (strbuf-push-str! (strbuf-new 72) (AOSCP1-MAGIC)) (AOSCP1-VERSION))
-                    (sensorpermit-seq p)) (sensorpermit-boot-id p)) (sensorpermit-sensor p))
-                  (sensorpermit-sess-id p)) (sensorpermit-sess-epoch p)) (sensorpermit-power-epoch p))
-                (sensorpermit-display-epoch p)) (sensorpermit-expires-ms p))))))
+      (res/Ok (strbuf-to-str (push-u64-le (push-u64-le (push-u64-le (push-u64-le
+        (push-u64-le (push-u64-le (push-u64-le (push-u64-le
+          (push-u32-le (strbuf-push-str! (strbuf-new 72) (AOSCP1-MAGIC)) (AOSCP1-VERSION))
+          (sensorpermit-seq p)) (sensorpermit-boot-id p)) (sensorpermit-sensor p)) (sensorpermit-sess-id p))
+        (sensorpermit-sess-epoch p)) (sensorpermit-power-epoch p)) (sensorpermit-display-epoch p))
+        (sensorpermit-expires-ms p))))))
   ;; Decode a canonical AOSCP1 page buffer (at least 72 bytes); rejects bad magic, version or overflow.
   (def sensor-permit-decode ((buf str)) -> (res/Result SensorPermit str)
     (if (fx< (len buf) (AOSCP1-HEADER-SIZE)) (res/Err "ERR_CORRUPT")
@@ -278,14 +275,16 @@
            (sensorkernelstate-with-permit-gen
              (sensorkernelstate-with-permit (sensorkernelstate-with-permit-slot st sl1) p1) g1) t "" nil)))
       ((res/Err e) (make-sensorstepres st nil e nil))))
-  ;; Publish a renewed permit into the AOSCP1 slot under PermitLock (bumps permit-gen when expires_ms == 0).
-  (def sensor-update-permit ((st SensorKernelState) (expires-ms i64)) -> SensorStepRes
-    (let ((p1 (sensorpermit-with-expires-ms
-                (sensorpermit-with-power-epoch (sensorkernelstate-permit st) (sensorkernelstate-power-epoch st))
-                expires-ms)))
-      (publish-st-permit st p1 (fx= expires-ms 0))))
+  ;; Publish a renewed permit into AOSCP1 under PermitLock; bumps permit-gen on revocation (expires_ms == 0)
+  ;; or when the previous permit already expired (prev_expires_ms > 0 && now_ms >= prev_expires_ms).
+  (def sensor-update-permit ((st SensorKernelState) (expires-ms i64) (now-ms i64)) -> SensorStepRes
+    (let* ((p0 (sensorkernelstate-permit st)) (prev-exp (sensorpermit-expires-ms p0))
+           (was-exp (and (fx> prev-exp 0) (fx>= now-ms prev-exp)))
+           (p1 (sensorpermit-with-expires-ms
+                 (sensorpermit-with-power-epoch p0 (sensorkernelstate-power-epoch st)) expires-ms)))
+      (publish-st-permit st p1 (or (fx= expires-ms 0) was-exp))))
   ;; Synchronously revoke the sensor's AOSCP1 permit (expires_ms = 0) and bump permit-gen under PermitLock.
-  (def sensor-revoke-permit ((st SensorKernelState)) -> SensorStepRes (sensor-update-permit st 0))
+  (def sensor-revoke-permit ((st SensorKernelState)) -> SensorStepRes (sensor-update-permit st 0 0))
   ;; Update sess_epoch and display_epoch, synchronously revoking (expires_ms = 0, bumping permit-gen) on change.
   (def sensor-bump-epochs ((st SensorKernelState) (new-sess-ep i64) (new-disp-ep i64)) -> SensorStepRes
     (let* ((p (sensorkernelstate-permit st))
@@ -312,7 +311,8 @@
                    (sensorkernelstate-with-led-lit (sensorkernelstate-with-pending-cmd-on
                      (sensorkernelstate-with-pending-cmd-id (sensorkernelstate-with-last-cmd-id st cmd-id) cmd-id) on)
                      (if on t (sensorkernelstate-led-lit st)))
-                   (if on pwr (if (fx= pwr (PWR-OFF)) (PWR-OFF) (PWR-STOPPING)))) 0) t "" nil)))))
+                   (if on pwr (if (fx= pwr (PWR-OFF)) (PWR-OFF) (PWR-STOPPING))))
+                   (if on 0 (sensorkernelstate-pending-off-cause st))) t "" nil)))))
   ;; Accept one power command acknowledgment exactly once for the currently outstanding cmd_id;
   ;; when confirming an autonomous off (cause > 0), emits ONE PowerLost with that cause.
   (def sensor-handle-power-ack ((st SensorKernelState) (boot-id i64) (att i64) (sess-id i64)
@@ -372,7 +372,10 @@
              (make-sensorstepres st1 (sensorstepres-ok rev) (sensorstepres-code rev) nil))
             ((and (fx= (sensorkernelstate-pwr-state st1) (PWR-STOPPING))
                   (fx> (sensorkernelstate-pending-cmd-id st1) 0) (not (sensorkernelstate-pending-cmd-on st1)))
-             (make-sensorstepres st1 t "" t))
+             (make-sensorstepres
+               (sensorkernelstate-with-pending-off-cause st1
+                 (if (fx> (sensorkernelstate-pending-off-cause st1) 0) (sensorkernelstate-pending-off-cause st1) cause))
+               t "" t))
             (t (let ((off-id (fx+ (sensorkernelstate-last-cmd-id st1) 1)))
                  (make-sensorstepres
                    (sensorkernelstate-with-pending-off-cause (sensorkernelstate-with-pwr-state
