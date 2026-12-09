@@ -120,7 +120,7 @@
            (ct (const-truth test)))
       (cond
         ((eq ct 'false) (const-cond (cdr clauses)))
-        ((eq ct 'true) (const-seq body))
+        ((eq ct 'true) (if (null body) 'true (const-seq body)))
         (t 'unknown)))))
 
 ;; Evaluates constant boolean truth of an S-expression: 'true, 'false, or 'unknown.
@@ -298,6 +298,30 @@
         ((eq ct 'false) (count-live-calls-in-cond (cdr clauses) callee (fx+ acc tc)))
         ((eq ct 'true) (fx+ acc (fx+ tc (count-live-calls-in-seq body callee))))
         (t (count-live-calls-in-cond (cdr clauses) callee (fx+ acc (fx+ tc (count-live-calls-in-seq body callee)))))))))
+
+;; True iff AST e contains a reachable (bind ((v0 _) (v1 _) (v2 _) (v3 _)) (callee ...)) with exact positional var order.
+(def- live-bind4-order? ((e any) (callee str) (v0 str) (v1 str) (v2 str) (v3 str)) -> bool
+  (if (not (pairp e))
+    nil
+    (let ((hd (car e)) (tl (cdr e)))
+      (cond
+        ((and (stringp hd) (equal hd "bind") (fx>= (len tl) 2) (pairp (car tl)) (pairp (nth 1 tl))
+              (stringp (car (nth 1 tl))) (equal (car (nth 1 tl)) callee)
+              (fx= (len (car tl)) 4)
+              (equal (bind-name (nth 0 (car tl))) v0)
+              (equal (bind-name (nth 1 (car tl))) v1)
+              (equal (bind-name (nth 2 (car tl))) v2)
+              (equal (bind-name (nth 3 (car tl))) v3))
+         t)
+        ((and (stringp hd) (equal hd "if"))
+         (let* ((ct (const-truth (car tl)))
+                (t-br (if (pairp (cdr tl)) (car (cdr tl)) nil))
+                (e-br (if (and (pairp (cdr tl)) (pairp (cdr (cdr tl)))) (car (cdr (cdr tl))) nil)))
+           (cond
+             ((eq ct 'true) (live-bind4-order? t-br callee v0 v1 v2 v3))
+             ((eq ct 'false) (live-bind4-order? e-br callee v0 v1 v2 v3))
+             (t (or (live-bind4-order? t-br callee v0 v1 v2 v3) (live-bind4-order? e-br callee v0 v1 v2 v3))))))
+        (t (or (live-bind4-order? hd callee v0 v1 v2 v3) (live-bind4-order? tl callee v0 v1 v2 v3)))))))
 
 ;; True iff AST e represents a live store (i32-vec-set _ dst-expr (callee ...)) whose destination and call args match exact patterns.
 (def- store-matches-lane? ((e any) (dst-pat any) (callee str) (a0-pat any) (a1-pat any)) -> bool
@@ -732,7 +756,8 @@
                                           (list "fxshr" "p1" "24"))))
              (list "media_resize:h-area-ch!" (live-call-in-expr? f-ha "mg/area-h-q8"))
              (list "media_resize:h-area-row4!:lanes4"
-                   (and (live-lane-store? f-ha4 "ho" "mg/area-h-q8" "s0" "")
+                   (and (live-bind4-order? f-ha4 "area-h-sum4" "s0" "s1" "s2" "s3")
+                        (live-lane-store? f-ha4 "ho" "mg/area-h-q8" "s0" "")
                         (live-lane-store? f-ha4 (list "fx+" "ho" "1") "mg/area-h-q8" "s1" "")
                         (live-lane-store? f-ha4 (list "fx+" "ho" "2") "mg/area-h-q8" "s2" "")
                         (live-lane-store? f-ha4 (list "fx+" "ho" "3") "mg/area-h-q8" "s3" "")))
@@ -846,6 +871,13 @@
              ;; 16) Disabling RGBA dispatch via wrapped constant (if t nil (fx= ch 4))
              (mz-wrap (replace-once mz "(if (fx= ch 4)" "(if (if t nil (fx= ch 4))"))
              (miss16 (check-all-caller-links pf pu pn im mf mr my ml mz-wrap))
+             ;; 17) Swapping s0 and s1 positional bind variables in h-area-row4!
+             (mz-swap (replace-once mz "(bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64))"
+                                       "(bind ((s1 i64) (s0 i64) (s2 i64) (s3 i64))"))
+             (miss17 (check-all-caller-links pf pu pn im mf mr my ml mz-swap))
+             ;; 18) Disabling RGBA dispatch via bodyless (not (cond (t)))
+             (mz-bc (replace-once mz "(if (fx= ch 4)" "(if (not (cond (t)))"))
+             (miss18 (check-all-caller-links pf pu pn im mf mr my ml mz-bc))
              (_ (sh/rm-rf tmp)))
         (cond
           ((fx= (at r1 0) 0) (progn (print-err "[FAIL] media proof self-test: import Std spoof was accepted") 1))
@@ -864,7 +896,9 @@
           ((null miss14) (progn (print-err "[FAIL] media proof self-test: unreachable (if nil ...) RGBA dispatch was accepted") 1))
           ((null miss15) (progn (print-err "[FAIL] media proof self-test: unreachable v-bilin-row! tail cond clause was accepted") 1))
           ((null miss16) (progn (print-err "[FAIL] media proof self-test: wrapped (if t nil ...) RGBA dispatch was accepted") 1))
-          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=16") 0)))))))
+          ((null miss17) (progn (print-err "[FAIL] media proof self-test: swapped s0/s1 bind in h-area-row4! was accepted") 1))
+          ((null miss18) (progn (print-err "[FAIL] media proof self-test: bodyless (not (cond (t))) RGBA dispatch was accepted") 1))
+          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=18") 0)))))))
 
 ;; Verifies extraction parity, run_verify.aln static/contract/import gate, and structural caller drift checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
