@@ -948,9 +948,9 @@
          (ta (get fx "ta"))
          (tb (get fx "tb"))
          (r0 (xa-be-wasm-op (nth 0 args) 126 nil fx mc acc))
-         (a0 (xa-obj-wasm-local-set ta (if (and unsigned zm) (cons 131 (xa-obj-wasm-i64-const zm (car r0))) (car r0))))
+         (a0 (xa-obj-wasm-local-set ta (xa-be-wasm-divrem-norm unsigned dt zm (car r0))))
          (r1 (xa-be-wasm-op (nth 1 args) 126 nil fx (cdr r0) a0))
-         (a1 (xa-obj-wasm-local-set tb (if (and unsigned zm) (cons 131 (xa-obj-wasm-i64-const zm (car r1))) (car r1))))
+         (a1 (xa-obj-wasm-local-set tb (xa-be-wasm-divrem-norm unsigned dt zm (car r1))))
          (a2 (xa-be-wasm-asm a1
                (lget tb) (op 80) (if 64)
                (call (nth 0 (xa-be-wasm-fn-info "rt_div_zero" mc)))
