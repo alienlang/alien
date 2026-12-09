@@ -93,7 +93,7 @@
       (9
        (let ((tgt (nth 1 ins)))
          (if (or groot (not (stringp tgt)) (fx>= (string-find tgt "arena" 0) 0)) 'use nil)))
-      ((54 55 59) 'use)
+      ((54 55 59 243 244) 'use)
       (else nil))))
 
 ;; True when the `pause` at index `i` is the unreachable tail of a noreturn trap call (any other `pause`, such as a
