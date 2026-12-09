@@ -2,6 +2,7 @@
  * Alien-S leaves program the devices, virtqueues and IOAPIC; this glue owns the one-request-per-queue state,
  * wakes domains blocked in SYS_IRQ_WAIT and completes kernel ELF reads without busy polling. */
 #include "kernel.h"
+#include "capstone_ipc.h"
 
 #define VBLK ((void *)(uintptr_t)G_VBLK_MMIO)
 #define VNET ((void *)(uintptr_t)G_VNET_MMIO)
@@ -39,6 +40,16 @@ static volatile u64 blk_closed_gen, blk_owner_gen;
 static volatile int dma_quarantined;
 static int blk_saw_needs_reset;
 static int blk_saw_cfg_irq;
+
+/* ---- Capstone Wave-2 GPU & Input kernel state ---- */
+static volatile u32 gpu_busy_flag;
+static volatile int display_quarantined;
+static volatile u32 inp_lock;
+static struct cap_inp_event inp_ring[32];
+static u32 inp_head, inp_tail;
+static u64 g_inp_seq, g_inp_overflow;
+static volatile int inp_waiter_slot = -1;
+static int inp_cap_armed;
 
 static void pin_mask(unsigned which, int masked) {
     u64 rf = spin_lock_irqsave(&io_lock);
@@ -92,6 +103,35 @@ void dev_irq(unsigned which) {
     }
     if (which == 3) {
         if (isr != 0) __atomic_store_n(&inp_kdone, 1, __ATOMIC_RELEASE);
+        if (capstone_mode && inp_cap_armed) {
+            int wake_slot = -1;
+            for (unsigned iter = 0; iter < 64 && vinp_poll_event(INPQ, VQ_LEN) == 1; ++iter) {
+                const u8 *evt = (const u8 *)(uintptr_t)G_DMA_INP_EVT;
+                u16 ty = (u16)(evt[0] | ((u16)evt[1] << 8));
+                u16 co = (u16)(evt[2] | ((u16)evt[3] << 8));
+                u32 va = g32(evt, 4);
+                u64 t_us = clock_ns() / 1000ull;
+                u64 rf = spin_lock_irqsave(&inp_lock);
+                u64 seq = ++g_inp_seq;
+                u32 used = (inp_tail - inp_head) & 0xffffffffu;
+                if (used < 32u) {
+                    struct cap_inp_event *slot = &inp_ring[inp_tail & 31u];
+                    slot->type = ty;
+                    slot->code = co;
+                    slot->value = va;
+                    slot->t_us = t_us;
+                    slot->in_seq = seq;
+                    slot->overflow_cnt = g_inp_overflow;
+                    inp_tail++;
+                } else {
+                    g_inp_overflow++;
+                }
+                if (inp_waiter_slot >= 0) wake_slot = inp_waiter_slot;
+                spin_unlock_irqrestore(&inp_lock, rf);
+                if (vinp_post_event(INPQ, VQ_LEN, (i64)G_DMA_INP_EVT) == 0) vdev_notify(VINP, VDEV_LEN, 0);
+            }
+            if (wake_slot >= 0) capstone_inp_wake_slot((unsigned)wake_slot);
+        }
         lapic_eoi(LAPIC, LAPIC_LEN);
         return;
     }
@@ -728,4 +768,276 @@ void capstone_blk_clear_owner(unsigned d) {
         pin_mask(0, 1);
     }
     spin_unlock_irqrestore(&frame_lock, rf);
+}
+
+/* ---- Capstone Wave-2 VirtIO-GPU 2D & VirtIO-Input kernel subsystems ---- */
+int capstone_display_quarantined(void) {
+    return __atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE);
+}
+
+static int gpu_lock_acquire(u64 timeout_ms) {
+    u64 t0 = rdtsc(), lim = timeout_ms * tsc_khz;
+    for (;;) {
+        if (__atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) return 0;
+        if (__atomic_exchange_n(&gpu_busy_flag, 1u, __ATOMIC_ACQUIRE) == 0u) {
+            if (__atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&gpu_busy_flag, 0u, __ATOMIC_RELEASE);
+                return 0;
+            }
+            return 1;
+        }
+        if (rdtsc() - t0 > lim) return 0;
+        u64 rf = irq_save_disable();
+        __asm__ volatile("sti; pause; cli" ::: "memory");
+        irq_restore(rf);
+    }
+}
+
+static void gpu_lock_release(void) {
+    __atomic_store_n(&gpu_busy_flag, 0u, __ATOMIC_RELEASE);
+}
+
+static i64 gpu_cmd_sync_cap(u32 cmd_len, u32 resp_len, u64 timeout_ms) {
+    if (__atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) return AOS_EIO;
+    u64 rf = irq_save_disable();
+    __atomic_store_n(&gpu_kdone, 0, __ATOMIC_RELEASE);
+    if (vgpu_submit_cmd(GPUQ, VQ_LEN, (i64)G_DMA_GPU_CMD, (i64)cmd_len, (i64)G_DMA_GPU_RESP, (i64)resp_len) != 0) {
+        irq_restore(rf);
+        return AOS_EIO;
+    }
+    vdev_notify(VGPU, VDEV_LEN, 0);
+    u64 t0 = rdtsc(), lim = timeout_ms * tsc_khz;
+    while (!__atomic_load_n(&gpu_kdone, __ATOMIC_ACQUIRE)) {
+        if (rdtsc() - t0 > lim) {
+            __atomic_store_n(&display_quarantined, 1, __ATOMIC_RELEASE);
+            irq_restore(rf);
+            return AOS_EIO;
+        }
+        __asm__ volatile("sti; pause; cli" ::: "memory");
+    }
+    i64 r = vgpu_poll_resp(GPUQ, VQ_LEN);
+    irq_restore(rf);
+    if (r <= 0) return AOS_EIO;
+    return (i64)g32((const u8 *)(uintptr_t)G_DMA_GPU_RESP, 0);
+}
+
+int capstone_gpu_boot_init(void) {
+    if (!gpu_up) return 0;
+    u8 *cmd = (u8 *)(uintptr_t)G_DMA_GPU_CMD;
+    u8 *resp = (u8 *)(uintptr_t)G_DMA_GPU_RESP;
+    u8 *fb = (u8 *)(uintptr_t)G_DMA_GPU_FB;
+    u8 *ovl = (u8 *)(uintptr_t)G_DMA_GPU_OVL;
+    memset(fb, 0, (size_t)VGPU_W * VGPU_H * 4);
+    memset(ovl, 0, (size_t)VGPU_W * VGPU_OVL_H * 4);
+
+    memset(cmd, 0, 64);
+    memset(resp, 0, 408);
+    p32(cmd, 0, VGPU_CMD_GET_DISPLAY_INFO);
+    if (gpu_cmd_sync_cap(24, 408, 500) != (i64)VGPU_RESP_OK_DISPLAY_INFO) return 0;
+
+    /* Client resource (VGPU_RES_CLIENT = 1) backed by G_DMA_GPU_FB, attached to scanout 0. */
+    memset(cmd, 0, 64);
+    p32(cmd, 0, VGPU_CMD_RESOURCE_CREATE_2D);
+    p32(cmd, 24, VGPU_RES_CLIENT);
+    p32(cmd, 28, VGPU_FMT_B8G8R8A8_UNORM);
+    p32(cmd, 32, VGPU_W);
+    p32(cmd, 36, VGPU_H);
+    if (gpu_cmd_sync_cap(40, 24, 500) != (i64)VGPU_RESP_OK_NODATA) return 0;
+
+    memset(cmd, 0, 64);
+    p32(cmd, 0, VGPU_CMD_RESOURCE_ATTACH_BACKING);
+    p32(cmd, 24, VGPU_RES_CLIENT);
+    p32(cmd, 28, 1);
+    p64(cmd, 32, G_DMA_GPU_FB);
+    p32(cmd, 40, VGPU_W * VGPU_H * 4);
+    if (gpu_cmd_sync_cap(48, 24, 500) != (i64)VGPU_RESP_OK_NODATA) return 0;
+
+    memset(cmd, 0, 64);
+    p32(cmd, 0, VGPU_CMD_SET_SCANOUT);
+    p32(cmd, 24, 0);
+    p32(cmd, 28, 0);
+    p32(cmd, 32, VGPU_W);
+    p32(cmd, 36, VGPU_H);
+    p32(cmd, 40, 0);
+    p32(cmd, 44, VGPU_RES_CLIENT);
+    if (gpu_cmd_sync_cap(48, 24, 500) != (i64)VGPU_RESP_OK_NODATA) return 0;
+
+    /* Trusted overlay resource (VGPU_RES_OVERLAY = 2) backed by G_DMA_GPU_OVL (NO flush at boot!). */
+    memset(cmd, 0, 64);
+    p32(cmd, 0, VGPU_CMD_RESOURCE_CREATE_2D);
+    p32(cmd, 24, VGPU_RES_OVERLAY);
+    p32(cmd, 28, VGPU_FMT_B8G8R8A8_UNORM);
+    p32(cmd, 32, VGPU_W);
+    p32(cmd, 36, VGPU_OVL_H);
+    if (gpu_cmd_sync_cap(40, 24, 500) != (i64)VGPU_RESP_OK_NODATA) return 0;
+
+    memset(cmd, 0, 64);
+    p32(cmd, 0, VGPU_CMD_RESOURCE_ATTACH_BACKING);
+    p32(cmd, 24, VGPU_RES_OVERLAY);
+    p32(cmd, 28, 1);
+    p64(cmd, 32, G_DMA_GPU_OVL);
+    p32(cmd, 40, VGPU_W * VGPU_OVL_H * 4);
+    if (gpu_cmd_sync_cap(48, 24, 500) != (i64)VGPU_RESP_OK_NODATA) return 0;
+
+    return 1;
+}
+
+i64 capstone_gpu_commit_user(unsigned d, u32 band, u32 rx, u32 ry, u32 rw, u32 rh, u64 buf_va, u64 timeout_ms) {
+    if (!gpu_up || __atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) return AOS_EIO;
+    if (!gpu_lock_acquire(timeout_ms)) {
+        __atomic_store_n(&display_quarantined, 1, __ATOMIC_RELEASE);
+        return AOS_EIO;
+    }
+    u8 *dst_base = (u8 *)(uintptr_t)(band == 0 ? G_DMA_GPU_FB : G_DMA_GPU_OVL);
+    u64 row_bytes = (u64)rw * 4ull;
+    for (u32 y = 0; y < rh; ++y) {
+        u8 *dst_row = dst_base + (((u64)(ry + y) * VGPU_W + rx) * 4ull);
+        if (!dom_copy_from_user(d, dst_row, buf_va + (u64)y * row_bytes, row_bytes)) {
+            gpu_lock_release();
+            return AOS_EFAULT;
+        }
+    }
+    u32 rid = band == 0 ? VGPU_RES_CLIENT : VGPU_RES_OVERLAY;
+    u8 *cmd = (u8 *)(uintptr_t)G_DMA_GPU_CMD;
+    memset(cmd, 0, 64);
+    p32(cmd, 0, VGPU_CMD_TRANSFER_TO_HOST_2D);
+    p32(cmd, 24, rx);
+    p32(cmd, 28, ry);
+    p32(cmd, 32, rw);
+    p32(cmd, 36, rh);
+    p64(cmd, 40, ((u64)ry * VGPU_W + rx) * 4ull);
+    p32(cmd, 48, rid);
+    if (gpu_cmd_sync_cap(56, 24, timeout_ms) != (i64)VGPU_RESP_OK_NODATA) {
+        if (!__atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) gpu_lock_release();
+        return AOS_EIO;
+    }
+
+    memset(cmd, 0, 64);
+    p32(cmd, 0, VGPU_CMD_RESOURCE_FLUSH);
+    p32(cmd, 24, rx);
+    p32(cmd, 28, ry);
+    p32(cmd, 32, rw);
+    p32(cmd, 36, rh);
+    p32(cmd, 40, rid);
+    if (gpu_cmd_sync_cap(48, 24, timeout_ms) != (i64)VGPU_RESP_OK_NODATA) {
+        if (!__atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) gpu_lock_release();
+        return AOS_EIO;
+    }
+    gpu_lock_release();
+    return 0;
+}
+
+i64 capstone_gpu_emergency_takeover(u64 timeout_ms) {
+    if (!gpu_up || __atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) return AOS_EIO;
+    if (!gpu_lock_acquire(timeout_ms)) {
+        __atomic_store_n(&display_quarantined, 1, __ATOMIC_RELEASE);
+        return AOS_EIO;
+    }
+    /* Blank client rows 0..167 to opaque black (0xff000000). */
+    u8 *fb = (u8 *)(uintptr_t)G_DMA_GPU_FB;
+    for (u32 i = 0; i < VGPU_W * VGPU_CLIENT_H; ++i) p32(fb, (u64)i * 4ull, 0xff000000u);
+    /* Paint distinct recognizable emergency banner into rows 168..199 (red-amber 0xffd32f2f + white border). */
+    u8 *ovl = (u8 *)(uintptr_t)G_DMA_GPU_OVL;
+    for (u32 y = 0; y < VGPU_OVL_H; ++y) {
+        for (u32 x = 0; x < VGPU_W; ++x) {
+            u32 px = (y < 2 || y >= VGPU_OVL_H - 2 || x < 2 || x >= VGPU_W - 2) ? 0xffffffffu : 0xffd32f2fu;
+            p32(ovl, ((u64)y * VGPU_W + x) * 4ull, px);
+        }
+    }
+    u8 *cmd = (u8 *)(uintptr_t)G_DMA_GPU_CMD;
+    memset(cmd, 0, 64);
+    p32(cmd, 0, VGPU_CMD_TRANSFER_TO_HOST_2D);
+    p32(cmd, 24, 0);
+    p32(cmd, 28, 0);
+    p32(cmd, 32, VGPU_W);
+    p32(cmd, 36, VGPU_CLIENT_H);
+    p64(cmd, 40, 0);
+    p32(cmd, 48, VGPU_RES_CLIENT);
+    if (gpu_cmd_sync_cap(56, 24, timeout_ms) != (i64)VGPU_RESP_OK_NODATA) {
+        if (!__atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) gpu_lock_release();
+        return AOS_EIO;
+    }
+    memset(cmd, 0, 64);
+    p32(cmd, 0, VGPU_CMD_TRANSFER_TO_HOST_2D);
+    p32(cmd, 24, 0);
+    p32(cmd, 28, 0);
+    p32(cmd, 32, VGPU_W);
+    p32(cmd, 36, VGPU_OVL_H);
+    p64(cmd, 40, 0);
+    p32(cmd, 48, VGPU_RES_OVERLAY);
+    if (gpu_cmd_sync_cap(56, 24, timeout_ms) != (i64)VGPU_RESP_OK_NODATA) {
+        if (!__atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) gpu_lock_release();
+        return AOS_EIO;
+    }
+    memset(cmd, 0, 64);
+    p32(cmd, 0, VGPU_CMD_RESOURCE_FLUSH);
+    p32(cmd, 24, 0);
+    p32(cmd, 28, 0);
+    p32(cmd, 32, VGPU_W);
+    p32(cmd, 36, VGPU_OVL_H);
+    p32(cmd, 40, VGPU_RES_OVERLAY);
+    if (gpu_cmd_sync_cap(48, 24, timeout_ms) != (i64)VGPU_RESP_OK_NODATA) {
+        if (!__atomic_load_n(&display_quarantined, __ATOMIC_ACQUIRE)) gpu_lock_release();
+        return AOS_EIO;
+    }
+    gpu_lock_release();
+    return 0;
+}
+
+void capstone_inp_boot_init(void) {
+    if (!inp_up) return;
+    u64 rf = spin_lock_irqsave(&inp_lock);
+    inp_head = inp_tail = 0;
+    g_inp_seq = 0;
+    g_inp_overflow = 0;
+    inp_waiter_slot = -1;
+    inp_cap_armed = 1;
+    spin_unlock_irqrestore(&inp_lock, rf);
+    memset((void *)(uintptr_t)G_DMA_INP_EVT, 0, 16);
+    if (vinp_post_event(INPQ, VQ_LEN, (i64)G_DMA_INP_EVT) == 0) vdev_notify(VINP, VDEV_LEN, 0);
+}
+
+int capstone_inp_try_pop(void *out32) {
+    u64 rf = spin_lock_irqsave(&inp_lock);
+    u32 used = (inp_tail - inp_head) & 0xffffffffu;
+    if (used == 0) {
+        spin_unlock_irqrestore(&inp_lock, rf);
+        return 0;
+    }
+    struct cap_inp_event ev = inp_ring[inp_head & 31u];
+    ev.overflow_cnt = g_inp_overflow;
+    inp_head++;
+    spin_unlock_irqrestore(&inp_lock, rf);
+    memcpy(out32, &ev, sizeof ev);
+    return 1;
+}
+
+int capstone_inp_arm_wait(unsigned d, void *out32) {
+    u64 rf = spin_lock_irqsave(&inp_lock);
+    u32 used = (inp_tail - inp_head) & 0xffffffffu;
+    if (used > 0) {
+        struct cap_inp_event ev = inp_ring[inp_head & 31u];
+        ev.overflow_cnt = g_inp_overflow;
+        inp_head++;
+        if (inp_waiter_slot == (int)d) inp_waiter_slot = -1;
+        spin_unlock_irqrestore(&inp_lock, rf);
+        memcpy(out32, &ev, sizeof ev);
+        return 1;
+    }
+    inp_waiter_slot = (int)d;
+    u64 srf = spin_lock_irqsave(&sched_lock);
+    u32 stv = g32(st, ST_DOM(d) + D_STATE);
+    if (stv == DS_RUNNING || stv == DS_RUNNABLE) {
+        doms[d].inp_wait = 1;
+        sched_set(st, ST_LEN, d, DS_BLOCKED);
+    }
+    spin_unlock_irqrestore(&sched_lock, srf);
+    spin_unlock_irqrestore(&inp_lock, rf);
+    return 0;
+}
+
+void capstone_inp_clear_waiter(unsigned d) {
+    u64 rf = spin_lock_irqsave(&inp_lock);
+    if (inp_waiter_slot == (int)d) inp_waiter_slot = -1;
+    spin_unlock_irqrestore(&inp_lock, rf);
 }
