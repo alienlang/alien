@@ -17,6 +17,7 @@ import java.nio.ByteOrder
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /** Status codes matching C AdmStatus in ext/db_mobile/core/adm_core.h. */
@@ -300,9 +301,10 @@ class AlienDB private constructor(
     private val dbDispatcher: ExecutorCoroutineDispatcher = dbExecutor.asCoroutineDispatcher()
 
     @Volatile
-    private var isShutDown: Boolean = false
+    private val lifecycleState = AtomicInteger(STATE_OPEN)
     private var shellHandle: Long = 0L
     private var dbHandle: Long = 0L
+    private var hasOpenHandle: Boolean = false
     private val liveGenerations = HashMap<String, Long>()
     private val subscribersLock = Any()
     private val nextSubscriberId = AtomicLong(1L)
@@ -318,6 +320,9 @@ class AlienDB private constructor(
         const val MAX_DATABASE_NAME_BYTES: Int = 120
         const val MAX_BRIDGE_STORE_ID_BYTES: Int = 64
         const val MAX_LIVE_GENERATION_ENTRIES: Int = 256
+        private const val STATE_OPEN: Int = 0
+        private const val STATE_CLOSING: Int = 1
+        private const val STATE_CLOSED: Int = 2
         const val DEFAULT_PROCESS_BUDGET_BYTES: Long = 64L * 1024L * 1024L
         const val DEFAULT_HEAP_BUDGET_BYTES: Long = 32L * 1024L * 1024L
         const val DEFAULT_MAX_OPEN_SLOTS: Int = 4
@@ -422,20 +427,20 @@ class AlienDB private constructor(
     }
 
     private suspend fun <T> runOnDbThread(block: () -> T): T {
-        if (isShutDown) {
-            throw AlienDBException(AlienDBStatus.POISONED, "AlienDB instance has been shut down")
+        if (lifecycleState.get() != STATE_OPEN) {
+            throw AlienDBException(AlienDBStatus.POISONED, "AlienDB instance is closing or shut down")
         }
         return try {
             withContext(dbDispatcher) {
-                if (isShutDown) {
-                    throw AlienDBException(AlienDBStatus.POISONED, "AlienDB instance has been shut down")
+                if (lifecycleState.get() != STATE_OPEN) {
+                    throw AlienDBException(AlienDBStatus.POISONED, "AlienDB instance is closing or shut down")
                 }
                 block()
             }
         } catch (e: RejectedExecutionException) {
             throw AlienDBException(AlienDBStatus.POISONED, "AlienDB instance has been shut down")
         } catch (e: CancellationException) {
-            if (isShutDown) {
+            if (lifecycleState.get() != STATE_OPEN) {
                 throw AlienDBException(AlienDBStatus.POISONED, "AlienDB instance has been shut down")
             }
             throw e
@@ -443,8 +448,8 @@ class AlienDB private constructor(
     }
 
     private fun ensureShellLocked(): Long {
-        if (isShutDown) {
-            throw AlienDBException(AlienDBStatus.POISONED, "AlienDB instance has been shut down")
+        if (lifecycleState.get() != STATE_OPEN) {
+            throw AlienDBException(AlienDBStatus.POISONED, "AlienDB instance is closing or shut down")
         }
         if (shellHandle != 0L) {
             return shellHandle
@@ -491,6 +496,7 @@ class AlienDB private constructor(
         val liveList: List<Channel<AlienDBLiveHint>>
         val durList: List<Channel<AlienDBDurabilityLossEvent>>
         synchronized(subscribersLock) {
+            hasOpenHandle = false
             liveList = liveSubscribers.values.map { it.channel }
             liveSubscribers.clear()
             durList = durabilitySubscribers.values.toList()
@@ -572,6 +578,9 @@ class AlienDB private constructor(
                 throw AlienDBException(AlienDBStatus.fromCode(outFlags[0]))
             }
             dbHandle = opened
+            synchronized(subscribersLock) {
+                hasOpenHandle = true
+            }
             AlienDBOpenResult(
                 writable = outFlags[1] != 0,
                 durabilityDegraded = outFlags[2] != 0
@@ -653,14 +662,14 @@ class AlienDB private constructor(
 
     /** Observe durability-lost flush failures until the database handle closes or shuts down. */
     fun observeDurabilityLoss(): Flow<AlienDBDurabilityLossEvent> = callbackFlow {
-        if (isShutDown) {
+        if (lifecycleState.get() != STATE_OPEN) {
             close()
             return@callbackFlow
         }
         val id = nextSubscriberId.getAndIncrement()
         val ch = Channel<AlienDBDurabilityLossEvent>(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         synchronized(subscribersLock) {
-            if (isShutDown) {
+            if (lifecycleState.get() != STATE_OPEN || !hasOpenHandle) {
                 ch.close()
                 close()
                 return@callbackFlow
@@ -690,14 +699,14 @@ class AlienDB private constructor(
     fun observeLiveHints(queryTag: String): Flow<AlienDBLiveHint> {
         validateBridgeQueryTag(queryTag)
         return callbackFlow {
-            if (isShutDown) {
+            if (lifecycleState.get() != STATE_OPEN) {
                 close()
                 return@callbackFlow
             }
             val id = nextSubscriberId.getAndIncrement()
             val ch = Channel<AlienDBLiveHint>(capacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
             synchronized(subscribersLock) {
-                if (isShutDown) {
+                if (lifecycleState.get() != STATE_OPEN || !hasOpenHandle) {
                     ch.close()
                     close()
                     return@callbackFlow
@@ -758,7 +767,7 @@ class AlienDB private constructor(
 
     /** Close any open database, destroy the native shell, terminate all Flows, and shut down the dispatcher. */
     suspend fun shutdown() {
-        if (isShutDown) {
+        if (!lifecycleState.compareAndSet(STATE_OPEN, STATE_CLOSING)) {
             return
         }
         var firstErr: Throwable? = null
@@ -767,9 +776,10 @@ class AlienDB private constructor(
                 firstErr = closeDbHandleLocked()
                 if (shellHandle != 0L) {
                     val s = shellHandle
-                    shellHandle = 0L
                     val rc = AlienDBNative.nativeShellDestroy(s)
-                    if (rc != AlienDBStatus.OK.code && firstErr == null) {
+                    if (rc == AlienDBStatus.OK.code) {
+                        shellHandle = 0L
+                    } else if (firstErr == null) {
                         firstErr = AlienDBException(AlienDBStatus.fromCode(rc))
                     }
                 }
@@ -777,7 +787,7 @@ class AlienDB private constructor(
         } catch (_: RejectedExecutionException) {
             // Already shut down concurrently.
         } finally {
-            isShutDown = true
+            lifecycleState.set(STATE_CLOSED)
             closeAllObservationFlows()
             dbDispatcher.close()
             dbExecutor.shutdown()
@@ -787,7 +797,7 @@ class AlienDB private constructor(
 
     /** Synchronous AutoCloseable shutdown for try-with-resources / Kotlin use { ... } blocks. */
     override fun close() {
-        if (isShutDown) {
+        if (!lifecycleState.compareAndSet(STATE_OPEN, STATE_CLOSING)) {
             return
         }
         var firstErr: Throwable? = null
@@ -796,9 +806,10 @@ class AlienDB private constructor(
                 firstErr = closeDbHandleLocked()
                 if (shellHandle != 0L) {
                     val s = shellHandle
-                    shellHandle = 0L
                     val rc = AlienDBNative.nativeShellDestroy(s)
-                    if (rc != AlienDBStatus.OK.code && firstErr == null) {
+                    if (rc == AlienDBStatus.OK.code) {
+                        shellHandle = 0L
+                    } else if (firstErr == null) {
                         firstErr = AlienDBException(AlienDBStatus.fromCode(rc))
                     }
                 }
@@ -806,7 +817,7 @@ class AlienDB private constructor(
         } catch (_: RejectedExecutionException) {
             // Already shut down concurrently.
         } finally {
-            isShutDown = true
+            lifecycleState.set(STATE_CLOSED)
             closeAllObservationFlows()
             dbDispatcher.close()
             dbExecutor.shutdown()

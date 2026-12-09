@@ -1,6 +1,13 @@
 import Foundation
 import AlienDBMobileCore
 
+internal extension Int32 {
+    /// Convert a C typedef enum AdmStatus to Int32 cleanly in Swift.
+    init(_ status: AdmStatus) {
+        self = Int32(status.rawValue)
+    }
+}
+
 /// Durability mode chosen when creating an AlienDB Mobile database.
 public enum AlienDBDurabilityMode: Int32, Sendable, Equatable, Hashable {
     case none = 0

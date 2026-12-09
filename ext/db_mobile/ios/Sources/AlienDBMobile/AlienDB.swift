@@ -453,10 +453,12 @@ public actor AlienDB {
         return Data(responseBuffer[0..<respLen])
     }
 
-    /// Run the clean close fence on the open database handle, keeping the durability-lost callback
-    /// registered across adm_db_close so final-flush failures reach still-open observers before streams finish.
-    public func close() async throws {
-        guard let h = handle else { return }
+    /// Synchronous actor-isolated close helper (no suspension points; safe against actor reentrancy).
+    private func closeSync() throws {
+        guard let h = handle else {
+            finishAllStreams()
+            return
+        }
         let status = adm_db_close(h)
         self.handle = nil
         let loss = durabilityHub.takeLastLoss()
@@ -465,6 +467,12 @@ public actor AlienDB {
             throw AlienDBError.durabilityLost(fromLsn: loss?.fromLsn ?? 0, toLsn: loss?.toLsn ?? 0)
         }
         try AlienDBError.throwIfError(status)
+    }
+
+    /// Run the clean close fence on the open database handle, keeping the durability-lost callback
+    /// registered across adm_db_close so final-flush failures reach still-open observers before streams finish.
+    public func close() async throws {
+        try closeSync()
     }
 
     /// Destroy a database by name under lifecycle exclusion (S9).
@@ -553,27 +561,25 @@ public actor AlienDB {
         }
     }
 
-    /// Close any open handle and destroy the native shell on the dedicated executor thread.
+    /// Close any open handle and destroy the native shell on the dedicated executor thread (zero suspension points).
     public func shutdown() async throws {
+        guard !isShutdown else { return }
+        isShutdown = true
         var closeErr: Error?
-        if handle != nil {
-            do {
-                try await close()
-            } catch {
-                closeErr = error
-            }
-        } else {
-            finishAllStreams()
+        do {
+            try closeSync()
+        } catch {
+            closeErr = error
         }
         if let s = shell {
             let rc = adm_shell_destroy(s)
-            shell = nil
-            if closeErr == nil && rc != Int32(ADM_OK) {
+            if rc == Int32(ADM_OK) {
+                shell = nil
+            } else if closeErr == nil {
                 closeErr = AlienDBError.fromStatus(rc)
             }
         }
         responseBuffer.removeAll(keepingCapacity: false)
-        isShutdown = true
         if let err = closeErr {
             throw err
         }
