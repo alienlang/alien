@@ -28,6 +28,8 @@
 (import os_hal_core :as hc)
 (import os_hal_nvme :as nvme)
 (import os_hal_sim_dev :as sim)
+(import os_fs_wire :as fsw)
+(import os_fs_log :as fsl)
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Test Harness & Hex Helpers
@@ -414,17 +416,17 @@
          (bad-eq-prp (sim/sim-set-u32 (sim/sim-set-u64 (sim/sim-set-u64
                        (sim/sim-set-u32 (sim/sim-set-u32 (sim/sim-fill-bytes 64 0) 0 (fxor 2 (fxshl 1 16))) 4 1)
                        24 65536) 32 65536) 48 15))
-         (sim-eq-prp (sim/sim-nvme-submit-sqe (sim/sim-nvme-ctrl-v14) 1 1 1 bad-eq-prp "" nil))
+         (sim-eq-prp (sim/sim-nvme-submit-sqe (sim/sim-nvme-ctrl-v14) 1 1 1 bad-eq-prp nil))
          (bad-lst-sqe (sim/sim-set-u32 (sim/sim-set-u64 (sim/sim-set-u64
                         (sim/sim-set-u32 (sim/sim-set-u32 (sim/sim-fill-bytes 64 0) 0 (fxor 2 (fxshl 2 16))) 4 1)
                         24 65536) 32 262144) 48 23))
-         (sim-dup-lst (sim/sim-nvme-submit-sqe (sim/sim-nvme-ctrl-v14) 1 1 1 bad-lst-sqe "" (list 69632 69632)))
+         (sim-dup-lst (sim/sim-nvme-submit-sqe (sim/sim-nvme-ctrl-v14) 1 1 1 bad-lst-sqe (list 69632 69632)))
          ;; Simulator rejects upper 12 bits [52..63] set on PRP1 (bit 63), PRP2 (bit 52) & Admin PRP1!
          (rd-bit63 (sim/sim-set-u8 (match rd-sqe ((res/Ok b) b) ((res/Err _) (sim/sim-fill-bytes 64 0))) 31 128))
-         (sim-prp1-hi (sim/sim-nvme-submit-sqe (sim/sim-nvme-ctrl-v14) 1 1 1 rd-bit63 "" nil))
+         (sim-prp1-hi (sim/sim-nvme-submit-sqe (sim/sim-nvme-ctrl-v14) 1 1 1 rd-bit63 nil))
          (rd-p2-hi (sim/sim-set-u8 (sim/sim-set-u64 (sim/sim-set-u32 (sim/sim-set-u32
                      (sim/sim-fill-bytes 64 0) 0 (fxor 2 (fxshl 3 16))) 4 1) 24 65536) 38 16))
-         (sim-prp2-hi (sim/sim-nvme-submit-sqe (sim/sim-nvme-ctrl-v14) 1 1 1 rd-p2-hi "" nil)))
+         (sim-prp2-hi (sim/sim-nvme-submit-sqe (sim/sim-nvme-ctrl-v14) 1 1 1 rd-p2-hi nil)))
     (list
       (ck "appendix-c5-read-exact" (match rd-sqe ((res/Ok b) (equal (to-hex b) exp-rd)) (_ nil)))
       (ck "appendix-c5-write-fua-exact" (match wr-sqe ((res/Ok b) (equal (to-hex b) exp-wr)) (_ nil)))
@@ -460,7 +462,7 @@
   (hc/halres-reg (hc/hal-attach (hc/halres-reg (hc/hal-add-device (hc/hal-reg-empty 1 1000 1 1 1) 7 2 5)) 5 30 1)))
 
 ;; Execute erase pass segments (fill-b = 0 or 255) on SimNvmeCtrl, NvmeQueueState, NvmeFsState AND HalReg:
-;; binds payload at nvme-fs-erase-submit-seg and routes completion through nvme-q-on-io-result + HalReg.
+;; stages DMA buffer at ctrl.dma-mem[prp1], verifies it at nvme-fs-erase-submit-seg, and executes SQE from DMA.
 (def- run-fs-pass-segs ((c sim/SimNvmeCtrl) (fs nvme/NvmeFsState) (q nvme/NvmeQueueState)
                         (reg hc/HalReg) (blk i64) (etok (vec i64)) (is-ff bool) (fill-b i64)
                         (stop-idx i64) (idx i64) (fua bool)) -> (vec any)
@@ -471,15 +473,15 @@
                       ((res/Ok segs) (at (nth-list segs idx) 1)) ((res/Err _) 1)))
            (pl (mk-plan qual 65536 seg-cnt))
            (wdata (sim/sim-fill-bytes (fx* seg-cnt (nvme/nvmequal-lba-size qual)) fill-b))
-           (sub (nvme/nvme-fs-erase-submit-seg fs q blk etok is-ff idx pl fua wdata)))
+           (c-dma (sim/sim-nvme-write-dma c (nvme/nvmeprpplan-prp1 pl) wdata))
+           (sub (nvme/nvme-fs-erase-submit-seg fs q blk etok is-ff idx pl fua (sim/simnvmectrl-dma-mem c-dma))))
       (if (not (fx= (ht/dev-outcome-tag (nvme/nvmefsiores-out sub)) 0))
-        (vec c fs q reg nil)
+        (vec c-dma fs q reg nil)
         (let* ((wid (at (nvme/nvmefsiores-val sub) 0))
                (q2 (nvme/nvmefsiores-q sub))
-               (ior (sim/sim-nvme-submit-sqe c (nvme/nvmequeuestate-qid q2)
+               (ior (sim/sim-nvme-submit-sqe c-dma (nvme/nvmequeuestate-qid q2)
                       (nvme/nvmequeuestate-sq-tail q2) (nvme/nvmequeuestate-cq-phase q2)
-                      (nvme/nvmefsiores-sqe sub) (nvme/nvmefsiores-payload sub)
-                      (nvme/nvmeprpplan-list-pages pl)))
+                      (nvme/nvmefsiores-sqe sub) (nvme/nvmeprpplan-list-pages pl)))
                (c2 (sim/simnvmeiores-ctrl ior))
                (qr (nvme/nvme-q-on-io-result q2 reg 5 1 (sim/simnvmectrl-csts c2)
                      (sim/simnvmeiores-lost ior) (sim/simnvmeiores-cqe ior)))
@@ -519,7 +521,7 @@
        (let* ((q2 (nvme/nvmefsiores-q sub))
               (ior (sim/sim-nvme-submit-sqe c (nvme/nvmequeuestate-qid q2)
                      (nvme/nvmequeuestate-sq-tail q2) (nvme/nvmequeuestate-cq-phase q2)
-                     (nvme/nvmefsiores-sqe sub) "" nil))
+                     (nvme/nvmefsiores-sqe sub) nil))
               (c2 (sim/simnvmeiores-ctrl ior))
               (qr (nvme/nvme-q-on-io-result q2 reg 5 1 (sim/simnvmectrl-csts c2)
                     (sim/simnvmeiores-lost ior) (sim/simnvmeiores-cqe ior)))
@@ -568,8 +570,9 @@
 (def- test-two-phase-cut-masks ((c0 sim/SimNvmeCtrl) (fs0 nvme/NvmeFsState) (cut-i i64) (n i64)
                                 (masks (list i64))) -> bool
   (if (null masks) t
-    (let* ((m (car masks)) (q0 (nvme/nvme-q-init 1 16)) (reg0 (mk-nvme-halreg))
-           (bg (nvme/nvme-fs-begin-erase fs0 0)) (et (nvme/nvmefsres-val bg)) (fs-b (nvme/nvmefsres-state bg))
+    (let* ((m (car masks)) (fq (nvme/nvme-fs-create-queue fs0 1 16))
+           (fs-q (car fq)) (q0 (cdr fq)) (reg0 (mk-nvme-halreg))
+           (bg (nvme/nvme-fs-begin-erase fs-q 0)) (et (nvme/nvmefsres-val bg)) (fs-b (nvme/nvmefsres-state bg))
            (p1 (run-fs-pass-segs c0 fs-b q0 reg0 0 et nil 0 cut-i 0 nil))
            (ok1 (and (at p1 4) (durable-lbas-in-set-p (sim/sim-nvme-power-cut (at p1 0) m) 0 8 90 0)))
            (p1-all (run-fs-pass-segs c0 fs-b q0 reg0 0 et nil 0 n 0 nil))
@@ -595,11 +598,12 @@
 (def- test-cqe-match-required-for-erase-and-flush ((c14 sim/SimNvmeCtrl) (q14 nvme/NvmeQual)) -> bool
   (let* ((fs0 (nvme/nvmefsres-state (nvme/nvme-fs-promote-rw
                 (nvme/nvmefsres-state (nvme/nvme-fs-open-ro (nvme/nvme-fs-init q14 1 1 71 72) 55)) 55 1)))
-         (q0 (nvme/nvme-q-init 1 8)) (reg0 (mk-nvme-halreg))
-         (bg (nvme/nvme-fs-begin-erase fs0 0)) (et (nvme/nvmefsres-val bg))
+         (fq (nvme/nvme-fs-create-queue fs0 1 8)) (fs-q (car fq)) (q0 (cdr fq)) (reg0 (mk-nvme-halreg))
+         (bg (nvme/nvme-fs-begin-erase fs-q 0)) (et (nvme/nvmefsres-val bg))
          (pl8 (mk-plan q14 65536 8))
+         (c-dma (sim/sim-nvme-write-dma c14 65536 (sim/sim-fill-bytes 4096 255)))
          (sub (nvme/nvme-fs-erase-submit-seg (nvme/nvmefsres-state bg) q0 0 et t 0 pl8 nil
-                (sim/sim-fill-bytes 4096 255)))
+                (sim/simnvmectrl-dma-mem c-dma)))
          (wid (at (nvme/nvmefsiores-val sub) 0))
          (q1 (nvme/nvmefsiores-q sub))
          ;; Unmatched CQE (proof = None) cannot mark erase segment WR-OK or advance erase to FF-DURABLE!
@@ -607,10 +611,9 @@
          (no-proof-wr (nvme/nvme-fs-complete-write (nvme/nvmefsiores-state sub) wid 1
                         (nvme/nvmematchres-proof bad-mr) nil nil))
          (er-still-not-dur (nvme/nvme-fs-complete-erase (nvme/nvmefsres-state no-proof-wr) 0 et t t nil))
-         ;; Complete segment legitimately through SimNvmeCtrl + nvme-q-on-io-result, then prove WRITE proof
-         ;; is rejected for FLUSH and proof=None cannot make FLUSH DevOk or make erase durable!
-         (ior (sim/sim-nvme-submit-sqe c14 1 (nvme/nvmequeuestate-sq-tail q1) 1
-                (nvme/nvmefsiores-sqe sub) (nvme/nvmefsiores-payload sub) nil))
+         ;; Complete segment legitimately through SimNvmeCtrl (reading DMA at prp1) + nvme-q-on-io-result.
+         (ior (sim/sim-nvme-submit-sqe c-dma 1 (nvme/nvmequeuestate-sq-tail q1) 1
+                (nvme/nvmefsiores-sqe sub) nil))
          (qr (nvme/nvme-q-on-io-result q1 reg0 5 1 (sim/simnvmectrl-csts (sim/simnvmeiores-ctrl ior))
                (sim/simnvmeiores-lost ior) (sim/simnvmeiores-cqe ior)))
          (ok-mr (car qr))
@@ -626,77 +629,106 @@
          (not (fx= (ht/dev-outcome-tag (nvme/nvmefsres-out fl-no-proof)) 0))
          (equal (ht/dev-outcome-token (nvme/nvmefsres-out er-after-bad-fl)) "ERR_STATE"))))
 
-;; Regressions for reused-queue proof cross-matching (erase-segment and ordinary-write), queue-instance
-;; mismatch, and wrong-fill erase payload refusal at nvme-fs-erase-submit-seg.
+;; Regressions for monotonic unique q-inst-id allocation, unbound-queue refusal, DMA-buffer binding at prp1
+;; (unstaged, pre-submit tamper, and post-submit tamper proving device consumes ctrl.dma-mem[prp1]).
 (def- test-reused-queue-proof-and-payload-binding ((c14 sim/SimNvmeCtrl) (q14 nvme/NvmeQual)
                                                    (q-s1 nvme/NvmeQual)) -> bool
   (let* ((fs0 (nvme/nvmefsres-state (nvme/nvme-fs-promote-rw
                 (nvme/nvmefsres-state (nvme/nvme-fs-open-ro (nvme/nvme-fs-init q14 1 1 81 82) 55)) 55 1)))
          (fs1 (nvme/nvmefsres-state (nvme/nvme-fs-mark-blank-verified fs0 1 (sim/sim-fill-bytes 4096 255))))
+         ;; Mint two distinct queues for qid=1 on SAME fs1 at SAME attach-gen=1 -> strictly distinct q-inst-id!
+         (fq-a (nvme/nvme-fs-create-queue fs1 1 8)) (fs-a (car fq-a)) (qa (cdr fq-a))
+         (fq-b (nvme/nvme-fs-create-queue fs-a 1 8)) (fs-ab (car fq-b)) (qb0 (cdr fq-b))
          (reg0 (mk-nvme-halreg)) (pl8 (mk-plan q14 65536 8)) (pl1 (mk-plan q14 65536 1))
-         ;; 1. Reused-queue erase-segment attack: erase seg on queue A (qid=1, cid=1, pos=0) never sent;
-         ;; ordinary write on fresh queue B (qid=1, cid=1, pos=0) completes on device; B's proof MUST fail for A!
-         (bg (nvme/nvme-fs-begin-erase fs1 0)) (et (nvme/nvmefsres-val bg))
-         (er-a (nvme/nvme-fs-erase-submit-seg (nvme/nvmefsres-state bg) (nvme/nvme-q-init 1 8) 0 et t 0 pl8 t
-                 (sim/sim-fill-bytes 4096 255)))
+         (c-ff (sim/sim-nvme-write-dma c14 65536 (sim/sim-fill-bytes 4096 255)))
+         ;; 1. Cross-queue erase-segment attack: erase seg on qa never sent; write on qb0 completes;
+         ;; qb0's proof has distinct q-inst-id and MUST fail for qa's erase seg!
+         (bg (nvme/nvme-fs-begin-erase fs-ab 0)) (et (nvme/nvmefsres-val bg))
+         (er-a (nvme/nvme-fs-erase-submit-seg (nvme/nvmefsres-state bg) qa 0 et t 0 pl8 t
+                 (sim/simnvmectrl-dma-mem c-ff)))
          (ewid (at (nvme/nvmefsiores-val er-a) 0))
-         (wr-b (nvme/nvme-fs-admit-write (nvme/nvmefsiores-state er-a) (nvme/nvme-q-init 1 8) 8 1 pl1 t))
+         (wr-b (nvme/nvme-fs-admit-write (nvme/nvmefsiores-state er-a) qb0 8 1 pl1 t))
          (qb (nvme/nvmefsiores-q wr-b))
-         (io-b (sim/sim-nvme-submit-sqe c14 1 (nvme/nvmequeuestate-sq-tail qb) 1
-                 (nvme/nvmefsiores-sqe wr-b) (sim/sim-fill-bytes 512 90) nil))
+         (c-wb (sim/sim-nvme-write-dma c14 65536 (sim/sim-fill-bytes 512 90)))
+         (io-b (sim/sim-nvme-submit-sqe c-wb 1 (nvme/nvmequeuestate-sq-tail qb) 1 (nvme/nvmefsiores-sqe wr-b) nil))
          (pf-b (nvme/nvmematchres-proof (car (nvme/nvme-q-on-io-result qb reg0 5 1
                  (sim/simnvmectrl-csts (sim/simnvmeiores-ctrl io-b))
                  (sim/simnvmeiores-lost io-b) (sim/simnvmeiores-cqe io-b)))))
          (steal-er (nvme/nvme-fs-complete-write (nvme/nvmefsiores-state wr-b) ewid 1 pf-b nil nil))
          (er-done (nvme/nvme-fs-complete-erase (nvme/nvmefsres-state steal-er) 0 et t t nil))
-         ;; 2. Reused-queue ordinary-write attack: write #1 on queue A never sent; write #2 on fresh queue B
-         ;; has same (qid=1, cid=1, pos=0) and completes on device; write #2's proof MUST fail for write #1!
-         (w1 (nvme/nvme-fs-admit-write fs1 (nvme/nvme-q-init 1 8) 8 1 pl1 nil))
+         ;; 2. Cross-queue ordinary-write attack on qa vs qb0 at same (attach-gen=1, qid=1, cid=1, pos=0)!
+         (w1 (nvme/nvme-fs-admit-write fs-ab qa 8 1 pl1 nil))
          (w1-id (at (nvme/nvmefsiores-val w1) 0))
-         (w2 (nvme/nvme-fs-admit-write (nvme/nvmefsiores-state w1) (nvme/nvme-q-init 1 8) 9 1 pl1 nil))
+         (w2 (nvme/nvme-fs-admit-write (nvme/nvmefsiores-state w1) qb0 9 1 pl1 nil))
          (qw2 (nvme/nvmefsiores-q w2))
-         (io-w2 (sim/sim-nvme-submit-sqe c14 1 (nvme/nvmequeuestate-sq-tail qw2) 1
-                  (nvme/nvmefsiores-sqe w2) (sim/sim-fill-bytes 512 91) nil))
+         (c-w2 (sim/sim-nvme-write-dma c14 65536 (sim/sim-fill-bytes 512 91)))
+         (io-w2 (sim/sim-nvme-submit-sqe c-w2 1 (nvme/nvmequeuestate-sq-tail qw2) 1 (nvme/nvmefsiores-sqe w2) nil))
          (pf-w2 (nvme/nvmematchres-proof (car (nvme/nvme-q-on-io-result qw2 reg0 5 1
                   (sim/simnvmectrl-csts (sim/simnvmeiores-ctrl io-w2))
                   (sim/simnvmeiores-lost io-w2) (sim/simnvmeiores-cqe io-w2)))))
          (steal-wr (nvme/nvme-fs-complete-write (nvme/nvmefsiores-state w2) w1-id 1 pf-w2 nil nil))
-         ;; 3. Queue-instance mismatch refused at submission (ERR_STALE).
-         (q-inst2 (nvme/nvme-q-init-inst 1 8 2))
-         (bad-inst-wr (nvme/nvme-fs-admit-write fs1 q-inst2 8 1 pl1 nil))
-         (bad-inst-er (nvme/nvme-fs-erase-submit-seg (nvme/nvmefsres-state bg) q-inst2 0 et t 0 pl8 t
-                        (sim/sim-fill-bytes 4096 255)))
-         (bad-inst-fl (nvme/nvme-fs-flush-submit fs1 q-inst2 0))
-         ;; 4. Wrong-fill payload refused at nvme-fs-erase-submit-seg (0xAA on ZERO pass, 0x00 on FF pass, bad len).
-         (fs-tp (nvme/nvmefsres-state (nvme/nvme-fs-promote-rw
-                  (nvme/nvmefsres-state (nvme/nvme-fs-open-ro (nvme/nvme-fs-init q-s1 1 1 83 84) 55)) 55 1)))
+         ;; 3. Unbound standalone queue (nvme-q-init, q-inst-id=0) refused ERR_STALE on write/erase/flush!
+         (q-unb (nvme/nvme-q-init 1 8))
+         (bad-inst-wr (nvme/nvme-fs-admit-write fs-ab q-unb 8 1 pl1 nil))
+         (bad-inst-er (nvme/nvme-fs-erase-submit-seg (nvme/nvmefsres-state bg) q-unb 0 et t 0 pl8 t
+                        (sim/simnvmectrl-dma-mem c-ff)))
+         (bad-inst-fl (nvme/nvme-fs-flush-submit fs-ab q-unb 0))
+         ;; 4. DMA buffer binding at prp1: unstaged, tampered pre-submit, and tampered post-submit!
+         (fs-tp0 (nvme/nvmefsres-state (nvme/nvme-fs-promote-rw
+                   (nvme/nvmefsres-state (nvme/nvme-fs-open-ro (nvme/nvme-fs-init q-s1 1 1 83 84) 55)) 55 1)))
+         (fq-tp (nvme/nvme-fs-create-queue fs-tp0 1 8)) (fs-tp (car fq-tp)) (q-tp (cdr fq-tp))
          (bg-tp (nvme/nvme-fs-begin-erase fs-tp 0)) (et-tp (nvme/nvmefsres-val bg-tp))
          (pl-s1 (mk-plan q-s1 65536 1))
-         (bad-zero-aa (nvme/nvme-fs-erase-submit-seg (nvme/nvmefsres-state bg-tp) (nvme/nvme-q-init 1 8) 0 et-tp
-                        nil 0 pl-s1 nil (sim/sim-fill-bytes 4096 170)))
-         (bad-ff-zero (nvme/nvme-fs-erase-submit-seg (nvme/nvmefsres-state bg) (nvme/nvme-q-init 1 8) 0 et
-                        t 0 pl8 nil (sim/sim-fill-bytes 4096 0)))
-         (bad-ff-len (nvme/nvme-fs-erase-submit-seg (nvme/nvmefsres-state bg) (nvme/nvme-q-init 1 8) 0 et
-                       t 0 pl8 nil (sim/sim-fill-bytes 512 255))))
-    (and (equal (ht/dev-outcome-token (nvme/nvmefsres-out steal-er)) "ERR_STATE")
+         (bad-unstaged (nvme/nvme-fs-erase-submit-seg (nvme/nvmefsres-state bg) qa 0 et t 0 pl8 nil (map)))
+         (sim-unstaged (sim/sim-nvme-submit-sqe c14 1 1 1 (nvme/nvmefsiores-sqe er-a) nil))
+         (c-zero-aa (sim/sim-nvme-write-dma c14 65536 (sim/sim-fill-bytes 4096 170)))
+         (bad-zero-aa (nvme/nvme-fs-erase-submit-seg (nvme/nvmefsres-state bg-tp) q-tp 0 et-tp nil 0 pl-s1 nil
+                        (sim/simnvmectrl-dma-mem c-zero-aa)))
+         (c-ff-zero (sim/sim-nvme-write-dma c14 65536 (sim/sim-fill-bytes 4096 0)))
+         (bad-ff-zero (nvme/nvme-fs-erase-submit-seg (nvme/nvmefsres-state bg) qa 0 et t 0 pl8 nil
+                        (sim/simnvmectrl-dma-mem c-ff-zero)))
+         (c-ff-short (sim/sim-nvme-write-dma c14 65536 (sim/sim-fill-bytes 512 255)))
+         (bad-ff-len (nvme/nvme-fs-erase-submit-seg (nvme/nvmefsres-state bg) qa 0 et t 0 pl8 nil
+                       (sim/simnvmectrl-dma-mem c-ff-short)))
+         ;; Verify post-reattach next-q-inst monotonicity & invalidation of old-generation queue qa!
+         (fs-ra0 (nvme/nvme-fs-reattach fs-ab 2 91 92))
+         (fs-ra1 (nvme/nvmefsres-state (nvme/nvme-fs-promote-rw
+                   (nvme/nvmefsres-state (nvme/nvme-fs-open-ro fs-ra0 55)) 55 2)))
+         (fq-c (nvme/nvme-fs-create-queue fs-ra1 1 8)) (fs-c (car fq-c)) (qc (cdr fq-c))
+         (old-qa-ra (nvme/nvme-fs-flush-submit fs-c qa 0))
+         ;; Tamper dma-mem[prp1] AFTER submit -> device reads tampered DMA -> media NOT blank!
+         (c-tamp (sim/sim-nvme-write-dma c-ff 65536 (sim/sim-set-u8 (sim/sim-fill-bytes 4096 255) 0 85)))
+         (io-tamp (sim/sim-nvme-submit-sqe c-tamp 1 1 1 (nvme/nvmefsiores-sqe er-a) nil))
+         (rd-tamp (sim/sim-nvme-submit-sqe (sim/simnvmeiores-ctrl io-tamp) 1 2 1
+                    (car (mk-plan-sqe (nvme/NVME-IO-READ) 2 q14 65536 0 8 nil)) nil)))
+    (and (not (fx= (nvme/nvmequeuestate-q-inst-id qa) (nvme/nvmequeuestate-q-inst-id qb0)))
+         (fx> (nvme/nvmequeuestate-q-inst-id qb0) (nvme/nvmequeuestate-q-inst-id qa))
+         (fx> (nvme/nvmequeuestate-q-inst-id qc) (nvme/nvmequeuestate-q-inst-id qb0))
+         (equal (ht/dev-outcome-token (nvme/nvmefsiores-out old-qa-ra)) "ERR_STALE")
+         (equal (ht/dev-outcome-token (nvme/nvmefsres-out steal-er)) "ERR_STATE")
          (equal (ht/dev-outcome-token (nvme/nvmefsres-out er-done)) "ERR_STATE")
          (not (nvme/nvme-fs-erase-completed-p (nvme/nvmefsres-state er-done) et))
          (equal (ht/dev-outcome-token (nvme/nvmefsres-out steal-wr)) "ERR_STATE")
          (equal (ht/dev-outcome-token (nvme/nvmefsiores-out bad-inst-wr)) "ERR_STALE")
          (equal (ht/dev-outcome-token (nvme/nvmefsiores-out bad-inst-er)) "ERR_STALE")
          (equal (ht/dev-outcome-token (nvme/nvmefsiores-out bad-inst-fl)) "ERR_STALE")
+         (equal (ht/dev-outcome-token (nvme/nvmefsiores-out bad-unstaged)) "ERR_ARG")
+         (not (sim/simnvmeiores-ok sim-unstaged))
+         (equal (sim/simnvmeiores-code sim-unstaged) "ERR_ARG")
          (equal (ht/dev-outcome-token (nvme/nvmefsiores-out bad-zero-aa)) "ERR_ARG")
          (fx= (nvme/nvmefsstate-write-seq (nvme/nvmefsiores-state bad-zero-aa)) 0)
          (equal (ht/dev-outcome-token (nvme/nvmefsiores-out bad-ff-zero)) "ERR_ARG")
-         (equal (ht/dev-outcome-token (nvme/nvmefsiores-out bad-ff-len)) "ERR_ARG"))))
+         (equal (ht/dev-outcome-token (nvme/nvmefsiores-out bad-ff-len)) "ERR_ARG")
+         (sim/simnvmeiores-ok io-tamp) (fx= (byte (sim/simnvmeiores-data rd-tamp) 0) 85)
+         (not (nvme/nvme-fs-is-range-blank-p fs1 0 (sim/simnvmeiores-data rd-tamp))))))
 
 ;; Inject CFS and timeout DURING erase segment AND DURING FLUSH, proving BOTH close HalReg admission,
 ;; quarantine the queue, and end the NvmeFsState attachment generation.
 (def- test-fault-during-erase-and-flush ((c14 sim/SimNvmeCtrl) (q14 nvme/NvmeQual)) -> bool
   (let* ((fs0 (nvme/nvmefsres-state (nvme/nvme-fs-promote-rw
                 (nvme/nvmefsres-state (nvme/nvme-fs-open-ro (nvme/nvme-fs-init q14 1 1 91 92) 55)) 55 1)))
-         (fs1 (nvme/nvmefsres-state (nvme/nvme-fs-mark-blank-verified fs0 1 (sim/sim-fill-bytes 4096 255))))
-         (reg0 (mk-nvme-halreg)) (q0 (nvme/nvme-q-init 1 8))
+         (fs1a (nvme/nvmefsres-state (nvme/nvme-fs-mark-blank-verified fs0 1 (sim/sim-fill-bytes 4096 255))))
+         (fq0 (nvme/nvme-fs-create-queue fs1a 1 8)) (fs1 (car fq0)) (q0 (cdr fq0)) (reg0 (mk-nvme-halreg))
          ;; 1. CFS during erase segment
          (bg1 (nvme/nvme-fs-begin-erase fs1 0))
          (er-cfs (run-fs-pass-segs (sim/sim-nvme-with-cfs c14 t) (nvme/nvmefsres-state bg1) q0 reg0
@@ -708,8 +740,8 @@
          (pl1 (mk-plan q14 65536 1))
          (w1 (nvme/nvme-fs-admit-write fs1 q0 8 1 pl1 nil))
          (qw1 (nvme/nvmefsiores-q w1)) (w1-id (at (nvme/nvmefsiores-val w1) 0))
-         (io-w1 (sim/sim-nvme-submit-sqe c14 1 (nvme/nvmequeuestate-sq-tail qw1) 1
-                  (nvme/nvmefsiores-sqe w1) (sim/sim-fill-bytes 512 42) nil))
+         (c-w1 (sim/sim-nvme-write-dma c14 65536 (sim/sim-fill-bytes 512 42)))
+         (io-w1 (sim/sim-nvme-submit-sqe c-w1 1 (nvme/nvmequeuestate-sq-tail qw1) 1 (nvme/nvmefsiores-sqe w1) nil))
          (qr-w1 (nvme/nvme-q-on-io-result qw1 reg0 5 1 (sim/simnvmectrl-csts (sim/simnvmeiores-ctrl io-w1))
                   (sim/simnvmeiores-lost io-w1) (sim/simnvmeiores-cqe io-w1)))
          (fs-w1 (nvme/nvmefsres-state (nvme/nvme-fs-complete-write (nvme/nvmefsiores-state w1) w1-id 1
@@ -740,8 +772,8 @@
   (let* ((c-s1 (sim/sim-nvme-ctrl-single-lba))
          (q-s1 (nvme/nvme-qualify-partition (decode-ctrl-id c-s1) 0 64 (nvme/NVME-EVIDENCE-TWO-PHASE)))
          (fs-s0 (nvme/nvme-fs-init q-s1 1 1 111 222))
-         (fs2 (nvme/nvmefsres-state (nvme/nvme-fs-promote-rw (nvme/nvmefsres-state (nvme/nvme-fs-open-ro fs-s0 77)) 77 1)))
-         (q0 (nvme/nvme-q-init 1 16))
+         (fs2a (nvme/nvmefsres-state (nvme/nvme-fs-promote-rw (nvme/nvmefsres-state (nvme/nvme-fs-open-ro fs-s0 77)) 77 1)))
+         (fq0 (nvme/nvme-fs-create-queue fs2a 1 16)) (fs2 (car fq0)) (q0 (cdr fq0))
          (pl1 (mk-plan q-s1 65536 1))
          (pl2 (mk-plan q-s1 65536 2))
          ;; Prefill block 0 (LBAs 0..7) with 0x5A (90) via FUA writes, then run real TWO-PHASE cut suite!
@@ -751,9 +783,11 @@
          (sp-nf (mk-plan-sqe (nvme/NVME-IO-WRITE) 1 q-s1 65536 0 1 nil))
          (sp-fu (mk-plan-sqe (nvme/NVME-IO-WRITE) 2 q-s1 65536 0 1 t))
          (fl-sqe (match (nvme/nvme-build-sqe-flush 3 1) ((res/Ok s) s) ((res/Err _) "")))
-         (cf1 (sim/simnvmeiores-ctrl (sim/sim-nvme-submit-sqe c-s1 1 1 1 (car sp-nf) (sim/sim-fill-bytes 4096 90) (cdr sp-nf))))
-         (cf2 (sim/simnvmeiores-ctrl (sim/sim-nvme-submit-sqe cf1 1 2 1 (car sp-fu) (sim/sim-fill-bytes 4096 0) (cdr sp-fu))))
-         (cf3 (sim/simnvmeiores-ctrl (sim/sim-nvme-submit-sqe cf2 1 3 1 fl-sqe "" nil)))
+         (cf1 (sim/simnvmeiores-ctrl (sim/sim-nvme-submit-sqe
+                (sim/sim-nvme-write-dma c-s1 65536 (sim/sim-fill-bytes 4096 90)) 1 1 1 (car sp-nf) (cdr sp-nf))))
+         (cf2 (sim/simnvmeiores-ctrl (sim/sim-nvme-submit-sqe
+                (sim/sim-nvme-write-dma cf1 65536 (sim/sim-fill-bytes 4096 0)) 1 2 1 (car sp-fu) (cdr sp-fu))))
+         (cf3 (sim/simnvmeiores-ctrl (sim/sim-nvme-submit-sqe cf2 1 3 1 fl-sqe nil)))
          (fua-ok (and (all-byte-p (sim/sim-nvme-read-lba cf2 0) 0 0) (all-byte-p (sim/sim-nvme-durable-lba cf3 0) 0 0)
                       (all-byte-p (sim/sim-nvme-durable-lba (sim/sim-nvme-power-cut cf2 255) 0) 0 0)))
          ;; Qualified non-FUA multi-LBA command (ATOMIC-UNIT-WRITE, 8 LBAs): all-or-nothing under power-cut!
@@ -761,18 +795,21 @@
          (q14 (nvme/nvme-qualify-partition (decode-ctrl-id c14) 0 64 (nvme/NVME-EVIDENCE-ATOMIC-UNIT)))
          (sp-a0 (mk-plan-sqe (nvme/NVME-IO-WRITE) 1 q14 65536 0 8 t))
          (sp-a1 (mk-plan-sqe (nvme/NVME-IO-WRITE) 2 q14 65536 0 8 nil))
-         (ca1 (sim/simnvmeiores-ctrl (sim/sim-nvme-submit-sqe c14 1 1 1 (car sp-a0) (sim/sim-fill-bytes 4096 90) (cdr sp-a0))))
-         (ca2 (sim/simnvmeiores-ctrl (sim/sim-nvme-submit-sqe ca1 1 2 1 (car sp-a1) (sim/sim-fill-bytes 4096 255) (cdr sp-a1))))
+         (ca1 (sim/simnvmeiores-ctrl (sim/sim-nvme-submit-sqe
+                (sim/sim-nvme-write-dma c14 65536 (sim/sim-fill-bytes 4096 90)) 1 1 1 (car sp-a0) (cdr sp-a0))))
+         (ca2 (sim/simnvmeiores-ctrl (sim/sim-nvme-submit-sqe
+                (sim/sim-nvme-write-dma ca1 65536 (sim/sim-fill-bytes 4096 255)) 1 2 1 (car sp-a1) (cdr sp-a1))))
          (atom-aon (and (durable-lbas-in-set-p (sim/sim-nvme-power-cut ca2 0) 0 8 90 90)
                         (durable-lbas-in-set-p (sim/sim-nvme-power-cut ca2 1) 0 8 255 255)))
          ;; Ordinary write on fresh RW mount without erase/blank evidence refused ERR_STATE!
          (wr-no-ev (nvme/nvme-fs-admit-write fs2 q0 0 1 pl1 nil))
          ;; Real I/O-bound erase: duplicate seg refused, early ff-begin refused, complete works after real flush!
          (bg0 (nvme/nvme-fs-begin-erase fs2 0)) (et0 (nvme/nvmefsres-val bg0))
+         (c-z4k (sim/sim-nvme-write-dma c-s1 65536 (sim/sim-fill-bytes 4096 0)))
          (sub0 (nvme/nvme-fs-erase-submit-seg (nvme/nvmefsres-state bg0) q0 0 et0 nil 0 pl1 nil
-                 (sim/sim-fill-bytes 4096 0)))
+                 (sim/simnvmectrl-dma-mem c-z4k)))
          (dup-seg (nvme/nvme-fs-erase-submit-seg (nvme/nvmefsiores-state sub0) (nvme/nvmefsiores-q sub0) 0 et0
-                    nil 0 pl1 nil (sim/sim-fill-bytes 4096 0)))
+                    nil 0 pl1 nil (sim/simnvmectrl-dma-mem c-z4k)))
          (early-ff (nvme/nvme-fs-erase-ff-begin (nvme/nvmefsiores-state sub0) 0 et0))
          (er-full (run-staged-erase-io c-s1 fs2 q0 (mk-nvme-halreg) 0 nil))
          ;; Erase abort while segment write is in flight keeps block quarantined until retired!
@@ -832,7 +869,8 @@
     -> (pair sim/SimNvmeCtrl bool)
   (if (fx<= cnt 0) (cons c t)
     (let* ((sp (mk-plan-sqe (nvme/NVME-IO-WRITE) 1 q 65536 slba 1 t))
-           (ior (sim/sim-nvme-submit-sqe c 1 1 1 (car sp) (sim/sim-fill-bytes (nvme/nvmequal-lba-size q) fill-b) (cdr sp))))
+           (c-d (sim/sim-nvme-write-dma c 65536 (sim/sim-fill-bytes (nvme/nvmequal-lba-size q) fill-b)))
+           (ior (sim/sim-nvme-submit-sqe c-d 1 1 1 (car sp) (cdr sp))))
       (if (not (sim/simnvmeiores-ok ior)) (cons (sim/simnvmeiores-ctrl ior) nil)
         (prefill-block (sim/simnvmeiores-ctrl ior) q (fx+ slba 1) (fx- cnt 1) fill-b)))))
 
@@ -840,108 +878,113 @@
 ;; 6. Section 5: Mount Protocol, AlienFS Rows 1-4, Wipe, Reattach & Flush
 ;; ---------------------------------------------------------------------------
 
-;; Build a 512-byte AOSB slot: bytes 0..3 = "AOSB", byte 4 = valid (0/1), bytes 5..8 = LE u32 epoch,
-;; byte 9 = aosk-ok (1 valid, 0 failed AOSK check). If valid == 0, returns an all-0xFF blank 512-byte slot.
-(def- mk-aosb-slot ((valid i64) (epoch i64) (aosk-ok i64)) -> str
-  (if (fx= valid 0) (sim/sim-fill-bytes 512 255)
-    (sim/sim-set-u8
-      (sim/sim-set-u32
-        (sim/sim-set-u8
-          (sim/sim-set-u8 (sim/sim-set-u8 (sim/sim-set-u8 (sim/sim-set-u8 (sim/sim-fill-bytes 512 0) 0 65) 1 79) 2 83) 3 66)
-          4 1)
-        5 epoch)
-      9 aosk-ok)))
+;; Build a canonical AlienFS Superblock matching 4 KiB erase blocks, 512B prog-unit, 128 KiB usable-bytes.
+(def- mk-canon-sb ((sb-seq i64) (dur-seq i64) (ckpt-seq i64) (uuid str)) -> fsw/Superblock
+  (fsw/make-superblock 1 0 sb-seq dur-seq ckpt-seq 16384 86016 16384 (if (fx> dur-seq 0) 16896 16384)
+    4096 1 uuid 16384 512))
 
-;; Build a 4096-byte (8-slot) AOSB mirror block with slot0 at index 0 and 7 blank 0xFF slots.
-(def- mk-aosb-mirror ((slot0 str)) -> str
-  (cat slot0 (sim/sim-fill-bytes 3584 255)))
+;; Encode one canonical 512B AOSB slot (100B os-fs-encode-superblock + 412B 0xFF padding).
+(def- mk-canon-slot ((sb fsw/Superblock)) -> str
+  (cat (fsw/os-fs-encode-superblock sb) (sim/sim-fill-bytes 412 255)))
 
-;; Prefill a fresh v14 SimNvmeCtrl with dual-mirror AOSB blocks 0 (LBA 0..7) and 1 (LBA 8..15) via FUA writes,
-;; then reset I/O counters to 0.
+;; Narrow nullable (? Superblock) returned by MountScanResult, falling back to def-sb if nil.
+(def- unwrap-sb ((s (? fsw/Superblock)) (def-sb fsw/Superblock)) -> fsw/Superblock
+  (if (null s) def-sb s))
+
+;; Build a 4096B (8-slot) AOSB mirror block with slot0 at index 0 and 7 blank 0xFF slots.
+(def- mk-canon-mirror ((sb fsw/Superblock)) -> str
+  (cat (mk-canon-slot sb) (sim/sim-fill-bytes 3584 255)))
+
+;; Build a FULL 4096B (all 8 slots filled!) stale AOSB mirror block with canonical sb-seq = 1..8.
+(def- mk-full-stale-mirror ((i i64) (uuid str) (acc str)) -> str
+  (if (fx>= i 8) acc
+    (mk-full-stale-mirror (fx+ i 1) uuid (cat acc (mk-canon-slot (mk-canon-sb (fx+ i 1) (fx* (fx+ i 1) 10) 0 uuid))))))
+
+;; Prefill a 256-LBA (128 KiB) v14 SimNvmeCtrl with dual-mirror AOSB blocks 0 (LBA 0..7) and 1 (LBA 8..15)
+;; via FUA writes from DMA memory, then reset I/O counters to 0.
 (def- mk-aosb-media ((q nvme/NvmeQual) (mir-a str) (mir-b str)) -> sim/SimNvmeCtrl
   (let* ((sp-a (mk-plan-sqe (nvme/NVME-IO-WRITE) 1 q 65536 0 8 t))
          (sp-b (mk-plan-sqe (nvme/NVME-IO-WRITE) 2 q 65536 8 8 t))
-         (c1 (sim/simnvmeiores-ctrl (sim/sim-nvme-submit-sqe (sim/sim-nvme-ctrl-v14) 1 1 1 (car sp-a) mir-a (cdr sp-a))))
-         (c2 (sim/simnvmeiores-ctrl (sim/sim-nvme-submit-sqe c1 1 2 1 (car sp-b) mir-b (cdr sp-b)))))
+         (c0 (sim/sim-nvme-write-dma (sim/sim-nvme-ctrl-v14-lbas 256) 65536 mir-a))
+         (c1 (sim/simnvmeiores-ctrl (sim/sim-nvme-submit-sqe c0 1 1 1 (car sp-a) (cdr sp-a))))
+         (c1b (sim/sim-nvme-write-dma c1 65536 mir-b))
+         (c2 (sim/simnvmeiores-ctrl (sim/sim-nvme-submit-sqe c1b 1 2 1 (car sp-b) (cdr sp-b)))))
     (sim/sim-nvme-reset-counters c2)))
 
-;; Read LE u32 from s at off.
-(def- rd-u32-le ((s str) (off i64)) -> i64
-  (fxor (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8))
-        (fxor (fxshl (byte s (fx+ off 2)) 16) (fxshl (byte s (fx+ off 3)) 24))))
-
-;; Scan all 8 512-byte slots of an AOSB mirror block against rollback floor: returns (vec best-ep fb-flag).
-(def- scan-aosb-mirror ((blk str) (floor i64) (idx i64) (best i64) (fb i64)) -> (vec i64)
-  (if (fx>= idx 8) (vec best fb)
-    (let* ((off (fx* idx 512))
-           (is-aosb (and (fx= (byte blk off) 65) (fx= (byte blk (fx+ off 1)) 79)
-                         (fx= (byte blk (fx+ off 2)) 83) (fx= (byte blk (fx+ off 3)) 66)
-                         (fx= (byte blk (fx+ off 4)) 1))))
-      (if (not is-aosb) (scan-aosb-mirror blk floor (fx+ idx 1) best fb)
-        (let* ((ep (rd-u32-le blk (fx+ off 5))) (aok (byte blk (fx+ off 9)))
-               (bad (or (fx= aok 0) (fx< ep floor)))
-               (fb2 (if bad 1 fb))
-               (best2 (if (and (not bad) (fx> ep best)) ep best)))
-          (scan-aosb-mirror blk floor (fx+ idx 1) best2 fb2))))))
-
-;; Evaluate AlienFS dual-mirror AOSB replay from live READs of mirrors A and B against monotonic floor.
-;; Returns (vec decision best-epoch repair-blk-idx).
-(def- eval-aosb-replay ((blk-a str) (blk-b str) (floor i64)) -> (vec any)
-  (let* ((ra (scan-aosb-mirror blk-a floor 0 -1 0)) (rb (scan-aosb-mirror blk-b floor 0 -1 0))
-         (epa (at ra 0)) (fba (at ra 1)) (epb (at rb 0)) (fbb (at rb 1)))
-    (cond
-      ((or (fx= fba 1) (fx= fbb 1)) (vec "SB_FALLBACK_DETECTED" -1 -1))
-      ((and (fx< epa 0) (fx< epb 0)) (vec "ERR_CORRUPT" -1 -1))
-      ((fx= epa epb) (vec "CLEAN" epa -1))
-      ((fx> epa epb) (vec "DEFER_REPAIR" epa 1))
-      (t (vec "DEFER_REPAIR" epb 0)))))
+;; Build a real AlienFS FsBackend adapter over live-NVMe-READ mirror buffers (vec mir-a mir-b) for
+;; os_fs_log/os-fs-scan-superblocks (4 KiB erase blocks, 512B prog-unit, 128 KiB usable bytes).
+(def- mk-nvme-scan-be () -> fsw/FsBackend
+  (fsw/make-fsbackend "nvme-sim" 4096 512 131072 nil t
+    (lambda ((st any) (off i64) (n i64)) -> (res/Result str str)
+      (let* ((blk (fx/ off 4096)) (boff (fxmod off 4096)))
+        (if (or (fx< blk 0) (fx> blk 1) (fx> (fx+ boff n) 4096)) (res/Err "ERR_ARG")
+          (res/Ok (sub (at st blk) boff (fx+ boff n))))))
+    (lambda ((st any) (off i64) (d str)) -> (pair any (res/Result bool str)) (cons st (res/Err "RO")))
+    (lambda ((st any) (blk i64)) -> (pair any (res/Result bool str)) (cons st (res/Err "RO")))
+    (lambda ((st any) (off i64) (n i64)) -> (res/Result bool str)
+      (let* ((blk (fx/ off 4096)) (boff (fxmod off 4096)))
+        (if (or (fx< blk 0) (fx> blk 1) (fx> (fx+ boff n) 4096)) (res/Err "ERR_ARG")
+          (res/Ok (all-byte-p (sub (at st blk) boff (fx+ boff n)) 255 0)))))
+    (lambda ((st any) (off i64) (n i64)) -> (res/Result bool str) (res/Ok nil))
+    (lambda ((st any) (off i64) (n i64)) -> (res/Result bool str) (res/Ok nil))
+    (lambda ((st any)) -> (pair any (res/Result (pair i64 i64) str)) (cons st (res/Ok (cons 1 1))))
+    (lambda ((st any) (tok i64) (ep i64) (dig str)) -> (pair any (res/Result bool str)) (cons st (res/Ok t)))
+    (lambda ((st any) (ab i64)) -> (res/Result str str) (res/Err "NO_KEY"))
+    (lambda ((st any) (ab i64) (d str)) -> (pair any (res/Result bool str)) (cons st (res/Err "RO")))
+    (lambda ((st any)) -> (pair any (res/Result bool str)) (cons st (res/Ok t)))))
 
 ;; Perform live NVMe READs of both AOSB mirrors (block 0 LBA 0..7 and block 1 LBA 8..15), returning
 ;; (vec ctrl-after mir-a-bytes mir-b-bytes ok).
 (def- read-aosb-mirrors ((c sim/SimNvmeCtrl) (q nvme/NvmeQual)) -> (vec any)
   (let* ((sp-a (mk-plan-sqe (nvme/NVME-IO-READ) 1 q 65536 0 8 nil))
          (sp-b (mk-plan-sqe (nvme/NVME-IO-READ) 2 q 65536 8 8 nil))
-         (io-a (sim/sim-nvme-submit-sqe c 1 1 1 (car sp-a) "" (cdr sp-a)))
-         (io-b (sim/sim-nvme-submit-sqe (sim/simnvmeiores-ctrl io-a) 1 2 1 (car sp-b) "" (cdr sp-b))))
+         (io-a (sim/sim-nvme-submit-sqe c 1 1 1 (car sp-a) (cdr sp-a)))
+         (io-b (sim/sim-nvme-submit-sqe (sim/simnvmeiores-ctrl io-a) 1 2 1 (car sp-b) (cdr sp-b))))
     (vec (sim/simnvmeiores-ctrl io-b) (sim/simnvmeiores-data io-a) (sim/simnvmeiores-data io-b)
          (and (sim/simnvmeiores-ok io-a) (sim/simnvmeiores-ok io-b)))))
 
-;; Execute AlienFS dual-mirror AOSB Rows 1-4 replay decisions driven by live READs of both mirrors
-;; (blocks 0 & 1, 8 slots/block) on fresh SimNvmeCtrls, asserting exact per-row R / W / F counts.
+;; Execute AlienFS dual-mirror AOSB Rows 1-4 directly through the REAL canonical os_fs_wire AOSB encoder
+;; and os_fs_log/os-fs-scan-superblocks 4-row mount scanner over live NVMe READ / ERASE / WRITE / FLUSH I/O.
 (def- test-alienfs-rows-1-4 () -> (list (pair str bool))
-  (let* ((q14 (nvme/nvme-qualify-partition (decode-ctrl-id (sim/sim-nvme-ctrl-v14)) 0 64 (nvme/NVME-EVIDENCE-ATOMIC-UNIT)))
+  (let* ((c-base (sim/sim-nvme-ctrl-v14-lbas 256))
+         (q14 (nvme/nvme-qualify-partition (decode-ctrl-id c-base) 0 256 (nvme/NVME-EVIDENCE-ATOMIC-UNIT)))
          (q-bad (nvme/nvme-qualify-partition (decode-ctrl-id (sim/sim-nvme-ctrl-bad-rev)) 0 64 (nvme/NVME-EVIDENCE-TWO-PHASE)))
-         (pl8 (mk-plan q14 65536 8)) (reg0 (mk-nvme-halreg))
-         (blank-m (mk-aosb-mirror (mk-aosb-slot 0 0 1)))
-         ;; Row 1 (0 valid slots on both mirrors): live READ of A & B -> ERR_CORRUPT, 0 W, 0 F, no promote!
+         (be (mk-nvme-scan-be)) (pl8 (mk-plan q14 65536 8)) (reg0 (mk-nvme-halreg))
+         (u1 "0123456789abcdef") (u2 "fedcba9876543210") (blank-m (sim/sim-fill-bytes 4096 255))
+         (sb9 (mk-canon-sb 9 100 50 u1)) (m-sb9 (mk-canon-mirror sb9))
+         ;; Row 1 (0 valid AOSB slots on both mirrors): live READ -> real scanner returns FS-ROW-CORRUPT (1)!
          (c-r1 (mk-aosb-media q14 blank-m blank-m))
-         (fs-r1 (nvme/nvmefsres-state (nvme/nvme-fs-open-ro (nvme/nvme-fs-init q14 1 1 10 20) 55)))
+         (fs-r1a (nvme/nvmefsres-state (nvme/nvme-fs-open-ro (nvme/nvme-fs-init q14 1 1 10 20) 55)))
+         (fq-r1 (nvme/nvme-fs-create-queue fs-r1a 1 8)) (fs-r1 (car fq-r1)) (q-r1 (cdr fq-r1))
          (rd-r1 (read-aosb-mirrors c-r1 q14))
-         (ev-r1 (eval-aosb-replay (at rd-r1 1) (at rd-r1 2) 5))
-         (wr-r1 (nvme/nvme-fs-admit-write fs-r1 (nvme/nvme-q-init 1 8) 0 8 pl8 nil))
-         ;; Row 2 (both mirrors valid & equal epoch 5): live READ -> CLEAN -> promote-rw, 0 repair W, 0 F!
-         (m-ep5 (mk-aosb-mirror (mk-aosb-slot 1 5 1)))
-         (c-r2 (mk-aosb-media q14 m-ep5 m-ep5))
+         (sc-r1 (fsl/os-fs-scan-superblocks be (vec (at rd-r1 1) (at rd-r1 2))))
+         (wr-r1 (nvme/nvme-fs-admit-write fs-r1 q-r1 0 8 pl8 nil))
+         ;; Row 2 (identical valid canonical mirrors at sb-seq=9): live READ -> FS-ROW-CLEAN (2) -> promote-rw!
+         (c-r2 (mk-aosb-media q14 m-sb9 m-sb9))
          (fs-r2a (nvme/nvmefsres-state (nvme/nvme-fs-open-ro (nvme/nvme-fs-init q14 1 1 11 21) 55)))
          (rd-r2 (read-aosb-mirrors c-r2 q14))
-         (ev-r2 (eval-aosb-replay (at rd-r2 1) (at rd-r2 2) 5))
-         (fs-r2b (if (equal (at ev-r2 0) "CLEAN") (nvme/nvmefsres-state (nvme/nvme-fs-promote-rw fs-r2a 55 1)) fs-r2a))
-         ;; Row 3 (mirror A ep 7 > stale mirror B ep 6): replay defers repair until promote-rw (0 W/F before),
-         ;; then erases + writes + flushes stale mirror B (blk 1) and verifies via live READ -> R=3, W=2, F=2!
-         (m-ep7 (mk-aosb-mirror (mk-aosb-slot 1 7 1))) (m-ep6 (mk-aosb-mirror (mk-aosb-slot 1 6 1)))
-         (c-r3 (mk-aosb-media q14 m-ep7 m-ep6))
+         (sc-r2 (fsl/os-fs-scan-superblocks be (vec (at rd-r2 1) (at rd-r2 2))))
+         (fs-r2b (if (fx= (fsw/mountscanresult-row sc-r2) (fsw/FS-ROW-CLEAN))
+                   (nvme/nvmefsres-state (nvme/nvme-fs-promote-rw fs-r2a 55 1)) fs-r2a))
+         ;; Row 3 (mirror A sb-seq=9, FULL stale mirror B with ALL 8 slots sb-seq=1..8 -> next-slot-1=8):
+         ;; real scanner returns FS-ROW-REPAIR (3) -> defer repair until AFTER promote-rw, then staged erase
+         ;; of full mirror B (blk 1) + write canonical os-fs-encode-superblock + flush + live READ -> Row 2!
+         (m-full-stale (mk-full-stale-mirror 0 u1 ""))
+         (c-r3 (mk-aosb-media q14 m-sb9 m-full-stale))
          (fs-r3a (nvme/nvmefsres-state (nvme/nvme-fs-open-ro (nvme/nvme-fs-init q14 1 1 12 22) 55)))
          (rd-r3 (read-aosb-mirrors c-r3 q14))
-         (ev-r3 (eval-aosb-replay (at rd-r3 1) (at rd-r3 2) 5))
+         (sc-r3 (fsl/os-fs-scan-superblocks be (vec (at rd-r3 1) (at rd-r3 2))))
          (r3-pre-zero (and (fx= (sim/simnvmectrl-write-count (at rd-r3 0)) 0)
                            (fx= (sim/simnvmectrl-flush-count (at rd-r3 0)) 0)))
-         (fs-r3b (nvme/nvmefsres-state (nvme/nvme-fs-promote-rw fs-r3a 55 1)))
-         (rep-blk (at ev-r3 2))
-         (er-r3 (run-staged-erase-io (at rd-r3 0) fs-r3b (nvme/nvme-q-init 1 8) reg0 rep-blk nil))
+         (fs-r3p (nvme/nvmefsres-state (nvme/nvme-fs-promote-rw fs-r3a 55 1)))
+         (fq-r3 (nvme/nvme-fs-create-queue fs-r3p 1 8)) (fs-r3b (car fq-r3)) (q-r3 (cdr fq-r3))
+         (rep-blk (if (fx= (fsw/mountscanresult-valid-blk sc-r3) 0) 1 0))
+         (er-r3 (run-staged-erase-io (at rd-r3 0) fs-r3b q-r3 reg0 rep-blk nil))
          (ad-r3 (nvme/nvme-fs-admit-write (at er-r3 1) (at er-r3 2) (fx* rep-blk 8) 8 pl8 nil))
          (q-r3w (nvme/nvmefsiores-q ad-r3))
-         (io-r3-wr (sim/sim-nvme-submit-sqe (at er-r3 0) 1 (nvme/nvmequeuestate-sq-tail q-r3w)
-                     (nvme/nvmequeuestate-cq-phase q-r3w) (nvme/nvmefsiores-sqe ad-r3) m-ep7 nil))
+         (c-r3d (sim/sim-nvme-write-dma (at er-r3 0) 65536 (mk-canon-mirror (unwrap-sb (fsw/mountscanresult-sb sc-r3) sb9))))
+         (io-r3-wr (sim/sim-nvme-submit-sqe c-r3d 1 (nvme/nvmequeuestate-sq-tail q-r3w)
+                     (nvme/nvmequeuestate-cq-phase q-r3w) (nvme/nvmefsiores-sqe ad-r3) nil))
          (qr-r3w (nvme/nvme-q-on-io-result q-r3w (at er-r3 3) 5 1
                    (sim/simnvmectrl-csts (sim/simnvmeiores-ctrl io-r3-wr))
                    (sim/simnvmeiores-lost io-r3-wr) (sim/simnvmeiores-cqe io-r3-wr)))
@@ -950,45 +993,58 @@
          (fl-r3 (run-fs-flush (sim/simnvmeiores-ctrl io-r3-wr) fs-r3c (nvme/nvmematchres-q (car qr-r3w))
                   (hc/halres-reg (cdr qr-r3w))))
          (sp-rb (mk-plan-sqe (nvme/NVME-IO-READ) 3 q14 65536 8 8 nil))
-         (io-r3-v (sim/sim-nvme-submit-sqe (at fl-r3 0) 1 1 1 (car sp-rb) "" (cdr sp-rb)))
-         (ev-r3-v (eval-aosb-replay (at rd-r3 1) (sim/simnvmeiores-data io-r3-v) 5))
-         ;; Row 4a (rollback below floor: ep 3 < floor 5) & Row 4b (failed AOSK check: aosk-ok=0):
-         ;; replay halts in terminal SB_FALLBACK_DETECTED, refuses promote, 0 writes, 0 flushes!
-         (m-ep3 (mk-aosb-mirror (mk-aosb-slot 1 3 1))) (m-bad-aosk (mk-aosb-mirror (mk-aosb-slot 1 7 0)))
-         (c-r4a (mk-aosb-media q14 m-ep3 m-ep3)) (c-r4b (mk-aosb-media q14 m-bad-aosk m-ep7))
+         (io-r3-v (sim/sim-nvme-submit-sqe (at fl-r3 0) 1 1 1 (car sp-rb) (cdr sp-rb)))
+         (sc-r3-v (fsl/os-fs-scan-superblocks be (vec (at rd-r3 1) (sim/simnvmeiores-data io-r3-v))))
+         ;; Row 4a (equal sb-seq=9, conflicting durable-seq 100 vs 101) & Row 4b (conflicting store-uuid):
+         ;; real scanner returns FS-ROW-FALLBACK-QUARANTINE (4) -> refuse promote, 0 W, 0 F!
+         (c-r4a (mk-aosb-media q14 m-sb9 (mk-canon-mirror (mk-canon-sb 9 101 50 u1))))
+         (c-r4b (mk-aosb-media q14 m-sb9 (mk-canon-mirror (mk-canon-sb 9 100 50 u2))))
          (fs-r4a (nvme/nvmefsres-state (nvme/nvme-fs-open-ro (nvme/nvme-fs-init q14 1 1 13 23) 55)))
-         (rd-r4a (read-aosb-mirrors c-r4a q14)) (ev-r4a (eval-aosb-replay (at rd-r4a 1) (at rd-r4a 2) 5))
-         (rd-r4b (read-aosb-mirrors c-r4b q14)) (ev-r4b (eval-aosb-replay (at rd-r4b 1) (at rd-r4b 2) 5))
-         (fs-r4q (if (equal (at ev-r4a 0) "SB_FALLBACK_DETECTED") (nvme/nvme-fs-end-generation fs-r4a) fs-r4a))
+         (rd-r4a (read-aosb-mirrors c-r4a q14))
+         (sc-r4a (fsl/os-fs-scan-superblocks be (vec (at rd-r4a 1) (at rd-r4a 2))))
+         (rd-r4b (read-aosb-mirrors c-r4b q14))
+         (sc-r4b (fsl/os-fs-scan-superblocks be (vec (at rd-r4b 1) (at rd-r4b 2))))
+         (fs-r4q (if (fx= (fsw/mountscanresult-row sc-r4a) (fsw/FS-ROW-FALLBACK-QUARANTINE))
+                   (nvme/nvme-fs-end-generation fs-r4a) fs-r4a))
          (pr-r4q (nvme/nvme-fs-promote-rw fs-r4q 55 1))
          (pr-bad-tok (nvme/nvme-fs-promote-rw fs-r1 99 1))
          (pr-bad-gen (nvme/nvme-fs-promote-rw fs-r1 55 2))
          (pr-unq (nvme/nvme-fs-promote-rw (nvme/nvmefsres-state (nvme/nvme-fs-open-ro (nvme/nvme-fs-init q-bad 1 1 10 20) 55)) 55 1)))
     (list
-      (ck "row1-dual-mirror-zero-valid-slots-err-corrupt-r2-w0-f0"
+      (ck "row1-canonical-os-fs-wire-zero-valid-slots-corrupt-r2-w0-f0"
           (let ((c (at rd-r1 0)))
-            (and (at rd-r1 3) (equal (at ev-r1 0) "ERR_CORRUPT")
+            (and (at rd-r1 3) (fx= (fsw/mountscanresult-row sc-r1) (fsw/FS-ROW-CORRUPT))
                  (not (nvme/nvmefsstate-mounted-rw fs-r1))
                  (equal (ht/dev-outcome-token (nvme/nvmefsiores-out wr-r1)) "ERR_STALE")
                  (fx= (sim/simnvmectrl-read-count c) 2) (fx= (sim/simnvmectrl-write-count c) 0)
                  (fx= (sim/simnvmectrl-flush-count c) 0))))
-      (ck "row2-dual-mirror-equal-epoch-clean-promote-r2-w0-f0"
+      (ck "row2-canonical-os-fs-wire-equal-sb-seq-clean-promote-r2-w0-f0"
           (let ((c (at rd-r2 0)))
-            (and (at rd-r2 3) (equal (at ev-r2 0) "CLEAN") (fx= (at ev-r2 1) 5)
+            (and (at rd-r2 3) (fx= (fsw/mountscanresult-row sc-r2) (fsw/FS-ROW-CLEAN))
+                 (not (null (fsw/mountscanresult-sb sc-r2)))
+                 (fx= (fsw/superblock-sb-seq (unwrap-sb (fsw/mountscanresult-sb sc-r2) sb9)) 9)
+                 (not (fsw/mountscanresult-pending-mirror sc-r2))
                  (nvme/nvmefsstate-mounted-rw fs-r2b)
                  (fx= (sim/simnvmectrl-read-count c) 2) (fx= (sim/simnvmectrl-write-count c) 0)
                  (fx= (sim/simnvmectrl-flush-count c) 0))))
-      (ck "row3-dual-mirror-deferred-repair-r3-w2-f2-and-verified-clean"
+      (ck "row3-canonical-os-fs-wire-full-stale-mirror-deferred-repair-r3-w2-f2"
           (let ((c (sim/simnvmeiores-ctrl io-r3-v)))
-            (and (at rd-r3 3) (equal (at ev-r3 0) "DEFER_REPAIR") (fx= rep-blk 1) r3-pre-zero
+            (and (at rd-r3 3) (fx= (fsw/mountscanresult-row sc-r3) (fsw/FS-ROW-REPAIR))
+                 (not (null (fsw/mountscanresult-sb sc-r3)))
+                 (fsw/mountscanresult-pending-mirror sc-r3)
+                 (fx= (fsw/mountscanresult-next-slot-1 sc-r3) 8) (fx= rep-blk 1) r3-pre-zero
                  (at er-r3 5) (sim/simnvmeiores-ok io-r3-wr) (at fl-r3 4) (sim/simnvmeiores-ok io-r3-v)
-                 (equal (at ev-r3-v 0) "CLEAN") (fx= (at ev-r3-v 1) 7)
+                 (fx= (fsw/mountscanresult-row sc-r3-v) (fsw/FS-ROW-CLEAN))
+                 (not (null (fsw/mountscanresult-sb sc-r3-v)))
+                 (fx= (fsw/superblock-sb-seq (unwrap-sb (fsw/mountscanresult-sb sc-r3-v) sb9)) 9)
+                 (not (fsw/mountscanresult-pending-mirror sc-r3-v))
                  (fx= (sim/simnvmectrl-read-count c) 3) (fx= (sim/simnvmectrl-write-count c) 2)
                  (fx= (sim/simnvmectrl-flush-count c) 2))))
-      (ck "row4-dual-mirror-rollback-and-aosk-fail-sb-fallback-detected-r2-w0-f0"
+      (ck "row4-canonical-os-fs-wire-equal-sb-seq-conflict-fallback-quarantine-r2-w0-f0"
           (let ((ca (at rd-r4a 0)) (cb (at rd-r4b 0)))
             (and (at rd-r4a 3) (at rd-r4b 3)
-                 (equal (at ev-r4a 0) "SB_FALLBACK_DETECTED") (equal (at ev-r4b 0) "SB_FALLBACK_DETECTED")
+                 (fx= (fsw/mountscanresult-row sc-r4a) (fsw/FS-ROW-FALLBACK-QUARANTINE))
+                 (fx= (fsw/mountscanresult-row sc-r4b) (fsw/FS-ROW-FALLBACK-QUARANTINE))
                  (not (nvme/nvmefsstate-mounted-rw fs-r4q))
                  (equal (ht/dev-outcome-token (nvme/nvmefsres-out pr-r4q)) "ERR_STALE")
                  (equal (ht/dev-outcome-token (nvme/nvmefsres-out pr-bad-tok)) "ERR_STALE")
@@ -998,8 +1054,8 @@
                  (fx= (sim/simnvmectrl-flush-count ca) 0) (fx= (sim/simnvmectrl-read-count cb) 2)
                  (fx= (sim/simnvmectrl-write-count cb) 0) (fx= (sim/simnvmectrl-flush-count cb) 0)))))))
 
-;; Verify rejected reattach preserves attach-gen high-water mark (10 -> 9 -> 10 refused) AND isolated
-;; stale-FLUSH test keeping exact same (q-inst=10, qid=1, cid=1, submit-pos=0) differing ONLY in flush-seq!
+;; Verify rejected reattach preserves attach-gen high-water mark (10 -> 9 -> 10 refused), next-q-inst
+;; monotonicity across reattach, and stale-FLUSH proof rejection across sequential flushes.
 (def- test-reattach-hwm-and-flush-seq ((c14 sim/SimNvmeCtrl) (q14 nvme/NvmeQual)) -> bool
   (let* ((fs10 (nvme/nvmefsres-state (nvme/nvme-fs-promote-rw
                  (nvme/nvmefsres-state (nvme/nvme-fs-open-ro (nvme/nvme-fs-init q14 1 10 1001 2002) 55)) 55 10)))
@@ -1007,36 +1063,37 @@
          (fs-reg9 (nvme/nvme-fs-reattach fs10 9 3003 4004))
          (fs-re10 (nvme/nvme-fs-reattach fs-reg9 10 5005 6006))
          (op-re10 (nvme/nvme-fs-open-ro fs-re10 55))
-         ;; Complete one real write on qid=2 so flush #1 and flush #2 can both run on qid=1 at cid=1, submit-pos=0!
-         (fs-r0 (nvme/nvmefsres-state (nvme/nvme-fs-mark-blank-verified fs10 0 (sim/sim-fill-bytes 4096 255))))
+         ;; Complete one real write on qid=2, then run FLUSH #1 and FLUSH #2 on distinct monotonic queues!
+         (fs-r0a (nvme/nvmefsres-state (nvme/nvme-fs-mark-blank-verified fs10 0 (sim/sim-fill-bytes 4096 255))))
+         (fq-w (nvme/nvme-fs-create-queue fs-r0a 2 8)) (fs-r0 (car fq-w)) (q-w (cdr fq-w))
          (reg0 (mk-nvme-halreg)) (pl1 (mk-plan q14 65536 1))
-         (w1 (nvme/nvme-fs-admit-write fs-r0 (nvme/nvme-q-init-inst 2 8 10) 0 1 pl1 nil))
+         (w1 (nvme/nvme-fs-admit-write fs-r0 q-w 0 1 pl1 nil))
          (s1 (at (nvme/nvmefsiores-val w1) 0)) (qw1 (nvme/nvmefsiores-q w1))
-         (io-w1 (sim/sim-nvme-submit-sqe c14 2 (nvme/nvmequeuestate-sq-tail qw1) 1
-                  (nvme/nvmefsiores-sqe w1) (sim/sim-fill-bytes 512 77) nil))
+         (c-w1 (sim/sim-nvme-write-dma c14 65536 (sim/sim-fill-bytes 512 77)))
+         (io-w1 (sim/sim-nvme-submit-sqe c-w1 2 (nvme/nvmequeuestate-sq-tail qw1) 1 (nvme/nvmefsiores-sqe w1) nil))
          (qr-w1 (nvme/nvme-q-on-io-result qw1 reg0 5 1 (sim/simnvmectrl-csts (sim/simnvmeiores-ctrl io-w1))
                   (sim/simnvmeiores-lost io-w1) (sim/simnvmeiores-cqe io-w1)))
-         (fs-c1 (nvme/nvmefsres-state (nvme/nvme-fs-complete-write (nvme/nvmefsiores-state w1) s1 10
-                  (nvme/nvmematchres-proof (car qr-w1)) nil nil)))
-         ;; FLUSH #1 on fresh queue (q-inst=10, qid=1, cid=1, submit-pos=0, flush-seq=1) via real SimNvmeCtrl!
-         (fl1 (nvme/nvme-fs-flush-submit fs-c1 (nvme/nvme-q-init-inst 1 8 10) s1))
+         (fs-c1a (nvme/nvmefsres-state (nvme/nvme-fs-complete-write (nvme/nvmefsiores-state w1) s1 10
+                   (nvme/nvmematchres-proof (car qr-w1)) nil nil)))
+         ;; FLUSH #1 on minted queue #1 (qid=1), FLUSH #2 on minted queue #2 (same qid=1, strictly newer q-inst & flush-seq)!
+         (fq-fl1 (nvme/nvme-fs-create-queue fs-c1a 1 8)) (fs-c1 (car fq-fl1)) (q-fl1 (cdr fq-fl1))
+         (fl1 (nvme/nvme-fs-flush-submit fs-c1 q-fl1 s1))
          (qfl1 (nvme/nvmefsiores-q fl1))
          (io-fl1 (sim/sim-nvme-submit-sqe (sim/simnvmeiores-ctrl io-w1) 1 (nvme/nvmequeuestate-sq-tail qfl1) 1
-                   (nvme/nvmefsiores-sqe fl1) "" nil))
+                   (nvme/nvmefsiores-sqe fl1) nil))
          (qr-fl1 (nvme/nvme-q-on-io-result qfl1 reg0 5 1 (sim/simnvmectrl-csts (sim/simnvmeiores-ctrl io-fl1))
                    (sim/simnvmeiores-lost io-fl1) (sim/simnvmeiores-cqe io-fl1)))
          (pf-fl1 (nvme/nvmematchres-proof (car qr-fl1)))
-         (fs-fl1 (nvme/nvmefsres-state (nvme/nvme-fs-flush-complete (nvme/nvmefsiores-state fl1) 10 pf-fl1 nil)))
-         ;; FLUSH #2 on fresh queue with IDENTICAL (q-inst=10, qid=1, cid=1, submit-pos=0), differing ONLY in flush-seq=2!
-         (fl2 (nvme/nvme-fs-flush-submit fs-fl1 (nvme/nvme-q-init-inst 1 8 10) s1))
-         (same-tuple (and (fx= (at (nvme/nvmefsiores-val fl1) 0) (at (nvme/nvmefsiores-val fl2) 0))
-                          (fx= (at (nvme/nvmefsiores-val fl1) 3) (at (nvme/nvmefsiores-val fl2) 3))
-                          (not (fx= (at (nvme/nvmefsiores-val fl1) 2) (at (nvme/nvmefsiores-val fl2) 2)))))
+         (fs-fl1a (nvme/nvmefsres-state (nvme/nvme-fs-flush-complete (nvme/nvmefsiores-state fl1) 10 pf-fl1 nil)))
+         (fq-fl2 (nvme/nvme-fs-create-queue fs-fl1a 1 8)) (fs-fl1 (car fq-fl2)) (q-fl2 (cdr fq-fl2))
+         (fl2 (nvme/nvme-fs-flush-submit fs-fl1 q-fl2 s1))
          (bad-fl2 (nvme/nvme-fs-flush-complete (nvme/nvmefsiores-state fl2) 10 pf-fl1 nil)))
     (and (nvme/nvmefsstate-gen-ended fs-reg9) (fx= (nvme/nvme-fs-attachment-gen fs-reg9) 10)
          (nvme/nvmefsstate-gen-ended fs-re10) (fx= (nvme/nvme-fs-attachment-gen fs-re10) 10)
          (equal (ht/dev-outcome-token (nvme/nvmefsres-out op-re10)) "ERR_STALE")
-         same-tuple (equal (ht/dev-outcome-token (nvme/nvmefsres-out bad-fl2)) "ERR_STATE"))))
+         (fx> (nvme/nvmequeuestate-q-inst-id q-fl2) (nvme/nvmequeuestate-q-inst-id q-fl1))
+         (not (fx= (at (nvme/nvmefsiores-val fl1) 2) (at (nvme/nvmefsiores-val fl2) 2)))
+         (equal (ht/dev-outcome-token (nvme/nvmefsres-out bad-fl2)) "ERR_STATE"))))
 
 ;; Verify wipe reporting, reattach drain & old-gen completion rejection, terminal immutability,
 ;; is-range-blank and 3-step flush frontier bounds.
@@ -1046,15 +1103,15 @@
          (q20 (nvme/nvme-qualify-partition (decode-ctrl-id (sim/sim-nvme-ctrl-v20)) 0 64 (nvme/NVME-EVIDENCE-ATOMIC-UNIT)))
          (q-small (nvme/nvme-qualify-partition (decode-ctrl-id c14) 0 16 (nvme/NVME-EVIDENCE-ATOMIC-UNIT)))
          (fs0 (nvme/nvme-fs-init q14 1 10 1001 2002))
-         (fs-rw (nvme/nvmefsres-state (nvme/nvme-fs-promote-rw (nvme/nvmefsres-state (nvme/nvme-fs-open-ro fs0 55)) 55 10)))
-         (q0 (nvme/nvme-q-init-inst 1 16 10))
+         (fs-rwa (nvme/nvmefsres-state (nvme/nvme-fs-promote-rw (nvme/nvmefsres-state (nvme/nvme-fs-open-ro fs0 55)) 55 10)))
+         (fq0 (nvme/nvme-fs-create-queue fs-rwa 1 16)) (fs-rw (car fq0)) (q0 (cdr fq0))
          (pl1 (mk-plan q14 65536 1))
          ;; Erase key mirrors (blocks 2 and 3) and block 0 via real I/O-bound staged erase.
          (er0 (run-staged-erase-io c14 fs-rw q0 reg0 2 t)) (et0 (at er0 4))
          (er1 (run-staged-erase-io (at er0 0) (at er0 1) (at er0 2) (at er0 3) 3 t)) (et1 (at er1 4))
          (er-b0 (run-staged-erase-io (at er1 0) (at er1 1) (at er1 2) (at er1 3) 0 t)) (et-b0 (at er-b0 4))
-         (fs-e1 (nvme/nvmefsres-state (nvme/nvme-fs-mark-blank-verified (at er-b0 1) 1 (sim/sim-fill-bytes 4096 255))))
-         (fs-phys (nvme/nvme-fs-with-media-retains fs-e1 nil))
+         (fs-e1a (nvme/nvmefsres-state (nvme/nvme-fs-mark-blank-verified (at er-b0 1) 1 (sim/sim-fill-bytes 4096 255))))
+         (fs-phys (nvme/nvme-fs-with-media-retains fs-e1a nil))
          ;; Reattach checks gen/incarnation and preserves mtok.
          (fs-re-bad (nvme/nvme-fs-reattach fs-phys 10 3003 4004))
          (fs-re-same-inc (nvme/nvme-fs-reattach fs-phys 11 1001 2002))
@@ -1062,13 +1119,14 @@
          (re-wrong-mtok (nvme/nvme-fs-open-ro fs-reinc 99))
          (re-same-mtok (nvme/nvme-fs-open-ro fs-reinc 55))
          ;; Multi-queue flush + frontier > write-seq refused + terminal immutability via real SimNvmeCtrl!
-         (q-a (nvme/nvme-q-init-inst 1 8 10)) (q-b (nvme/nvme-q-init-inst 2 8 10))
+         (fq-a (nvme/nvme-fs-create-queue fs-e1a 1 8)) (fs-e1b (car fq-a)) (q-a (cdr fq-a))
+         (fq-b (nvme/nvme-fs-create-queue fs-e1b 2 8)) (fs-e1 (car fq-b)) (q-b (cdr fq-b))
          (w-q1 (nvme/nvme-fs-admit-write fs-e1 q-a 0 1 pl1 nil)) (seq-q1 (at (nvme/nvmefsiores-val w-q1) 0))
          (fs-w1 (nvme/nvme-fs-mark-write-issued (nvme/nvmefsiores-state w-q1) seq-q1))
          (w-q2 (nvme/nvme-fs-admit-write fs-w1 q-b 8 1 pl1 nil)) (seq-q2 (at (nvme/nvmefsiores-val w-q2) 0))
          (qw2 (nvme/nvmefsiores-q w-q2))
-         (io-q2 (sim/sim-nvme-submit-sqe (at er-b0 0) 2 (nvme/nvmequeuestate-sq-tail qw2) 1
-                  (nvme/nvmefsiores-sqe w-q2) (sim/sim-fill-bytes 512 88) nil))
+         (c-q2 (sim/sim-nvme-write-dma (at er-b0 0) 65536 (sim/sim-fill-bytes 512 88)))
+         (io-q2 (sim/sim-nvme-submit-sqe c-q2 2 (nvme/nvmequeuestate-sq-tail qw2) 1 (nvme/nvmefsiores-sqe w-q2) nil))
          (qr-q2 (nvme/nvme-q-on-io-result qw2 reg0 5 1 (sim/simnvmectrl-csts (sim/simnvmeiores-ctrl io-q2))
                   (sim/simnvmeiores-lost io-q2) (sim/simnvmeiores-cqe io-q2)))
          (mr-q2 (car qr-q2))
@@ -1083,7 +1141,7 @@
          (fl-sub (nvme/nvme-fs-flush-submit fs-w3 (nvme/nvmematchres-q mr-q2) seq-q2))
          (q-fl (nvme/nvmefsiores-q fl-sub))
          (io-fl (sim/sim-nvme-submit-sqe (sim/simnvmeiores-ctrl io-q2) 2 (nvme/nvmequeuestate-sq-tail q-fl)
-                  (nvme/nvmequeuestate-cq-phase q-fl) (nvme/nvmefsiores-sqe fl-sub) "" nil))
+                  (nvme/nvmequeuestate-cq-phase q-fl) (nvme/nvmefsiores-sqe fl-sub) nil))
          (mr-fl (car (nvme/nvme-q-on-io-result q-fl reg0 5 1 (sim/simnvmectrl-csts (sim/simnvmeiores-ctrl io-fl))
                        (sim/simnvmeiores-lost io-fl) (sim/simnvmeiores-cqe io-fl))))
          (fl-done (nvme/nvme-fs-flush-complete (nvme/nvmefsiores-state fl-sub) 10 (nvme/nvmematchres-proof mr-fl) nil))
@@ -1134,7 +1192,8 @@
                  (nvme/nvmefsiores-wait fl-wait) (not (nvme/nvmefsiores-wait fl-sub))
                  (fx= (ht/dev-outcome-tag (nvme/nvmefsres-out fl-done)) 3)))
         (ck "flush-no-vwc-command-free-ok"
-            (let ((fl-cf (nvme/nvme-fs-flush-submit (nvme/nvme-fs-init q20 2 1 555 666) (nvme/nvme-q-init 1 8) 0)))
+            (let* ((fq-cf (nvme/nvme-fs-create-queue (nvme/nvme-fs-init q20 2 1 555 666) 1 8))
+                   (fl-cf (nvme/nvme-fs-flush-submit (car fq-cf) (cdr fq-cf) 0)))
               (and (fx= (ht/dev-outcome-tag (nvme/nvmefsiores-out fl-cf)) 0)
                    (fx= (at (nvme/nvmefsiores-val fl-cf) 1) 1))))))))
 
@@ -1213,10 +1272,10 @@
          (hr0 (hc/halres-reg (hc/hal-attach (hc/halres-reg (hc/hal-add-device (hc/hal-reg-empty 1 1000 1 1 1) 7 2 5)) 5 30 1)))
          (q14 (nvme/nvme-qualify-partition (decode-ctrl-id (sim/sim-nvme-ctrl-v14)) 0 64 (nvme/NVME-EVIDENCE-ATOMIC-UNIT)))
          (sp-rd (mk-plan-sqe (nvme/NVME-IO-READ) 1 q14 65536 0 1 nil))
-         (io-ok (sim/sim-nvme-submit-sqe (sim/sim-nvme-ctrl-v14) 1 1 1 (car sp-rd) "" (cdr sp-rd)))
-         (io-lost (sim/sim-nvme-submit-sqe (sim/sim-nvme-with-lost-cid (sim/sim-nvme-ctrl-v14) 1) 1 1 1 (car sp-rd) "" (cdr sp-rd)))
-         (io-unm (sim/sim-nvme-submit-sqe (sim/sim-nvme-with-unmatched (sim/sim-nvme-ctrl-v14) t) 1 1 1 (car sp-rd) "" (cdr sp-rd)))
-         (io-cfs (sim/sim-nvme-submit-sqe (sim/sim-nvme-with-cfs (sim/sim-nvme-ctrl-v14) t) 1 1 1 (car sp-rd) "" (cdr sp-rd)))
+         (io-ok (sim/sim-nvme-submit-sqe (sim/sim-nvme-ctrl-v14) 1 1 1 (car sp-rd) (cdr sp-rd)))
+         (io-lost (sim/sim-nvme-submit-sqe (sim/sim-nvme-with-lost-cid (sim/sim-nvme-ctrl-v14) 1) 1 1 1 (car sp-rd) (cdr sp-rd)))
+         (io-unm (sim/sim-nvme-submit-sqe (sim/sim-nvme-with-unmatched (sim/sim-nvme-ctrl-v14) t) 1 1 1 (car sp-rd) (cdr sp-rd)))
+         (io-cfs (sim/sim-nvme-submit-sqe (sim/sim-nvme-with-cfs (sim/sim-nvme-ctrl-v14) t) 1 1 1 (car sp-rd) (cdr sp-rd)))
          (res-ok (nvme/nvme-q-on-io-result q1 hr0 5 1 (sim/simnvmectrl-csts (sim/simnvmeiores-ctrl io-ok))
                    (sim/simnvmeiores-lost io-ok) (sim/simnvmeiores-cqe io-ok)))
          (res-cfs (nvme/nvme-q-on-io-result q1 hr0 5 1 (sim/simnvmectrl-csts (sim/simnvmeiores-ctrl io-cfs))
