@@ -115,8 +115,11 @@
     (xa-sb-put "rt_aead_aes128_gcm_hw" (list "rt_aead_aes128_gcm_hw" nil 1))
     (xa-sb-put "rt_aead_aes256_gcm_hw" (list "rt_aead_aes256_gcm_hw" nil 1))
     (xa-sb-put "rt_aead_chacha20_avx2" (list "rt_aead_chacha20_avx2" nil 1))
+    (xa-sb-put "rt_aead_chacha20_avx512" (list "rt_aead_chacha20_avx512" nil 1))
+    (xa-sb-put "rt_aead_aes256_gcm_siv_hw" (list "rt_aead_aes256_gcm_siv_hw" nil 1))
     (xa-sb-put "rt_sha512_hw_probe" (list "rt_sha512_hw_probe" nil 1))
     (xa-sb-put "rt_sha512_blocks_hw" (list "rt_sha512_blocks_hw" nil 4))
+    (xa-sb-put "rt_sha512_blocks_avx512" (list "rt_sha512_blocks_avx512" nil 4))
     (xa-sb-put "rt_pqc_hw_probe" (list "rt_pqc_hw_probe" nil 1))
     (xa-sb-put "rt_keccak4x_hw" (list "rt_keccak4x_hw" nil 2))
     (xa-sb-put "rt_keccak1x_hw" (list "rt_keccak1x_hw" nil 2))
@@ -1447,7 +1450,8 @@
                        "rt_sha256_blocks_shani" "rt_crc32c_hw"
                        "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
                        "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2"
-                       "rt_sha512_hw_probe" "rt_sha512_blocks_hw"
+                       "rt_aead_chacha20_avx512" "rt_aead_aes256_gcm_siv_hw"
+                       "rt_sha512_hw_probe" "rt_sha512_blocks_hw" "rt_sha512_blocks_avx512"
                        "rt_pqc_hw_probe" "rt_keccak4x_hw" "rt_keccak1x_hw" "rt_ntt_avx2"
                        "rt_pqmul_avx2" "rt_ecc_hw_probe" "rt_fe25519_mul_hw" "rt_fe25519_sq_hw"
                        "rt_p256_mont_mul_hw" "rt_p256_mont_sq_hw" "rt_fe25519_add_hw" "rt_fe25519_sub_hw"
