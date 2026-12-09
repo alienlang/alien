@@ -512,6 +512,49 @@ static void test_448_segments_lru(const char *base) {
     uint64_t extra_flushes = store.faults.flush_file_count - flushes_before;
     CHECK(extra_flushes <= ADM_HANDLE_CACHE_CAP, "early-flushed evicted segments skipped redundant fdatasync");
 
+    /* 16-log rotation + 448-segment FD-count test (Sol H5: strictly <= 23 FDs). */
+    uint8_t log_frame[32] = {0xDD};
+    bool rot_fd_ok = true;
+    for (uint64_t lseq = 1u; lseq <= ADM_MAX_LOGS; lseq++) {
+        if (adm_store_handle_append_log(&h, lseq, lseq * 10u, log_frame, sizeof(log_frame)) != ADM_OK) {
+            rot_fd_ok = false;
+            break;
+        }
+        if (adm_store_handle_open_fd_count(&h) > 23u) {
+            rot_fd_ok = false;
+            break;
+        }
+        uint64_t fl = 0u;
+        if (adm_store_handle_flush_log(&h, lseq, &fl) != ADM_OK || fl != lseq * 10u) {
+            rot_fd_ok = false;
+            break;
+        }
+        if (adm_store_handle_open_fd_count(&h) > 23u) {
+            rot_fd_ok = false;
+            break;
+        }
+    }
+    CHECK(rot_fd_ok, "16 log rotations + 448 segments stay strictly <= 23 FDs");
+
+    /* Verify Sol H3: delete_file rejects pinned/active files, allows obsolete segment. */
+    CHECK(adm_store_handle_delete_file(&h, "manifest.0") == ADM_ERR_BAD_ARG, "delete manifest.0 rejected");
+    CHECK(adm_store_handle_delete_file(&h, "manifest.1") == ADM_ERR_BAD_ARG, "delete manifest.1 rejected");
+    CHECK(adm_store_handle_delete_file(&h, "genesis.adms") == ADM_ERR_BAD_ARG, "delete genesis rejected");
+    CHECK(adm_store_handle_delete_file(&h, "log-16.adml") == ADM_ERR_BAD_ARG, "delete active log-16 rejected");
+    CHECK(adm_store_handle_delete_file(&h, "seg-1-0.adms") == ADM_OK, "delete obsolete seg-1-0 ok");
+
+    /* Verify Sol M11: checked offset overflow & u60 bounds rejected cleanly. */
+    uint8_t tmp_b[8];
+    size_t tmp_r = 0u;
+    CHECK(adm_store_handle_read_file(&h, "seg-1-1.adms", UINT64_MAX - 2u, tmp_b, 8u, &tmp_r) == ADM_ERR_BAD_ARG,
+          "read_file rejects offset overflow");
+    CHECK(adm_store_handle_write_file(&h, "seg-1-1.adms", UINT64_MAX - 2u, tmp_b, 8u, false) == ADM_ERR_BAD_ARG,
+          "write_file rejects offset overflow");
+    CHECK(adm_store_handle_append_log(&h, ADM_U60_MAX + 1u, 1u, log_frame, sizeof(log_frame)) == ADM_ERR_BAD_ARG,
+          "append_log rejects log_seq > u60");
+    CHECK(adm_store_handle_append_log(&h, 16u, ADM_U60_MAX + 1u, log_frame, sizeof(log_frame)) == ADM_ERR_BAD_ARG,
+          "append_log rejects lsn > u60");
+
     /* Failed early flush on dirty eviction immediately poisons handle and quarantines edition. */
     for (unsigned i = 0; i < ADM_HANDLE_CACHE_CAP; i++) {
         char sname[64];
@@ -526,6 +569,8 @@ static void test_448_segments_lru(const char *base) {
               ADM_ERR_PERSIST_FAILED,
           "dirty eviction early-flush fail returns persist_failed");
     CHECK(h.poisoned, "dirty eviction early-flush fail poisons handle");
+    CHECK(adm_store_handle_delete_file(&h, "seg-1-1.adms") == ADM_ERR_POISONED,
+          "delete_file rejected on poisoned handle");
     CHECK(adm_store_is_data_quarantined(&store, h.enc_name, h.ed_id),
           "dirty eviction early-flush fail quarantines edition");
 
@@ -535,8 +580,115 @@ static void test_448_segments_lru(const char *base) {
 }
 
 /* --------------------------------------------------------------------------
+ * Test 6B: Additional POSIX storage regressions (Sol H3, H6, M8, M9, M10)
+ * -------------------------------------------------------------------------- */
+static void test_storage_hardening_regressions(const char *base) {
+    /* 1. Sol M8: disagreeing .created vs .stable classified as ADM_ED_CORRUPT. */
+    char root_m8[512];
+    snprintf(root_m8, sizeof(root_m8), "%s/m8_root", base);
+    AdmStore st;
+    CHECK(adm_store_init(&st, root_m8, base) == ADM_OK, "m8 store init");
+    st.faults.override_class = ADM_DUR_CLASS_POWER;
+    uint8_t *slot0 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
+    uint8_t gen_b[64], log_b[ADM_ADML_HEADER_BYTES];
+    AdmCreateFiles cf;
+    make_create_files(slot0, gen_b, log_b, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u, &cf);
+    char ed_id[ADM_EDITION_ID_BYTES + 1];
+    CHECK(adm_store_create_edition(&st, "m8db", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u, &cf,
+                                   ed_id, sizeof(ed_id)) == ADM_OK,
+          "m8 create");
+    /* Rewrite .stable with a different heap_budget -> classifier MUST return ADM_ED_CORRUPT! */
+    char stab_path[768];
+    snprintf(stab_path, sizeof(stab_path), "%s/m8db/ed-%s/.stable", root_m8, ed_id);
+    AdmCreationRec bad_stab;
+    memset(&bad_stab, 0, sizeof(bad_stab));
+    bad_stab.mode = ADM_DUR_MODE_FULL;
+    bad_stab.cls = ADM_DUR_CLASS_POWER;
+    bad_stab.heap_budget = 8388608u; /* Disagrees with .created (4194304)! */
+    strcpy(bad_stab.ed_id, ed_id);
+    strcpy(bad_stab.enc_name, "m8db");
+    uint8_t sbuf[512];
+    size_t slen = 0u;
+    CHECK(adm_admt_encode(&bad_stab, sbuf, sizeof(sbuf), &slen) == ADM_OK, "encode disagreeing .stable");
+    write_raw_file(stab_path, sbuf, slen);
+    char name_dir[640], ed_dir[32];
+    snprintf(name_dir, sizeof(name_dir), "%s/m8db", root_m8);
+    snprintf(ed_dir, sizeof(ed_dir), "ed-%s", ed_id);
+    int nfd = open(name_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    AdmEdClass cls;
+    CHECK(nfd >= 0 && adm_store_classify_edition(&st, nfd, "m8db", ed_dir, &cls) == ADM_OK &&
+              cls.state == ADM_ED_CORRUPT,
+          "disagreeing .created/.stable classified as ADM_ED_CORRUPT (M8)");
+    if (nfd >= 0) close(nfd);
+
+    /* 2. Sol M9: name-dir-post-rmdir flush failure returns ADM_ERR_PERSIST_FAILED. */
+    CHECK(adm_store_create_edition(&st, "m9db", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u, &cf,
+                                   NULL, 0u) == ADM_OK,
+          "m9 create");
+    st.faults.fail_op = ADM_FAULT_DIR_FLUSH;
+    st.faults.fail_match_name = "name-dir-post-rmdir";
+    st.faults.fail_once = true;
+    CHECK(adm_store_destroy_name(&st, "m9db") == ADM_ERR_PERSIST_FAILED,
+          "name-dir-post-rmdir flush failure propagates ADM_ERR_PERSIST_FAILED (M9)");
+
+    /* 3. Sol M10: >64 editions under one name fail closed with ADM_ERR_CAPACITY_EXCEEDED. */
+    char m10_dir[640];
+    snprintf(m10_dir, sizeof(m10_dir), "%s/m10db", root_m8);
+    CHECK(mkdir(m10_dir, 0700) == 0, "mkdir m10db");
+    for (unsigned i = 0; i < 65u; i++) {
+        char edp[768];
+        snprintf(edp, sizeof(edp), "%s/ed-%016x", m10_dir, i + 1u);
+        CHECK(mkdir(edp, 0700) == 0, "mkdir 65th edition");
+    }
+    AdmStoreOpenOpts oo = {true, false};
+    AdmStoreHandle tmp_h;
+    CHECK(adm_store_open_edition(&st, "m10db", &oo, &tmp_h) == ADM_ERR_CAPACITY_EXCEEDED,
+          ">64 editions fail closed on open with ADM_ERR_CAPACITY_EXCEEDED (M10)");
+    CHECK(adm_store_create_edition(&st, "m10db", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u, &cf,
+                                   NULL, 0u) == ADM_ERR_CAPACITY_EXCEEDED,
+          ">64 editions fail closed on create with ADM_ERR_CAPACITY_EXCEEDED (M10)");
+    CHECK(adm_store_destroy_name(&st, "m10db") == ADM_ERR_CAPACITY_EXCEEDED,
+          ">64 editions fail closed on destroy with ADM_ERR_CAPACITY_EXCEEDED (M10)");
+
+    /* 4. Sol H6: symlink root_path rejected with ADM_ERR_CORRUPT (never followed!). */
+    char real_tgt[512], sym_root[512];
+    snprintf(real_tgt, sizeof(real_tgt), "%s/sym_real_target", base);
+    snprintf(sym_root, sizeof(sym_root), "%s/sym_root_link", base);
+    CHECK(mkdir(real_tgt, 0700) == 0, "mkdir sym target");
+    CHECK(symlink(real_tgt, sym_root) == 0, "create symlink root");
+    AdmStore sym_st;
+    CHECK(adm_store_init(&sym_st, sym_root, base) == ADM_OK, "sym store init");
+    sym_st.faults.override_class = ADM_DUR_CLASS_POWER;
+    CHECK(adm_store_create_edition(&sym_st, "symdb", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u, &cf,
+                                   NULL, 0u) == ADM_ERR_CORRUPT,
+          "symlink root rejected on create with ADM_ERR_CORRUPT (H6)");
+    CHECK(adm_store_open_edition(&sym_st, "symdb", &oo, &tmp_h) == ADM_ERR_CORRUPT,
+          "symlink root rejected on open with ADM_ERR_CORRUPT (H6)");
+    CHECK(adm_store_destroy_name(&sym_st, "symdb") == ADM_ERR_CORRUPT,
+          "symlink root rejected on destroy with ADM_ERR_CORRUPT (H6)");
+
+    /* 5. Sol H3: read-only handle cannot delete files. */
+    CHECK(adm_store_create_edition(&st, "rodeldb", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u, &cf,
+                                   NULL, 0u) == ADM_OK,
+          "rodeldb create");
+    st.faults.override_class = ADM_DUR_CLASS_TERM; /* Weaker class -> RO */
+    AdmStoreOpenOpts ro_oo = {false, false};
+    AdmStoreHandle roh;
+    CHECK(adm_store_open_edition(&st, "rodeldb", &ro_oo, &roh) == ADM_OK && !roh.writable,
+          "rodeldb opened read-only");
+    CHECK(adm_store_handle_delete_file(&roh, "log-1.adml") == ADM_ERR_DURABILITY_DEGRADED,
+          "read-only handle cannot delete files (H3)");
+    adm_store_handle_close(&roh);
+
+    adm_store_destroy(&sym_st);
+    adm_store_destroy(&st);
+    free(slot0);
+}
+
+/* --------------------------------------------------------------------------
  * Test 7: Section 8 memory/slot admission, Section 9 trap drain + callback,
- *         Section 10 AlienTouch bridge 64-byte vs 120-byte check
+ *         Concurrent multi-thread shell_call_cmd, Undersized response retry,
+ *         and Section 10 AlienTouch bridge validation (Opus C1/H1-H3/M1-M6, Sol M12)
  * -------------------------------------------------------------------------- */
 static bool g_mock_trap_next = false;
 static const char *g_mock_err = NULL;
@@ -546,50 +698,205 @@ static int32_t mock_detach(void) { return 0; }
 static int32_t mock_shutdown(void) { return 0; }
 static const char *mock_last_error(void) { return g_mock_err; }
 static int64_t mock_profile(void) { return 1; }
+
+typedef struct MockBuf {
+    uint8_t *p;
+    size_t len;
+    size_t cap;
+} MockBuf;
+
+static void mb_put(MockBuf *b, const void *src, size_t n) {
+    if (b->len + n > b->cap) {
+        b->cap = (b->cap + n) * 2u + 256u;
+        b->p = (uint8_t *)realloc(b->p, b->cap);
+    }
+    memcpy(b->p + b->len, src, n);
+    b->len += n;
+}
+static void mb_u8(MockBuf *b, uint8_t v) { mb_put(b, &v, 1u); }
+static void mb_u32(MockBuf *b, uint32_t v) { uint8_t t[4]; adm_put_le32(t, v); mb_put(b, t, 4u); }
+static void mb_i64(MockBuf *b, int64_t v) { uint8_t t[8]; adm_put_le64(t, (uint64_t)v); mb_put(b, t, 8u); }
+static void mb_bool(MockBuf *b, bool v) { mb_u8(b, v ? 2u : 1u); }
+static void mb_int(MockBuf *b, int64_t v) { mb_u8(b, 3u); mb_i64(b, v); }
+static void mb_str(MockBuf *b, const char *s) { uint32_t n = (uint32_t)strlen(s); mb_u8(b, 5u); mb_u32(b, n); mb_put(b, s, n); }
+static void mb_bytes(MockBuf *b, const uint8_t *d, size_t n) { mb_u8(b, 6u); mb_u32(b, (uint32_t)n); if (n) mb_put(b, d, n); }
+static void mb_list(MockBuf *b, uint32_t cnt) { mb_u8(b, 7u); mb_u32(b, cnt); }
+
+static void mb_finish_admr(MockBuf *out, uint32_t status, const MockBuf *body) {
+    out->len = 0u;
+    uint32_t total = (uint32_t)(16u + body->len + 4u);
+    mb_put(out, "ADMR", 4u);
+    mb_u32(out, 1u);
+    mb_u32(out, total);
+    mb_u32(out, status);
+    mb_put(out, body->p, body->len);
+    uint32_t crc = adm_crc32c(out->p, out->len);
+    mb_u32(out, crc);
+}
+
+static void mb_finish_admq(MockBuf *out, uint32_t op, const MockBuf *body) {
+    out->len = 0u;
+    uint32_t total = (uint32_t)(16u + body->len + 4u);
+    mb_put(out, "ADMQ", 4u);
+    mb_u32(out, 1u);
+    mb_u32(out, total);
+    mb_u32(out, op);
+    mb_put(out, body->p, body->len);
+    uint32_t crc = adm_crc32c(out->p, out->len);
+    mb_u32(out, crc);
+}
+
+typedef struct MockSlot {
+    bool in_use;
+    bool has_pending;
+    MockBuf pending;
+    uint64_t budget;
+} MockSlot;
+
 static int64_t mock_serve_loop(void *ctx) {
     uint8_t cmd[24];
+    MockSlot slots[16];
+    memset(slots, 0, sizeof(slots));
     int64_t next_h = 1;
+    MockBuf body = {NULL, 0u, 0u};
+
     while (adm_host_wait_cmd(ctx, cmd) != 0) {
         int64_t op = (int64_t)adm_get_le64(cmd + 0);
+        int64_t h = (int64_t)adm_get_le64(cmd + 8);
+        int64_t n = (int64_t)adm_get_le64(cmd + 16);
+
         if (op == ADM_CMD_OPEN) {
-            adm_host_post_reply(ctx, next_h++);
+            int64_t id = next_h++;
+            size_t idx = (size_t)(id % 16);
+            slots[idx].in_use = true;
+            slots[idx].has_pending = false;
+            slots[idx].budget = UINT64_C(6) * 1024u * 1024u;
+            adm_host_post_reply(ctx, id);
         } else if (op == ADM_CMD_EXEC) {
             if (g_mock_trap_next) {
                 g_mock_err = "simulated alien trap";
+                for (size_t i = 0; i < 16; i++) free(slots[i].pending.p);
+                free(body.p);
                 return 0; /* Zero return + last_error != NULL, without post_reply! */
             }
-            adm_host_post_reply(ctx, 21);
+            size_t idx = (size_t)(h % 16);
+            if (slots[idx].has_pending) {
+                adm_host_post_reply(ctx, ADM_ABI_ERR_RESP_PENDING);
+                continue;
+            }
+            const uint8_t *req = (const uint8_t *)adm_host_cmd_ptr(ctx);
+            uint32_t req_op = (req != NULL && n >= 16) ? adm_get_le32(req + 12) : 0u;
+            body.len = 0u;
+            if (req_op == 1u) {
+                /* OP-CREATE: return [genesis(64B), log1(36B), manifest0(64KiB), rid=1, fp(32B)] */
+                uint8_t *m0 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
+                make_valid_slot(m0, 1u, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, UINT64_C(6) * 1024u * 1024u);
+                uint8_t g[64], l[ADM_ADML_HEADER_BYTES], fp[32];
+                memset(g, 0xA5, sizeof(g));
+                memset(l, 0x5A, sizeof(l));
+                memset(fp, 0x11, sizeof(fp));
+                mb_list(&body, 5u);
+                mb_bytes(&body, g, sizeof(g));
+                mb_bytes(&body, l, sizeof(l));
+                mb_bytes(&body, m0, ADM_ADMN_SLOT_BYTES);
+                mb_int(&body, 1);
+                mb_bytes(&body, fp, sizeof(fp));
+                free(m0);
+            } else if (req_op == 2u) {
+                /* OP-OPEN-SELECT: [hdr(8), fp, active_log_seq=1, [], [], []] */
+                uint8_t fp[32];
+                memset(fp, 0x11, sizeof(fp));
+                mb_list(&body, 6u);
+                mb_list(&body, 8u);
+                  mb_int(&body, 0);
+                  mb_int(&body, 1);
+                  mb_int(&body, ADM_DUR_MODE_FULL);
+                  mb_int(&body, ADM_DUR_CLASS_POWER);
+                  mb_int(&body, (int64_t)(UINT64_C(6) * 1024u * 1024u));
+                  mb_int(&body, 1);
+                  mb_int(&body, 0);
+                  mb_int(&body, 0);
+                mb_bytes(&body, fp, sizeof(fp));
+                mb_int(&body, 1);
+                mb_list(&body, 0u);
+                mb_list(&body, 0u);
+                mb_list(&body, 0u);
+            } else if (req_op == 3u) {
+                /* OP-OPEN-BEGIN */
+                mb_list(&body, 4u);
+                mb_bool(&body, true); mb_bool(&body, false); mb_bool(&body, false); mb_list(&body, 0u);
+            } else if (req_op == 4u) {
+                /* OP-INSPECT: [max_log=1, max_ckpt=0, obs=[], req_files=["genesis.adms"], susp=[], has_more=false] */
+                mb_list(&body, 6u);
+                mb_int(&body, 1); mb_int(&body, 0);
+                mb_list(&body, 0u);
+                mb_list(&body, 1u); mb_str(&body, "genesis.adms");
+                mb_list(&body, 0u);
+                mb_bool(&body, false);
+            } else if (req_op == 5u) {
+                /* OP-LOAD */
+                mb_bool(&body, true);
+            } else if (req_op == 6u) {
+                /* OP-OPEN-END: return writable=true, degraded=false, target_slot=-1 (no manifest rewrite needed in mock) */
+                mb_list(&body, 8u);
+                mb_bool(&body, true); mb_bool(&body, false); mb_int(&body, -1);
+                mb_bytes(&body, NULL, 0u); mb_str(&body, ""); mb_bytes(&body, NULL, 0u);
+                mb_list(&body, 0u); mb_int(&body, 0);
+            } else {
+                /* Echo request tag byte into a 48-byte payload so multi-thread test verifies exact reply routing! */
+                uint8_t payload[48];
+                uint8_t tag = (req != NULL && n >= 17) ? req[16] : 0x77u;
+                memset(payload, tag, sizeof(payload));
+                mb_bytes(&body, payload, sizeof(payload));
+            }
+            mb_finish_admr(&slots[idx].pending, 0u, &body);
+            slots[idx].has_pending = true;
+            adm_host_post_reply(ctx, (int64_t)slots[idx].pending.len);
         } else if (op == ADM_CMD_READ) {
+            size_t idx = (size_t)(h % 16);
+            if (!slots[idx].has_pending) {
+                adm_host_post_reply(ctx, ADM_ABI_ERR_NO_RESP);
+                continue;
+            }
+            size_t plen = slots[idx].pending.len;
+            if (n < (int64_t)plen) {
+                /* Preserve ResponsePending and return -plen! */
+                adm_host_post_reply(ctx, -(int64_t)plen);
+                continue;
+            }
             uint8_t *dst = (uint8_t *)adm_host_cmd_ptr(ctx);
             if (dst != NULL) {
-                memset(dst, 0, 21u);
-                memcpy(dst, "ADMR", 4u);
+                memcpy(dst, slots[idx].pending.p, plen);
             }
-            adm_host_post_reply(ctx, 21);
+            slots[idx].has_pending = false;
+            adm_host_post_reply(ctx, (int64_t)plen);
         } else if (op == ADM_CMD_CLOSE) {
+            size_t idx = (size_t)(h % 16);
+            slots[idx].in_use = false;
+            slots[idx].has_pending = false;
             adm_host_post_reply(ctx, 0);
         } else if (op == ADM_CMD_SHUTDOWN) {
             adm_host_post_reply(ctx, 0);
+            for (size_t i = 0; i < 16; i++) free(slots[i].pending.p);
+            free(body.p);
             return 0;
         }
     }
     adm_host_post_reply(ctx, 0);
+    for (size_t i = 0; i < 16; i++) free(slots[i].pending.p);
+    free(body.p);
     return 0;
 }
 
 typedef struct LostRecord {
     int calls;
-    char name[64];
-    uint64_t seq;
     uint64_t from_lsn;
     uint64_t to_lsn;
 } LostRecord;
 
-static void on_dur_lost(void *ctx, const char *name, uint64_t seq, uint64_t from_lsn, uint64_t to_lsn) {
+static void on_dur_lost(void *ctx, uint64_t from_lsn, uint64_t to_lsn) {
     LostRecord *r = (LostRecord *)ctx;
     r->calls++;
-    strncpy(r->name, name, sizeof(r->name) - 1u);
-    r->seq = seq;
     r->from_lsn = from_lsn;
     r->to_lsn = to_lsn;
 }
@@ -605,8 +912,42 @@ static void on_hint(void *ctx, const char *sid, const char *tag, uint64_t gen) {
     HintRecord *r = (HintRecord *)ctx;
     r->calls++;
     strncpy(r->store_id, sid, sizeof(r->store_id) - 1u);
+    r->store_id[sizeof(r->store_id) - 1u] = '\0';
     strncpy(r->tag, tag, sizeof(r->tag) - 1u);
+    r->tag[sizeof(r->tag) - 1u] = '\0';
     r->gen = gen;
+}
+
+typedef struct MtWorkerArg {
+    AdmDbHandle *db;
+    uint8_t tag;
+    bool ok;
+} MtWorkerArg;
+
+static void *mt_exec_worker(void *varg) {
+    MtWorkerArg *a = (MtWorkerArg *)varg;
+    a->ok = true;
+    uint8_t req[24];
+    memset(req, 0, sizeof(req));
+    memcpy(req, "ADMQ", 4u);
+    adm_put_le32(req + 4, 1u);
+    adm_put_le32(req + 8, (uint32_t)sizeof(req));
+    adm_put_le32(req + 12, 99u);
+    req[16] = a->tag;
+    uint8_t resp[256];
+    for (int i = 0; i < 32; i++) {
+        size_t rlen = 0u;
+        if (adm_db_exec_raw(a->db, req, sizeof(req), resp, sizeof(resp), &rlen) != ADM_OK) {
+            a->ok = false;
+            return NULL;
+        }
+        /* Payload byte starts at offset 21 (16 header + 1 tag(6) + 4 len). */
+        if (rlen < 69u || resp[21] != a->tag) {
+            a->ok = false;
+            return NULL;
+        }
+    }
+    return NULL;
 }
 
 static void test_admission_trap_and_bridge(const char *base) {
@@ -616,44 +957,97 @@ static void test_admission_trap_and_bridge(const char *base) {
     AdmEngineOps ops = {mock_init, mock_detach, mock_shutdown, mock_last_error, mock_profile, mock_serve_loop};
     AdmConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.root_path = root;
-    cfg.container_path = base;
-    cfg.process_mem_budget = UINT64_C(12) * 1024u * 1024u;
+    cfg.root_dir = root;
+    cfg.container_dir = base;
+    cfg.process_budget_bytes = UINT64_C(14) * 1024u * 1024u;
     cfg.max_open_slots = 2u;
-    cfg.runtime_overhead_bytes = UINT64_C(1) * 1024u * 1024u;
-    cfg.bootstrap_allowance_bytes = UINT64_C(256) * 1024u;
-    cfg.destroy_allowance_bytes = UINT64_C(256) * 1024u;
 
     AdmShell *sh = NULL;
     CHECK(adm_shell_create_with_ops(&cfg, &ops, &sh) == ADM_OK, "shell create");
     CHECK(adm_db_profile_level(sh) == 1, "profile level 1");
     adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;
 
-    uint8_t *slot0 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
-    uint8_t gen_b[64], log_b[ADM_ADML_HEADER_BYTES];
-    AdmCreateFiles cf;
-    make_create_files(slot0, gen_b, log_b, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER,
-                      UINT64_C(6) * 1024u * 1024u, &cf);
+    MockBuf cbody = {NULL, 0u, 0u}, creq = {NULL, 0u, 0u};
+    mb_list(&cbody, 1u); mb_int(&cbody, 1);
+    mb_finish_admq(&creq, 1u, &cbody);
+    uint8_t *resp_big = (uint8_t *)malloc(131072u);
+    size_t rlen = 0u;
 
-    CHECK(adm_db_create(sh, "db1", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, UINT64_C(6) * 1024u * 1024u, &cf) == ADM_OK,
-          "create db1");
-    CHECK(adm_db_create(sh, "db2", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, UINT64_C(6) * 1024u * 1024u, &cf) == ADM_OK,
-          "create db2");
+    CHECK(adm_db_create(sh, "db1", ADM_DUR_MODE_FULL, UINT64_C(6) * 1024u * 1024u,
+                        creq.p, creq.len, resp_big, 131072u, &rlen) == ADM_OK,
+          "create db1 via engine OP-CREATE + S4");
+    CHECK(adm_db_create(sh, "db2", ADM_DUR_MODE_FULL, UINT64_C(6) * 1024u * 1024u,
+                        creq.p, creq.len, resp_big, 131072u, &rlen) == ADM_OK,
+          "create db2 via engine OP-CREATE + S4");
     CHECK(adm_shell_reserved_slots(sh) == 0u && adm_shell_reserved_bytes(sh) == 0u,
           "create releases reservations");
 
-    AdmDb *db1 = NULL, *db2 = NULL;
-    AdmStoreOpenOpts oo = {true, false};
-    CHECK(adm_db_open(sh, "db1", &oo, &db1) == ADM_OK, "open db1");
-    /* Opening db2 requires 1.25 MiB + 6 MiB = 7.25 MiB, total > 12 MiB -> CAPACITY_EXCEEDED! */
-    CHECK(adm_db_open(sh, "db2", &oo, &db2) == ADM_ERR_CAPACITY_EXCEEDED,
+    AdmDbHandle *db1 = NULL, *db2 = NULL;
+    int32_t w1 = 0, deg1 = 0, w2 = 0, deg2 = 0;
+    CHECK(adm_db_open(sh, "db1", 1, &db1, &w1, &deg1) == ADM_OK && w1 == 1 && deg1 == 0, "open db1");
+    /* Opening db2 requires 2.25 MiB + 6 MiB = 8.25 MiB; 8.25 + 8.25 = 16.5 MiB > 14 MiB -> CAPACITY_EXCEEDED! */
+    CHECK(adm_db_open(sh, "db2", 1, &db2, &w2, &deg2) == ADM_ERR_CAPACITY_EXCEEDED,
           "stage 2 budget admission rejects db2");
     CHECK(adm_shell_reserved_slots(sh) == 1u, "failed open releases stage 1 slot");
+
+    /* Opus M3: adm_shell_destroy rejects while db1 is still open! */
+    CHECK(adm_shell_destroy(sh) == ADM_ERR_LOCKED, "adm_shell_destroy rejects while DB open (M3)");
+
+    /* Opus H1 / Sol H4: undersized resp_cap returns CAPACITY_EXCEEDED and adm_db_read_response drains cleanly! */
+    uint8_t ureq[24];
+    memset(ureq, 0, sizeof(ureq));
+    memcpy(ureq, "ADMQ", 4u);
+    adm_put_le32(ureq + 4, 1u);
+    adm_put_le32(ureq + 8, (uint32_t)sizeof(ureq));
+    adm_put_le32(ureq + 12, 99u);
+    ureq[16] = 0x5Au;
+    uint8_t tiny[8];
+    size_t need = 0u;
+    CHECK(adm_db_exec_raw(db1, ureq, sizeof(ureq), tiny, sizeof(tiny), &need) == ADM_ERR_CAPACITY_EXCEEDED &&
+              need >= 69u,
+          "undersized resp_cap yields CAPACITY_EXCEEDED with required length (H1)");
+    size_t got = 0u;
+    CHECK(adm_db_read_response(db1, resp_big, 256u, &got) == ADM_OK && got == need && resp_big[21] == 0x5Au,
+          "adm_db_read_response drains pending response without wedging slot (H1)");
+
+    /* Opus C1 / Sol H7: 4 concurrent threads hammering shell_call_cmd simultaneously (sanitized!). */
+    AdmDbHandle *mt_dbs[4] = {db1, NULL, NULL, NULL};
+    /* Re-open a larger budget shell for 4 simultaneous handles to test true concurrent producers! */
+    CHECK(adm_db_close(db1) == ADM_OK, "close db1 before MT test");
+    CHECK(adm_shell_destroy(sh) == ADM_OK, "destroy first shell");
+    cfg.process_budget_bytes = UINT64_C(64) * 1024u * 1024u;
+    cfg.max_open_slots = 4u;
+    CHECK(adm_shell_create_with_ops(&cfg, &ops, &sh) == ADM_OK, "create MT shell");
+    adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;
+    CHECK(adm_db_create(sh, "db3", ADM_DUR_MODE_FULL, UINT64_C(6) * 1024u * 1024u,
+                        creq.p, creq.len, resp_big, 131072u, &rlen) == ADM_OK, "create db3");
+    CHECK(adm_db_create(sh, "db4", ADM_DUR_MODE_FULL, UINT64_C(6) * 1024u * 1024u,
+                        creq.p, creq.len, resp_big, 131072u, &rlen) == ADM_OK, "create db4");
+    const char *mtnames[4] = {"db1", "db2", "db3", "db4"};
+    for (int i = 0; i < 4; i++) {
+        CHECK(adm_db_open(sh, mtnames[i], 1, &mt_dbs[i], &w1, &deg1) == ADM_OK, "open mt db");
+    }
+    pthread_t th[4];
+    MtWorkerArg wargs[4];
+    for (int i = 0; i < 4; i++) {
+        wargs[i].db = mt_dbs[i];
+        wargs[i].tag = (uint8_t)(0x31u + i);
+        wargs[i].ok = false;
+        CHECK(pthread_create(&th[i], NULL, mt_exec_worker, &wargs[i]) == 0, "spawn mt producer");
+    }
+    for (int i = 0; i < 4; i++) {
+        pthread_join(th[i], NULL);
+        CHECK(wargs[i].ok, "mt producer received exact non-corrupted replies (C1/H7)");
+    }
+    for (int i = 1; i < 4; i++) {
+        CHECK(adm_db_close(mt_dbs[i]) == ADM_OK, "close mt db");
+    }
+    db1 = mt_dbs[0];
 
     /* Section 9 trap drain with injected log flush failure -> invokes durability-lost callback! */
     LostRecord lost;
     memset(&lost, 0, sizeof(lost));
-    adm_db_set_durability_lost_cb(db1, on_dur_lost, &lost);
+    CHECK(adm_db_set_durability_lost_cb(db1, on_dur_lost, &lost) == ADM_OK, "set dur lost cb");
     AdmStoreHandle *dh = adm_db_store_handle(db1);
     uint8_t frame[24] = {0x99};
     CHECK(adm_store_handle_append_log(dh, 1u, 10u, frame, sizeof(frame)) == ADM_OK, "append unconfirmed lsn 10");
@@ -662,20 +1056,18 @@ static void test_admission_trap_and_bridge(const char *base) {
     adm_shell_store(sh)->faults.fail_once = true;
     g_mock_trap_next = true;
 
-    uint8_t req[21], resp[64];
-    memset(req, 0, sizeof(req));
-    size_t rlen = 0;
-    CHECK(adm_db_exec_raw(db1, req, sizeof(req), resp, sizeof(resp), &rlen) == ADM_ERR_UNKNOWN_OUTCOME,
+    uint8_t resp[64];
+    rlen = 0u;
+    CHECK(adm_db_exec_raw(db1, ureq, sizeof(ureq), resp, sizeof(resp), &rlen) == ADM_ERR_UNKNOWN_OUTCOME,
           "trap yields UNKNOWN_OUTCOME");
-    CHECK(lost.calls == 1 && strcmp(lost.name, "db1") == 0 && lost.seq == 1u &&
-              lost.from_lsn == 1u && lost.to_lsn == 10u,
+    CHECK(lost.calls == 1 && lost.from_lsn == 1u && lost.to_lsn == 10u,
           "trap drain emitted durability-lost range [1..10]");
     CHECK(adm_shell_reserved_slots(sh) == 0u && adm_shell_reserved_bytes(sh) == 0u,
           "trap drain released slot and memory reservations");
     CHECK(adm_db_close(db1) == ADM_OK, "close drained db1");
-    adm_shell_destroy(sh);
+    CHECK(adm_shell_destroy(sh) == ADM_OK, "destroy shell after drain & close");
 
-    /* Bridge 64-byte vs 120-byte validation (section 10). */
+    /* Bridge 64-byte vs 120-byte & query_tag character validation (section 10). */
     char n64[65], n65[66], n120[121];
     memset(n64, 'a', 64u); n64[64] = '\0';
     memset(n65, 'a', 65u); n65[65] = '\0';
@@ -688,11 +1080,15 @@ static void test_admission_trap_and_bridge(const char *base) {
 
     HintRecord hr;
     memset(&hr, 0, sizeof(hr));
-    CHECK(adm_bridge_emit_hint(on_hint, &hr, n64, "aql-items", 7u) == ADM_OK, "bridge emit hint ok");
-    CHECK(hr.calls == 1 && strcmp(hr.tag, "aql-items") == 0 && hr.gen == 7u, "bridge hint delivered");
-    CHECK(adm_bridge_emit_hint(on_hint, &hr, n65, "aql-items", 8u) == ADM_ERR_BAD_ARG, "bridge emit rejects 65b");
+    CHECK(adm_bridge_emit_hint(n64, "aql:items.v1", 7u, on_hint, &hr) == ADM_OK, "bridge emit hint ok");
+    CHECK(hr.calls == 1 && strcmp(hr.tag, "aql:items.v1") == 0 && hr.gen == 7u, "bridge hint delivered");
+    CHECK(adm_bridge_emit_hint(n65, "aql-items", 8u, on_hint, &hr) == ADM_ERR_BAD_ARG, "bridge emit rejects 65b");
+    CHECK(adm_bridge_emit_hint(n64, "bad..tag", 9u, on_hint, &hr) == ADM_ERR_BAD_ARG, "bridge rejects .. in query_tag");
+    CHECK(adm_bridge_emit_hint(n64, "bad/tag", 10u, on_hint, &hr) == ADM_ERR_BAD_ARG, "bridge rejects / in query_tag");
 
-    free(slot0);
+    free(cbody.p);
+    free(creq.p);
+    free(resp_big);
     g_mock_trap_next = false;
 }
 
@@ -708,6 +1104,7 @@ int main(void) {
     test_lifecycle_and_quarantines(tmpdir);
     test_none_symlinks_overflow(tmpdir);
     test_448_segments_lru(tmpdir);
+    test_storage_hardening_regressions(tmpdir);
     test_admission_trap_and_bridge(tmpdir);
     rm_rf_dir(tmpdir);
 
