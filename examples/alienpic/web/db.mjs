@@ -1,6 +1,6 @@
-// examples/alienpic/web/alienpic_db_client.mjs -- Browser & Node Wasm32 bridge connecting
+// examples/alienpic/web/db.mjs -- Browser & Node Wasm32 bridge connecting
 // standalone AlienPic's touch.bridge.db.v1 native effect & alienpic.db_bridge view directly to
-// real AlienDB (db.store) + AlienDB Mobile ADML v1 WAL (alienpic_db.wasm).
+// pure AlienDB Mobile (ADML v1 WAL + 60-bit HLC LWW registers + fold-v1 BM25 search, alienpic_db.wasm).
 // Zero server, persisted via ADML v1 WAL hex in localStorage (swappable 1:1 to AlienDB Mobile OPFS).
 
 import { scanFlatJson } from "./am_web_native.mjs";
@@ -41,6 +41,10 @@ export async function instantiateAlienPicDb(wasmBytes) {
     apply(walHex, store, mode, query) {
       const env = JSON.stringify({ wal_hex: walHex || "", store, mode, query });
       return JSON.parse(callStr(ex.alienpic_db_apply, env));
+    },
+    search(walHex = "", query = "", limit = 12) {
+      const env = JSON.stringify({ wal_hex: walHex || "", query: String(query || ""), limit: limit | 0 });
+      return JSON.parse(callStr(ex.alienpic_db_search, env));
     },
     photos(walHex = "", afterPk = 0, limit = 24) {
       const inB = TE.encode(walHex || "");
@@ -125,6 +129,7 @@ export async function attachAlienPicDb({ host, wasmBytes, storage = globalThis.l
     state: () => cur,
     walHex: () => walHex,
     photos: (afterPk = 0, limit = 24) => db.photos(walHex, afterPk, limit),
+    search: (query, limit = 12) => db.search(walHex, query, limit),
     hydrate: () => pushStateToUi(cur),
     upd: () => updateEl(cur),
     applyFlatJson(body) {
