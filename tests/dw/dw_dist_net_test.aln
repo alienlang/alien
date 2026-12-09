@@ -68,6 +68,66 @@
                (assert-true (res/ok-p rs1) "worker 1 stop ok")
                (assert-true (res/ok-p rs2) "worker 2 stop ok"))))))))
 
+;; Send `rem` unauthenticated Q1 probes to `bad-w` to verify bad-conn bursts never permanently kill the worker.
+(def- send-bad-probes-lp ((bad-w dn/DwNetWorkerHandle) (rem i64)) -> bool !io
+  (if (fx<= rem 0)
+    t
+    (let ((r (dn/dw-net-rpc-q1 bad-w 0 1000000 0 0.0)))
+      (if (res/ok-p r)
+        nil
+        (send-bad-probes-lp bad-w (fx- rem 1))))))
+
+;; Test ALNX1 bearer auth token rejection/acceptance & junk-connection resilience past old 64-conn kill cap.
+(def- test-auth-and-junk-resilience ((tbl c/DwTable)) -> bool (!io !fs-ro !actors !try)
+  (let ((short-r (dn/dw-net-worker-start-synth-auth 3 0 50 tbl 4 "too-short"))
+        (tok "alnx1-secret-token-0123456789abcdef"))
+    (assert-true (res/err-p short-r) "short auth token rejected")
+    (match (dn/dw-net-worker-start-synth-auth 3 0 50 tbl 4 tok)
+      ((res/Err e) (assert-true nil (cat "start auth worker failed: " (s/dw-err-msg e))))
+      ((res/Ok w)
+       (let* ((w-wrong (dn/dw-net-worker-with-token w "alnx1-wrong-token-0123456789abcdef"))
+              (w-empty (dn/dw-net-worker-with-token w ""))
+              (r-wq1 (dn/dw-net-rpc-q1 w-wrong 0 1000000 0 0.0))
+              (r-wfl (dn/dw-net-rpc-flight-get w-wrong "metrics"))
+              (r-wst (dn/dw-net-worker-stop w-wrong))
+              (r-eq1 (dn/dw-net-rpc-q1 w-empty 0 1000000 0 0.0))
+              (r-est (dn/dw-net-worker-stop w-empty))
+              ;; Exceed old permanent 64 bad-connection kill cap; worker must stay alive!
+              (junk-ok (send-bad-probes-lp w-wrong 68))
+              (r-ok-q1 (dn/dw-net-rpc-q1 w 0 1000000 0 0.0))
+              (r-ok-fl (dn/dw-net-rpc-flight-get w "metrics"))
+              (r-ok-st (dn/dw-net-worker-stop w)))
+         (and (assert-true (res/err-p r-wq1) "wrong-token Q1 rejected")
+              (assert-true (res/err-p r-wfl) "wrong-token FLIGHT-GET rejected")
+              (assert-true (res/err-p r-wst) "wrong-token STOP rejected")
+              (assert-true (res/err-p r-eq1) "empty-token Q1 rejected")
+              (assert-true (res/err-p r-est) "empty-token STOP rejected")
+              (assert-true junk-ok "68 bad probes all rejected")
+              (assert-true (res/ok-p r-ok-q1) "valid Q1 still succeeds after 68+ junk probes")
+              (assert-true (res/ok-p r-ok-fl) "valid FLIGHT-GET succeeds")
+              (assert-true (res/ok-p r-ok-st) "valid STOP succeeds")))))))
+
+;; Test safe-read-capped enforces byte cap and rejects symlinks via O_NOFOLLOW.
+(def- test-safe-read-capped ((tbl c/DwTable)) -> bool (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "dw-dist-net-cap"
+    (lambda ((dir str)) -> bool
+      (match (dn/dw-iceberg-write-dir! dir "00000000-0000-4000-8000-000000000002" tbl)
+        ((res/Err e) (assert-true nil (cat "setup iceberg dir failed: " (s/dw-err-msg e))))
+        ((res/Ok _)
+         (let* ((vh (cat dir "/metadata/version-hint.text"))
+                ;; 1) Oversized version-hint.text (> 64 B cap) must be rejected.
+                (big "111111111111111111111111111111111111111111111111111111111111111111111111")
+                (_w (write-file vh big))
+                (r-cap (dn/dw-iceberg-read-dir dir "metrics"))
+                ;; 2) Symlinked version-hint.text must be rejected (O_NOFOLLOW + lstat).
+                (tgt (cat dir "/real_hint.text"))
+                (_w2 (write-file tgt "1"))
+                (_u (sys-unlink vh))
+                (_ln (sys-exec (list "ln" "-s" tgt vh) ""))
+                (r-sym (dn/dw-iceberg-read-dir dir "metrics")))
+           (and (assert-true (res/err-p r-cap) "oversized version-hint.text rejected by cap")
+                (assert-true (res/err-p r-sym) "symlinked version-hint.text rejected by O_NOFOLLOW"))))))))
+
 ;; Entrypoint for dw_dist_net_test.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((tbl (sample-table)))
@@ -76,5 +136,7 @@
     (assert-true (fx= (dn/ALNX-OP-STOP) 3) "ALNX-OP-STOP=3")
     (test-iceberg-dir tbl)
     (test-loopback-cluster tbl)
+    (test-auth-and-junk-resilience tbl)
+    (test-safe-read-capped tbl)
     (print "DW_DIST_NET_OK ALL_TESTS_PASSED")
     0))
