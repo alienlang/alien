@@ -724,19 +724,23 @@ def cap32_mint (tbl : Slice) (objs : Slice) (slot_oid : W) (rights_flags : W) : 
   some ((-1 : W), tbl)
   else
   let off_7 : W := (slot_1 <<< 5)
-  Option.bind (tbl.load off_7 20 4) (fun ld_8 =>
-  let prev_9 : W := ld_8
-  if ((BitVec.slt prev_9 (0 : W)) || (BitVec.sle (2147483646 : W) prev_9)) then
+  Option.bind (tbl.load off_7 26 2) (fun ld_8 =>
+  if ((ld_8 &&& (1 : W)) != (0 : W)) then
   some ((-1 : W), tbl)
   else
-  let gen_10 : W := (prev_9 + (1 : W))
-  Option.bind (tbl.store off_7 0 8 oid_2) (fun tbl_11 =>
-  Option.bind (tbl_11.store off_7 8 8 ep_6) (fun tbl_12 =>
-  Option.bind (tbl_12.store off_7 16 4 rights_3) (fun tbl_13 =>
-  Option.bind (tbl_13.store off_7 20 4 gen_10) (fun tbl_14 =>
-  Option.bind (tbl_14.store off_7 24 2 (1 : W)) (fun tbl_15 =>
-  Option.bind (tbl_15.store off_7 26 2 fl_4) (fun tbl_16 =>
-  some ((slot_1 ||| (gen_10 <<< 32)), tbl_16)))))))))
+  Option.bind (tbl.load off_7 20 4) (fun ld_9 =>
+  let prev_10 : W := ld_9
+  if ((BitVec.slt prev_10 (0 : W)) || (BitVec.sle (2147483646 : W) prev_10)) then
+  some ((-1 : W), tbl)
+  else
+  let gen_11 : W := (prev_10 + (1 : W))
+  Option.bind (tbl.store off_7 0 8 oid_2) (fun tbl_12 =>
+  Option.bind (tbl_12.store off_7 8 8 ep_6) (fun tbl_13 =>
+  Option.bind (tbl_13.store off_7 16 4 rights_3) (fun tbl_14 =>
+  Option.bind (tbl_14.store off_7 20 4 gen_11) (fun tbl_15 =>
+  Option.bind (tbl_15.store off_7 24 2 (1 : W)) (fun tbl_16 =>
+  Option.bind (tbl_16.store off_7 26 2 fl_4) (fun tbl_17 =>
+  some ((slot_1 ||| (gen_11 <<< 32)), tbl_17))))))))))
 
 /-- Extracted from Typed Alien-S `(def cap32_check_consume ...)`. -/
 def cap32_check_consume (tbl : Slice) (objs : Slice) (handle : W) (req : W) : Option (Prod W Slice) :=

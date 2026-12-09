@@ -65,18 +65,19 @@
         (if (or (u> slot 31) (= rights 0) (= (bit-and fl 1) 0)) (return -1))
         (let ((ep i64 (call-leaf obj_get_epoch objs oid)))
           (if (<= ep 0) (return -1))
-          (let* ((off i64 (shl slot 5))
-                 (prev i64 (field-get CapSlot slot-epoch tbl off)))
-            ;; Fail closed before 31-bit generation counter can wrap (prevents ABA handle reuse).
-            (if (or (< prev 0) (>= prev 2147483646)) (return -1))
-            (let ((gen i64 (+ prev 1)))
-              (field-put! CapSlot obj-id tbl off oid)
-              (field-put! CapSlot obj-epoch tbl off ep)
-              (field-put! CapSlot rights tbl off rights)
-              (field-put! CapSlot slot-epoch tbl off gen)
-              (field-put! CapSlot kind tbl off 1)
-              (field-put! CapSlot flags tbl off fl)
-              (return (bit-or slot (shl gen 32))))))))
+          (let ((off i64 (shl slot 5)))
+            (if (!= (bit-and (field-get CapSlot flags tbl off) 1) 0) (return -1))
+            (let ((prev i64 (field-get CapSlot slot-epoch tbl off)))
+              ;; Fail closed before 31-bit generation counter can wrap (prevents ABA handle reuse).
+              (if (or (< prev 0) (>= prev 2147483646)) (return -1))
+              (let ((gen i64 (+ prev 1)))
+                (field-put! CapSlot obj-id tbl off oid)
+                (field-put! CapSlot obj-epoch tbl off ep)
+                (field-put! CapSlot rights tbl off rights)
+                (field-put! CapSlot slot-epoch tbl off gen)
+                (field-put! CapSlot kind tbl off 1)
+                (field-put! CapSlot flags tbl off fl)
+                (return (bit-or slot (shl gen 32)))))))))
 
     ;; Validates generation-bearing handle `slot | (gen << 32)` against live flag, slot generation, object epoch,
     ;; and required rights. When CAP_FLAG_ONESHOT (bit 1) is set, consumes the capability in place (clears live
