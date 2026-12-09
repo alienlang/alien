@@ -11,6 +11,7 @@
   (export
     close-rx-stream-handles tx-err-net-result retire-conn-in-host
     handle-pre-m1-fail publish-term-err write-tx-unit pump-rx-stream
+    host-apply-k13-drain-verdict
     host-run-request host-run-request-v2 host-run-request-hop)
 
   (import os_net_host_state :as hs)
@@ -386,6 +387,21 @@
   ;; 3. S4..S9 Request & K13 Redirect Orchestration (Sections 4.3, 6.2, 6.4)
   ;; ---------------------------------------------------------------------------
 
+  ;; Charge RX framing and apply broker K13 drain verdict on drain-redirect-head-only = t paths;
+  ;; when framing charge fails, retires conn and publishes ERR_NET_PROTO with nil head.
+  (def host-apply-k13-drain-verdict ((hst hs/HostLoopState) (dom-id i64) (op-id i64)
+                                     (handle i64) (handle-gen i64) (conn-id i64)
+                                     (hd abi/NetResponseHead) (rxf i64)
+                                     (drain-bytes i64)) -> hs/HostLoopResult
+    (let* ((p0 (hs/hostloopstate-pipe hst))
+           (fc (pipe/net-s9-rx-framing-charge p0 conn-id rxf))
+           (fc-ok (pipe/piperesult-ok fc))
+           (vd (pipe/net-k13-drain-verdict (pipe/piperesult-pipe fc) op-id handle handle-gen
+                                           conn-id hd drain-bytes fc-ok))
+           (hst-s (hs/os-net-host-loop-sync-fs-prov
+                    (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe vd)) dom-id)))
+      (hs/make-hostloopresult hst-s (pipe/piperesult-outcome vd) (if fc-ok hd nil) "" nil)))
+
   ;; Execute S9 response parsing, K13 redirect evaluation/drain verdict, and credit-gated RX.
   (def- host-run-hop-rx ((hst hs/HostLoopState) (dom-id i64) (op-id i64) (handle i64) (handle-gen i64)
                          (conn-id i64) (hop i64) (is-head-req bool) (is-tls bool)
@@ -411,13 +427,11 @@
         ((h1/Http1Error code nres) (fail-rx-stream hst dom-id rs1 nres code))
         ((h1/Http1HeadOnlyRedirect hd rxf code)
          (if drain-only
-           (let* ((fc (pipe/net-s9-rx-framing-charge p0 conn-id rxf))
-                  (vd (pipe/net-k13-drain-verdict (pipe/piperesult-pipe fc) op-id handle handle-gen
-                                                  conn-id hd (fx+ (pipe/REDIR-MAX-DRAIN-BYTES) 1) t))
-                  (hst-s (hs/os-net-host-loop-sync-fs-prov
-                           (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe vd)) dom-id)))
-             (hs/make-hostloopresult hst-s (pipe/piperesult-outcome vd) hd "" nil))
-           (let* ((p1 (pipe/piperesult-pipe (pipe/net-s9-rx-framing-charge p0 conn-id rxf)))
+           (let ((_c (close-rx-stream-handles rs1)))
+             (host-apply-k13-drain-verdict hst dom-id op-id handle handle-gen conn-id hd rxf
+                                           (fx+ (pipe/REDIR-MAX-DRAIN-BYTES) 1)))
+           (let* ((_c (close-rx-stream-handles rs1))
+                  (p1 (pipe/piperesult-pipe (pipe/net-s9-rx-framing-charge p0 conn-id rxf)))
                   (st1 (pipe/netpipestate-broker p1))
                   (out0 (cs/net-outcome-ok code 3 (abi/netresponsehead-status hd) 0 0 "" handle handle-gen nil))
                   (cr (core/net-publish-live st1 handle handle-gen (cs/PUB-CLASS-PEER) t out0 hd t t))
@@ -432,12 +446,8 @@
         ((h1/Http1Complete hd body rxf is-cand drain-bytes _tr)
          (cond
            ((and drain-only is-cand)
-            (let* ((fc (pipe/net-s9-rx-framing-charge p0 conn-id rxf))
-                   (vd (pipe/net-k13-drain-verdict (pipe/piperesult-pipe fc) op-id handle handle-gen
-                                                   conn-id hd drain-bytes t))
-                   (hst-s (hs/os-net-host-loop-sync-fs-prov
-                            (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe vd)) dom-id)))
-              (hs/make-hostloopresult hst-s (pipe/piperesult-outcome vd) hd "" nil)))
+            (let ((_c (close-rx-stream-handles rs1)))
+              (host-apply-k13-drain-verdict hst dom-id op-id handle handle-gen conn-id hd rxf drain-bytes)))
            (is-cand
             (let ((fc (pipe/net-s9-rx-framing-charge p0 conn-id rxf)))
               (if (not (pipe/piperesult-ok fc))
