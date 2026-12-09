@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 143 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 145 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_v_stack_arena_depth/2, xa_air_v_stack_catch_frame/1, xa_air_v_stack_catch_arena_depth/1, xa_air_v_check_late_catch_vars/8, xa_air_v_check_late_handler_blk/6, xa_air_v_check_late_handler_insts/9, xa_air_v_push_unvisited/3, xa_air_v_check_late_handler_wl/9, xa_air_v_check_late_handler_reach/8, xa_air_v_step_region_insts/13, xa_air_v_prop_rstack_targets/9, xa_air_v_prop_rstack_handlers/7, xa_air_v_region_depth_loop/9, xa_air_v_kill_arena_above/4, xa_air_v_add_arena_dsts/4, xa_air_v_check_killed_vars/7, xa_air_v_step_arena_insts/13, xa_air_v_merge_arena_vals_loop/4, xa_air_v_arena_vals_eq_loop/3, xa_air_v_arena_vals_eq_p/3, xa_air_v_arena_edge_params/7, xa_air_v_prop_arena_edges/10, xa_air_v_prop_arena_handlers/8, xa_air_v_arena_df_loop/8, xa_air_v_arena_emit_blks/10, xa_air_v_check_unreach_regions/9, xa_air_v_check_regions_cfg/5, xa_air_v_check_regions_ext/4, xa_air_v_check_regions/3, xa_air_v_args_any_in_map_p/2, xa_air_v_inst_defines_heap_ptr_p/2, xa_air_v_heap_ptr_insts/5, xa_air_v_heap_ptr_edge_params/4, xa_air_v_heap_ptr_prop_edges/4, xa_air_v_heap_ptr_fixpoint/6, xa_air_v_compute_heap_ptrs/2, xa_air_v_wb_op_p/1, xa_air_v_wb_val_ops/2, xa_air_v_any_op_is_val_p/2, xa_air_v_check_wb_inst/8, xa_air_v_args_have_young_fact_p/1, xa_air_v_check_young_dsts/11, xa_air_v_step_young_insts/12, xa_air_v_young_edge_params/4, xa_air_v_young_meet_in/6, xa_air_v_blk_has_catch_call_p/3, xa_air_v_young_df_loop/12, xa_air_v_check_young_blk_params/6, xa_air_v_young_emit_blks/11, xa_air_v_check_young_and_wb/10, xa_air_v_check_p1_vars/7, xa_air_v_check_p1_call_ptrs/8, xa_air_v_poison_all/3, xa_air_v_add_ptr_dsts/2, xa_air_v_poison_ptr_dsts/2, xa_air_v_p1_mem_key/0, xa_air_v_p1_stores_ptr_p/3, xa_air_v_step_p1_insts/15, xa_air_v_p1_edge_params/6, xa_air_v_p1_prop_edges/9, xa_air_v_p1_prop_handlers/8, xa_air_v_p1_df_loop/10, xa_air_v_tailcall_safepoint_p/3, xa_air_v_p1_emit_blks/13, xa_air_v_hdr_kind_tag/1, xa_air_v_hdr_kind_valid_p/1, xa_air_v_hdr_kind_has_val_p/1, xa_air_v_hdr_kind_size_ok_p/2, xa_air_v_hdr_kind_priv_alloc_p/1, xa_air_v_hdr_kind_no_fill_p/1, xa_air_v_hdr_range_hits_val_p/4, xa_air_v_write_base_op/2, xa_air_v_seq_offs/3, xa_air_v_req_init_offsets/1, xa_air_v_check_req_offs/8, xa_air_v_emit_untagged_errs/7, xa_air_v_check_alloc_imm_args/9, xa_air_v_check_untagged_store/11, xa_air_v_step_alloc_insts/14, xa_air_v_alloc_merge_wmap_loop/4, xa_air_v_alloc_wmap_eq_p/2, xa_air_v_alloc_merge_one/2, xa_air_v_alloc_merge_loop/4, xa_air_v_alloc_eq_loop/3, xa_air_v_alloc_eq_p/3, xa_air_v_alloc_edge_params/4, xa_air_v_alloc_prop_edges/7, xa_air_v_alloc_df_loop/11, xa_air_v_alloc_exit_term_p/1, xa_air_v_alloc_emit_blks/13, xa_air_v_seed_ptr_params/3, xa_air_v_check_p1_and_alloc_ext/10, xa_air_v_check_p1_and_alloc/7, xa_air_v_var_consumed_p/4, xa_air_v_check_consumed_vars/9, xa_air_v_inc_use_vars/4, xa_air_v_count_uses_insts/6, xa_air_v_count_fn_uses/5, xa_air_v_step_consume_insts/14, xa_air_v_consume_edge_params/6, xa_air_v_consume_prop/8, xa_air_v_consume_prop_handlers/7, xa_air_v_consume_df_loop/8, xa_air_v_consume_emit_blks/11, xa_air_v_check_consume_uses/6, xa_air_v_check_consume/5, xa_air_m4a_check_tc_slots/2, xa_air_m4a_check_reject_all/3, xa_air_m4a_check_pass_all/3, xa_air_m4a_check_parse_reject/2, xa_air_m4a_errs_have_p/2, xa_air_m4a_check_reject_msg/3, xa_air_m4a_ptr_mem_errs/1, xa_air_m4a_neg_unpriv_cases/0, xa_air_m4a_neg_priv_cases_a/0, xa_air_m4a_neg_priv_cases_b/0, xa_air_m4a_neg_priv_cases/0, xa_air_m4a_bad_data_parse_cases/0, xa_air_m4a_r1_neg_cases_a/0, xa_air_m4a_r1_neg_cases_b/0, xa_air_m4a_r1_neg_cases/0, xa_air_m4a_r1_pos_cases/0, xa_air_m4a_ow_neg_cases/0, xa_air_m4a_ow_pos_cases/0, xa_air_m4a_priv_src/0, xa_air_m4a_priv_stage/1, xa_air_m4a_unpriv_stage/1, xa_air_m4a_priv_neg_stage/1, xa_air_m4a_data_stage/1, xa_air_m4a_r1_stage/1, xa_air_m4a_ow_stage/1, xa_air_m4a_mmio_stage/1, xa_air_m4a_tailcall_stage/1, xa_air_m4a_eff_caps_stage/1, xa_air_m4a_verify_ext/2, xa_air_m4a_eff_caps_clo_stage/1, xa_air_m4a_air_fill/3, xa_air_m4a_eff_caps_par_stage/1, xa_air_m4a_selftest/0, xa_air_w13b_audit_sinks/2, xa_air_w13b_rep_n/3, xa_air_w13b_selftest/0, xa_air_st_zeros/2]).
+-export([xa_air_v_stack_arena_depth/2, xa_air_v_stack_catch_frame/1, xa_air_v_stack_catch_arena_depth/1, xa_air_v_check_late_catch_vars/8, xa_air_v_check_late_handler_blk/6, xa_air_v_check_late_handler_insts/9, xa_air_v_push_unvisited/3, xa_air_v_check_late_handler_wl/9, xa_air_v_check_late_handler_reach/8, xa_air_v_step_region_insts/13, xa_air_v_prop_rstack_targets/9, xa_air_v_prop_rstack_handlers/7, xa_air_v_region_depth_loop/9, xa_air_v_kill_arena_above/4, xa_air_v_add_arena_dsts/4, xa_air_v_check_killed_vars/7, xa_air_v_step_arena_insts/13, xa_air_v_merge_arena_vals_loop/4, xa_air_v_arena_vals_eq_loop/3, xa_air_v_arena_vals_eq_p/3, xa_air_v_arena_edge_params/7, xa_air_v_prop_arena_edges/10, xa_air_v_prop_arena_handlers/8, xa_air_v_arena_df_loop/8, xa_air_v_arena_emit_blks/10, xa_air_v_check_unreach_regions/9, xa_air_v_check_regions_cfg/5, xa_air_v_check_regions_ext/4, xa_air_v_check_regions/3, xa_air_v_args_any_in_map_p/2, xa_air_v_inst_defines_heap_ptr_p/2, xa_air_v_heap_ptr_insts/5, xa_air_v_heap_ptr_edge_params/4, xa_air_v_heap_ptr_prop_edges/4, xa_air_v_heap_ptr_fixpoint/6, xa_air_v_compute_heap_ptrs/2, xa_air_v_wb_op_p/1, xa_air_v_wb_val_ops/2, xa_air_v_any_op_is_val_p/2, xa_air_v_check_wb_inst/8, xa_air_v_args_have_young_fact_p/1, xa_air_v_check_young_dsts/11, xa_air_v_step_young_insts/12, xa_air_v_young_edge_params/4, xa_air_v_young_meet_in/6, xa_air_v_blk_has_catch_call_p/3, xa_air_v_young_df_loop/12, xa_air_v_check_young_blk_params/6, xa_air_v_young_emit_blks/11, xa_air_v_check_young_and_wb/10, xa_air_v_check_p1_vars/7, xa_air_v_check_p1_call_ptrs/8, xa_air_v_poison_all/3, xa_air_v_add_ptr_dsts/2, xa_air_v_poison_ptr_dsts/2, xa_air_v_p1_mem_key/0, xa_air_v_p1_stores_ptr_p/3, xa_air_v_step_p1_insts/15, xa_air_v_p1_edge_params/6, xa_air_v_p1_prop_edges/9, xa_air_v_p1_prop_handlers/8, xa_air_v_p1_df_loop/10, xa_air_v_tailcall_safepoint_p/3, xa_air_v_p1_emit_blks/13, xa_air_v_hdr_kind_tag/1, xa_air_v_hdr_kind_valid_p/1, xa_air_v_hdr_kind_has_val_p/1, xa_air_v_hdr_kind_size_ok_p/2, xa_air_v_hdr_kind_priv_alloc_p/1, xa_air_v_hdr_kind_no_fill_p/1, xa_air_v_hdr_range_hits_val_p/4, xa_air_v_write_base_op/2, xa_air_v_seq_offs/3, xa_air_v_req_init_offsets/1, xa_air_v_check_req_offs/8, xa_air_v_emit_untagged_errs/7, xa_air_v_check_alloc_imm_args/9, xa_air_v_check_untagged_store/11, xa_air_v_step_alloc_insts/14, xa_air_v_alloc_merge_wmap_loop/4, xa_air_v_alloc_wmap_eq_p/2, xa_air_v_alloc_merge_one/2, xa_air_v_alloc_merge_loop/4, xa_air_v_alloc_eq_loop/3, xa_air_v_alloc_eq_p/3, xa_air_v_alloc_edge_params/4, xa_air_v_alloc_prop_edges/7, xa_air_v_alloc_df_loop/11, xa_air_v_alloc_exit_term_p/1, xa_air_v_alloc_emit_blks/13, xa_air_v_seed_ptr_params/3, xa_air_v_check_p1_and_alloc_ext/10, xa_air_v_check_p1_and_alloc/7, xa_air_v_var_consumed_p/4, xa_air_v_check_consumed_vars/9, xa_air_v_inc_use_vars/4, xa_air_v_count_uses_insts/6, xa_air_v_count_fn_uses/5, xa_air_v_step_consume_insts/14, xa_air_v_consume_edge_params/6, xa_air_v_consume_prop/8, xa_air_v_consume_prop_handlers/7, xa_air_v_consume_df_loop/8, xa_air_v_consume_emit_blks/11, xa_air_v_check_consume_uses/6, xa_air_v_check_consume/5, xa_air_m4a_check_tc_slots/2, xa_air_m4a_check_reject_all/3, xa_air_m4a_check_pass_all/3, xa_air_m4a_check_parse_reject/2, xa_air_m4a_errs_have_p/2, xa_air_m4a_check_reject_msg/3, xa_air_m4a_ptr_mem_errs/1, xa_air_m4a_neg_unpriv_cases/0, xa_air_m4a_neg_priv_cases_a/0, xa_air_m4a_neg_priv_cases_b/0, xa_air_m4a_neg_priv_cases/0, xa_air_m4a_bad_data_parse_cases/0, xa_air_m4a_r1_neg_cases_a/0, xa_air_m4a_r1_neg_cases_b/0, xa_air_m4a_r1_neg_cases/0, xa_air_m4a_r1_pos_cases/0, xa_air_m4a_ow_neg_cases/0, xa_air_m4a_ow_pos_cases/0, xa_air_m4a_priv_src/0, xa_air_m4a_priv_stage/1, xa_air_m4a_unpriv_stage/1, xa_air_m4a_priv_neg_stage/1, xa_air_m4a_data_stage/1, xa_air_m4a_r1_stage/1, xa_air_m4a_ow_stage/1, xa_air_m4a_mmio_stage/1, xa_air_m4a_tailcall_stage/1, xa_air_m4a_eff_caps_stage/1, xa_air_m4a_verify_ext/2, xa_air_m4a_eff_caps_clo_stage/1, xa_air_m4a_air_fill/3, xa_air_m4a_eff_caps_par_stage/1, xa_air_m4a_selftest/0, xa_air_w13b_audit_sinks/2, xa_air_w13b_rep_n/3, xa_air_w13b_selftest/0, xa_air_w13b_mk_abi_c/4, xa_air_w13b_verify_st/1, xa_air_st_zeros/2]).
 
 %% Counts the number of active arena frames currently nested on a LIFO region stack.
 xa_air_v_stack_arena_depth(Rstk, Acc) ->
@@ -5376,7 +5376,36 @@ xa_air_w13b_selftest() ->
         true -> E5;
         false -> al_cons("b3-box-placement", E5)
     end,
-    Wmod = xa_air_parse_mod(al_car(xa_std_parse_lisp("(air-module m (func __air_lam_pt-x_f64 ((x f64)) -> (f64) (attrs closed-world) (block entry ((x f64)) (ret x))))"))),
+    Wmod0 = xa_air_parse_mod(al_car(xa_std_parse_lisp("(air-module m (func __air_lam_pt-x_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))"))),
+    Wfn0 = case al_truthy(xa_air_err_p(Wmod0)) of
+        true -> nil;
+        false -> al_car(xa_air_mod_funcs(al_cdr(Wmod0)))
+    end,
+    Wmod = case (Wfn0 =:= nil orelse Wfn0 =:= []) of
+        true -> Wmod0;
+        false ->
+            xa_air_ok(
+                xa_air_mk_mod(
+                    "m",
+                    nil,
+                    [
+                        xa_air_mk_fn(
+                            xa_air_fn_name(Wfn0),
+                            xa_air_fn_params(Wfn0),
+                            xa_air_fn_rets(Wfn0),
+                            xa_air_fn_effects(Wfn0),
+                            xa_air_fn_caps(Wfn0),
+                            xa_air_fn_blocks(Wfn0),
+                            xa_air_fn_valtbl(Wfn0),
+                            xa_air_fn_valord(Wfn0),
+                            xa_air_fn_blkidx(Wfn0),
+                            ["closed-world"]
+                        )
+                    ],
+                    nil
+                )
+            )
+    end,
     Umod = xa_air_parse_mod(al_car(xa_std_parse_lisp("(air-module m (func __air_lam_q_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))"))),
     Xao7Min = bytes_concat(["XAO7", bytes_u32(0), xa_air_st_zeros(88, nil)]),
     D1 = case al_truthy(xa_air_err_p(Wmod)) of
@@ -5453,10 +5482,107 @@ xa_air_w13b_selftest() ->
         true -> E7;
         false -> al_cons("win64-mir-dump-ev", E7)
     end,
-    case (E8 =:= nil orelse E8 =:= []) of
+    E9 = xa_air_w13b_verify_st(E8),
+    case (E9 =:= nil orelse E9 =:= []) of
         true -> [true, "xa-air-w13b-selftest"];
-        false -> [nil, "xa-air-w13b-selftest", lists:reverse(E8)]
+        false -> [nil, "xa-air-w13b-selftest", lists:reverse(E9)]
     end.
+
+%% Build a copy of caller function `fc` with `(attr abi abiv)` attached to its first instruction `ci0`.
+xa_air_w13b_mk_abi_c(Fc, Cb0, Ci0, Abiv) ->
+    Nb = xa_air_mk_blk(
+        0,
+        "e",
+        xa_air_blk_params(Cb0),
+        al_vec([
+            xa_air_mk_inst(
+                xa_air_inst_dsts(Ci0),
+                xa_air_inst_op(Ci0),
+                xa_air_inst_args(Ci0),
+                xa_air_inst_facts(Ci0),
+                xa_air_inst_src(Ci0),
+                [al_cons("abi", Abiv)]
+            )
+        ]),
+        xa_air_blk_term(Cb0),
+        nil
+    ),
+    xa_air_mk_fn(
+        xa_air_fn_name(Fc),
+        xa_air_fn_params(Fc),
+        xa_air_fn_rets(Fc),
+        xa_air_fn_effects(Fc),
+        xa_air_fn_caps(Fc),
+        al_vec([Nb]),
+        xa_air_fn_valtbl(Fc),
+        xa_air_fn_valord(Fc),
+        xa_air_fn_blkidx(Fc),
+        nil
+    ).
+
+%% M1-Opus unit check: parsed W13-B internal attrs fail `xa-air-verify-str` and inconsistent `(attr abi ...)` fails `xa-air-verify-mod`.
+xa_air_w13b_verify_st(Acc) ->
+    PRmv = xa_air_verify_str("(air-module m (func f ((a val)) -> (val) (attrs raw-mv) (block e ((a val)) (ret a))))"),
+    PV2 = xa_air_verify_str("(air-module m (func f ((a val)) -> (val) (attrs raw-f64-v2) (block e ((a val)) (ret a))))"),
+    PCw = xa_air_verify_str("(air-module m (func f ((a val)) -> (val) (attrs closed-world) (block e ((a val)) (ret a))))"),
+    Pr = xa_air_parse_str("(air-module m (func g ((a val)) -> (val val) (block e ((a val)) (ret a a))) (func c ((a val)) -> (val) (block e ((a val)) (= ((x val) (y val)) (call.u (sym g) a)) (ret x))))"),
+    Fns = case al_truthy(al_car(Pr)) of
+        true -> xa_air_mod_funcs(al_cdr(Pr));
+        false -> nil
+    end,
+    Fg = al_nth(0, Fns),
+    Fc = al_nth(1, Fns),
+    FgRmv = xa_air_mk_fn(
+        xa_air_fn_name(Fg),
+        xa_air_fn_params(Fg),
+        xa_air_fn_rets(Fg),
+        xa_air_fn_effects(Fg),
+        xa_air_fn_caps(Fg),
+        xa_air_fn_blocks(Fg),
+        xa_air_fn_valtbl(Fg),
+        xa_air_fn_valord(Fg),
+        xa_air_fn_blkidx(Fg),
+        ["closed-world", "raw-mv"]
+    ),
+    Cb0 = al_at(xa_air_fn_blocks(Fc), 0),
+    Ci0 = al_at(xa_air_blk_insts(Cb0), 0),
+    VMiss = xa_air_verify_mod(xa_air_mk_mod("m", nil, [FgRmv, Fc], nil)),
+    VBad = xa_air_verify_mod(
+        xa_air_mk_mod(
+            "m",
+            nil,
+            [FgRmv, xa_air_w13b_mk_abi_c(Fc, Cb0, Ci0, [['raw-f64-v2'], [params, "val"], [rets, "val", "val"]])],
+            nil
+        )
+    ),
+    VSwap = xa_air_verify_mod(
+        xa_air_mk_mod(
+            "m",
+            nil,
+            [FgRmv, xa_air_w13b_mk_abi_c(Fc, Cb0, Ci0, [['raw-mv'], [rets, "val"], [params, "val", "val"]])],
+            nil
+        )
+    ),
+    VStale = xa_air_verify_mod(
+        xa_air_mk_mod(
+            "m",
+            nil,
+            [Fg, xa_air_w13b_mk_abi_c(Fc, Cb0, Ci0, [['raw-mv'], [params, "val"], [rets, "val", "val"]])],
+            nil
+        )
+    ),
+    E1 = case (al_null(al_car(PRmv)) andalso al_null(al_car(PV2)) andalso al_null(al_car(PCw))) of
+        true -> Acc;
+        false -> al_cons("w13b-reserved-attr-parse", Acc)
+    end,
+    E2 = case (al_null(al_car(VMiss)) andalso
+        al_null(al_car(VBad)) andalso
+        al_null(al_car(VSwap)) andalso
+        al_null(al_car(VStale))) of
+        true -> E1;
+        false -> al_cons("w13b-verify-abi-mod", E1)
+    end,
+    E2.
 
 %% Build a string of `n` NUL bytes for minimal XAO7 framing selftest fixtures.
 xa_air_st_zeros(N, Acc) ->

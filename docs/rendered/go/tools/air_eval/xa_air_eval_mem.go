@@ -3215,6 +3215,22 @@ func xairePackedRtSpec(rname string) any {
 		return alCons(2, u8VecRef)
 	case "rt_b_u8_vec_set", "rt_fbip_u8_vec_set":
 		return alCons(3, u8VecSet)
+	case "rt_b_u8_vec_u16_at":
+		return alCons(2, u8VecU16At)
+	case "rt_b_u8_vec_u32_at":
+		return alCons(2, u8VecU32At)
+	case "rt_b_u8_vec_u56_at":
+		return alCons(2, u8VecU56At)
+	case "rt_b_u8_vec_set_u16", "rt_fbip_u8_vec_set_u16":
+		return alCons(3, u8VecSetU16)
+	case "rt_b_u8_vec_set_u32", "rt_fbip_u8_vec_set_u32":
+		return alCons(3, u8VecSetU32)
+	case "rt_b_u8_vec_set_u56", "rt_fbip_u8_vec_set_u56":
+		return alCons(3, u8VecSetU56)
+	case "rt_b_u8_vec_copy", "rt_fbip_u8_vec_copy":
+		return alCons(5, u8VecCopy)
+	case "rt_b_u8_vec_fill", "rt_fbip_u8_vec_fill":
+		return alCons(4, u8VecFill)
 	case "rt_b_u8_vec_sum":
 		return alCons(1, u8VecSum)
 	case "rt_b_u8_vec_find":

@@ -98,6 +98,14 @@ xao_pure_op_p(Sym) ->
         'u8-vec-len' -> true;
         'u8-vec-ref' -> true;
         'u8-vec-set' -> true;
+        'u8-vec-u16-at' -> true;
+        'u8-vec-u32-at' -> true;
+        'u8-vec-u56-at' -> true;
+        'u8-vec-set-u16' -> true;
+        'u8-vec-set-u32' -> true;
+        'u8-vec-set-u56' -> true;
+        'u8-vec-copy' -> true;
+        'u8-vec-fill' -> true;
         'u8-vec-find' -> true;
         'u8-vec-sum' -> true;
         'crc32-ieee-str' -> true;

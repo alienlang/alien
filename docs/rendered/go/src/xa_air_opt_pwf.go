@@ -176,7 +176,10 @@ func xaAirPwfRtKind(rtn any) any {
 		return alSym("i32")
 	} else if alEqual(rtn, "rt_fbip_f32_vec_set") {
 		return alSym("f32")
-	} else if alEqual(rtn, "rt_fbip_u8_vec_set") {
+	} else if (alEqual(rtn, "rt_fbip_u8_vec_set") ||
+		alEqual(rtn, "rt_fbip_u8_vec_set_u16") ||
+		alEqual(rtn, "rt_fbip_u8_vec_set_u32") ||
+		alEqual(rtn, "rt_fbip_u8_vec_set_u56")) {
 		return alSym("u8")
 	} else if alTruthy(stringEqAt(rtn, 0, "rt_fbip_strbuf_push_")) {
 		return alSym("strbuf")

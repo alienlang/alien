@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 112 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 124 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -585,11 +585,312 @@ def xav_fpm_us_put(fpm: XaiFpMap, u) -> XaiFpMap:
     else:
         return fpm
 
-# True when `fpm` holds at most the unwritten stack byte set (key 40), which no provenance, label, catch or
-# no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact for it.
+# True when `fpm` holds at most the unwritten stack byte set (key 40) and nursery headroom state (key 41), which no
+# provenance, label, catch or no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact.
 def xav_fpm_bare_p(fpm: XaiFpMap) -> bool:
     n = al_len(fpm)
-    return (al_bool(al_num_eq(n, 0)) or (al_bool(al_num_eq(n, 1)) and al_bool((40 in fpm))))
+    return (
+        al_bool(al_num_eq(n, 0)) or
+        al_bool(al_num_eq(n, al_wrap(((1 if (40 in fpm) else 0) + (1 if (41 in fpm) else 0)))))
+    )
+
+# Nursery headroom state (fpm key 41): `(list hp-rem alloc-grant rdi-k hp-cand hp-pre)` or nil when all empty.
+def xav_fpm_hp(fpm: XaiFpMap):
+    if al_num_eq(al_len(fpm), 0):
+        return None
+    else:
+        return al_map_get_or(fpm, 41, None)
+
+# `fpm` with its nursery headroom state (key 41) replaced by `hp`; key 41 is omitted when empty.
+def xav_fpm_hp_put(fpm: XaiFpMap, hp) -> XaiFpMap:
+    if ((hp is None) or
+        (al_num_eq(nth(0, hp), 0) and
+            al_num_eq(nth(1, hp), 0) and
+            al_num_eq(nth(2, hp), 0) and
+            al_num_eq(nth(3, hp), 0) and
+            (nth(4, hp) is None))):
+        if (41 in fpm):
+            return map_del(fpm, 41)
+        else:
+            return fpm
+    else:
+        return map_put(fpm, 41, hp)
+
+# Look up register `r` in ascending `hp-pre` alist `pre`, returning its non-negative byte delta above `r12` or -1.
+# local
+def xav_hp_pre_get(pre, r: int) -> int:
+    if (pre is None):
+        return -1
+    elif al_num_eq(head(head(pre)), r):
+        return tail(head(pre))
+    elif (head(head(pre)) > r):
+        return -1
+    else:
+        return xav_hp_pre_get(tail(pre), r)
+
+# Insert or replace `(r . d)` in ascending `hp-pre` alist `pre`.
+# local
+def xav_hp_pre_put(pre, r: int, d: int, acc):
+    if (pre is None):
+        return xav_us_revapp(acc, [cons(r, d)])
+    elif al_num_eq(head(head(pre)), r):
+        return xav_us_revapp(acc, cons(cons(r, d), tail(pre)))
+    elif (head(head(pre)) > r):
+        return xav_us_revapp(acc, cons(cons(r, d), pre))
+    else:
+        return xav_hp_pre_put(tail(pre), r, d, cons(head(pre), acc))
+
+# Remove every register in `wmask` from ascending `hp-pre` alist `pre`.
+# local
+def xav_hp_pre_del_mask(pre, wmask: int, acc):
+    if (pre is None):
+        return xav_us_revapp(acc, None)
+    elif (not al_num_eq((wmask & xav_bit(head(head(pre)))), 0)):
+        return xav_hp_pre_del_mask(tail(pre), wmask, acc)
+    else:
+        return xav_hp_pre_del_mask(tail(pre), wmask, cons(head(pre), acc))
+
+# Intersect two ascending `hp-pre` alists keeping only entries with identical `(reg . delta)`.
+# local
+def xav_hp_pre_inter(a, b, acc):
+    if ((a is None) or (b is None)):
+        return xav_us_revapp(acc, None)
+    elif (head(head(a)) < head(head(b))):
+        return xav_hp_pre_inter(tail(a), b, acc)
+    elif (head(head(a)) > head(head(b))):
+        return xav_hp_pre_inter(a, tail(b), acc)
+    elif al_num_eq(tail(head(a)), tail(head(b))):
+        return xav_hp_pre_inter(tail(a), tail(b), cons(head(a), acc))
+    else:
+        return xav_hp_pre_inter(tail(a), tail(b), acc)
+
+# Monotone CFG join of two nursery headroom states `(hp-rem alloc-grant rdi-k hp-cand hp-pre)`.
+def xav_hp_join(a, b):
+    if ((a is None) or (b is None)):
+        return None
+    elif al_equal(a, b):
+        return a
+    else:
+        r1 = nth(0, a)
+        r2 = nth(0, b)
+        g1 = nth(1, a)
+        g2 = nth(1, b)
+        k1 = nth(2, a)
+        k2 = nth(2, b)
+        rem = (r1 if (r1 < r2) else r2)
+        g = (g1 if (g1 < g2) else g2)
+        rk = (k1 if al_num_eq(k1, k2) else 0)
+        hc = (nth(3, a) & nth(3, b))
+        pre = xav_hp_pre_inter(nth(4, a), nth(4, b), None)
+        if (al_num_eq(rem, 0) and
+            al_num_eq(g, 0) and
+            al_num_eq(rk, 0) and
+            al_num_eq(hc, 0) and
+            (pre is None)):
+            return None
+        else:
+            return [rem, g, rk, hc, pre]
+
+# True when an unsaved write to nursery pointer `r12` is aligned, positive, and backed by proven `r13` headroom
+# (`hp-rem` for `add r12, 8k`, `alloc-grant` for `lea r12, [rax + 8k]` after `rt_alloc`, or `hp-cand` for `mov r12, r`).
+def xav_amir_hp_r12_ok_p(ins: list[Any], fpm: XaiFpMap, r12b: int) -> bool:
+    op = head(ins)
+    hp = xav_fpm_hp(fpm)
+    rem = (0 if (hp is None) else nth(0, hp))
+    grant = (0 if (hp is None) else nth(1, hp))
+    hc = (0 if (hp is None) else nth(3, hp))
+    if (al_num_eq(op, 11) and al_num_eq(xav_i1(ins), 12)):
+        step = xav_i2(ins)
+        return (
+            (al_bool((step > 0)) and (al_bool(al_num_eq((step & 7), 0)) and al_bool((step <= rem))))
+            if al_truthy(fixnump(step))
+            else None
+        )
+    elif (al_num_eq(op, 14) and al_num_eq(xav_i1(ins), 12)):
+        base = xav_i2(ins)
+        step = xav_i3(ins)
+        return (
+            (
+                al_bool((step > 0)) and
+                (
+                    al_bool(al_num_eq((step & 7), 0)) and
+                    (
+                        (al_bool(al_num_eq(base, 0)) and (al_bool((grant > 0)) and al_bool((step <= grant)))) or
+                        (al_bool(al_num_eq(base, 12)) and al_bool((step <= rem)))
+                    )
+                )
+            )
+            if al_truthy(fixnump(step))
+            else None
+        )
+    elif (al_num_eq(op, 1) and al_num_eq(xav_i1(ins), 12)):
+        src = xav_i2(ins)
+        return (
+            (
+                al_bool((src >= 0)) and
+                (
+                    al_bool((src < 16)) and
+                    (
+                        al_bool((not al_num_eq((r12b & xav_bit(src)), 0))) and
+                        al_bool((not al_num_eq((hc & xav_bit(src)), 0)))
+                    )
+                )
+            )
+            if al_truthy(fixnump(src))
+            else None
+        )
+    else:
+        return None
+
+# Step nursery headroom `fpm[41]` across one non-call x86-64 instruction `ins`, reading old state from `fpm` and writing onto `fpm-out`.
+def xav_amir_hp_step(ins: list[Any], op: int, wmask: int, r12_borrowed_p: bool, fpm: XaiFpMap, fpm_out: XaiFpMap) -> XaiFpMap:
+    if al_truthy(r12_borrowed_p):
+        return xav_fpm_hp_put(fpm_out, None)
+    else:
+        hp = xav_fpm_hp(fpm)
+        rem = (0 if (hp is None) else nth(0, hp))
+        grant = (0 if (hp is None) else nth(1, hp))
+        rk = (0 if (hp is None) else nth(2, hp))
+        hc = (0 if (hp is None) else nth(3, hp))
+        pre = (None if (hp is None) else nth(4, hp))
+        rk1 = ((
+            lambda k:
+                (k if (al_truthy(fixnump(k)) and (k > 0) and al_num_eq((k & 7), 0)) else 0)
+        )(xav_i2(ins)) if (al_num_eq(op, 4) and al_num_eq(xav_i1(ins), 7)) else (0 if (not al_num_eq((wmask & 128), 0)) else rk))
+        if (not al_num_eq((wmask & 8192), 0)):
+            return xav_fpm_hp_put(fpm_out, [0, 0, rk1, 0, None])
+        elif (not al_num_eq((wmask & 4096), 0)):
+            rem1 = (al_wrap((rem - xav_i2(ins))) if (al_num_eq(op, 11) and
+                al_num_eq(xav_i1(ins), 12) and
+                al_truthy(fixnump(xav_i2(ins))) and
+                (rem >= xav_i2(ins))) else (al_wrap((grant - xav_i3(ins))) if (al_num_eq(op, 14) and
+                al_num_eq(xav_i1(ins), 12) and
+                al_num_eq(xav_i2(ins), 0) and
+                al_truthy(fixnump(xav_i3(ins))) and
+                (grant >= xav_i3(ins))) else (al_wrap((rem - xav_i3(ins))) if (al_num_eq(op, 14) and
+                al_num_eq(xav_i1(ins), 12) and
+                al_num_eq(xav_i2(ins), 12) and
+                al_truthy(fixnump(xav_i3(ins))) and
+                (rem >= xav_i3(ins))) else 0)))
+            return xav_fpm_hp_put(fpm_out, [rem1, 0, rk1, 0, None])
+        else:
+            grant1 = (grant if al_num_eq((wmask & 1), 0) else 0)
+            hc1 = (hc & ((wmask ^ 65535) & 65535))
+            pre0 = (None if (pre is None) else xav_hp_pre_del_mask(pre, wmask, None))
+            pre1 = ((
+                lambda b:
+                    (xav_hp_pre_put(pre0, xav_i1(ins), xav_i3(ins), None) if al_num_eq(b, 12) else (xav_hp_pre_put(pre0, xav_i1(ins), al_wrap((xav_hp_pre_get(pre, b) + xav_i3(ins))), None) if (xav_hp_pre_get(pre, b) >= 0) else pre0))
+            )(xav_i2(ins)) if (al_num_eq(op, 14) and
+                (not al_num_eq(xav_i1(ins), 12)) and
+                al_truthy(fixnump(xav_i3(ins))) and
+                (xav_i3(ins) > 0) and
+                al_num_eq((xav_i3(ins) & 7), 0)) else (xav_hp_pre_put(pre0, xav_i1(ins), al_wrap((xav_hp_pre_get(pre, xav_i1(ins)) + xav_i2(ins))), None) if (al_num_eq(op, 11) and
+                (not al_num_eq(xav_i1(ins), 12)) and
+                al_truthy(fixnump(xav_i2(ins))) and
+                (xav_i2(ins) > 0) and
+                al_num_eq((xav_i2(ins) & 7), 0) and
+                (xav_hp_pre_get(pre, xav_i1(ins)) >= 0)) else ((
+                lambda s:
+                    (xav_hp_pre_put(pre0, xav_i1(ins), 0, None) if al_num_eq(s, 12) else (xav_hp_pre_put(pre0, xav_i1(ins), xav_hp_pre_get(pre, s), None) if (xav_hp_pre_get(pre, s) >= 0) else pre0))
+            )(xav_i2(ins)) if (al_num_eq(op, 1) and (not al_num_eq(xav_i1(ins), 12))) else pre0)))
+            return xav_fpm_hp_put(fpm_out, [rem, grant1, rk1, hc1, pre1])
+
+# Step nursery headroom `fpm[41]` across a call to `tgt`: `rt_alloc` grants `alloc-grant = rdi-k` when `0 < rdi-k <= 32768`
+# (requests > 32768 B route to old-gen via `rt_w2s_large_old_p` and leave `r12` unchanged); any other call clears.
+def xav_amir_hp_step_call(tgt, fpm_in: XaiFpMap, fpm_out: XaiFpMap) -> XaiFpMap:
+    if al_equal(tgt, "rt_alloc"):
+        hp = xav_fpm_hp(fpm_in)
+        rk = (0 if (hp is None) else nth(2, hp))
+        return xav_fpm_hp_put(fpm_out, ([0, rk, 0, 0, None] if ((rk > 0) and (rk <= 32768)) else None))
+    else:
+        return xav_fpm_hp_put(fpm_out, None)
+
+# Target block, checked register, and headroom byte count `(values blk reg delta)` proven `reg <= r13` by a `cmp` + `jcc`
+# ending block `[s, e)` when `hp-pre` maps `reg -> delta > 0`, else `(values -1 -1 0)`.
+def xav_amir_hp_prove_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_blk: int, fpm: XaiFpMap) -> tuple[int, int, int]:
+    hp = xav_fpm_hp(fpm)
+    if ((hp is None) or (nth(4, hp) is None) or (al_wrap((e - s)) < 2)):
+        return (-1, -1, 0)
+    else:
+        ins1 = al_at(imap, al_wrap((e - 2)))
+        ins0 = al_at(imap, al_wrap((e - 1)))
+        op1 = head(ins1)
+        op0 = head(ins0)
+        if (not (al_num_eq(op1, 22) and (al_num_eq(op0, 5) or al_num_eq(op0, 6)))):
+            return (-1, -1, 0)
+        else:
+            r1 = xav_i1(ins1)
+            r2 = xav_i2(ins1)
+            cc = xav_i1(ins0)
+            tgt = xav_i2(ins0)
+            tk = xav_lbl_key(tgt)
+            tb = (l2b.get(tk) if (tk in l2b) else -1)
+            pre = nth(4, hp)
+            if al_num_eq(r2, 13):
+                d = xav_hp_pre_get(pre, r1)
+                if (d <= 0):
+                    return (-1, -1, 0)
+                elif (al_equal(cc, "a") and
+                    (al_truthy(xav_trap_label_p(tgt)) or ((tb >= 0) and (not al_num_eq(tb, fall_blk))))):
+                    return (fall_blk, r1, d)
+                elif (al_equal(cc, "be") and (tb >= 0) and (not al_num_eq(tb, fall_blk))):
+                    return (tb, r1, d)
+                else:
+                    return (-1, -1, 0)
+            elif al_num_eq(r1, 13):
+                d = xav_hp_pre_get(pre, r2)
+                if (d <= 0):
+                    return (-1, -1, 0)
+                elif (al_equal(cc, "b") and
+                    (al_truthy(xav_trap_label_p(tgt)) or ((tb >= 0) and (not al_num_eq(tb, fall_blk))))):
+                    return (fall_blk, r2, d)
+                elif (al_equal(cc, "ae") and (tb >= 0) and (not al_num_eq(tb, fall_blk))):
+                    return (tb, r2, d)
+                else:
+                    return (-1, -1, 0)
+            else:
+                return (-1, -1, 0)
+
+# Lift `hp-rem` and set `hp-cand` bit for `reg` inside `fpm[41]` on edges entering `hp-blk`.
+def xav_amir_mark_hp_edges(edges: XaiEdgeList, hp_blk: int, hp_reg: int, hp_d: int, acc: XaiEdgeList) -> XaiEdgeList:
+    if (edges is None):
+        return reverse(acc)
+    else:
+        ed = head(edges)
+        st = tail(ed)
+        if (not al_num_eq(head(ed), hp_blk)):
+            return xav_amir_mark_hp_edges(tail(edges), hp_blk, hp_reg, hp_d, cons(ed, acc))
+        else:
+            fpm = al_at(st, 10)
+            hp = xav_fpm_hp(fpm)
+            rem = (0 if (hp is None) else nth(0, hp))
+            grant = (0 if (hp is None) else nth(1, hp))
+            rk = (0 if (hp is None) else nth(2, hp))
+            hc = (0 if (hp is None) else nth(3, hp))
+            pre = (None if (hp is None) else nth(4, hp))
+            rem1 = (hp_d if (hp_d > rem) else rem)
+            hc1 = (hc | xav_bit(hp_reg))
+            nfpm = xav_fpm_hp_put(fpm, [rem1, grant, rk, hc1, pre])
+            nst = xav_amir_st_cfi_of(
+                xav_amir_mk_st(
+                    al_at(st, 0),
+                    al_at(st, 1),
+                    al_at(st, 2),
+                    al_at(st, 3),
+                    al_at(st, 4),
+                    al_at(st, 5),
+                    al_at(st, 6),
+                    al_at(st, 7),
+                    al_at(st, 8),
+                    al_at(st, 9),
+                    nfpm,
+                    al_at(st, 11),
+                    al_at(st, 12),
+                    al_at(st, 13)
+                ),
+                st
+            )
+            return xav_amir_mark_hp_edges(tail(edges), hp_blk, hp_reg, hp_d, cons(cons(head(ed), nst), acc))
 
 # The reversed range list `acc` prepended onto `tail`.
 # local
@@ -695,7 +996,10 @@ def xav_fpm_merge_left(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap) -> XaiFpMap:
         )((va | al_map_get_or(b, k, 0))) if (al_num_eq(k, 36) or al_num_eq(k, 37) or al_num_eq(k, 39)) else ((
             lambda m:
                 (a if al_equal(m, va) else map_put(a, k, m))
-        )(xav_us_union(va, al_map_get_or(b, k, None))) if al_num_eq(k, 40) else (a if ((k in b) and al_equal(va, b.get(k))) else (map_del(a, k) if (k >= 32) else (a if al_eq(va, sym("raw")) else map_put(a, k, sym("raw")))))))
+        )(xav_us_union(va, al_map_get_or(b, k, None))) if al_num_eq(k, 40) else ((
+            lambda m:
+                (map_del(a, k) if (m is None) else (a if al_equal(m, va) else map_put(a, k, m)))
+        )(xav_hp_join(va, al_map_get_or(b, k, None))) if al_num_eq(k, 41) else (a if ((k in b) and al_equal(va, b.get(k))) else (map_del(a, k) if (k >= 32) else (a if al_eq(va, sym("raw")) else map_put(a, k, sym("raw"))))))))
         return xav_fpm_merge_left(tail(ks), a1, b)
 
 # Add right-only keys of `b` (absent from original `orig-a`) into `acc` for CFG `fpm` join.

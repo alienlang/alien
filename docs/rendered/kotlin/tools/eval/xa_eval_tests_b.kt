@@ -318,6 +318,27 @@ private fun xaeTestParityBuiltins(): Any? {
         xaeCheckErrorMsg("r2-crc32-ieee-oob", "(crc32-ieee-str 0 \"abc\" 2 2)", "Index out of bounds") != null &&
         xaeCheckErrorMsg("r3-adler32-bad-seed", "(adler32-update 65521 \"\" 0 0)", "non-canonical") != null &&
         xaeCheckErrorMsg("r3-adler32-neg-len2", "(adler32-combine 1 1 -1)", "non-negative") != null &&
+        xaeCheckEval(
+            "r1-u8-word-roundtrip",
+            "(let* ((v0 (u8-vec-make 16 0)) (v1 (u8-vec-set-u16 v0 0 -1)) (v2 (u8-vec-set-u32 v1 2 305419896)) (v3 (u8-vec-set-u56 v2 9 -1)) (v4 (u8-vec-fill v3 6 3 -86)) (v5 (u8-vec-copy v4 1 v4 0 5))) (list (u8-vec-u16-at v3 0) (u8-vec-u32-at v3 2) (u8-vec-u56-at v3 9) (u8-vec-ref v4 6) (u8-vec-ref v5 2) (u8-vec-ref v0 0)))",
+            listOf(65535L, 305419896L, 72057594037927935L, 170L, 255L, 0L)
+        ) != null &&
+        xaeCheckErrorMsg("r1-u8-u56-oob", "(u8-vec-u56-at (u8-vec-make 7 0) 1)", "Index out of bounds") != null &&
+        xaeCheckErrorMsg(
+            "r1-u8-set-bad-val",
+            "(u8-vec-set-u32 (u8-vec-make 8 0) 0 \"bad\")",
+            "Expected integer"
+        ) != null &&
+        xaeCheckErrorMsg(
+            "r1-u8-copy-neg",
+            "(u8-vec-copy (u8-vec-make 4 0) 0 (u8-vec-make 4 0) 0 -1)",
+            "Index out of bounds"
+        ) != null &&
+        xaeCheckErrorMsg(
+            "r1-u8-fill-bad-byte",
+            "(u8-vec-fill (u8-vec-make 4 0) 0 0 \"x\")",
+            "Expected integer"
+        ) != null &&
         xaeCheckError("par-df10-string-join-nonlist", "(string-join 5 \",\")") != null &&
         xaeCheckError("par-df10-string-join-improper", "(string-join (cons \"a\" 5) \",\")") != null &&
         xaeCheckError("par-df10-slice-eq-nonstring-a", "(slice-eq 1 \"a\")") != null &&

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 43 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 45 fns, 0 structs | 3 effectful]
 -module(alien_mod).
 -export([xav_a64_csp_t_ev/1, xav_a64_csp_real_cases/2]).
 
@@ -533,11 +533,77 @@ xav_a64_neg_csp_cases_c() ->
         ]
     ].
 
-%% All machine-only csp-v1 negative fixtures.
+%% Build an unprivileged AIR-bound AArch64 MIR dump with one function `fname` and instruction list `insts`.
+% local
+% -spec xav_a64_l2_air_dump(string(), list()) -> list().
+xav_a64_l2_air_dump(Fname, Insts) ->
+    [
+        'xa-air-a64-mir-dump-v2',
+        "l2-neg",
+        nil,
+        [
+            'air-module',
+            m,
+            [func, al_sym(Fname), [[a, val]], '->', [val], [attrs, noguard], [block, b0, [[a, val]], [ret, a]]]
+        ],
+        [[Fname, 0, 16, true, Insts, nil, [ev, 1]]]
+    ].
+
+%% L2-Opus (privileged D4a/system opcodes in unprivileged AArch64 AIR-bound MIR) and L1-Opus (large rt_alloc > 32768 B).
+% local
+% -spec xav_a64_neg_l2_cases() -> list().
+xav_a64_neg_l2_cases() ->
+    [
+        [
+            "l2-neg-a64-unpriv-air-msr",
+            nil,
+            xav_a64_l2_air_dump(
+                "xfn_a64l2_1",
+                [[lbl, "xfn_a64l2_1"], ['msr-sysreg', 0, 24345], [movz, 0, 7, 0], [ret]]
+            ),
+            "xfn_a64l2_1@1: forbidden privileged/system instruction in unprivileged AIR-bound MIR: msr-sysreg"
+        ],
+        [
+            "l2-neg-a64-unpriv-air-dc-ivac",
+            nil,
+            xav_a64_l2_air_dump("xfn_a64l2_2", [[lbl, "xfn_a64l2_2"], ['dc-ivac', 0], [movz, 0, 7, 0], [ret]]),
+            "xfn_a64l2_2@1: forbidden privileged/system instruction in unprivileged AIR-bound MIR: dc-ivac"
+        ],
+        [
+            "l2-neg-a64-unpriv-air-wfi-dead",
+            nil,
+            xav_a64_l2_air_dump("xfn_a64l2_3", [[lbl, "xfn_a64l2_3"], [movz, 0, 7, 0], [ret], [wfi]]),
+            "xfn_a64l2_3@3: forbidden privileged/system instruction in unprivileged AIR-bound MIR: wfi"
+        ],
+        [
+            "l1-neg-a64-x27-large-rt-alloc",
+            nil,
+            xav_a64_csp_t_dump(
+                "xfn_a64l1_1",
+                0,
+                [
+                    [lbl, "xfn_a64l1_1"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    [movz, 0, 16, 1],
+                    [bl, "rt_alloc"],
+                    ['add-i', 27, 0, 8],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "xfn_a64l1_1@6: unaligned or unchecked batch bump on x27 after rt_alloc"
+        ]
+    ].
+
+%% All machine-only csp-v1 and L2-Opus AIR-bound negative fixtures.
 % local
 % -spec xav_a64_neg_csp_cases() -> list().
 xav_a64_neg_csp_cases() ->
-    (xav_a64_neg_csp_cases_a() ++ (xav_a64_neg_csp_cases_b() ++ xav_a64_neg_csp_cases_c())).
+    (xav_a64_neg_csp_cases_a() ++ (xav_a64_neg_csp_cases_b() ++ (xav_a64_neg_csp_cases_c() ++ xav_a64_neg_l2_cases()))).
 
 %% `xs` without its first `k` elements.
 % local
@@ -1314,6 +1380,9 @@ al_int(S) when is_list(S) ->
         {N, _} when is_integer(N) -> N;
         _ -> 0
     end.
+
+al_sym(S) when is_list(S) -> list_to_atom(S);
+al_sym(A) when is_atom(A) -> A.
 
 al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
 

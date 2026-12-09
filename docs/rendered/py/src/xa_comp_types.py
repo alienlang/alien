@@ -1394,8 +1394,11 @@ def xa_typ_builtin_vec3_arg(hn, argc, idx):
         return 1
     elif (al_equal(argc, 1) and al_truthy(xa_str_in(hn, "u8-vec-len", "u8-vec-sum"))):
         return "u8-vec"
-    elif ((al_equal(argc, 2) and al_equal(hn, "u8-vec-ref")) or
-        (al_equal(argc, 3) and al_truthy(xa_str_in(hn, "u8-vec-set", "u8-vec-find")))):
+    elif ((al_equal(argc, 2) and
+            al_truthy(xa_str_in(hn, "u8-vec-ref", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at"))) or
+        (al_equal(argc, 3) and
+            al_truthy(xa_str_in(hn, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-find"))) or
+        (al_equal(argc, 4) and al_equal(hn, "u8-vec-fill"))):
         if al_equal(idx, 0):
             return "u8-vec"
         else:
@@ -1414,6 +1417,11 @@ def xa_typ_builtin_vec3_arg(hn, argc, idx):
             return "u8-vec"
         elif al_equal(idx, 4):
             return "str"
+        else:
+            return 1
+    elif (al_equal(argc, 5) and al_equal(hn, "u8-vec-copy")):
+        if (al_equal(idx, 0) or al_equal(idx, 2)):
+            return "u8-vec"
         else:
             return 1
     elif (al_equal(argc, 8) and al_equal(hn, "u8-vec-blit-2d")):
