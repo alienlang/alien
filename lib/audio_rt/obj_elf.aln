@@ -1,0 +1,532 @@
+;;; audio_rt.obj_elf -- freestanding AArch64 ELF64 relocatable object (`ET_REL`) and static test executable
+;;; (`ET_EXEC`) writers (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 6.5, 6.6, 7.4, and 7.5). Pure (--caps none --strict-types).
+;;; Relocatable objects follow the canonical two-tier symbol scope, AAELF64 mapping symbols, and closed relocations:
+;;; - Automatic AAELF64 local mapping symbols `$x` (`.text+0` when nonempty) and `$d` (`.rodata+0` when nonempty).
+;;; - Exported ABI entries: `STB_GLOBAL` + `STV_HIDDEN`, `STT_FUNC` in `.text`.
+;;; - Constant-table / interior symbols: `STB_LOCAL`, `STT_OBJECT` (`.rodata`) or `STT_FUNC` (`.text`).
+;;; - Non-overlapping positive-size symbols, printable ASCII names, zero undefined symbols, zero unwind sections,
+;;;   non-executable `.note.GNU-stack`, `.rodata` alignment in `[16, 4096]`.
+;;; - Release objects enforce the `a64-text-forbidden-err` opcode denylist (`svc`/`hvc`/`smc`/`brk`/`hlt`/`udf`/
+;;;   `fmin*`/`fmax*`/`frecpe`/`frsqrte`), forbid `x18`/`x31` at relocation sites, reject duplicate relocation offsets,
+;;;   and require adjacent `ADR_PREL_PG_HI21` + `ADD_ABS_LO12_NC` pairs (full allowlist & CFG audit lands in Slice 3).
+;;; - Static `ET_EXEC` aligns `PT_LOAD` RW file offset to 64 KiB (`p_offset % p_align == p_vaddr % p_align`),
+;;;   prevents RX/RW VA overlap, and emits non-executable `PT_GNU_STACK`.
+(module audio_rt.obj_elf
+  (export
+    SEC-TEXT SEC-RODATA
+    R-AARCH64-ADR-PREL-PG-HI21 R-AARCH64-ADD-ABS-LO12-NC
+    ObjSym make-objsym objsym-name objsym-sec objsym-offset objsym-size objsym-exported
+    ObjReloc make-objreloc objreloc-offset objreloc-sym objreloc-rtype objreloc-addend
+    emit-elf64-reloc emit-elf64-exec)
+
+  (import result :as res)
+  (import audio_rt.a64_enc :as enc)
+
+  ;; Section tag: executable code (`.text`).
+  (def SEC-TEXT () -> i64 1)
+
+  ;; Section tag: read-only constant tables (`.rodata`).
+  (def SEC-RODATA () -> i64 2)
+
+  ;; AArch64 relocation type `R_AARCH64_ADR_PREL_PG_HI21` (`275`).
+  (def R-AARCH64-ADR-PREL-PG-HI21 () -> i64 275)
+
+  ;; AArch64 relocation type `R_AARCH64_ADD_ABS_LO12_NC` (`277`).
+  (def R-AARCH64-ADD-ABS-LO12-NC () -> i64 277)
+
+  ;; Maximum safe single-object byte budget (32 MiB, well below 32-bit and strbuf ceilings).
+  (def- MAX-OBJ-BYTES () -> i64 33554432)
+
+  ;; Symbol descriptor shared across ELF64 and Mach-O writers.
+  (struct ObjSym
+    (name str)
+    (sec i64)
+    (offset i64)
+    (size i64)
+    (exported bool))
+
+  ;; Relocation record targeting a defined symbol at `.text` byte offset `offset`.
+  (struct ObjReloc
+    (offset i64)
+    (sym str)
+    (rtype i64)
+    (addend i64))
+
+  ;; ---- Little-endian & alignment helpers ----
+
+  ;; Push unsigned 16-bit LE integer.
+  (def- push-u16! ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
+
+  ;; Push unsigned 32-bit LE integer.
+  (def- push-u32! ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte! sb (fxand v 255))
+          (fxand (fxshr v 8) 255))
+        (fxand (fxshr v 16) 255))
+      (fxand (fxshr v 24) 255)))
+
+  ;; Push unsigned/signed 64-bit LE integer.
+  (def- push-u64! ((sb !strbuf) (v i64)) -> !strbuf
+    (push-u32! (push-u32! sb (fxand v 4294967295)) (fxand (fxshr v 32) 4294967295)))
+
+  ;; Push `n` zero bytes.
+  (def- push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
+
+  ;; Pad `sb` with zero bytes until its length reaches `target`.
+  (def- pad-to! ((sb !strbuf) (target i64)) -> !strbuf
+    (let ((n (fx- target (strbuf-len sb)))) (push-zeros! sb n)))
+
+  ;; Round `v` up to a multiple of power-of-two `al`.
+  (def- align-up ((v i64) (al i64)) -> i64
+    (fxand (fx+ v (fx- al 1)) (fx- 0 al)))
+
+  ;; True when `n` is a power of two >= 1.
+  (def- pow2-p ((n i64)) -> bool (and (fx>= n 1) (fx= (fxand n (fx- n 1)) 0)))
+
+  ;; Read 32-bit LE word at offset `off` in `bs`.
+  (def- read-u32-le ((bs str) (off i64)) -> i64
+    (let ((b0 (byte bs off))
+          (b1 (byte bs (fx+ off 1)))
+          (b2 (byte bs (fx+ off 2)))
+          (b3 (byte bs (fx+ off 3))))
+      (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
+
+  ;; ---- Symbol, span & relocation validation ----
+
+  ;; True when byte string `s` contains only printable ASCII non-whitespace characters (`0x21..0x7E`).
+  (def- ascii-ident-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((c (byte s i)))
+        (and (fx>= c 33) (fx<= c 126) (ascii-ident-loop s (fx+ i 1) n)))))
+
+  ;; True when `nm` is a valid non-empty symbol name (printable ASCII, no spaces/NUL, no AAELF64 `$x`/`$d`/`$x.*`/`$d.*`).
+  (def- valid-sym-name-p ((nm str)) -> bool
+    (let ((n (len nm)))
+      (and (fx>= n 1)
+           (fx<= n 256)
+           (not (equal nm "$x"))
+           (not (equal nm "$d"))
+           (not (and (fx>= n 3) (equal (sub nm 0 3) "$x.")))
+           (not (and (fx>= n 3) (equal (sub nm 0 3) "$d.")))
+           (ascii-ident-loop nm 0 n))))
+
+  ;; Check symbol names for validity and duplicates.
+  (def- dup-sym-p ((syms (list ObjSym)) (seen (list str))) -> (? str)
+    (if (null syms) nil
+      (let ((nm (objsym-name (car syms))))
+        (cond
+          ((not (valid-sym-name-p nm)) (cat "invalid symbol name: " nm))
+          ((not (null (member nm seen))) (cat "duplicate symbol name: " nm))
+          (t (dup-sym-p (cdr syms) (cons nm seen)))))))
+
+  ;; True when `[o1, o1+s1)` and `[o2, o2+s2)` overlap (overflow-safe subtraction comparisons).
+  (def- spans-overlap-p ((o1 i64) (s1 i64) (o2 i64) (s2 i64)) -> bool
+    (and (fx< o1 (fx+ o2 s2)) (fx< o2 (fx+ o1 s1))))
+
+  ;; Check whether `s` overlaps any symbol in `rest` sharing the same section.
+  (def- sym-overlaps-any ((s ObjSym) (rest (list ObjSym))) -> (? str)
+    (if (null rest) nil
+      (let ((o (car rest)))
+        (if (and (fx= (objsym-sec s) (objsym-sec o))
+                 (spans-overlap-p (objsym-offset s) (objsym-size s) (objsym-offset o) (objsym-size o)))
+          (cat "overlapping symbols in same section: " (objsym-name s) " and " (objsym-name o))
+          (sym-overlaps-any s (cdr rest))))))
+
+  ;; Pass 1: validate every symbol's section, alignment, positive size, and subtraction-safe bounds.
+  (def- check-syms-bounds ((syms (list ObjSym)) (tlen i64) (rlen i64)) -> (? str)
+    (if (null syms) nil
+      (let* ((s (car syms))
+             (sec (objsym-sec s))
+             (off (objsym-offset s))
+             (sz (objsym-size s))
+             (lim (cond ((fx= sec (SEC-TEXT)) tlen) ((fx= sec (SEC-RODATA)) rlen) (t -1))))
+        (cond
+          ((fx< lim 0) (cat "invalid symbol section for " (objsym-name s)))
+          ((or (fx< off 0) (fx<= sz 0) (fx> off lim) (fx> sz (fx- lim off)))
+           (cat "symbol out of section bounds or zero-sized: " (objsym-name s)))
+          ((and (fx= sec (SEC-TEXT)) (not (fx= (fxand off 3) 0)))
+           (cat "unaligned .text symbol offset: " (objsym-name s)))
+          ((and (fx= sec (SEC-RODATA)) (objsym-exported s))
+           (cat "constant-table symbol must be local: " (objsym-name s)))
+          (t (check-syms-bounds (cdr syms) tlen rlen))))))
+
+  ;; Pass 2: validate pairwise non-overlap across already-bounds-checked symbols.
+  (def- check-syms-overlap ((syms (list ObjSym))) -> (? str)
+    (if (null syms) nil
+      (or (sym-overlaps-any (car syms) (cdr syms)) (check-syms-overlap (cdr syms)))))
+
+  ;; Two-pass symbol validation (bounds first, then overlap).
+  (def- check-syms ((syms (list ObjSym)) (tlen i64) (rlen i64)) -> (? str)
+    (or (check-syms-bounds syms tlen rlen) (check-syms-overlap syms)))
+
+  ;; Find an `ObjSym` by name.
+  (def- find-sym ((syms (list ObjSym)) (nm str)) -> (? ObjSym)
+    (cond
+      ((null syms) nil)
+      ((equal (objsym-name (car syms)) nm) (car syms))
+      (t (find-sym (cdr syms) nm))))
+
+  ;; True when `all-rels` contains an `ADR_PREL_PG_HI21` at exact offset `want-off` (`off - 4`) for `sym` and register `reg`.
+  (def- has-adj-adrp ((all-rels (list ObjReloc)) (text str) (want-off i64) (sym str) (reg i64)) -> bool
+    (if (null all-rels) nil
+      (let ((r (car all-rels)))
+        (if (and (fx= (objreloc-offset r) want-off)
+                 (fx= (objreloc-rtype r) (R-AARCH64-ADR-PREL-PG-HI21))
+                 (equal (objreloc-sym r) sym)
+                 (fx= (fxand (read-u32-le text want-off) 31) reg))
+          t
+          (has-adj-adrp (cdr all-rels) text want-off sym reg)))))
+
+  ;; Pass 1: validate every relocation's bounds, uniqueness, zero addend, target, zero-imm opcode, and non-x18/x31 regs.
+  (def- check-relocs-pass1 ((rels (list ObjReloc)) (syms (list ObjSym)) (text str) (seen-offs (list i64))) -> (? str)
+    (if (null rels) nil
+      (let* ((r (car rels))
+             (off (objreloc-offset r))
+             (rt (objreloc-rtype r))
+             (ad (objreloc-addend r))
+             (tlen (len text))
+             (sym (find-sym syms (objreloc-sym r))))
+        (cond
+          ((or (fx< off 0) (fx< tlen 4) (fx> off (fx- tlen 4)) (not (fx= (fxand off 3) 0)))
+           (cat "relocation site out of bounds or unaligned at " (str off)))
+          ((not (null (member off seen-offs)))
+           (cat "duplicate relocation at offset " (str off)))
+          ((not (fx= ad 0))
+           (cat "non-zero relocation addend forbidden at " (str off)))
+          ((null sym) (cat "relocation targets undefined symbol: " (objreloc-sym r)))
+          ((not (fx= (objsym-sec sym) (SEC-RODATA)))
+           (cat "relocation must target local .rodata constant table: " (objreloc-sym r)))
+          ((fx= rt (R-AARCH64-ADR-PREL-PG-HI21))
+           (let* ((w (read-u32-le text off))
+                  (rd (fxand w 31)))
+             (cond
+               ((not (fx= (fxand w 4294967264) 2415919104))
+                (cat "ADR_PREL_PG_HI21 site is not a zero-imm adrp at " (str off)))
+               ((or (fx= rd 18) (fx= rd 31))
+                (cat "ADR_PREL_PG_HI21 forbids x18/x31 destination at " (str off)))
+               (t (check-relocs-pass1 (cdr rels) syms text (cons off seen-offs))))))
+          ((fx= rt (R-AARCH64-ADD-ABS-LO12-NC))
+           (let* ((w (read-u32-le text off))
+                  (rd (fxand w 31))
+                  (rn (fxand (fxshr w 5) 31)))
+             (cond
+               ((not (fx= (fxand w 4294966272) 2432696320))
+                (cat "ADD_ABS_LO12_NC site is not a zero-imm 64-bit add at " (str off)))
+               ((or (fx= rd 18) (fx= rd 31) (fx= rn 18) (fx= rn 31))
+                (cat "ADD_ABS_LO12_NC forbids x18/x31 register at " (str off)))
+               (t (check-relocs-pass1 (cdr rels) syms text (cons off seen-offs))))))
+          (t (cat "unsupported ELF relocation type: " (str rt)))))))
+
+  ;; Pass 2: after all offsets are validated, require every `ADD_ABS_LO12_NC` at `off` to follow an adjacent
+  ;; `ADR_PREL_PG_HI21` at `off - 4` targeting the same symbol and register `rn`.
+  (def- check-relocs-pass2 ((rels (list ObjReloc)) (all-rels (list ObjReloc)) (text str)) -> (? str)
+    (if (null rels) nil
+      (let ((r (car rels)))
+        (if (fx= (objreloc-rtype r) (R-AARCH64-ADD-ABS-LO12-NC))
+          (let* ((off (objreloc-offset r))
+                 (rn (fxand (fxshr (read-u32-le text off) 5) 31)))
+            (if (and (fx>= off 4) (has-adj-adrp all-rels text (fx- off 4) (objreloc-sym r) rn))
+              (check-relocs-pass2 (cdr rels) all-rels text)
+              (cat "ADD_ABS_LO12_NC requires immediately preceding ADRP for same symbol/reg at " (str off))))
+          (check-relocs-pass2 (cdr rels) all-rels text)))))
+
+  ;; Two-pass relocation validation (bounds/opcodes first, then adjacent ADRP/ADD pairing).
+  (def- check-relocs ((rels (list ObjReloc)) (syms (list ObjSym)) (text str)) -> (? str)
+    (or (check-relocs-pass1 rels syms text nil) (check-relocs-pass2 rels rels text)))
+
+  ;; Partition symbols into `(locals . globals)` preserving relative order (ELF `.symtab` requires all locals first).
+  (def- split-syms ((syms (list ObjSym)) (locs (list ObjSym)) (glbs (list ObjSym)))
+      -> (pair (list ObjSym) (list ObjSym))
+    (if (null syms) (cons (reverse locs) (reverse glbs))
+      (let ((s (car syms)))
+        (if (objsym-exported s)
+          (split-syms (cdr syms) locs (cons s glbs))
+          (split-syms (cdr syms) (cons s locs) glbs)))))
+
+  ;; Build `.strtab` and name->strtab-offset map + ordered symbol index map (starting at `idx`).
+  (def- build-strtab ((ordered (list ObjSym)) (idx i64) (sb !strbuf) (offs (map str i64)) (idxs (map str i64)))
+      -> (pair str (pair (map str i64) (map str i64)))
+    (if (null ordered)
+      (cons (strbuf-to-str sb) (cons offs idxs))
+      (let* ((nm (objsym-name (car ordered)))
+             (off (strbuf-len sb))
+             ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb nm) 0)))
+        (build-strtab (cdr ordered) (fx+ idx 1) sb1 (map-put offs nm off) (map-put idxs nm idx)))))
+
+  ;; Serialize one 24-byte `Elf64_Sym` entry.
+  (def- push-sym! ((sb !strbuf) (st-name i64) (st-info i64) (st-other i64) (st-shndx i64) (st-val i64) (st-sz i64))
+      -> !strbuf
+    (push-u64!
+      (push-u64!
+        (push-u16!
+          (strbuf-push-byte!
+            (strbuf-push-byte! (push-u32! sb st-name) st-info)
+            st-other)
+          st-shndx)
+        st-val)
+      st-sz))
+
+  ;; Serialize all ordered symbols into `.symtab`.
+  (def- emit-syms! ((sb !strbuf) (ordered (list ObjSym)) (offs (map str i64))) -> !strbuf
+    (if (null ordered) sb
+      (let* ((s (car ordered))
+             (no (or (map-get offs (objsym-name s)) 0))
+             (bind (if (objsym-exported s) 1 0))
+             (stype (if (fx= (objsym-sec s) (SEC-TEXT)) 2 1))
+             (info (fxor (fxshl bind 4) stype))
+             (other (if (objsym-exported s) 2 0)) ;; STV_HIDDEN=2 for exported, STV_DEFAULT=0 for local
+             (shndx (if (fx= (objsym-sec s) (SEC-TEXT)) 1 2)))
+        (emit-syms! (push-sym! sb no info other shndx (objsym-offset s) (objsym-size s))
+                    (cdr ordered) offs))))
+
+  ;; Serialize all `Elf64_Rela` entries (24 bytes each).
+  (def- emit-relas! ((sb !strbuf) (rels (list ObjReloc)) (idxs (map str i64))) -> !strbuf
+    (if (null rels) sb
+      (let* ((r (car rels))
+             (si (or (map-get idxs (objreloc-sym r)) 0))
+             (rinfo (fxor (fxshl si 32) (fxand (objreloc-rtype r) 4294967295))))
+        (emit-relas! (push-u64! (push-u64! (push-u64! sb (objreloc-offset r)) rinfo) (objreloc-addend r))
+                     (cdr rels) idxs))))
+
+  ;; Push the 16-byte ELF64 little-endian AArch64 `e_ident` header (`0x7F "ELF" 2 1 1 0 ...`).
+  (def- push-elf-ident! ((sb !strbuf)) -> !strbuf
+    (push-zeros!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte!
+            (strbuf-push-str! (strbuf-push-byte! sb 127) "ELF")
+            2)
+          1)
+        1)
+      9))
+
+  ;; Push a NUL-terminated section name into `.shstrtab`.
+  (def- push-cstr! ((sb !strbuf) (s str)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-str! sb s) 0))
+
+  ;; Build the canonical `.shstrtab` byte string with fixed offsets:
+  ;; 0:"" 1:".text" 7:".rodata" 15:".note.GNU-stack" 31:".rela.text" 42:".symtab" 50:".strtab" 58:".shstrtab"
+  (def- make-shstrtab () -> str
+    (strbuf-to-str
+      (push-cstr!
+        (push-cstr!
+          (push-cstr!
+            (push-cstr!
+              (push-cstr!
+                (push-cstr!
+                  (push-cstr! (strbuf-push-byte! (strbuf-new 72) 0) ".text")
+                  ".rodata")
+                ".note.GNU-stack")
+              ".rela.text")
+            ".symtab")
+          ".strtab")
+        ".shstrtab")))
+
+  ;; Serialize one 64-byte `Elf64_Shdr`.
+  (def- push-shdr! ((sb !strbuf) (sh-name i64) (sh-type i64) (sh-flags i64) (sh-addr i64)
+                    (sh-off i64) (sh-sz i64) (sh-link i64) (sh-info i64) (sh-align i64) (sh-entsz i64)) -> !strbuf
+    (push-u64!
+      (push-u64!
+        (push-u32!
+          (push-u32!
+            (push-u64!
+              (push-u64!
+                (push-u64!
+                  (push-u64!
+                    (push-u32! (push-u32! sb sh-name) sh-type)
+                    sh-flags)
+                  sh-addr)
+                sh-off)
+              sh-sz)
+            sh-link)
+          sh-info)
+        sh-align)
+      sh-entsz))
+
+  ;; Emit a freestanding AArch64 ELF64 relocatable object (`ET_REL`) with AAELF64 `$x`/`$d` mapping symbols
+  ;; and section 6.5/7.4 forbidden-opcode enforcement. `rodata-align` must be a power of two in `[16, 4096]`.
+  (def emit-elf64-reloc ((text str) (rodata str) (rodata-align i64) (syms (list ObjSym)) (rels (list ObjReloc)))
+      -> (res/Result str str)
+    (let ((err (or (if (fx> (fx+ (len text) (len rodata)) (MAX-OBJ-BYTES)) "object exceeds 32 MiB size limit" nil)
+                   (enc/a64-text-forbidden-err text)
+                   (if (or (not (pow2-p rodata-align)) (fx< rodata-align 16) (fx> rodata-align 4096))
+                     "rodata-align must be power of two in [16, 4096]" nil)
+                   (dup-sym-p syms nil)
+                   (check-syms syms (len text) (len rodata))
+                   (check-relocs rels syms text))))
+      (if (not (null err))
+        (res/Err (cat "obj_elf: " err))
+        (let* ((has-mx (fx> (len text) 0))
+               (has-md (fx> (len rodata) 0))
+               (n-map (fx+ (if has-mx 1 0) (if has-md 1 0)))
+               (sp (split-syms syms nil nil))
+               (locs (car sp))
+               (glbs (cdr sp))
+               (ordered (append locs glbs))
+               (first-global (fx+ (fx+ 1 n-map) (len locs)))
+               ;; Pre-populate `.strtab` with NUL + optional `$x\0` + optional `$d\0`.
+               ((str0 !strbuf) (strbuf-push-byte! (strbuf-new 96) 0))
+               (mx-off (strbuf-len str0))
+               ((str1 !strbuf) (if has-mx (push-cstr! str0 "$x") str0))
+               (md-off (strbuf-len str1))
+               ((str2 !strbuf) (if has-md (push-cstr! str1 "$d") str1))
+               (st-res (build-strtab ordered (fx+ 1 n-map) str2 (map) (map)))
+               (strtab (car st-res))
+               (sym-offs (car (cdr st-res)))
+               (sym-idxs (cdr (cdr st-res)))
+               ;; Build `.symtab`: null symbol + AAELF64 mapping symbols + locals + globals.
+               ((st0 !strbuf) (push-sym! (strbuf-new 160) 0 0 0 0 0 0))
+               ((st1 !strbuf) (if has-mx (push-sym! st0 mx-off 0 0 1 0 0) st0))
+               ((st2 !strbuf) (if has-md (push-sym! st1 md-off 0 0 2 0 0) st1))
+               (symtab (strbuf-to-str (emit-syms! st2 ordered sym-offs)))
+               (relatab (strbuf-to-str (emit-relas! (strbuf-new 64) rels sym-idxs)))
+               (shstrtab (make-shstrtab))
+               (off-text 64)
+               (off-rodata (align-up (fx+ off-text (len text)) rodata-align))
+               (off-rela (align-up (fx+ off-rodata (len rodata)) 8))
+               (off-sym (align-up (fx+ off-rela (len relatab)) 8))
+               (off-str (fx+ off-sym (len symtab)))
+               (off-shstr (fx+ off-str (len strtab)))
+               (off-shdr (align-up (fx+ off-shstr (len shstrtab)) 8)))
+          (if (fx> (fx+ off-shdr 512) (MAX-OBJ-BYTES))
+            (res/Err "obj_elf: serialized ELF exceeds 32 MiB limit")
+            (let* (((sb0 !strbuf) (strbuf-new (fx+ off-shdr 512)))
+                   ((sb1 !strbuf) (push-elf-ident! sb0))
+                   ((sb2 !strbuf) (push-u32! (push-u16! (push-u16! sb1 1) 183) 1)) ;; ET_REL, EM_AARCH64, EV_CURRENT
+                   ((sb3 !strbuf) (push-u64! (push-u64! (push-u64! sb2 0) 0) off-shdr))
+                   ((sb4 !strbuf) (push-u16! (push-u16! (push-u16! (push-u32! sb3 0) 64) 0) 0))
+                   ((sb5 !strbuf) (push-u16! (push-u16! (push-u16! sb4 64) 8) 7))
+                   ((sb6 !strbuf) (strbuf-push-str! sb5 text))
+                   ((sb7 !strbuf) (strbuf-push-str! (pad-to! sb6 off-rodata) rodata))
+                   ((sb8 !strbuf) (strbuf-push-str! (pad-to! sb7 off-rela) relatab))
+                   ((sb9 !strbuf) (strbuf-push-str! (pad-to! sb8 off-sym) symtab))
+                   ((sb10 !strbuf) (strbuf-push-str! sb9 strtab))
+                   ((sb11 !strbuf) (strbuf-push-str! sb10 shstrtab))
+                   ((sb12 !strbuf) (pad-to! sb11 off-shdr))
+                   ((sh0 !strbuf) (push-shdr! sb12 0 0 0 0 0 0 0 0 0 0))
+                   ((sh1 !strbuf) (push-shdr! sh0 1 1 6 0 off-text (len text) 0 0 4 0))
+                   ((sh2 !strbuf) (push-shdr! sh1 7 1 2 0 off-rodata (len rodata) 0 0 rodata-align 0))
+                   ((sh3 !strbuf) (push-shdr! sh2 15 1 0 0 off-rodata 0 0 0 1 0)) ;; .note.GNU-stack
+                   ((sh4 !strbuf) (push-shdr! sh3 31 4 64 0 off-rela (len relatab) 5 1 8 24))
+                   ((sh5 !strbuf) (push-shdr! sh4 42 2 0 0 off-sym (len symtab) 6 first-global 8 24))
+                   ((sh6 !strbuf) (push-shdr! sh5 50 3 0 0 off-str (len strtab) 0 0 1 0))
+                   ((sh7 !strbuf) (push-shdr! sh6 58 3 0 0 off-shstr (len shstrtab) 0 0 1 0)))
+              (res/Ok (strbuf-to-str sh7))))))))
+
+  ;; ---- Freestanding AArch64 ELF64 static test executable (`ET_EXEC`) for `qemu-aarch64` ----
+
+  ;; Resolve all `ADR_PREL_PG_HI21` and `ADD_ABS_LO12_NC` relocations in `text` given final virtual addresses.
+  ;; Range-checks signed 21-bit ADRP page delta and returns `res/Err` cleanly on any violation.
+  (def- resolve-exec-relocs ((text str) (rels (list ObjReloc)) (syms (list ObjSym))
+                              (text-va i64) (rodata-va i64)) -> (res/Result str str)
+    (if (null rels)
+      (res/Ok text)
+      (let* ((r (car rels))
+             (off (objreloc-offset r))
+             (rt (objreloc-rtype r))
+             (sym (find-sym syms (objreloc-sym r))))
+        (if (null sym)
+          (res/Err (cat "obj_elf: unresolved exec symbol " (objreloc-sym r)))
+          (let* ((site-va (fx+ text-va off))
+                 (tgt-va (fx+ rodata-va (objsym-offset sym)))
+                 (w (read-u32-le text off)))
+            (cond
+              ((fx= rt (R-AARCH64-ADR-PREL-PG-HI21))
+               (let ((pdelta (fx- (fxshr tgt-va 12) (fxshr site-va 12)))
+                     (rd (fxand w 31)))
+                 (if (or (fx< pdelta -1048576) (fx> pdelta 1048575))
+                   (res/Err (cat "obj_elf: ADRP page delta out of signed 21-bit range: " (str pdelta)))
+                   (resolve-exec-relocs (enc/patch-u32 text off (enc/enc-adrp rd pdelta))
+                                        (cdr rels) syms text-va rodata-va))))
+              ((fx= rt (R-AARCH64-ADD-ABS-LO12-NC))
+               (let* ((lo12 (fxand tgt-va 4095))
+                      (rd (fxand w 31))
+                      (rn (fxand (fxshr w 5) 31))
+                      (nw (enc/enc-add-imm 1 rd rn lo12 0)))
+                 (resolve-exec-relocs (enc/patch-u32 text off nw) (cdr rels) syms text-va rodata-va)))
+              (t (res/Err (cat "obj_elf: unsupported exec reloc " (str rt))))))))))
+
+  ;; Serialize one 56-byte `Elf64_Phdr`.
+  (def- push-phdr! ((sb !strbuf) (p-type i64) (p-flags i64) (p-off i64) (p-va i64)
+                    (p-filesz i64) (p-memsz i64) (p-align i64)) -> !strbuf
+    (push-u64!
+      (push-u64!
+        (push-u64!
+          (push-u64!
+            (push-u64!
+              (push-u64!
+                (push-u32! (push-u32! sb p-type) p-flags)
+                p-off)
+              p-va)
+            p-va)
+          p-filesz)
+        p-memsz)
+      p-align))
+
+  ;; Emit a freestanding Linux AArch64 `ET_EXEC` static binary for `qemu-aarch64` differential testing.
+  ;; Maps RX code+rodata at `base-va = 0x400000`, non-executable `PT_GNU_STACK`, and optional 64 KiB-aligned
+  ;; non-overlapping RW segment (`p_offset % 65536 == p_vaddr % 65536 == 0`) at `rw-va`.
+  (def emit-elf64-exec ((text str) (entry-off i64) (rodata str) (rodata-align i64)
+                        (syms (list ObjSym)) (rels (list ObjReloc))
+                        (rw-va i64) (rw-init str) (rw-memsz i64)) -> (res/Result str str)
+    (let* ((base-va 4194304) ;; 0x400000
+           (has-rw (fx> rw-memsz 0))
+           ;; Phdrs: PT_LOAD(RX), optional PT_LOAD(RW), and PT_GNU_STACK(RW non-exec).
+           (phnum (if has-rw 3 2))
+           (off-text (align-up (fx+ 64 (fx* 56 phnum)) 16))
+           (off-rodata (if (and (pow2-p rodata-align) (fx>= rodata-align 16) (fx<= rodata-align 4096))
+                         (align-up (fx+ off-text (len text)) rodata-align)
+                         0))
+           (rx-filesz (fx+ off-rodata (len rodata)))
+           (min-rw-va (align-up (fx+ base-va rx-filesz) 65536))
+           ;; Align `off-rw` to 65536 (matching `p_align = 65536` and `rw-va % 65536 == 0` on 4/16/64 KiB kernels!).
+           (off-rw (align-up rx-filesz 65536))
+           (err (or (if (fx> (fx+ (len text) (fx+ (len rodata) (len rw-init))) (MAX-OBJ-BYTES))
+                      "executable exceeds 32 MiB limit" nil)
+                    (if (not (fx= (fxand (len text) 3) 0)) "text length must be 4-byte aligned" nil)
+                    (if (or (fx< entry-off 0) (fx>= entry-off (len text)) (not (fx= (fxand entry-off 3) 0)))
+                      "invalid entry offset" nil)
+                    (if (or (not (pow2-p rodata-align)) (fx< rodata-align 16) (fx> rodata-align 4096))
+                      "rodata-align must be power of two in [16, 4096]" nil)
+                    (if (fx< rw-memsz 0) "negative rw-memsz" nil)
+                    (if (and (not has-rw) (fx> (len rw-init) 0)) "rw-init nonempty while rw-memsz == 0" nil)
+                    (if (and has-rw
+                             (or (fx< rw-memsz (len rw-init))
+                                 (fx> rw-memsz 268435456)
+                                 (not (fx= (fxand rw-va 65535) 0))
+                                 (fx< rw-va min-rw-va)
+                                 (fx> rw-va 1073741824)))
+                      "invalid, overlapping, or unaligned rw segment vaddr/memsz" nil)
+                    (dup-sym-p syms nil)
+                    (check-syms syms (len text) (len rodata))
+                    (check-relocs rels syms text))))
+      (if (not (null err))
+        (res/Err (cat "obj_elf: " err))
+        (let* ((text-va (fx+ base-va off-text))
+               (rodata-va (fx+ base-va off-rodata))
+               (entry-va (fx+ text-va entry-off)))
+          (match (resolve-exec-relocs text rels syms text-va rodata-va)
+            ((res/Err m) (res/Err m))
+            ((res/Ok patched-text)
+             (let* (((sb0 !strbuf) (strbuf-new (fx+ (if has-rw (fx+ off-rw (len rw-init)) rx-filesz) 64)))
+                    ((sb1 !strbuf) (push-elf-ident! sb0))
+                    ((sb2 !strbuf) (push-u32! (push-u16! (push-u16! sb1 2) 183) 1)) ;; ET_EXEC, EM_AARCH64
+                    ((sb3 !strbuf) (push-u64! (push-u64! (push-u64! sb2 entry-va) 64) 0))
+                    ((sb4 !strbuf) (push-u16! (push-u16! (push-u16! (push-u32! sb3 0) 64) 56) phnum))
+                    ((sb5 !strbuf) (push-u16! (push-u16! (push-u16! sb4 0) 0) 0))
+                    ;; Phdr 0: PT_LOAD (1), PF_R|PF_X (5)
+                    ((sb6 !strbuf) (push-phdr! sb5 1 5 0 base-va rx-filesz rx-filesz 65536))
+                    ;; Optional Phdr 1: PT_LOAD (1), PF_R|PF_W (6), p_offset % 65536 == p_vaddr % 65536 == 0
+                    ((sb7 !strbuf) (if has-rw (push-phdr! sb6 1 6 off-rw rw-va (len rw-init) rw-memsz 65536) sb6))
+                    ;; Last Phdr: PT_GNU_STACK (0x6474E551 = 1685382481), PF_R|PF_W (6, non-executable)
+                    ((sb8 !strbuf) (push-phdr! sb7 1685382481 6 0 0 0 0 16))
+                    ((sb9 !strbuf) (strbuf-push-str! (pad-to! sb8 off-text) patched-text))
+                    ((sb10 !strbuf) (strbuf-push-str! (pad-to! sb9 off-rodata) rodata))
+                    ((sb11 !strbuf) (if has-rw
+                                      (strbuf-push-str! (pad-to! sb10 off-rw) rw-init)
+                                      sb10)))
+               (res/Ok (strbuf-to-str sb11))))))))))
