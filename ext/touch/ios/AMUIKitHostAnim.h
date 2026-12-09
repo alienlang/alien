@@ -54,11 +54,13 @@
           if (a < 0.0) a = 0.0;
           if (a > 1.0) a = 1.0;
           v.alpha = a;
+          node.hasOpacityQ8 = NO;
           break;
         }
         case AM_ANIM_PROP_RADIUS_Q4: {
           CGFloat r = (CGFloat)outs[i].value / 16.0;
           v.layer.cornerRadius = (r < 0.0) ? 0.0 : r;
+          node.hasRadiusQ4 = NO;
           break;
         }
         case AM_ANIM_PROP_SCALE_Q8: {
@@ -96,6 +98,8 @@
             v.center = CGPointMake((CGFloat)hr.x + hw * 0.5, (CGFloat)hr.y + hh * 0.5);
             v.layer.cornerRadius = MAX(0.0, (CGFloat)hr.radius);
             v.alpha = MAX(0.0, MIN(1.0, (CGFloat)hr.opacity));
+            node.hasRadiusQ4 = NO;
+            node.hasOpacityQ8 = NO;
           }
           break;
         }
