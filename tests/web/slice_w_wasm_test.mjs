@@ -1052,6 +1052,13 @@ try {
       const shOpen = vl.sheetStep(0n, 5, 0, 0, 1000, 0, 200, 100, false);
       assert.equal(shOpen / 8n, 800n);
       // 4. Destroy -> re-init same tier reuses dedicated 64 KiB page with zero additional memory.grow!
+      // 3b. JS wrapper rejects out-of-range integer arguments fail-closed (no silent u32/i32/i64 wraparound)
+      assert.equal(vl.init(4294967297, 1600), -1);
+      assert.equal(vl.init(-1, 1600), -1);
+      assert.equal(vl.window(0, 4800, -1).ok, false);
+      assert.equal(vl.window((1n << 64n) + 100n, 4800, 1).ok, false);
+      assert.equal(vl.setHeightAnchored(4294967296, 2400, 0, 0, 4800).ok, false);
+      assert.equal(vl.stickyHeader([{ id: 1, top: (1n << 64n) + 100n, height: 100 }], 200).ok, false);
       aw.am_wasm_destroy();
       assert.equal(aw.am_wasm_init(2, 0xffffffff, 0), 0);
       assert.equal(vl.init(50, 1600), 0);
