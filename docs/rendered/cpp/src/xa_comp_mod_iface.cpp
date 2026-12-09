@@ -6439,6 +6439,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       )
     );
   } else if (al_is_null(xa_xao_unit_has_exp_mac_p(u0))) {
+    const auto pr = xa_xao_priv_mac_ext_refs(u0, types_avl);
     return al_list(
       al_list(
         al_sym("xao-unit-pre"),
@@ -6446,9 +6447,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         mods,
         nullptr,
         nullptr,
-        nullptr,
+        al_tail(pr),
         pub_defs,
-        nullptr
+        al_head(pr)
       )
     );
   } else if (al_truthy(xa_xao_unit_has_import_p(u0))) {

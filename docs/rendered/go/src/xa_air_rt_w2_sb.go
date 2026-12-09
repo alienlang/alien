@@ -6294,7 +6294,16 @@ func xaAirRtW2sJitHelpersPart03() any {
 					[]any{
 						alSym("if"),
 						[]any{alSym("and"), []any{alSym(">"), alSym("m"), 0}, []any{alSym("u<="), alSym("m"), -4096}},
-						[]any{alSym("ret"), alSym("m")},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym("u<="), alSym("m"), 1515870975},
+								[]any{alSym("u>"), []any{alSym("+"), alSym("m"), 33554432}, 1515870720},
+							},
+							[]any{alSym("sys-void"), alSym("munmap"), alSym("m"), 33554432},
+							[]any{alSym("ret"), alSym("m")},
+						},
 					},
 				},
 			},

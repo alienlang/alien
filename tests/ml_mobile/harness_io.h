@@ -40,6 +40,9 @@ void *hx_guarded(size_t bytes);
  * null pointer when the platform cannot provide one. */
 void *hx_guarded_lead(size_t bytes);
 
+/* Allocate untyped workspace storage (no declared C type: mmap on hosted/AArch64, linear memory.grow on wasm32). */
+void *hx_alloc_untyped(size_t bytes);
+
 /* The auxiliary vector of the process (AT_HWCAP and friends), or 0 when unknown. */
 unsigned long hx_getauxval(unsigned long type);
 

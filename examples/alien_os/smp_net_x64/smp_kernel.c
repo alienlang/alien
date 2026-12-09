@@ -143,23 +143,19 @@ void *memcpy(void *dst, const void *src, size_t len) {
     __asm__ volatile("rep movsb" : "+D"(d), "+S"(src), "+c"(len) : : "memory");
     return dst;
 }
-static inline void out8(u16 port, u8 v) { __asm__ volatile("outb %0,%1" : : "a"(v), "Nd"(port)); }
-static inline void out16(u16 port, u16 v) { __asm__ volatile("outw %0,%1" : : "a"(v), "Nd"(port)); }
-static inline u8 in8(u16 port) {
-    u8 v;
-    __asm__ volatile("inb %1,%0" : "=a"(v) : "Nd"(port));
-    return v;
-}
-static inline u16 in16(u16 port) {
-    u16 v;
-    __asm__ volatile("inw %1,%0" : "=a"(v) : "Nd"(port));
-    return v;
-}
-static inline u64 rdtsc(void) {
-    u32 lo, hi;
-    __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) : : "memory");
-    return ((u64)hi << 32) | lo;
-}
+extern i64 smp_in8(i64 port);
+extern i64 smp_in16(i64 port);
+extern i64 smp_out8(i64 port, i64 val);
+extern i64 smp_out16(i64 port, i64 val);
+extern i64 smp_rdtsc(void);
+extern i64 smp_rdmsr(i64 msr);
+extern i64 smp_wrmsr(i64 msr, i64 val);
+
+static inline void out8(u16 port, u8 v) { (void)smp_out8((i64)port, (i64)v); }
+static inline void out16(u16 port, u16 v) { (void)smp_out16((i64)port, (i64)v); }
+static inline u8 in8(u16 port) { return (u8)smp_in8((i64)port); }
+static inline u16 in16(u16 port) { return (u16)smp_in16((i64)port); }
+static inline u64 rdtsc(void) { return (u64)smp_rdtsc(); }
 static inline void pause(void) { __asm__ volatile("pause" ::: "memory"); }
 static inline u64 read_rflags(void) {
     u64 f;
@@ -171,14 +167,8 @@ static inline u64 read_rflags(void) {
 static inline void check_entry_flags(void) {
     if (read_rflags() & (RFLAGS_AC | RFLAGS_DF)) __atomic_add_fetch(&flag_leaks, 1, __ATOMIC_RELAXED);
 }
-static inline u64 rdmsr(u32 msr) {
-    u32 lo, hi;
-    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
-    return ((u64)hi << 32) | lo;
-}
-static inline void wrmsr(u32 msr, u64 v) {
-    __asm__ volatile("wrmsr" : : "c"(msr), "a"((u32)v), "d"((u32)(v >> 32)));
-}
+static inline u64 rdmsr(u32 msr) { return (u64)smp_rdmsr((i64)msr); }
+static inline void wrmsr(u32 msr, u64 v) { (void)smp_wrmsr((i64)msr, (i64)v); }
 static inline u64 read_cr2(void) {
     u64 v;
     __asm__ volatile("mov %%cr2, %0" : "=r"(v));
