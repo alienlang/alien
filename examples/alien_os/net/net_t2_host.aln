@@ -1,0 +1,158 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/net/net_t2_host.aln -- Pre-amendment T2 (host) AlienNet root (Sections 2.4, 13.2).
+;;;
+;;; Links the exact T2 (host) network closure:
+;;;   os_net_host_loop, os_net_profiles, os_net_cert, os_net_abi, os_net_core_state, os_net_core,
+;;;   os_net_core_pipe, os_net_dns, os_net_http1, os_net_flow, os_net_tls_host, os_net_entropy_host,
+;;;   os_fs_core, os_fs_store (plus their transitive dependencies os_fs_wire, os_fs_log, result).
+;;; ZERO os_net_flow_exec, ZERO os_net_l2l3, ZERO os_net_core_t1, ZERO os_net_mock, ZERO os_net_wasm.
+;;; os_net_tls_host remains the sole direct importer of acr_tls (Section 6.2).
+;;;
+;;; Uses ONLY the pre-amendment entry point (os-net-host-loop-step-no-flow) where net-flow-export
+;;; returns NetErrClean("ERR_NOSYS") at F0 with zero AlienFS mutation, self-verifies AOSN1 boot,
+;;; AOSCA1 CA bundle verification, and pre-amendment ERR_NOSYS refusal, and exits 0.
+
+(import result :as res)
+(import os_fs_wire :as fsw)
+(import os_fs_log :as fsl)
+(import os_fs_store :as fss)
+(import os_fs_core :as fsc)
+(import os_net_abi :as abi)
+(import os_net_profiles :as prof)
+(import os_net_cert :as cert)
+(import os_net_core_state :as cs)
+(import os_net_core :as core)
+(import os_net_core_pipe :as pipe)
+(import os_net_dns :as ndns)
+(import os_net_http1 :as h1)
+(import os_net_flow :as flow)
+(import os_net_tls_host :as th)
+(import os_net_entropy_host :as ent)
+(import os_net_host_loop :as hloop)
+
+;; Assert condition ok; print diagnostic and return nil on failure.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] net_t2_host: " msg)) nil)))
+
+;; Build a 16-byte deterministic UUID for the in-memory AlienFS test store.
+(def- mk-uuid16 () -> str "0123456789abcdef")
+
+;; Build a T2 (host) AOSN1 policy using the canonical demo policy with a live test CA digest.
+(def- make-t2-host-policy ((ca-digest str)) -> prof/NetPolicy
+  (let ((base (prof/os-net-demo-policy-t2h)))
+    (prof/make-netpolicy
+      (prof/netpolicy-profile base)
+      (prof/netpolicy-backend base)
+      (prof/netpolicy-global-flags base)
+      (prof/netpolicy-aosp1-digest base)
+      ca-digest
+      (prof/netpolicy-domains base)
+      (prof/netpolicy-interfaces base)
+      (prof/netpolicy-resolvers base)
+      (prof/netpolicy-pinsets base)
+      (prof/netpolicy-hostmap base)
+      (prof/netpolicy-grants base))))
+
+;; Format a minimal RAM-backed AlienFS store with the registry domains needed for T2 (host).
+(def- make-t2-fs-store () -> (res/Result fss/FsStore str)
+  (let* ((be (fsl/os-fs-make-ram-backend 4096 1 131072))
+         (rf (fss/os-fs-format be (fsl/os-fs-make-sim-media 131072) 1 (mk-uuid16) "t2-host-boot")))
+    (match rf
+      ((res/Err e) (res/Err e))
+      ((res/Ok st0)
+       (let* ((st1 (fss/os-fs-register-domain st0 1 "kernel" nil))
+              (st2 (fss/os-fs-register-domain st1 3 "files" nil))
+              (st3 (fss/os-fs-register-domain st2 5 "alien-browser" nil))
+              (st4 (fss/os-fs-register-domain st3 6 "alien-pic" nil)))
+         (res/Ok st4))))))
+
+;; True iff outcome is NetErrClean with exact code.
+(def- clean-err-p ((out abi/NetOutcome) (want-code str)) -> bool
+  (match (abi/netoutcome-res out)
+    ((abi/NetErrClean) (equal (abi/netoutcome-code out) want-code))
+    (_ nil)))
+
+;; Build a DER TLV with definite length (< 65536 B) for the static test CA fixture.
+(def- der-tlv ((tag i64) (body str)) -> str
+  (let ((n (len body)))
+    (cond
+      ((fx< n 128) (cat (bytes-byte tag) (bytes-byte n) body))
+      ((fx< n 256) (cat (bytes-byte tag) (bytes-byte 129) (bytes-byte n) body))
+      (t (cat (bytes-byte tag) (bytes-byte 130) (bytes-byte (fxshr n 8)) (bytes-byte (fxand n 255)) body)))))
+
+;; Repeat byte b n times for deterministic test fixture bytes.
+(def- repeat-byte-loop ((b i64) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (repeat-byte-loop b (fx+ i 1) n (strbuf-push-byte! sb b))))
+
+;; Build a static parseable Ed25519 X.509v3 test CA DER certificate without importing acr_tls.
+(def- make-static-test-ca-der () -> str
+  (let* ((ed-oid (der-tlv 6 (cat (bytes-byte 43) (bytes-byte 101) (bytes-byte 112))))
+         (version (der-tlv 160 (der-tlv 2 (bytes-byte 2))))
+         (serial (der-tlv 2 (bytes-byte 1)))
+         (sig-alg (der-tlv 48 ed-oid))
+         (cn-oid (der-tlv 6 (cat (bytes-byte 85) (bytes-byte 4) (bytes-byte 3))))
+         (dn (der-tlv 48 (der-tlv 49 (der-tlv 48 (cat cn-oid (der-tlv 12 "alien-t2-ca"))))))
+         (val (der-tlv 48 (cat (der-tlv 23 "240101000000Z") (der-tlv 23 "340101000000Z"))))
+         (pub (repeat-byte-loop 90 0 32 (strbuf-new 32)))
+         (spki (der-tlv 48 (cat sig-alg (der-tlv 3 (cat (bytes-byte 0) pub)))))
+         (tbs (der-tlv 48 (cat version serial sig-alg dn val dn spki)))
+         (sig (repeat-byte-loop 0 0 64 (strbuf-new 64))))
+    (der-tlv 48 (cat tbs sig-alg (der-tlv 3 (cat (bytes-byte 0) sig))))))
+
+;; Pre-amendment T2 (host) self-verification entry point (Section 2.4, 13.2).
+(def xa-cli-main () -> i64 (!io !fs-ro !try)
+  (let* ((ok t)
+         (ca-der (make-static-test-ca-der))
+         (ca-ders (list ca-der))
+         (dig-th (th/os-net-tls-ca-bundle-digest ca-ders))
+         (dig-cert (cert/os-net-cert-ca-bundle-digest-raw ca-ders))
+         (ok (chk (and (res/ok-p dig-th) (res/ok-p dig-cert)
+                       (equal (res/ok-val dig-th) (res/ok-val dig-cert)))
+                  "AOSCA1 digest matches across os_net_tls_host and os_net_cert" ok)))
+    (if (not ok)
+      1
+      (let* ((ca-dig (res/ok-val dig-th))
+             (pol (make-t2-host-policy ca-dig))
+             (pol-hex (cert/os-net-cert-policy-digest-hex pol))
+             (ok (chk (and (res/ok-p pol-hex) (fx= (len (res/ok-val pol-hex)) 64))
+                      "AOSN1 T2 host policy validates and hashes" ok))
+             (fs-r (make-t2-fs-store))
+             (ok (chk (res/ok-p fs-r) "RAM AlienFS store formatted" ok)))
+        (if (not ok)
+          1
+          (let* ((fs-st (res/ok-val fs-r))
+                 (prereqs (cs/net-boot-prereqs-ok))
+                 ;; Fail-closed check: missing CA bundle rejected when ca_bundle_digest is non-zero.
+                 (boot-missing (hloop/os-net-host-loop-boot 1 1000 pol nil fs-st nil nil prereqs))
+                 (ok (chk (res/err-p boot-missing) "boot fails closed on missing CA bundle" ok))
+                 ;; Valid boot with matching AOSCA1 CA bundle.
+                 (boot-ok (hloop/os-net-host-loop-boot 1 1000 pol ca-ders fs-st nil nil prereqs))
+                 (ok (chk (res/ok-p boot-ok) "T2 host loop boot succeeds with valid AOSCA1 bundle" ok)))
+            (if (not ok)
+              1
+              (let* ((hst0 (res/ok-val boot-ok))
+                     (ok (chk (fx>= (string-find (hloop/hostloopstate-ca-pem hst0)
+                                                 "-----BEGIN CERTIFICATE-----" 0) 0)
+                              "boot prepared inline CA PEM" ok))
+                     ;; Verify pre-amendment net-flow-export returns NetErrClean("ERR_NOSYS") at F0
+                     ;; with zero AlienFS guard mutation.
+                     (pic (cs/make-netcaller 1 6 1))
+                     (g-before (fss/fsstore-guards (hloop/hostloopstate-fs hst0)))
+                     (fstep (hloop/HostStepFlowExport pic 4 1 1 "https://upload.alienos.example/v1/photos" "" 5000))
+                     (fres (hloop/os-net-host-loop-step-no-flow hst0 fstep))
+                     (g-after (fss/fsstore-guards (hloop/hostloopstate-fs (hloop/hostloopresult-state fres))))
+                     (ok (chk (clean-err-p (hloop/hostloopresult-outcome fres) "ERR_NOSYS")
+                              "pre-amendment net-flow-export returns NetErrClean(ERR_NOSYS)" ok))
+                     (ok (chk (and (fx= (fss/guardstate-acq-count g-before) (fss/guardstate-acq-count g-after))
+                                   (fx= (fss/guardstate-rel-count g-before) (fss/guardstate-rel-count g-after)))
+                              "pre-amendment flow refusal mutates zero AlienFS guards" ok))
+                     ;; Exercise core closure sanity (DoH query build + CSPRNG seed draw).
+                     (dq (ndns/os-net-dns-build-doh-query "upload.alienos.example"))
+                     (seed-r (ent/os-net-entropy-host-tls-seed))
+                     (ok (chk (and (res/ok-p dq) (res/ok-p seed-r) (fx= (len (res/ok-val seed-r)) 32))
+                              "DoH query builder and 32 B entropy seed operational" ok)))
+                (if ok
+                  (progn (print "[PASS] net_t2_host: AOSN1 boot, AOSCA1 check, pre-amendment ERR_NOSYS") 0)
+                  1)))))))))
