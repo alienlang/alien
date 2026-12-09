@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 3 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 7 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -72,6 +72,30 @@ function xaeBBytesXxh(args, name, mode) {
   }
 }
 
+/** Seeded IEEE 802.3 CRC-32 over a string slice, delegating all checks to the native builtin. */
+function xaeBCrc32IeeeStr(args, genv) {
+  xaeArity4(args, "crc32-ieee-str");
+  return crc32IeeeStr(head(args), head(tail(args)), nth(2n, args), nth(3n, args));
+}
+
+/** Seeded IEEE 802.3 CRC-32 over a u8-vec slice, delegating all checks to the native builtin. */
+function xaeBCrc32IeeeU8Vec(args, genv) {
+  xaeArity4(args, "crc32-ieee-u8-vec");
+  return crc32IeeeU8Vec(head(args), head(tail(args)), nth(2n, args), nth(3n, args));
+}
+
+/** RFC 1950 Adler-32 update over a string or u8-vec slice, delegating all checks to the native builtin. */
+function xaeBAdler32Update(args, genv) {
+  xaeArity4(args, "adler32-update");
+  return adler32Update(head(args), head(tail(args)), nth(2n, args), nth(3n, args));
+}
+
+/** RFC 1950 Adler-32 combine over two canonical checksums and non-negative suffix length. */
+function xaeBAdler32Combine(args, genv) {
+  xaeArity3(args, "adler32-combine");
+  return adler32Combine(head(args), head(tail(args)), nth(2n, args));
+}
+
 /** Registers the word builtins in the global binding map built by xae-make-env-ex. */
 /** @param {XaeSymMap} m @returns {XaeSymMap} */
 function xaeWordRegBuiltins(m) {
@@ -103,7 +127,11 @@ function xaeWordRegBuiltins(m) {
       sym("bits->f64"),
       sym("i64-popcnt"),
       sym("i64-ctz"),
-      sym("i64-clz")
+      sym("i64-clz"),
+      sym("crc32-ieee-str"),
+      sym("crc32-ieee-u8-vec"),
+      sym("adler32-update"),
+      sym("adler32-combine")
     ]
   );
 }
@@ -214,6 +242,22 @@ function xaeDispatchWord(bname, argVals, genv) {
     case sym("i64-clz"):
     {
       return xaeBI64Clz(argVals, genv);
+    }
+    case sym("crc32-ieee-str"):
+    {
+      return xaeBCrc32IeeeStr(argVals, genv);
+    }
+    case sym("crc32-ieee-u8-vec"):
+    {
+      return xaeBCrc32IeeeU8Vec(argVals, genv);
+    }
+    case sym("adler32-update"):
+    {
+      return xaeBAdler32Update(argVals, genv);
+    }
+    case sym("adler32-combine"):
+    {
+      return xaeBAdler32Combine(argVals, genv);
     }
     default:
     {
