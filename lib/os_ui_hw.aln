@@ -28,6 +28,8 @@
     HW-FC-ORDINARY HW-FC-LOCK HW-FC-NEUTRAL HW-FC-EMERGENCY HW-FC-RECOVERY
     HW-RECOVERY-LATCH-MS HW-RECOVERY-MAX-RETRIES HW-RESET-TERMINAL-MS HW-FAULTS-PER-SEC-MAX
     HW-INPUT-LAG-MAX-US HW-WATERMARK-MAX-US HW-CLOCK-SKEW-US HW-SENSOR-PERMIT-MS
+    HW-EV-KEY-DOWN HW-EV-KEY-UP HW-EV-PTR-DOWN HW-EV-PTR-UP HW-EV-PTR-MOVE HW-EV-PTR-WHEEL
+    HW-EV-TOUCH-DOWN HW-EV-TOUCH-UP
     HW-SAK-PENDING HW-SAK-MENU HW-SAK-LOCK HW-SAK-UNCLAIMED HW-SAK-MISMATCHED HW-SAK-NOOP
     HW-SAK-SHOW-LOCK HW-SAK-ALREADY-CLAIMED
     LOCK-CONSENT-LEDGER LOCK-DISPLAY-COORD LOCK-FOCUS LOCK-SURFACE-BARRIER LOCK-MEDIA-SESSION
@@ -40,17 +42,23 @@
     uihwscanout-scanout-gen uihwscanout-fence-gen uihwscanout-authority-gen
     uihwscanout-lock-state uihwscanout-ever-unlocked uihwscanout-qstate
     uihwscanout-producer-inc uihwscanout-producer-baselined uihwscanout-vb-seq
-    uihwscanout-last-latch-serial uihwscanout-last-latched-sub-id uihwscanout-last-latched-auth-gen
+    uihwscanout-last-latch-serial uihwscanout-last-latched-sub-id uihwscanout-last-trusted-ev-sub-id
+    uihwscanout-last-hw-latched-sub-id uihwscanout-custody-pinned-subs uihwscanout-last-latched-auth-gen
+    uihwscanout-lock-frame-latched-gen uihwscanout-keystore-barrier-acked-gen
     uihwscanout-takeover-complete uihwscanout-takeover-inc uihwscanout-takeover-serial
     uihwscanout-takeover-scanout-gen uihwscanout-evidence-gen
     uihwscanout-recovery-token uihwscanout-recovery-unlock-tok uihwscanout-recovery-target-class
     uihwscanout-recovery-deadline-ms uihwscanout-recovery-retries
     uihwscanout-reset-terminal-since-ms uihwscanout-blanked uihwscanout-blank-req-id uihwscanout-fault-times
     os-ui-hw-scanout-new os-ui-hw-scanout-baseline os-ui-hw-scanout-set-lock
+    os-ui-hw-scanout-ack-keystore-barrier os-ui-hw-scanout-lock-fence-complete-p
     os-ui-hw-scanout-quarantine os-ui-hw-scanout-submit os-ui-hw-scanout-vblank
     os-ui-hw-scanout-tick os-ui-hw-scanout-retire-ack os-ui-hw-scanout-begin-recovery
     os-ui-hw-scanout-tick-reset-terminal os-ui-hw-scanout-request-blank os-ui-hw-scanout-blank
     ;; P7 EV-L Input & SAK bridge structs & ops
+    UiHwHistEntry make-uihwhistentry uihwhistentry-t-lo-us uihwhistentry-t-hi-us
+    uihwhistentry-att-id uihwhistentry-att-ep uihwhistentry-in-seq
+    uihwhistentry-ev-kind uihwhistentry-code uihwhistentry-auth-gen uihwhistentry-auth-ok
     UiHwSakEntry make-uihwsakentry uihwsakentry-t-obs-us uihwsakentry-auth-gen
     uihwsakentry-auth-at-obs uihwsakentry-state uihwsakentry-obs-lock-state uihwsakentry-obs-fence-gen
     UiHwInputBridge make-uihwinputbridge uihwinputbridge-boot-id uihwinputbridge-inputd
@@ -58,9 +66,11 @@
     uihwinputbridge-att-unknown uihwinputbridge-att-auth uihwinputbridge-att-epochs uihwinputbridge-sak-table
     uihwinputbridge-sak-hwm uihwinputbridge-lock-state uihwinputbridge-fence-gen
     uihwinputbridge-last-lock-trans-us uihwinputbridge-last-loss-us uihwinputbridge-event-lo-hist
+    uihwinputbridge-hist-trunc-floor-us uihwinputbridge-att-held uihwinputbridge-dropped-count
     UiHwInputStep make-uihwinputstep uihwinputstep-bridge uihwinputstep-ok uihwinputstep-code
-    uihwinputstep-ev-routed uihwinputstep-sak-disp os-ui-hw-input-new os-ui-hw-input-set-lock os-ui-hw-input-ingest
-    os-ui-hw-input-commit-act os-ui-hw-input-seq-reset os-ui-hw-sak-handle os-ui-hw-sak-timeout os-ui-hw-sak-reclaim
+    uihwinputstep-ev-routed uihwinputstep-sak-disp os-ui-hw-input-new os-ui-hw-input-with-inputd
+    os-ui-hw-input-set-lock os-ui-hw-input-ingest os-ui-hw-input-commit-act
+    os-ui-hw-input-seq-reset os-ui-hw-sak-handle os-ui-hw-sak-timeout os-ui-hw-sak-reclaim
     ;; P6 Sensor & speaker bridge structs & ops
     UiHwSensorBridge make-uihwsensorbridge uihwsensorbridge-sensor uihwsensorbridge-media
     uihwsensorbridge-speaker uihwsensorbridge-sensor-id uihwsensorbridge-physical-claim-ok
@@ -137,6 +147,22 @@
   (def HW-CLOCK-SKEW-US () -> i64 2000)
   ;; Maximum AOSCP1 capture permit lifetime per renewal (250 ms, Section 8.1).
   (def HW-SENSOR-PERMIT-MS () -> i64 250)
+  ;; Sequenced HID key-down event kind (matching lib/os_hal_hid.aln).
+  (def HW-EV-KEY-DOWN () -> i64 1)
+  ;; Sequenced HID key-up event kind.
+  (def HW-EV-KEY-UP () -> i64 2)
+  ;; Sequenced HID pointer-button-down event kind.
+  (def HW-EV-PTR-DOWN () -> i64 3)
+  ;; Sequenced HID pointer-button-up event kind.
+  (def HW-EV-PTR-UP () -> i64 4)
+  ;; Sequenced HID pointer-move event kind.
+  (def HW-EV-PTR-MOVE () -> i64 5)
+  ;; Sequenced HID pointer-wheel event kind.
+  (def HW-EV-PTR-WHEEL () -> i64 6)
+  ;; Sequenced touch-contact-down event kind.
+  (def HW-EV-TOUCH-DOWN () -> i64 8)
+  ;; Sequenced touch-contact-up event kind.
+  (def HW-EV-TOUCH-UP () -> i64 9)
   ;; SAK press dispositions: 0 PENDING, 1 MENU, 2 LOCK, 3 UNCLAIMED, 4 MISMATCHED, 5 NOOP, 6 SHOW-LOCK, 7 ALREADY-CLAIMED.
   (def HW-SAK-PENDING () -> i64 0)
   ;; Ordinary sequenced SAK claimed system menu (one-shot).
@@ -209,24 +235,30 @@
     (frame-class i64) (recovery-token i64) (unlock-token i64) (strip-verified bool))
 
   ;; Kernel-side P3 T3-HW scanout authority & EV-L presentation state.
-  ;; displayed-sub-id & displayed-prod-inc protect the scanned-out buffer across producer replacement.
+  ;; Separates last-hw-latched-sub-id & custody-pinned-subs from last-latched-sub-id (trusted EV-L evidence),
+  ;; and tracks lock-frame-latched-gen + keystore-barrier-acked-gen for exact-generation LOCKING -> LOCKED.
   (struct UiHwScanout
     (boot-id i64) (display-epoch i64) (scanout-gen i64) (fence-gen i64) (authority-gen i64)
     (lock-state i64) (ever-unlocked bool) (qstate i64)
     (producer-inc i64) (producer-baselined bool) (vb-seq i64) (last-latch-serial i64)
-    (last-latched-sub-id i64) (last-latched-auth-gen i64) (last-submitted-id i64)
+    (last-latched-sub-id i64) (last-hw-latched-sub-id i64) (custody-pinned-subs (map i64 bool))
+    (last-latched-auth-gen i64) (last-submitted-id i64)
     (displayed-sub-id i64) (displayed-prod-inc i64)
     (pending-subs (map i64 UiHwSub)) (retirable-subs (map i64 UiHwSub)) (retired-subs (map i64 bool))
     (pre-fence-flip-used bool) (fault-times (list i64)) (unaccounted-reject-ms i64)
     (takeover-complete bool) (takeover-inc i64) (takeover-serial i64) (takeover-scanout-gen i64)
     (evidence-gen i64) (recovery-token i64) (recovery-unlock-tok i64) (recovery-target-class i64)
     (recovery-deadline-ms i64) (recovery-retries i64) (reset-terminal-since-ms i64)
-    (blanked bool) (blank-req-id i64))
+    (blanked bool) (blank-req-id i64) (lock-frame-latched-gen i64) (keystore-barrier-acked-gen i64))
+
+  ;; Return the last qualified (trusted EV-L) latched submission id.
+  (def uihwscanout-last-trusted-ev-sub-id ((s UiHwScanout)) -> i64
+    (uihwscanout-last-latched-sub-id s))
 
   ;; Construct a fresh T3-HW scanout authority state at boot (NEVER-UNLOCKED, RUNNING, unbaselined).
   (def os-ui-hw-scanout-new ((boot-id i64) (display-epoch i64)) -> UiHwScanout
     (make-uihwscanout boot-id display-epoch 1 1 1 (HW-LOCK-NEVER) nil (HW-QSTATE-RUNNING)
-                      0 nil 0 0 0 0 0 0 0 (map) (map) (map) nil nil 0 nil 0 0 0 1 0 0 0 0 0 0 nil 0))
+                      0 nil 0 0 0 0 (map) 0 0 0 0 (map) (map) (map) nil nil 0 nil 0 0 0 1 0 0 0 0 0 0 nil 0 0 0))
 
   ;; Prune fault timestamps older than 1,000 ms for an exact rolling 1-second window.
   (def- prune-faults ((ts (list i64)) (now-ms i64) (acc (list i64))) -> (list i64)
@@ -239,33 +271,89 @@
   (def- len-i64 ((xs (list i64)) (acc i64)) -> i64
     (if (null xs) acc (len-i64 (cdr xs) (fx+ acc 1))))
 
+  ;; Conservatively pin prior displayed, prior hw-latched, and newly reported sub-ids in custody map.
+  (def- pin-custody ((m (map i64 bool)) (d-sub i64) (hw-sub i64) (new-sub i64)) -> (map i64 bool)
+    (let* ((m1 (if (fx> d-sub 0) (put m d-sub t) m))
+           (m2 (if (fx> hw-sub 0) (put m1 hw-sub t) m1)))
+      (if (fx> new-sub 0) (put m2 new-sub t) m2)))
+
+  ;; Settled lock state once both lock-frame latch and keystore barrier complete for fence-gen.
+  (def- lock-settled-state ((s UiHwScanout)) -> i64
+    (if (uihwscanout-ever-unlocked s) (HW-LOCK-LOCKED) (HW-LOCK-NEVER)))
+
   ;; Compact helper updating scanout state with new recovery/reset/blank fields.
   (def- sc-with-reset ((s UiHwScanout) (retries i64) (since i64) (blk bool) (breq i64)) -> UiHwScanout
     (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
       (uihwscanout-fence-gen s) (uihwscanout-authority-gen s) (uihwscanout-lock-state s)
       (uihwscanout-ever-unlocked s) (uihwscanout-qstate s) (uihwscanout-producer-inc s)
       (uihwscanout-producer-baselined s) (uihwscanout-vb-seq s) (uihwscanout-last-latch-serial s)
-      (uihwscanout-last-latched-sub-id s) (uihwscanout-last-latched-auth-gen s)
+      (uihwscanout-last-latched-sub-id s) (uihwscanout-last-hw-latched-sub-id s)
+      (uihwscanout-custody-pinned-subs s) (uihwscanout-last-latched-auth-gen s)
       (uihwscanout-last-submitted-id s) (uihwscanout-displayed-sub-id s)
       (uihwscanout-displayed-prod-inc s) (uihwscanout-pending-subs s) (uihwscanout-retirable-subs s)
       (uihwscanout-retired-subs s) (uihwscanout-pre-fence-flip-used s) (uihwscanout-fault-times s)
       (uihwscanout-unaccounted-reject-ms s) (uihwscanout-takeover-complete s) (uihwscanout-takeover-inc s)
       (uihwscanout-takeover-serial s) (uihwscanout-takeover-scanout-gen s) (uihwscanout-evidence-gen s)
       (uihwscanout-recovery-token s) (uihwscanout-recovery-unlock-tok s) (uihwscanout-recovery-target-class s)
-      (uihwscanout-recovery-deadline-ms s) retries since blk breq))
+      (uihwscanout-recovery-deadline-ms s) retries since blk breq
+      (uihwscanout-lock-frame-latched-gen s) (uihwscanout-keystore-barrier-acked-gen s)))
 
-  ;; Enter QUARANTINED from RUNNING or RECOVERING: bumps scanout_gen/authority_gen/evidence_gen, clears takeover_complete.
+  ;; Compact helper updating scanout lock-state and lock-barrier generation trackers.
+  (def- sc-with-lock-barrier ((s UiHwScanout) (nls i64) (lfg i64) (kbg i64)) -> UiHwScanout
+    (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
+      (uihwscanout-fence-gen s) (uihwscanout-authority-gen s) nls
+      (uihwscanout-ever-unlocked s) (uihwscanout-qstate s) (uihwscanout-producer-inc s)
+      (uihwscanout-producer-baselined s) (uihwscanout-vb-seq s) (uihwscanout-last-latch-serial s)
+      (uihwscanout-last-latched-sub-id s) (uihwscanout-last-hw-latched-sub-id s)
+      (uihwscanout-custody-pinned-subs s) (uihwscanout-last-latched-auth-gen s)
+      (uihwscanout-last-submitted-id s) (uihwscanout-displayed-sub-id s)
+      (uihwscanout-displayed-prod-inc s) (uihwscanout-pending-subs s) (uihwscanout-retirable-subs s)
+      (uihwscanout-retired-subs s) (uihwscanout-pre-fence-flip-used s) (uihwscanout-fault-times s)
+      (uihwscanout-unaccounted-reject-ms s) (uihwscanout-takeover-complete s) (uihwscanout-takeover-inc s)
+      (uihwscanout-takeover-serial s) (uihwscanout-takeover-scanout-gen s) (uihwscanout-evidence-gen s)
+      (uihwscanout-recovery-token s) (uihwscanout-recovery-unlock-tok s) (uihwscanout-recovery-target-class s)
+      (uihwscanout-recovery-deadline-ms s) (uihwscanout-recovery-retries s)
+      (uihwscanout-reset-terminal-since-ms s) (uihwscanout-blanked s) (uihwscanout-blank-req-id s) lfg kbg))
+
+  ;; Acknowledge T3-HW keystore lock barrier for exact (boot-id, fence-gen); completes LOCKING -> LOCKED/NEVER
+  ;; only when the matching-generation lock frame has also latched.
+  (def os-ui-hw-scanout-ack-keystore-barrier ((s UiHwScanout) (boot-id i64) (fence-gen i64))
+    -> (res/Result UiHwScanout str)
+    (cond
+      ((or (not (fx= boot-id (uihwscanout-boot-id s))) (not (fx= fence-gen (uihwscanout-fence-gen s))))
+       (res/Err "ERR_STALE: keystore barrier identity mismatch"))
+      ((not (fx= (uihwscanout-lock-state s) (HW-LOCK-LOCKING)))
+       (res/Err "ERR_STATE: keystore barrier ack requires LOCKING"))
+      ((fx= (uihwscanout-keystore-barrier-acked-gen s) fence-gen)
+       (res/Err "ERR_STATE: duplicate keystore barrier ack"))
+      (t
+       (let ((nls (if (fx= (uihwscanout-lock-frame-latched-gen s) fence-gen)
+                    (lock-settled-state s) (HW-LOCK-LOCKING))))
+         (res/Ok (sc-with-lock-barrier s nls (uihwscanout-lock-frame-latched-gen s) fence-gen))))))
+
+  ;; True when both exact-generation lock-frame latch and keystore barrier ack completed for fence-gen.
+  (def os-ui-hw-scanout-lock-fence-complete-p ((s UiHwScanout)) -> bool
+    (let ((fg (uihwscanout-fence-gen s)))
+      (and (fx= (uihwscanout-lock-frame-latched-gen s) fg)
+           (fx= (uihwscanout-keystore-barrier-acked-gen s) fg)
+           (or (fx= (uihwscanout-lock-state s) (HW-LOCK-LOCKED))
+               (fx= (uihwscanout-lock-state s) (HW-LOCK-NEVER))))))
+
+  ;; Enter QUARANTINED from RUNNING or RECOVERING: bumps scanout_gen/authority_gen/evidence_gen,
+  ;; clears takeover_complete and lock_frame_latched_gen.
   (def os-ui-hw-scanout-quarantine ((s UiHwScanout)) -> UiHwScanout
     (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (fx+ (uihwscanout-scanout-gen s) 1)
       (uihwscanout-fence-gen s) (fx+ (uihwscanout-authority-gen s) 1) (uihwscanout-lock-state s)
       (uihwscanout-ever-unlocked s) (HW-QSTATE-QUARANTINED) (uihwscanout-producer-inc s)
       (uihwscanout-producer-baselined s) (uihwscanout-vb-seq s) (uihwscanout-last-latch-serial s)
-      (uihwscanout-last-latched-sub-id s) (uihwscanout-last-latched-auth-gen s) (uihwscanout-last-submitted-id s)
+      (uihwscanout-last-latched-sub-id s) (uihwscanout-last-hw-latched-sub-id s)
+      (uihwscanout-custody-pinned-subs s) (uihwscanout-last-latched-auth-gen s) (uihwscanout-last-submitted-id s)
       (uihwscanout-displayed-sub-id s) (uihwscanout-displayed-prod-inc s) (uihwscanout-pending-subs s)
       (uihwscanout-retirable-subs s) (uihwscanout-retired-subs s) t nil 0 nil 0 0 0
-      (fx+ (uihwscanout-evidence-gen s) 1) 0 0 0 0 (uihwscanout-recovery-retries s) 0 nil 0))
+      (fx+ (uihwscanout-evidence-gen s) 1) 0 0 0 0 (uihwscanout-recovery-retries s) 0 nil 0
+      0 (uihwscanout-keystore-barrier-acked-gen s)))
 
-  ;; Accept certified scanout producer baseline ONCE; preserves displayed buffer & retirable-subs across replacement.
+  ;; Accept certified scanout producer baseline ONCE; preserves displayed buffer, custody pins & retirable-subs.
   (def os-ui-hw-scanout-baseline ((s UiHwScanout) (boot-id i64) (prod-inc i64) (scanout-gen i64)
                                   (init-vb i64) (init-serial i64)) -> (res/Result UiHwScanout str)
     (cond
@@ -281,11 +369,13 @@
               (nsg (if was-rec (fx+ (uihwscanout-scanout-gen s) 1) (uihwscanout-scanout-gen s))))
          (res/Ok (make-uihwscanout boot-id (uihwscanout-display-epoch s) nsg (uihwscanout-fence-gen s)
                    (fx+ (uihwscanout-authority-gen s) 1) (uihwscanout-lock-state s) (uihwscanout-ever-unlocked s)
-                   nqs prod-inc t init-vb init-serial 0 0 (uihwscanout-last-submitted-id s)
+                   nqs prod-inc t init-vb init-serial 0 (uihwscanout-last-hw-latched-sub-id s)
+                   (uihwscanout-custody-pinned-subs s) 0 (uihwscanout-last-submitted-id s)
                    (uihwscanout-displayed-sub-id s) (uihwscanout-displayed-prod-inc s) (map)
                    (uihwscanout-retirable-subs s) (uihwscanout-retired-subs s) nil (uihwscanout-fault-times s)
                    (uihwscanout-unaccounted-reject-ms s) nil 0 0 0 (fx+ (uihwscanout-evidence-gen s) 1)
-                   0 0 0 0 (uihwscanout-recovery-retries s) 0 nil 0))))))
+                   0 0 0 0 (uihwscanout-recovery-retries s) 0 nil 0
+                   (uihwscanout-lock-frame-latched-gen s) (uihwscanout-keystore-barrier-acked-gen s)))))))
 
   ;; Validate & apply legal lock-state transitions (superseding fence during RECOVERING aborts to QUARANTINED).
   (def os-ui-hw-scanout-set-lock ((s UiHwScanout) (new-lock i64)) -> (res/Result UiHwScanout str)
@@ -304,14 +394,38 @@
                      (fx+ (uihwscanout-fence-gen s) 1) (fx+ (uihwscanout-authority-gen s) 1) new-lock
                      (uihwscanout-ever-unlocked s) nqs (uihwscanout-producer-inc s)
                      (uihwscanout-producer-baselined s) (uihwscanout-vb-seq s) (uihwscanout-last-latch-serial s)
-                     (uihwscanout-last-latched-sub-id s) (uihwscanout-last-latched-auth-gen s)
+                     (uihwscanout-last-latched-sub-id s) (uihwscanout-last-hw-latched-sub-id s)
+                     (uihwscanout-custody-pinned-subs s) (uihwscanout-last-latched-auth-gen s)
                      (uihwscanout-last-submitted-id s) (uihwscanout-displayed-sub-id s)
                      (uihwscanout-displayed-prod-inc s) (uihwscanout-pending-subs s) (uihwscanout-retirable-subs s)
                      (uihwscanout-retired-subs s) nil (uihwscanout-fault-times s) (uihwscanout-unaccounted-reject-ms s)
                      nil 0 0 0 (fx+ (uihwscanout-evidence-gen s) 1) 0 0 0 0 (uihwscanout-recovery-retries s) 0
-                     (uihwscanout-blanked s) 0)))))))
+                     (uihwscanout-blanked s) 0
+                     (uihwscanout-lock-frame-latched-gen s) (uihwscanout-keystore-barrier-acked-gen s))))))))
 
-  ;; Submit a scanout buffer with strictly increasing sub_id, frame-class/qstate/lock/recovery/unlock checks.
+  ;; Helper: record a validated UiHwSub into pending-subs and retirable-subs.
+  (def- sc-add-sub ((s UiHwScanout) (sub-id i64) (frame-class i64) (rec-tok i64)
+                    (unlock-tok i64) (strip-ok bool)) -> UiHwScanout
+    (let ((sub (make-uihwsub sub-id (uihwscanout-producer-inc s) (uihwscanout-authority-gen s)
+                             (uihwscanout-fence-gen s) frame-class rec-tok unlock-tok strip-ok)))
+      (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
+        (uihwscanout-fence-gen s) (uihwscanout-authority-gen s) (uihwscanout-lock-state s)
+        (uihwscanout-ever-unlocked s) (uihwscanout-qstate s) (uihwscanout-producer-inc s) t
+        (uihwscanout-vb-seq s) (uihwscanout-last-latch-serial s) (uihwscanout-last-latched-sub-id s)
+        (uihwscanout-last-hw-latched-sub-id s) (uihwscanout-custody-pinned-subs s)
+        (uihwscanout-last-latched-auth-gen s) sub-id (uihwscanout-displayed-sub-id s)
+        (uihwscanout-displayed-prod-inc s) (put (uihwscanout-pending-subs s) sub-id sub)
+        (put (uihwscanout-retirable-subs s) sub-id sub) (uihwscanout-retired-subs s)
+        (uihwscanout-pre-fence-flip-used s) (uihwscanout-fault-times s)
+        (uihwscanout-unaccounted-reject-ms s) (uihwscanout-takeover-complete s) (uihwscanout-takeover-inc s)
+        (uihwscanout-takeover-serial s) (uihwscanout-takeover-scanout-gen s) (uihwscanout-evidence-gen s)
+        (uihwscanout-recovery-token s) (uihwscanout-recovery-unlock-tok s)
+        (uihwscanout-recovery-target-class s) (uihwscanout-recovery-deadline-ms s)
+        (uihwscanout-recovery-retries s) (uihwscanout-reset-terminal-since-ms s) nil
+        (uihwscanout-blank-req-id s) (uihwscanout-lock-frame-latched-gen s)
+        (uihwscanout-keystore-barrier-acked-gen s))))
+
+  ;; Submit a scanout buffer with strictly increasing sub_id, frame-class/qstate/lock/recovery-target-class checks.
   (def os-ui-hw-scanout-submit ((s UiHwScanout) (sub-id i64) (frame-class i64) (strip-ok bool)
                                 (rec-tok i64) (unlock-tok i64) (now-ms i64)) -> (res/Result UiHwScanout str)
     (let ((qs (uihwscanout-qstate s)) (ls (uihwscanout-lock-state s)))
@@ -321,6 +435,15 @@
         ((or (fx<= sub-id (uihwscanout-last-submitted-id s))
              (has (uihwscanout-pending-subs s) sub-id) (has (uihwscanout-retired-subs s) sub-id))
          (res/Err "ERR_STATE: non-increasing, duplicate or retired submission id"))
+        ((or (fx< frame-class (HW-FC-ORDINARY)) (fx> frame-class (HW-FC-RECOVERY)))
+         (res/Err "ERR_ARG: unknown frame class"))
+        ((fx= qs (HW-QSTATE-RECOVERING))
+         (if (and (fx= frame-class (uihwscanout-recovery-target-class s))
+                  (valid-id-p rec-tok) (fx= rec-tok (uihwscanout-recovery-token s))
+                  (fx= unlock-tok (uihwscanout-recovery-unlock-tok s))
+                  (fx<= now-ms (uihwscanout-recovery-deadline-ms s)))
+           (res/Ok (sc-add-sub s sub-id frame-class rec-tok unlock-tok strip-ok))
+           (res/Err "ERR_RIGHTS: recovery submission frame class/token/unlock-token/deadline invalid")))
         ((and (fx= frame-class (HW-FC-ORDINARY)) (not (and (fx= qs (HW-QSTATE-RUNNING)) (fx= ls (HW-LOCK-UNLOCKED)))))
          (res/Err "ERR_RIGHTS: ordinary submission refused outside RUNNING+UNLOCKED"))
         ((and (fx= frame-class (HW-FC-LOCK))
@@ -331,52 +454,44 @@
          (res/Err "ERR_RIGHTS: neutral frame requires RUNNING+UNLOCKING-DISPLAY"))
         ((and (fx= frame-class (HW-FC-EMERGENCY)) (not (fx= qs (HW-QSTATE-QUARANTINED))))
          (res/Err "ERR_STATE: emergency frame only for QUARANTINED takeover"))
-        ((and (fx= frame-class (HW-FC-RECOVERY))
-              (not (and (fx= qs (HW-QSTATE-RECOVERING)) (valid-id-p rec-tok)
-                        (fx= rec-tok (uihwscanout-recovery-token s))
-                        (fx= unlock-tok (uihwscanout-recovery-unlock-tok s))
-                        (fx<= now-ms (uihwscanout-recovery-deadline-ms s)))))
-         (res/Err "ERR_RIGHTS: recovery submission token/unlock-token/state/deadline invalid"))
-        ((or (fx< frame-class (HW-FC-ORDINARY)) (fx> frame-class (HW-FC-RECOVERY)))
-         (res/Err "ERR_ARG: unknown frame class"))
-        (t
-         (let ((sub (make-uihwsub sub-id (uihwscanout-producer-inc s) (uihwscanout-authority-gen s)
-                                  (uihwscanout-fence-gen s) frame-class rec-tok unlock-tok strip-ok)))
-           (res/Ok (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
-                     (uihwscanout-fence-gen s) (uihwscanout-authority-gen s) ls (uihwscanout-ever-unlocked s) qs
-                     (uihwscanout-producer-inc s) t (uihwscanout-vb-seq s) (uihwscanout-last-latch-serial s)
-                     (uihwscanout-last-latched-sub-id s) (uihwscanout-last-latched-auth-gen s) sub-id
-                     (uihwscanout-displayed-sub-id s) (uihwscanout-displayed-prod-inc s)
-                     (put (uihwscanout-pending-subs s) sub-id sub) (put (uihwscanout-retirable-subs s) sub-id sub)
-                     (uihwscanout-retired-subs s) (uihwscanout-pre-fence-flip-used s) (uihwscanout-fault-times s)
-                     (uihwscanout-unaccounted-reject-ms s) (uihwscanout-takeover-complete s) (uihwscanout-takeover-inc s)
-                     (uihwscanout-takeover-serial s) (uihwscanout-takeover-scanout-gen s) (uihwscanout-evidence-gen s)
-                     (uihwscanout-recovery-token s) (uihwscanout-recovery-unlock-tok s)
-                     (uihwscanout-recovery-target-class s) (uihwscanout-recovery-deadline-ms s)
-                     (uihwscanout-recovery-retries s) (uihwscanout-reset-terminal-since-ms s)
-                     nil (uihwscanout-blank-req-id s))))))))
+        ((fx= frame-class (HW-FC-RECOVERY))
+         (res/Err "ERR_RIGHTS: recovery frame class refused outside RECOVERING"))
+        (t (res/Ok (sc-add-sub s sub-id frame-class rec-tok unlock-tok strip-ok))))))
 
-  ;; Record a presentation fault in the exact rolling 1,000 ms window, revoking takeover_complete & bumping
-  ;; evidence_gen (WO1b), aborting RECOVERING, and triggering QUARANTINED above 8/sec or on deadline expiry.
-  (def- record-present-fault ((s UiHwScanout) (vb-seq i64) (lser i64) (now-ms i64) (unaccounted bool)) -> UiHwScanout
+  ;; Record a presentation fault in the rolling 1,000 ms window: advances vb_seq & last-hw-latched-sub-id,
+  ;; conservatively pins both prior and reported sub-ids in custody-pinned-subs, preserves trusted EV-L sub-id.
+  (def- record-present-fault ((s UiHwScanout) (vb-seq i64) (lser i64) (sub-id i64)
+                               (now-ms i64) (unaccounted bool)) -> UiHwScanout
     (let* ((fts (cons now-ms (prune-faults (uihwscanout-fault-times s) now-ms nil)))
            (nc (len-i64 fts 0))
            (urej (if (and unaccounted (fx= (uihwscanout-unaccounted-reject-ms s) 0))
                    now-ms (uihwscanout-unaccounted-reject-ms s)))
            (rej-exp (and (fx> urej 0) (fx>= (fx- now-ms urej) (HW-RECOVERY-LATCH-MS))))
+           (nhw (if (fx> sub-id 0) sub-id (uihwscanout-last-hw-latched-sub-id s)))
+           (pins (pin-custody (uihwscanout-custody-pinned-subs s) (uihwscanout-displayed-sub-id s)
+                              (uihwscanout-last-hw-latched-sub-id s) sub-id))
            (s1 (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
                  (uihwscanout-fence-gen s) (uihwscanout-authority-gen s) (uihwscanout-lock-state s)
                  (uihwscanout-ever-unlocked s) (uihwscanout-qstate s) (uihwscanout-producer-inc s)
-                 (uihwscanout-producer-baselined s) vb-seq lser (uihwscanout-last-latched-sub-id s)
+                 (uihwscanout-producer-baselined s) vb-seq lser (uihwscanout-last-latched-sub-id s) nhw pins
                  (uihwscanout-last-latched-auth-gen s) (uihwscanout-last-submitted-id s)
                  (uihwscanout-displayed-sub-id s) (uihwscanout-displayed-prod-inc s)
                  (uihwscanout-pending-subs s) (uihwscanout-retirable-subs s) (uihwscanout-retired-subs s)
                  (uihwscanout-pre-fence-flip-used s) fts urej nil 0 0 0 (fx+ (uihwscanout-evidence-gen s) 1)
                  (uihwscanout-recovery-token s) (uihwscanout-recovery-unlock-tok s)
                  (uihwscanout-recovery-target-class s) (uihwscanout-recovery-deadline-ms s)
-                 (uihwscanout-recovery-retries s) 0 nil 0)))
+                 (uihwscanout-recovery-retries s) 0 nil 0
+                 0 (uihwscanout-keystore-barrier-acked-gen s))))
       (if (or (fx> nc (HW-FAULTS-PER-SEC-MAX)) rej-exp (fx= (uihwscanout-qstate s) (HW-QSTATE-RECOVERING)))
         (os-ui-hw-scanout-quarantine s1) s1)))
+
+  ;; Record a presentation fault and ensure QUARANTINED without double-bumping generations.
+  (def- fault-and-quarantine ((s UiHwScanout) (vb-seq i64) (lser i64) (sub-id i64)
+                               (now-ms i64) (unaccounted bool)) -> UiHwScanout
+    (let ((s1 (record-present-fault s vb-seq lser sub-id now-ms unaccounted)))
+      (if (fx= (uihwscanout-qstate s1) (HW-QSTATE-QUARANTINED))
+        s1
+        (os-ui-hw-scanout-quarantine s1))))
 
   ;; Time-driven deadline check (fires unaccounted-reject or RECOVERING 1,000 ms deadline even if reports stop).
   (def os-ui-hw-scanout-tick ((s UiHwScanout) (now-ms i64)) -> UiHwScanout
@@ -388,9 +503,82 @@
        (os-ui-hw-scanout-quarantine s))
       (t s)))
 
-  ;; Process one authenticated P3 ui_host_vblank report: enforces strictly increasing vb_seq, unchanged-blank
-  ;; gap closure, non-decreasing sub_id within authority_gen, pre-fence flip ONLY before lock takeover latch,
-  ;; NEVER-UNLOCKED preservation, displayed-buffer tracking, takeover_complete & RECOVERING.
+  ;; Helper: apply a contiguous, known-pending vblank latch after monotonicity and gap checks pass.
+  (def- vblank-apply-sub ((s UiHwScanout) (prod-inc i64) (vb-seq i64) (latch-serial i64)
+                          (sub-id i64) (now-ms i64)) -> UiHwScanout
+    (let* ((sub (get (uihwscanout-pending-subs s) sub-id))
+           (fg (uihwscanout-fence-gen s))
+           (stale-gen (not (and (fx= (uihwsub-authority-gen sub) (uihwscanout-authority-gen s))
+                                (fx= (uihwsub-fence-gen sub) fg))))
+           (sub-reg (and (not stale-gen)
+                         (fx= (uihwscanout-last-latched-auth-gen s) (uihwscanout-authority-gen s))
+                         (fx<= sub-id (uihwscanout-last-latched-sub-id s))))
+           (pend1 (del (uihwscanout-pending-subs s) sub-id))
+           (ls (uihwscanout-lock-state s))
+           (fc (uihwsub-frame-class sub)))
+      (cond
+        (sub-reg (record-present-fault s vb-seq latch-serial sub-id now-ms t))
+        ((and stale-gen (fx= (uihwscanout-qstate s) (HW-QSTATE-RUNNING))
+              (not (uihwscanout-pre-fence-flip-used s))
+              (or (fx= ls (HW-LOCK-LOCKING)) (fx= ls (HW-LOCK-UNLOCKING-DISPLAY))))
+         (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
+           fg (uihwscanout-authority-gen s) ls (uihwscanout-ever-unlocked s) (HW-QSTATE-RUNNING)
+           prod-inc t vb-seq latch-serial sub-id sub-id (map) (uihwsub-authority-gen sub)
+           (uihwscanout-last-submitted-id s) sub-id prod-inc pend1 (uihwscanout-retirable-subs s)
+           (uihwscanout-retired-subs s) t (uihwscanout-fault-times s) (uihwscanout-unaccounted-reject-ms s)
+           nil 0 0 0 (uihwscanout-evidence-gen s) 0 0 0 0 (uihwscanout-recovery-retries s) 0 nil 0
+           (uihwscanout-lock-frame-latched-gen s) (uihwscanout-keystore-barrier-acked-gen s)))
+        (stale-gen (record-present-fault s vb-seq latch-serial sub-id now-ms t))
+        ((and (fx= (uihwscanout-qstate s) (HW-QSTATE-QUARANTINED)) (fx= fc (HW-FC-EMERGENCY)))
+         (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
+           fg (uihwscanout-authority-gen s) ls (uihwscanout-ever-unlocked s) (HW-QSTATE-QUARANTINED)
+           prod-inc t vb-seq latch-serial sub-id sub-id (map) (uihwscanout-authority-gen s)
+           (uihwscanout-last-submitted-id s) sub-id prod-inc pend1 (uihwscanout-retirable-subs s)
+           (uihwscanout-retired-subs s) t nil 0 t prod-inc latch-serial (uihwscanout-scanout-gen s)
+           (fx+ (uihwscanout-evidence-gen s) 1) 0 0 0 0 (uihwscanout-recovery-retries s) 0 nil 0
+           (uihwscanout-lock-frame-latched-gen s) (uihwscanout-keystore-barrier-acked-gen s)))
+        ((fx= (uihwscanout-qstate s) (HW-QSTATE-RECOVERING))
+         (if (or (not (fx= fc (uihwscanout-recovery-target-class s)))
+                 (not (fx= (uihwsub-recovery-token sub) (uihwscanout-recovery-token s)))
+                 (not (fx= (uihwsub-unlock-token sub) (uihwscanout-recovery-unlock-tok s)))
+                 (fx> now-ms (uihwscanout-recovery-deadline-ms s)))
+           (fault-and-quarantine s vb-seq latch-serial sub-id now-ms nil)
+           (let* ((nlfg (if (and (fx= ls (HW-LOCK-LOCKING)) (fx= fc (HW-FC-LOCK))) fg
+                          (uihwscanout-lock-frame-latched-gen s)))
+                  (kb-ok (fx= (uihwscanout-keystore-barrier-acked-gen s) fg))
+                  (nls (cond ((fx= ls (HW-LOCK-UNLOCKING-DISPLAY)) (HW-LOCK-UNLOCKED))
+                             ((and (fx= ls (HW-LOCK-LOCKING)) (fx= nlfg fg) kb-ok) (lock-settled-state s))
+                             (t ls))))
+             (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
+               fg (uihwscanout-authority-gen s) nls
+               (or (uihwscanout-ever-unlocked s) (fx= nls (HW-LOCK-UNLOCKED))) (HW-QSTATE-RUNNING)
+               prod-inc t vb-seq latch-serial sub-id sub-id (map) (uihwscanout-authority-gen s)
+               (uihwscanout-last-submitted-id s) sub-id prod-inc pend1 (uihwscanout-retirable-subs s)
+               (uihwscanout-retired-subs s) t nil 0 nil 0 0 0 (fx+ (uihwscanout-evidence-gen s) 1)
+               0 0 0 0 (uihwscanout-recovery-retries s) 0 nil 0 nlfg (uihwscanout-keystore-barrier-acked-gen s)))))
+        (t
+         (let* ((is-tk (or (fx= fc (HW-FC-LOCK)) (fx= fc (HW-FC-NEUTRAL))))
+                (nlfg (if (and (fx= ls (HW-LOCK-LOCKING)) (fx= fc (HW-FC-LOCK))) fg
+                        (uihwscanout-lock-frame-latched-gen s)))
+                (kb-ok (fx= (uihwscanout-keystore-barrier-acked-gen s) fg))
+                (nls (cond ((and (fx= ls (HW-LOCK-LOCKING)) (fx= nlfg fg) kb-ok) (lock-settled-state s))
+                           ((and (fx= ls (HW-LOCK-UNLOCKING-DISPLAY)) (fx= fc (HW-FC-NEUTRAL))) (HW-LOCK-UNLOCKED))
+                           (t ls))))
+           (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
+             fg (uihwscanout-authority-gen s) nls
+             (or (uihwscanout-ever-unlocked s) (fx= nls (HW-LOCK-UNLOCKED))) (uihwscanout-qstate s)
+             prod-inc t vb-seq latch-serial sub-id sub-id (map) (uihwscanout-authority-gen s)
+             (uihwscanout-last-submitted-id s) sub-id prod-inc pend1 (uihwscanout-retirable-subs s)
+             (uihwscanout-retired-subs s) (or (uihwscanout-pre-fence-flip-used s) is-tk)
+             (uihwscanout-fault-times s) 0 (uihwscanout-takeover-complete s) (uihwscanout-takeover-inc s)
+             (uihwscanout-takeover-serial s) (uihwscanout-takeover-scanout-gen s)
+             (fx+ (uihwscanout-evidence-gen s) 1) (uihwscanout-recovery-token s)
+             (uihwscanout-recovery-unlock-tok s) (uihwscanout-recovery-target-class s)
+             (uihwscanout-recovery-deadline-ms s) (uihwscanout-recovery-retries s)
+             (uihwscanout-reset-terminal-since-ms s) nil 0 nlfg (uihwscanout-keystore-barrier-acked-gen s)))))))
+
+  ;; Process one authenticated P3 ui_host_vblank report: accepts unchanged blanks against last-hw-latched-sub-id,
+  ;; advances vb_seq & custody-pinned-subs on gap faults, and enforces keystore barrier + recovery-target-class.
   (def os-ui-hw-scanout-vblank ((s UiHwScanout) (prod-inc i64) (vb-seq i64) (latch-serial i64)
                                 (sub-id i64) (now-ms i64)) -> (res/Result UiHwScanout str)
     (let ((pvb (uihwscanout-vb-seq s)) (pser (uihwscanout-last-latch-serial s)))
@@ -399,10 +587,11 @@
              (not (valid-nat-p vb-seq)) (not (valid-id-p latch-serial)))
          (res/Err "ERR_STALE: vblank from uncertified or stale producer"))
         ((or (fx<= vb-seq pvb) (fx< latch-serial pser)) (res/Err "ERR_STALE: backwards vb_seq / latch_serial"))
-        ((and (fx= latch-serial pser) (fx= sub-id (uihwscanout-last-latched-sub-id s)) (fx> sub-id 0))
+        ((and (fx= latch-serial pser) (fx= sub-id (uihwscanout-last-hw-latched-sub-id s)) (fx> sub-id 0))
          (res/Ok (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
                    (uihwscanout-fence-gen s) (uihwscanout-authority-gen s) (uihwscanout-lock-state s)
-                   (uihwscanout-ever-unlocked s) (uihwscanout-qstate s) prod-inc t vb-seq pser sub-id
+                   (uihwscanout-ever-unlocked s) (uihwscanout-qstate s) prod-inc t vb-seq pser
+                   (uihwscanout-last-latched-sub-id s) sub-id (uihwscanout-custody-pinned-subs s)
                    (uihwscanout-last-latched-auth-gen s) (uihwscanout-last-submitted-id s)
                    (uihwscanout-displayed-sub-id s) (uihwscanout-displayed-prod-inc s)
                    (uihwscanout-pending-subs s) (uihwscanout-retirable-subs s) (uihwscanout-retired-subs s)
@@ -412,84 +601,22 @@
                    (uihwscanout-evidence-gen s) (uihwscanout-recovery-token s) (uihwscanout-recovery-unlock-tok s)
                    (uihwscanout-recovery-target-class s) (uihwscanout-recovery-deadline-ms s)
                    (uihwscanout-recovery-retries s) (uihwscanout-reset-terminal-since-ms s)
-                   (uihwscanout-blanked s) (uihwscanout-blank-req-id s))))
+                   (uihwscanout-blanked s) (uihwscanout-blank-req-id s)
+                   (uihwscanout-lock-frame-latched-gen s) (uihwscanout-keystore-barrier-acked-gen s))))
         ((fx= latch-serial pser) (res/Err "ERR_STALE: equal latch_serial with mismatched sub_id"))
-        ((fx> vb-seq (fx+ pvb 1)) (res/Ok (record-present-fault s vb-seq latch-serial now-ms nil)))
-        ((not (has (uihwscanout-pending-subs s) sub-id)) (res/Ok (os-ui-hw-scanout-quarantine s)))
-        (t
-         (let* ((sub (get (uihwscanout-pending-subs s) sub-id))
-                (stale-gen (not (and (fx= (uihwsub-authority-gen sub) (uihwscanout-authority-gen s))
-                                     (fx= (uihwsub-fence-gen sub) (uihwscanout-fence-gen s)))))
-                (sub-reg (and (not stale-gen)
-                              (fx= (uihwscanout-last-latched-auth-gen s) (uihwscanout-authority-gen s))
-                              (fx<= sub-id (uihwscanout-last-latched-sub-id s))))
-                (pend1 (del (uihwscanout-pending-subs s) sub-id)))
-           (cond
-             (sub-reg (res/Ok (record-present-fault s vb-seq latch-serial now-ms t)))
-             ;; Single accounted pre-fence flip ONLY while awaiting lock/unlock takeover latch in RUNNING.
-             ((and stale-gen (fx= (uihwscanout-qstate s) (HW-QSTATE-RUNNING))
-                   (not (uihwscanout-pre-fence-flip-used s))
-                   (or (fx= (uihwscanout-lock-state s) (HW-LOCK-LOCKING))
-                       (fx= (uihwscanout-lock-state s) (HW-LOCK-UNLOCKING-DISPLAY))))
-              (res/Ok (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
-                        (uihwscanout-fence-gen s) (uihwscanout-authority-gen s) (uihwscanout-lock-state s)
-                        (uihwscanout-ever-unlocked s) (HW-QSTATE-RUNNING) prod-inc t vb-seq latch-serial sub-id
-                        (uihwsub-authority-gen sub) (uihwscanout-last-submitted-id s) sub-id prod-inc pend1
-                        (uihwscanout-retirable-subs s) (uihwscanout-retired-subs s) t (uihwscanout-fault-times s)
-                        (uihwscanout-unaccounted-reject-ms s) nil 0 0 0 (uihwscanout-evidence-gen s) 0 0 0 0
-                        (uihwscanout-recovery-retries s) 0 nil 0)))
-             (stale-gen (res/Ok (record-present-fault s vb-seq latch-serial now-ms t)))
-             ((and (fx= (uihwscanout-qstate s) (HW-QSTATE-QUARANTINED)) (fx= (uihwsub-frame-class sub) (HW-FC-EMERGENCY)))
-              (res/Ok (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
-                        (uihwscanout-fence-gen s) (uihwscanout-authority-gen s) (uihwscanout-lock-state s)
-                        (uihwscanout-ever-unlocked s) (HW-QSTATE-QUARANTINED) prod-inc t vb-seq latch-serial sub-id
-                        (uihwscanout-authority-gen s) (uihwscanout-last-submitted-id s) sub-id prod-inc pend1
-                        (uihwscanout-retirable-subs s) (uihwscanout-retired-subs s) t nil 0 t prod-inc latch-serial
-                        (uihwscanout-scanout-gen s) (fx+ (uihwscanout-evidence-gen s) 1) 0 0 0 0
-                        (uihwscanout-recovery-retries s) 0 nil 0)))
-             ((and (fx= (uihwscanout-qstate s) (HW-QSTATE-RECOVERING)) (fx= (uihwsub-frame-class sub) (HW-FC-RECOVERY)))
-              (if (or (not (fx= (uihwsub-recovery-token sub) (uihwscanout-recovery-token s)))
-                      (not (fx= (uihwsub-unlock-token sub) (uihwscanout-recovery-unlock-tok s)))
-                      (fx> now-ms (uihwscanout-recovery-deadline-ms s)))
-                (res/Ok (os-ui-hw-scanout-quarantine s))
-                (let* ((ls (uihwscanout-lock-state s))
-                       (nls (cond ((fx= ls (HW-LOCK-UNLOCKING-DISPLAY)) (HW-LOCK-UNLOCKED))
-                                  ((fx= ls (HW-LOCK-LOCKING)) (if (uihwscanout-ever-unlocked s) (HW-LOCK-LOCKED) (HW-LOCK-NEVER)))
-                                  (t ls))))
-                  (res/Ok (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
-                            (uihwscanout-fence-gen s) (uihwscanout-authority-gen s) nls
-                            (or (uihwscanout-ever-unlocked s) (fx= nls (HW-LOCK-UNLOCKED))) (HW-QSTATE-RUNNING)
-                            prod-inc t vb-seq latch-serial sub-id (uihwscanout-authority-gen s)
-                            (uihwscanout-last-submitted-id s) sub-id prod-inc pend1 (uihwscanout-retirable-subs s)
-                            (uihwscanout-retired-subs s) t nil 0 nil 0 0 0 (fx+ (uihwscanout-evidence-gen s) 1)
-                            0 0 0 0 (uihwscanout-recovery-retries s) 0 nil 0)))))
-             (t
-              (let* ((ls (uihwscanout-lock-state s)) (fc (uihwsub-frame-class sub))
-                     (is-tk (or (fx= fc (HW-FC-LOCK)) (fx= fc (HW-FC-NEUTRAL))))
-                     (nls (cond
-                            ((and (fx= ls (HW-LOCK-LOCKING)) (fx= fc (HW-FC-LOCK)))
-                             (if (uihwscanout-ever-unlocked s) (HW-LOCK-LOCKED) (HW-LOCK-NEVER)))
-                            ((and (fx= ls (HW-LOCK-UNLOCKING-DISPLAY)) (fx= fc (HW-FC-NEUTRAL))) (HW-LOCK-UNLOCKED))
-                            (t ls))))
-                (res/Ok (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
-                          (uihwscanout-fence-gen s) (uihwscanout-authority-gen s) nls
-                          (or (uihwscanout-ever-unlocked s) (fx= nls (HW-LOCK-UNLOCKED))) (uihwscanout-qstate s)
-                          prod-inc t vb-seq latch-serial sub-id (uihwscanout-authority-gen s)
-                          (uihwscanout-last-submitted-id s) sub-id prod-inc pend1 (uihwscanout-retirable-subs s)
-                          (uihwscanout-retired-subs s) (or (uihwscanout-pre-fence-flip-used s) is-tk)
-                          (uihwscanout-fault-times s) 0 (uihwscanout-takeover-complete s) (uihwscanout-takeover-inc s)
-                          (uihwscanout-takeover-serial s) (uihwscanout-takeover-scanout-gen s)
-                          (fx+ (uihwscanout-evidence-gen s) 1) (uihwscanout-recovery-token s)
-                          (uihwscanout-recovery-unlock-tok s) (uihwscanout-recovery-target-class s)
-                          (uihwscanout-recovery-deadline-ms s) (uihwscanout-recovery-retries s)
-                          (uihwscanout-reset-terminal-since-ms s) nil 0))))))))))
+        ((fx> vb-seq (fx+ pvb 1)) (res/Ok (record-present-fault s vb-seq latch-serial sub-id now-ms nil)))
+        ((not (has (uihwscanout-pending-subs s) sub-id))
+         (res/Ok (fault-and-quarantine s vb-seq latch-serial sub-id now-ms nil)))
+        (t (res/Ok (vblank-apply-sub s prod-inc vb-seq latch-serial sub-id now-ms))))))
 
-  ;; Acknowledge scanout buffer retirement ONCE per (prod-inc, auth-gen, sub-id); protects currently displayed
-  ;; buffer even across producer replacement until a replacement frame latches or blanks.
+  ;; Acknowledge scanout buffer retirement ONCE per (prod-inc, auth-gen, sub-id); refuses retirement of
+  ;; displayed-sub-id OR any buffer pinned in custody-pinned-subs until reconciled.
   (def os-ui-hw-scanout-retire-ack ((s UiHwScanout) (prod-inc i64) (auth-gen i64) (sub-id i64)) -> (res/Result UiHwScanout str)
     (cond
       ((and (fx= prod-inc (uihwscanout-displayed-prod-inc s)) (fx= sub-id (uihwscanout-displayed-sub-id s)) (fx> sub-id 0))
        (res/Err "ERR_STATE: cannot retire currently displayed buffer"))
+      ((has (uihwscanout-custody-pinned-subs s) sub-id)
+       (res/Err "ERR_STATE: cannot retire buffer pinned in scanout custody"))
       ((not (has (uihwscanout-retirable-subs s) sub-id)) (res/Err "ERR_STALE: unknown or already retired submission"))
       (t
        (let ((sub (get (uihwscanout-retirable-subs s) sub-id)))
@@ -499,7 +626,8 @@
                      (uihwscanout-fence-gen s) (uihwscanout-authority-gen s) (uihwscanout-lock-state s)
                      (uihwscanout-ever-unlocked s) (uihwscanout-qstate s) (uihwscanout-producer-inc s)
                      (uihwscanout-producer-baselined s) (uihwscanout-vb-seq s) (uihwscanout-last-latch-serial s)
-                     (uihwscanout-last-latched-sub-id s) (uihwscanout-last-latched-auth-gen s)
+                     (uihwscanout-last-latched-sub-id s) (uihwscanout-last-hw-latched-sub-id s)
+                     (uihwscanout-custody-pinned-subs s) (uihwscanout-last-latched-auth-gen s)
                      (uihwscanout-last-submitted-id s) (uihwscanout-displayed-sub-id s)
                      (uihwscanout-displayed-prod-inc s) (del (uihwscanout-pending-subs s) sub-id)
                      (del (uihwscanout-retirable-subs s) sub-id) (put (uihwscanout-retired-subs s) sub-id t)
@@ -509,7 +637,8 @@
                      (uihwscanout-evidence-gen s) (uihwscanout-recovery-token s) (uihwscanout-recovery-unlock-tok s)
                      (uihwscanout-recovery-target-class s) (uihwscanout-recovery-deadline-ms s)
                      (uihwscanout-recovery-retries s) (uihwscanout-reset-terminal-since-ms s)
-                     (uihwscanout-blanked s) (uihwscanout-blank-req-id s))))))))
+                     (uihwscanout-blanked s) (uihwscanout-blank-req-id s)
+                     (uihwscanout-lock-frame-latched-gen s) (uihwscanout-keystore-barrier-acked-gen s))))))))
 
   ;; Init-authorized QUARANTINED -> RECOVERING handoff: spends 1 retry on entry (preventing infinite
   ;; recover->re-quarantine loops), binds recovery-token + unlock-token (UNLOCKING-DISPLAY) & 1,000 ms deadline.
@@ -532,12 +661,14 @@
          (res/Ok (make-uihwscanout boot-id new-disp-ep scanout-gen fence-gen (fx+ (uihwscanout-authority-gen s) 1)
                    ls (uihwscanout-ever-unlocked s) (HW-QSTATE-RECOVERING) (uihwscanout-producer-inc s)
                    (uihwscanout-producer-baselined s) (uihwscanout-vb-seq s) (uihwscanout-last-latch-serial s)
-                   (uihwscanout-last-latched-sub-id s) (uihwscanout-last-latched-auth-gen s)
+                   (uihwscanout-last-latched-sub-id s) (uihwscanout-last-hw-latched-sub-id s)
+                   (uihwscanout-custody-pinned-subs s) (uihwscanout-last-latched-auth-gen s)
                    (uihwscanout-last-submitted-id s) (uihwscanout-displayed-sub-id s)
                    (uihwscanout-displayed-prod-inc s) (uihwscanout-pending-subs s) (uihwscanout-retirable-subs s)
                    (uihwscanout-retired-subs s) t nil 0 nil 0 0 0 (fx+ (uihwscanout-evidence-gen s) 1)
                    rec-tok (if need-unlock unlock-tok 0) tgt-cls (fx+ now-ms (HW-RECOVERY-LATCH-MS))
-                   (fx+ (uihwscanout-recovery-retries s) 1) 0 nil 0))))))
+                   (fx+ (uihwscanout-recovery-retries s) 1) 0 nil 0
+                   (uihwscanout-lock-frame-latched-gen s) (uihwscanout-keystore-barrier-acked-gen s)))))))
 
   ;; Clear recovery retry counter ONLY after 2,000 ms of continuous frontiers_usable=t in RUNNING.
   (def os-ui-hw-scanout-tick-reset-terminal ((s UiHwScanout) (now-ms i64) (frontiers-usable bool)) -> UiHwScanout
@@ -559,7 +690,7 @@
       ((not (valid-id-p req-id)) (res/Err "ERR_ARG: invalid blank request id"))
       (t (res/Ok (sc-with-reset s (uihwscanout-recovery-retries s) 0 nil req-id)))))
 
-  ;; Complete qualified hardware blanking once matching live blank-req-id & monotonic serial; clears displayed buffer.
+  ;; Complete qualified hardware blanking once matching live blank-req-id & monotonic serial; clears displayed & custody.
   (def os-ui-hw-scanout-blank ((s UiHwScanout) (req-id i64) (blank-serial i64)) -> (res/Result UiHwScanout str)
     (cond
       ((or (not (fx= (uihwscanout-qstate s) (HW-QSTATE-QUARANTINED)))
@@ -570,26 +701,34 @@
        (res/Ok (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
                  (uihwscanout-fence-gen s) (uihwscanout-authority-gen s) (uihwscanout-lock-state s)
                  (uihwscanout-ever-unlocked s) (HW-QSTATE-QUARANTINED) (uihwscanout-producer-inc s)
-                 (uihwscanout-producer-baselined s) (uihwscanout-vb-seq s) blank-serial 0 0
+                 (uihwscanout-producer-baselined s) (uihwscanout-vb-seq s) blank-serial 0 0 (map) 0
                  (uihwscanout-last-submitted-id s) 0 0 (uihwscanout-pending-subs s) (uihwscanout-retirable-subs s)
                  (uihwscanout-retired-subs s) t nil 0 t (uihwscanout-producer-inc s) blank-serial
                  (uihwscanout-scanout-gen s) (fx+ (uihwscanout-evidence-gen s) 1) 0 0 0 0
-                 (uihwscanout-recovery-retries s) 0 t 0)))))
+                 (uihwscanout-recovery-retries s) 0 t 0
+                 (uihwscanout-lock-frame-latched-gen s) (uihwscanout-keystore-barrier-acked-gen s))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. P7 EV-L Input Sequencer, Watermark, Resync & Timed One-Shot SAK Bridge
   ;; ---------------------------------------------------------------------------
 
+  ;; One recorded competing/activating edge in bounded P7 history, bound by (att-id, att-ep, in-seq).
+  (struct UiHwHistEntry
+    (t-lo-us i64) (t-hi-us i64) (att-id i64) (att-ep i64) (in-seq i64)
+    (ev-kind i64) (code i64) (auth-gen i64) (auth-ok bool))
+
   ;; One live/retained SAK press-table entry keyed by (boot-id, att-id, att-epoch, sak-seq).
   (struct UiHwSakEntry
     (t-obs-us i64) (auth-gen i64) (auth-at-obs i64) (state i64) (obs-lock-state i64) (obs-fence-gen i64))
 
-  ;; EV-L hardware input router bridge wrapping real lib/os_hal_inputd.aln (auth keyed by "att:ep").
+  ;; EV-L hardware input router bridge wrapping real lib/os_hal_inputd.aln (auth & held keyed by "att:ep").
   (struct UiHwInputBridge
     (boot-id i64) (inputd inpd/InputdState) (seq-epoch i64) (expected-in-seq i64) (watermark-us i64)
     (seen-loss-req-gen (map i64 i64)) (att-unknown (map i64 bool)) (att-auth (map str i64))
     (att-epochs (map i64 i64)) (sak-table (map str UiHwSakEntry)) (sak-hwm (map str i64))
-    (lock-state i64) (fence-gen i64) (last-lock-trans-us i64) (last-loss-us i64) (event-lo-hist (list i64)))
+    (lock-state i64) (fence-gen i64) (last-lock-trans-us i64) (last-loss-us i64)
+    (event-lo-hist (list UiHwHistEntry)) (hist-trunc-floor-us i64)
+    (att-held (map str (map str bool))) (dropped-count i64))
 
   ;; Result of one EV-L input ingestion or SAK handling step.
   (struct UiHwInputStep
@@ -599,36 +738,124 @@
   (def os-ui-hw-input-new ((boot-id i64) (hid-boot-auth bool) (prod-inc i64)) -> UiHwInputBridge
     (make-uihwinputbridge
       boot-id (inpd/inputd-init boot-id t (inpd/INPUTD-ROUTER-DOM) 14 (inpd/INPUTD-SHELL-DOM) hid-boot-auth prod-inc)
-      1 1 0 (map) (map) (map) (map) (map) (map) (HW-LOCK-NEVER) 1 0 0 nil))
+      1 1 0 (map) (map) (map) (map) (map) (map) (HW-LOCK-NEVER) 1 0 0 nil 0 (map) 0))
+
+  ;; Replace the embedded InputdState on UiHwInputBridge without manually reconstructing all fields.
+  (def os-ui-hw-input-with-inputd ((b UiHwInputBridge) (d inpd/InputdState)) -> UiHwInputBridge
+    (make-uihwinputbridge
+      (uihwinputbridge-boot-id b) d (uihwinputbridge-seq-epoch b)
+      (uihwinputbridge-expected-in-seq b) (uihwinputbridge-watermark-us b)
+      (uihwinputbridge-seen-loss-req-gen b) (uihwinputbridge-att-unknown b) (uihwinputbridge-att-auth b)
+      (uihwinputbridge-att-epochs b) (uihwinputbridge-sak-table b) (uihwinputbridge-sak-hwm b)
+      (uihwinputbridge-lock-state b) (uihwinputbridge-fence-gen b) (uihwinputbridge-last-lock-trans-us b)
+      (uihwinputbridge-last-loss-us b) (uihwinputbridge-event-lo-hist b)
+      (uihwinputbridge-hist-trunc-floor-us b) (uihwinputbridge-att-held b) (uihwinputbridge-dropped-count b)))
+
+  ;; Prepend e to bounded 64-entry history, returning (new-hist . updated-trunc-floor-us).
+  (def- push-hist-entry ((h (list UiHwHistEntry)) (floor i64) (e UiHwHistEntry))
+    -> (pair (list UiHwHistEntry) i64)
+    (trim-hist 64 (cons e h) floor nil))
+
+  ;; Retain at most n entries in history and fold the maximum evicted timestamp into floor.
+  (def- trim-hist ((n i64) (xs (list UiHwHistEntry)) (floor i64) (acc (list UiHwHistEntry)))
+    -> (pair (list UiHwHistEntry) i64)
+    (cond
+      ((null xs) (cons (reverse acc) floor))
+      ((fx> n 0) (trim-hist (fx- n 1) (cdr xs) floor (cons (car xs) acc)))
+      (t
+       (let* ((tlo (uihwhistentry-t-lo-us (car xs)))
+              (nf (if (fx> tlo floor) tlo floor)))
+         (trim-hist 0 (cdr xs) nf acc)))))
 
   ;; Update lock state and fence generation on the input bridge, recording transition timestamp in history.
   (def os-ui-hw-input-set-lock ((b UiHwInputBridge) (new-lock i64) (now-us i64)) -> UiHwInputBridge
-    (make-uihwinputbridge
-      (uihwinputbridge-boot-id b) (uihwinputbridge-inputd b) (uihwinputbridge-seq-epoch b)
-      (uihwinputbridge-expected-in-seq b) (uihwinputbridge-watermark-us b)
-      (uihwinputbridge-seen-loss-req-gen b) (uihwinputbridge-att-unknown b) (uihwinputbridge-att-auth b)
-      (uihwinputbridge-att-epochs b) (uihwinputbridge-sak-table b) (uihwinputbridge-sak-hwm b) new-lock
-      (fx+ (uihwinputbridge-fence-gen b) 1) now-us (uihwinputbridge-last-loss-us b)
-      (push-hist (uihwinputbridge-event-lo-hist b) now-us)))
+    (let ((hp (push-hist-entry (uihwinputbridge-event-lo-hist b) (uihwinputbridge-hist-trunc-floor-us b)
+                               (make-uihwhistentry now-us now-us 0 0 0 0 0 0 nil))))
+      (make-uihwinputbridge
+        (uihwinputbridge-boot-id b) (uihwinputbridge-inputd b) (uihwinputbridge-seq-epoch b)
+        (uihwinputbridge-expected-in-seq b) (uihwinputbridge-watermark-us b)
+        (uihwinputbridge-seen-loss-req-gen b) (uihwinputbridge-att-unknown b) (uihwinputbridge-att-auth b)
+        (uihwinputbridge-att-epochs b) (uihwinputbridge-sak-table b) (uihwinputbridge-sak-hwm b) new-lock
+        (fx+ (uihwinputbridge-fence-gen b) 1) now-us (uihwinputbridge-last-loss-us b)
+        (car hp) (cdr hp) (uihwinputbridge-att-held b) (uihwinputbridge-dropped-count b))))
 
-  ;; Append t_lo_us to bounded competing-edge history (capped to latest 64 entries).
-  (def- push-hist ((h (list i64)) (tlo i64)) -> (list i64)
-    (take-i64 64 (cons tlo h)))
+  ;; Populate bitmask-held entries ("<pfx><base+bit>") into a per-attachment held map.
+  (def- bits-to-held ((pfx str) (base i64) (mask i64) (bit i64) (acc (map str bool))) -> (map str bool)
+    (if (fx>= bit 8) acc
+      (let ((nacc (if (fx= (fxand mask (fxshl 1 bit)) 0) acc (put acc (cat pfx (str (fx+ base bit))) t))))
+        (bits-to-held pfx base mask (fx+ bit 1) nacc))))
 
-  ;; Take at most n elements from an i64 list.
-  (def- take-i64 ((n i64) (xs (list i64))) -> (list i64)
-    (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-i64 (fx- n 1) (cdr xs)))))
+  ;; Populate held keyboard key entries ("K:<code>") from a list of key codes.
+  (def- keys-to-held ((ks (list i64)) (acc (map str bool))) -> (map str bool)
+    (if (null ks) acc (keys-to-held (cdr ks) (put acc (cat "K:" (str (car ks))) t))))
 
-  ;; True when any recorded competing timestamp in h lies in [win-lo, cut-hi] (excluding exact activating t_lo).
-  (def- has-competitor-p ((h (list i64)) (win-lo i64) (cut-hi i64) (act-lo i64) (skipped bool)) -> bool
-    (cond
-      ((null h) nil)
-      ((and (not skipped) (fx= (car h) act-lo)) (has-competitor-p (cdr h) win-lo cut-hi act-lo t))
-      ((and (fx>= (car h) win-lo) (fx<= (car h) cut-hi)) t)
-      (t (has-competitor-p (cdr h) win-lo cut-hi act-lo skipped))))
+  ;; Build a per-attachment held map from snapshot baseline (mods as USB HID 224..231, keys, btns).
+  (def- snapshot-held-map ((mods i64) (keys (list i64)) (btns i64)) -> (map str bool)
+    (bits-to-held "B:" 0 btns 0 (bits-to-held "K:" 224 mods 0 (keys-to-held keys (map)))))
+
+  ;; Update held map for akey on one sequenced REC-EVENT press or release edge.
+  (def- apply-held-event ((hm (map str (map str bool))) (akey str) (ek i64) (code i64))
+    -> (map str (map str bool))
+    (let ((cur (if (has hm akey) (get hm akey) (map))))
+      (cond
+        ((fx= ek (HW-EV-KEY-DOWN)) (put hm akey (put cur (cat "K:" (str code)) t)))
+        ((fx= ek (HW-EV-KEY-UP)) (put hm akey (del cur (cat "K:" (str code)))))
+        ((fx= ek (HW-EV-PTR-DOWN)) (put hm akey (put cur (cat "B:" (str code)) t)))
+        ((fx= ek (HW-EV-PTR-UP)) (put hm akey (del cur (cat "B:" (str code)))))
+        ((fx= ek (HW-EV-TOUCH-DOWN)) (put hm akey (put cur (cat "T:" (str code)) t)))
+        ((fx= ek (HW-EV-TOUCH-UP)) (put hm akey (del cur (cat "T:" (str code)))))
+        (t hm))))
+
+  ;; Clear held entries for an attachment on detach or epoch transition.
+  (def- clear-att-held ((hm (map str (map str bool))) (eps (map i64 i64)) (att i64) (akey str))
+    -> (map str (map str bool))
+    (let ((hm1 (del hm akey)))
+      (if (has eps att) (del hm1 (att-ep-key att (get eps att))) hm1)))
+
+  ;; Advance expected-in-seq and increment dropped-count when an authenticated record is rejected for content.
+  (def- drop-authenticated-rec ((b UiHwInputBridge) (seq i64) (code str)) -> UiHwInputStep
+    (let ((nb (make-uihwinputbridge
+                (uihwinputbridge-boot-id b) (uihwinputbridge-inputd b) (uihwinputbridge-seq-epoch b)
+                (fx+ seq 1) (uihwinputbridge-watermark-us b) (uihwinputbridge-seen-loss-req-gen b)
+                (uihwinputbridge-att-unknown b) (uihwinputbridge-att-auth b) (uihwinputbridge-att-epochs b)
+                (uihwinputbridge-sak-table b) (uihwinputbridge-sak-hwm b) (uihwinputbridge-lock-state b)
+                (uihwinputbridge-fence-gen b) (uihwinputbridge-last-lock-trans-us b)
+                (uihwinputbridge-last-loss-us b) (uihwinputbridge-event-lo-hist b)
+                (uihwinputbridge-hist-trunc-floor-us b) (uihwinputbridge-att-held b)
+                (fx+ (uihwinputbridge-dropped-count b) 1))))
+      (make-uihwinputstep nb nil code nil (HW-SAK-NOOP))))
+
+  ;; Helper: ingest an authenticated REC-EVENT record, updating bounded history and epoch-bound held state.
+  (def- ingest-rec-event ((b UiHwInputBridge) (rec inpd/InputRecord) (att i64) (aep i64) (akey str) (seq i64))
+    -> UiHwInputStep
+    (let* ((tlo (inpd/inputrecord-t-lo-us rec)) (thi (inpd/inputrecord-t-hi-us rec))
+           (bad-iv (or (fx< tlo 0) (fx< thi tlo)))
+           (ek (inpd/inputrecord-ev-kind rec)) (code (inpd/inputrecord-code rec))
+           (unk (if (has (uihwinputbridge-att-unknown b) att) (get (uihwinputbridge-att-unknown b) att) t))
+           (live-ag (if (has (uihwinputbridge-att-auth b) akey) (get (uihwinputbridge-att-auth b) akey) 0))
+           (authed (and (fx> live-ag 0) (inpd/inputrecord-authorized rec)))
+           (obs-ag (if authed live-ag 0))
+           (routed (and (not bad-iv) (not unk) authed
+                        (fx= (uihwinputbridge-lock-state b) (HW-LOCK-UNLOCKED))
+                        (fx> tlo (uihwinputbridge-last-lock-trans-us b))))
+           (hp (if bad-iv (cons (uihwinputbridge-event-lo-hist b) (uihwinputbridge-hist-trunc-floor-us b))
+                 (push-hist-entry (uihwinputbridge-event-lo-hist b) (uihwinputbridge-hist-trunc-floor-us b)
+                                  (make-uihwhistentry tlo thi att aep seq ek code obs-ag authed))))
+           (nheld (if bad-iv (uihwinputbridge-att-held b)
+                    (apply-held-event (uihwinputbridge-att-held b) akey ek code)))
+           (ndrop (if bad-iv (fx+ (uihwinputbridge-dropped-count b) 1) (uihwinputbridge-dropped-count b)))
+           (nb (make-uihwinputbridge (uihwinputbridge-boot-id b) (uihwinputbridge-inputd b)
+                 (uihwinputbridge-seq-epoch b) (fx+ seq 1) (uihwinputbridge-watermark-us b)
+                 (uihwinputbridge-seen-loss-req-gen b) (uihwinputbridge-att-unknown b)
+                 (uihwinputbridge-att-auth b) (uihwinputbridge-att-epochs b)
+                 (uihwinputbridge-sak-table b) (uihwinputbridge-sak-hwm b)
+                 (uihwinputbridge-lock-state b) (uihwinputbridge-fence-gen b)
+                 (uihwinputbridge-last-lock-trans-us b) (uihwinputbridge-last-loss-us b)
+                 (car hp) (cdr hp) nheld ndrop)))
+      (make-uihwinputstep nb (not bad-iv) (if bad-iv "ERR_ARG" "") routed (HW-SAK-NOOP))))
 
   ;; Ingest one sequenced InputRecord from os_hal_inputd under contiguous in_seq, clock-skew-bounded
-  ;; watermark (<= now_us + 2,000 us), fail-closed default-unknown baseline, and lock-gated routing.
+  ;; watermark (<= now_us + 2,000 us), fail-closed default-unknown baseline, held-state & non-stalling drops.
   (def os-ui-hw-input-ingest ((b UiHwInputBridge) (rec inpd/InputRecord) (now-us i64)) -> UiHwInputStep
     (let* ((k (inpd/inputrecord-kind rec)) (att (inpd/inputrecord-attachment rec))
            (aep (inpd/inputrecord-attach-epoch rec)) (seq (inpd/inputrecord-in-seq rec))
@@ -641,14 +868,16 @@
         ((fx= k (inpd/REC-WATERMARK))
          (let ((wm (inpd/inputrecord-through-t-us rec)))
            (if (or (fx< wm 0) (fx> wm (fx+ now-us (HW-CLOCK-SKEW-US))))
-             (make-uihwinputstep b nil "ERR_ARG" nil (HW-SAK-NOOP))
+             (drop-authenticated-rec b seq "ERR_ARG")
              (let* ((nwm (if (fx> wm (uihwinputbridge-watermark-us b)) wm (uihwinputbridge-watermark-us b)))
                     (nb (make-uihwinputbridge (uihwinputbridge-boot-id b) (uihwinputbridge-inputd b)
                           (uihwinputbridge-seq-epoch b) (fx+ seq 1) nwm (uihwinputbridge-seen-loss-req-gen b)
                           (uihwinputbridge-att-unknown b) (uihwinputbridge-att-auth b) (uihwinputbridge-att-epochs b)
                           (uihwinputbridge-sak-table b) (uihwinputbridge-sak-hwm b) (uihwinputbridge-lock-state b)
                           (uihwinputbridge-fence-gen b) (uihwinputbridge-last-lock-trans-us b)
-                          (uihwinputbridge-last-loss-us b) (uihwinputbridge-event-lo-hist b))))
+                          (uihwinputbridge-last-loss-us b) (uihwinputbridge-event-lo-hist b)
+                          (uihwinputbridge-hist-trunc-floor-us b) (uihwinputbridge-att-held b)
+                          (uihwinputbridge-dropped-count b))))
                (make-uihwinputstep nb t "" nil (HW-SAK-NOOP))))))
         ((fx= k (inpd/REC-LOSS))
          (let* ((rg (inpd/inputrecord-req-gen rec)) (tlo (inpd/inputrecord-t-lo-us rec))
@@ -656,14 +885,16 @@
                         (get (uihwinputbridge-seen-loss-req-gen b) att) 0))
                 (nrg (if (fx> rg prev) rg prev))
                 (nloss (if (fx> tlo (uihwinputbridge-last-loss-us b)) tlo (uihwinputbridge-last-loss-us b)))
+                (hp (push-hist-entry (uihwinputbridge-event-lo-hist b) (uihwinputbridge-hist-trunc-floor-us b)
+                                     (make-uihwhistentry tlo tlo att aep seq 0 0 0 nil)))
                 (nb (make-uihwinputbridge (uihwinputbridge-boot-id b) (uihwinputbridge-inputd b)
                       (uihwinputbridge-seq-epoch b) (fx+ seq 1) (uihwinputbridge-watermark-us b)
                       (put (uihwinputbridge-seen-loss-req-gen b) att nrg)
                       (put (uihwinputbridge-att-unknown b) att t) (uihwinputbridge-att-auth b)
                       (uihwinputbridge-att-epochs b) (uihwinputbridge-sak-table b) (uihwinputbridge-sak-hwm b)
                       (uihwinputbridge-lock-state b) (uihwinputbridge-fence-gen b)
-                      (uihwinputbridge-last-lock-trans-us b) nloss
-                      (push-hist (uihwinputbridge-event-lo-hist b) tlo))))
+                      (uihwinputbridge-last-lock-trans-us b) nloss (car hp) (cdr hp)
+                      (uihwinputbridge-att-held b) (uihwinputbridge-dropped-count b))))
            (make-uihwinputstep nb t "" nil (HW-SAK-NOOP))))
         ((fx= k (inpd/REC-SNAPSHOT))
          (let* ((seen (if (has (uihwinputbridge-seen-loss-req-gen b) att)
@@ -672,13 +903,20 @@
                 (bv (inpd/inputrecord-baseline-valid rec))
                 (nunk (if (and fresh-gen bv) (put (uihwinputbridge-att-unknown b) att nil)
                         (put (uihwinputbridge-att-unknown b) att t)))
+                (nheld (if (and fresh-gen bv)
+                         (put (uihwinputbridge-att-held b) akey
+                              (snapshot-held-map (inpd/inputrecord-baseline-mods rec)
+                                                 (inpd/inputrecord-baseline-keys rec)
+                                                 (inpd/inputrecord-baseline-btns rec)))
+                         (uihwinputbridge-att-held b)))
                 (nb (make-uihwinputbridge (uihwinputbridge-boot-id b) (uihwinputbridge-inputd b)
                       (uihwinputbridge-seq-epoch b) (fx+ seq 1) (uihwinputbridge-watermark-us b)
                       (uihwinputbridge-seen-loss-req-gen b) nunk (uihwinputbridge-att-auth b)
                       (uihwinputbridge-att-epochs b) (uihwinputbridge-sak-table b) (uihwinputbridge-sak-hwm b)
                       (uihwinputbridge-lock-state b) (uihwinputbridge-fence-gen b)
                       (uihwinputbridge-last-lock-trans-us b) (uihwinputbridge-last-loss-us b)
-                      (uihwinputbridge-event-lo-hist b))))
+                      (uihwinputbridge-event-lo-hist b) (uihwinputbridge-hist-trunc-floor-us b)
+                      nheld (uihwinputbridge-dropped-count b))))
            (make-uihwinputstep nb fresh-gen (if fresh-gen "" "ERR_STALE") nil (HW-SAK-NOOP))))
         ((or (fx= k (inpd/REC-ATTACH)) (fx= k (inpd/REC-AUTHORIZE))
              (fx= k (inpd/REC-REVOKE)) (fx= k (inpd/REC-DETACH)))
@@ -689,45 +927,80 @@
                          (del (uihwinputbridge-att-auth b) akey)))
                 (neps (if (fx= k (inpd/REC-DETACH)) (del (uihwinputbridge-att-epochs b) att)
                         (put (uihwinputbridge-att-epochs b) att aep)))
+                (nheld (if (or (fx= k (inpd/REC-DETACH)) (fx= k (inpd/REC-ATTACH)) (fx= k (inpd/REC-REVOKE)))
+                         (clear-att-held (uihwinputbridge-att-held b) (uihwinputbridge-att-epochs b) att akey)
+                         (uihwinputbridge-att-held b)))
+                (hp (push-hist-entry (uihwinputbridge-event-lo-hist b) (uihwinputbridge-hist-trunc-floor-us b)
+                                     (make-uihwhistentry (inpd/inputrecord-t-lo-us rec) (inpd/inputrecord-t-hi-us rec)
+                                                         att aep seq 0 0 0 nil)))
                 (nb (make-uihwinputbridge (uihwinputbridge-boot-id b) (uihwinputbridge-inputd b)
                       (uihwinputbridge-seq-epoch b) (fx+ seq 1) (uihwinputbridge-watermark-us b)
                       (uihwinputbridge-seen-loss-req-gen b) (put (uihwinputbridge-att-unknown b) att t)
                       nauth neps (uihwinputbridge-sak-table b) (uihwinputbridge-sak-hwm b)
                       (uihwinputbridge-lock-state b) (uihwinputbridge-fence-gen b)
                       (uihwinputbridge-last-lock-trans-us b) (uihwinputbridge-last-loss-us b)
-                      (push-hist (uihwinputbridge-event-lo-hist b) (inpd/inputrecord-t-lo-us rec)))))
+                      (car hp) (cdr hp) nheld (uihwinputbridge-dropped-count b))))
            (make-uihwinputstep nb t "" nil (HW-SAK-NOOP))))
-        ((fx= k (inpd/REC-EVENT))
-         (let* ((tlo (inpd/inputrecord-t-lo-us rec)) (thi (inpd/inputrecord-t-hi-us rec))
-                (bad-iv (or (fx< tlo 0) (fx< thi tlo)))
-                (unk (if (has (uihwinputbridge-att-unknown b) att) (get (uihwinputbridge-att-unknown b) att) t))
-                (authed (and (has (uihwinputbridge-att-auth b) akey) (inpd/inputrecord-authorized rec)))
-                (routed (and (not bad-iv) (not unk) authed
-                             (fx= (uihwinputbridge-lock-state b) (HW-LOCK-UNLOCKED))
-                             (fx> tlo (uihwinputbridge-last-lock-trans-us b))))
-                (nb (make-uihwinputbridge (uihwinputbridge-boot-id b) (uihwinputbridge-inputd b)
-                      (uihwinputbridge-seq-epoch b) (fx+ seq 1) (uihwinputbridge-watermark-us b)
-                      (uihwinputbridge-seen-loss-req-gen b) (uihwinputbridge-att-unknown b)
-                      (uihwinputbridge-att-auth b) (uihwinputbridge-att-epochs b)
-                      (uihwinputbridge-sak-table b) (uihwinputbridge-sak-hwm b)
-                      (uihwinputbridge-lock-state b) (uihwinputbridge-fence-gen b)
-                      (uihwinputbridge-last-lock-trans-us b) (uihwinputbridge-last-loss-us b)
-                      (push-hist (uihwinputbridge-event-lo-hist b) tlo))))
-           (make-uihwinputstep nb (not bad-iv) (if bad-iv "ERR_ARG" "") routed (HW-SAK-NOOP))))
-        (t (make-uihwinputstep b nil "ERR_ARG" nil (HW-SAK-NOOP))))))
+        ((fx= k (inpd/REC-EVENT)) (ingest-rec-event b rec att aep akey seq))
+        (t (drop-authenticated-rec b seq "ERR_ARG")))))
 
-  ;; Commit an EV-L trusted activation strictly against the bridge's recorded history: requires UNLOCKED,
-  ;; epoch-matched authorized known attachment, watermark > cut_hi_us, lag <= 100 ms, post-loss press, and
-  ;; zero recorded competing edges/losses/auth transitions inside [press_lo - delay_us, cut_hi_us].
-  (def os-ui-hw-input-commit-act ((b UiHwInputBridge) (att i64) (att-ep i64) (press-lo-us i64)
-                                  (cut-hi-us i64) (delay-us i64) (now-us i64)) -> (res/Result bool str)
-    (let ((unk (if (has (uihwinputbridge-att-unknown b) att) (get (uihwinputbridge-att-unknown b) att) t))
-          (authed (has (uihwinputbridge-att-auth b) (att-ep-key att att-ep)))
-          (win-lo (fx- press-lo-us delay-us)))
+  ;; Find history entry matching exact (att-id, act-seq), returning singleton list or nil.
+  (def- find-hist-entry ((h (list UiHwHistEntry)) (att i64) (act-seq i64)) -> (list UiHwHistEntry)
+    (cond
+      ((null h) nil)
+      ((and (fx= (uihwhistentry-att-id (car h)) att) (fx= (uihwhistentry-in-seq (car h)) act-seq))
+       (list (car h)))
+      (t (find-hist-entry (cdr h) att act-seq))))
+
+  ;; True when any recorded entry in h other than exact (att, act-seq) lies in [win-lo, cut-hi].
+  (def- has-competitor-p ((h (list UiHwHistEntry)) (win-lo i64) (cut-hi i64) (att i64) (act-seq i64)) -> bool
+    (cond
+      ((null h) nil)
+      ((and (fx= (uihwhistentry-att-id (car h)) att) (fx= (uihwhistentry-in-seq (car h)) act-seq))
+       (has-competitor-p (cdr h) win-lo cut-hi att act-seq))
+      ((and (fx>= (uihwhistentry-t-lo-us (car h)) win-lo) (fx<= (uihwhistentry-t-lo-us (car h)) cut-hi)) t)
+      (t (has-competitor-p (cdr h) win-lo cut-hi att act-seq))))
+
+  ;; Allowed held-key identifier for an activating press edge, or "" for release edges.
+  (def- act-allowed-held ((e UiHwHistEntry)) -> str
+    (let ((ek (uihwhistentry-ev-kind e)) (c (uihwhistentry-code e)))
       (cond
+        ((fx= ek (HW-EV-KEY-DOWN)) (cat "K:" (str c)))
+        ((fx= ek (HW-EV-PTR-DOWN)) (cat "B:" (str c)))
+        ((fx= ek (HW-EV-TOUCH-DOWN)) (cat "T:" (str c)))
+        (t ""))))
+
+  ;; True when any attachment epoch holds a competing key, modifier, button, or touch contact.
+  (def- has-competing-held-loop ((hm (map str (map str bool))) (ks (list str))
+                                 (act-akey str) (allow-item str)) -> bool
+    (if (null ks) nil
+      (let* ((k (car ks)) (inner (get hm k)) (n (map-len inner))
+             (comp (if (and (equal k act-akey) (fx> (len allow-item) 0) (has inner allow-item))
+                     (fx> n 1) (fx> n 0))))
+        (if comp t (has-competing-held-loop hm (cdr ks) act-akey allow-item)))))
+
+  ;; True when ek is an eligible activating press edge (key, pointer button, or touch contact down).
+  (def- activating-ev-kind-p ((ek i64)) -> bool
+    (or (fx= ek (HW-EV-KEY-DOWN)) (fx= ek (HW-EV-PTR-DOWN)) (fx= ek (HW-EV-TOUCH-DOWN))))
+
+  ;; Commit an EV-L trusted activation bound by exact sequence identity (att, act-seq): validates timing
+  ;; bounds, eligible activating kind, observation-time auth/epoch/t-hi, quiet window & competing held state.
+  (def os-ui-hw-input-commit-act ((b UiHwInputBridge) (att i64) (att-ep i64) (act-seq i64) (press-lo-us i64)
+                                  (cut-hi-us i64) (delay-us i64) (now-us i64)) -> (res/Result bool str)
+    (let* ((akey (att-ep-key att att-ep))
+           (unk (if (has (uihwinputbridge-att-unknown b) att) (get (uihwinputbridge-att-unknown b) att) t))
+           (live-ep (if (has (uihwinputbridge-att-epochs b) att) (get (uihwinputbridge-att-epochs b) att) 0))
+           (live-ag (if (has (uihwinputbridge-att-auth b) akey) (get (uihwinputbridge-att-auth b) akey) 0))
+           (win-lo (fx- press-lo-us delay-us))
+           (tfloor (uihwinputbridge-hist-trunc-floor-us b))
+           (found (find-hist-entry (uihwinputbridge-event-lo-hist b) att act-seq)))
+      (cond
+        ((or (fx< delay-us 0) (fx< cut-hi-us press-lo-us) (fx< now-us press-lo-us) (not (valid-id-p act-seq)))
+         (res/Err "ERR_ARG: invalid activation timing or sequence identity"))
         ((not (fx= (uihwinputbridge-lock-state b) (HW-LOCK-UNLOCKED)))
          (res/Err "ERR_RIGHTS: activation refused outside UNLOCKED"))
-        ((or (not authed) unk) (res/Err "ERR_RIGHTS: attachment unauthorized or baseline unknown"))
+        ((or (fx= live-ag 0) (not (fx= live-ep att-ep)) unk)
+         (res/Err "ERR_RIGHTS: attachment unauthorized, epoch mismatched, or baseline unknown"))
         ((fx<= press-lo-us (uihwinputbridge-last-lock-trans-us b))
          (res/Err "ERR_STATE: pre-unlock activation rejected across lock fence"))
         ((fx<= press-lo-us (uihwinputbridge-last-loss-us b))
@@ -736,8 +1009,24 @@
          (res/Err "ERR_AGAIN: completeness watermark has not passed decision cut"))
         ((fx> (fx- now-us press-lo-us) (HW-INPUT-LAG-MAX-US))
          (res/Err "ERR_EXPIRED: activation exceeded UI-MAX-INPUT-LAG-MS"))
-        ((has-competitor-p (uihwinputbridge-event-lo-hist b) win-lo cut-hi-us press-lo-us nil)
+        ((and (fx> tfloor 0) (fx<= win-lo tfloor))
+         (res/Err "ERR_STATE: history truncated across conservative quiet window"))
+        ((null found)
+         (res/Err "ERR_STATE: activating event sequence identity not found in history"))
+        ((not (activating-ev-kind-p (uihwhistentry-ev-kind (car found))))
+         (res/Err "ERR_ARG: recorded event is not an eligible activating press kind"))
+        ((or (not (uihwhistentry-auth-ok (car found)))
+             (not (fx= (uihwhistentry-att-ep (car found)) att-ep))
+             (not (fx= (uihwhistentry-auth-gen (car found)) live-ag)))
+         (res/Err "ERR_RIGHTS: activating event not authorized at observation time/epoch"))
+        ((or (not (fx= (uihwhistentry-t-lo-us (car found)) press-lo-us))
+             (fx> (uihwhistentry-t-hi-us (car found)) cut-hi-us))
+         (res/Err "ERR_STATE: activating event observation interval mismatches cut"))
+        ((has-competitor-p (uihwinputbridge-event-lo-hist b) win-lo cut-hi-us att act-seq)
          (res/Err "ERR_STATE: competing event/loss/auth inside conservative quiet window"))
+        ((has-competing-held-loop (uihwinputbridge-att-held b) (map-keys (uihwinputbridge-att-held b))
+                                  akey (act-allowed-held (car found)))
+         (res/Err "ERR_STATE: competing key/button/contact held at decision cut"))
         (t (res/Ok t)))))
 
   ;; Build (att-id . att-epoch) pairs from att-epochs map for inputd-router-intersect-auth.
@@ -757,8 +1046,18 @@
       (let ((e (car inv)))
         (inv-to-unknown (cdr inv) (put acc (inpd/inventry-attachment e) (not (inpd/inventry-baseline-valid e)))))))
 
+  ;; Populate att-held map from InvEntry baselines for valid attachments across seq_epoch reset.
+  (def- inv-to-held ((inv (list inpd/InvEntry)) (acc (map str (map str bool)))) -> (map str (map str bool))
+    (if (null inv) acc
+      (let* ((e (car inv))
+             (nacc (if (inpd/inventry-baseline-valid e)
+                     (put acc (att-ep-key (inpd/inventry-attachment e) (inpd/inventry-attach-epoch e))
+                          (snapshot-held-map (inpd/inventry-mods e) (inpd/inventry-keys e) (inpd/inventry-btns e)))
+                     acc)))
+        (inv-to-held (cdr inv) nacc))))
+
   ;; Execute kernel-initiated seq_epoch reset on real os_hal_inputd: resets watermark to 0, populates
-  ;; att-unknown from InvEntry.baseline_valid, and intersects auth with real (att-id, att-epoch) pairs.
+  ;; att-unknown & att-held from InvEntry baselines, and intersects auth with real (att-id, att-epoch) pairs.
   (def os-ui-hw-input-seq-reset ((b UiHwInputBridge) (req-id i64) (new-ep i64) (cut-us i64))
     -> (res/Result UiHwInputBridge str)
     (let* ((st0 (uihwinputbridge-inputd b))
@@ -774,12 +1073,14 @@
             (let* ((pairs (eps-to-pairs (uihwinputbridge-att-epochs b) (map-keys (uihwinputbridge-att-epochs b)) nil))
                    (kept (inpd/inputd-router-intersect-auth pairs inv))
                    (nauth (rebuild-auth-eps kept (uihwinputbridge-att-auth b) (map)))
-                   (nunk (inv-to-unknown inv (map))))
+                   (nunk (inv-to-unknown inv (map)))
+                   (nheld (inv-to-held inv (map))))
               (res/Ok (make-uihwinputbridge
                         (uihwinputbridge-boot-id b) (inpd/inputdres-state r2) new-ep 3 0 (map) nunk nauth
                         (uihwinputbridge-att-epochs b) (uihwinputbridge-sak-table b) (uihwinputbridge-sak-hwm b)
                         (uihwinputbridge-lock-state b) (uihwinputbridge-fence-gen b)
-                        (uihwinputbridge-last-lock-trans-us b) cut-us (list cut-us)))))))))
+                        (uihwinputbridge-last-lock-trans-us b) cut-us
+                        (list (make-uihwhistentry cut-us cut-us 0 0 0 0 0 0 nil)) 0 nheld (uihwinputbridge-dropped-count b)))))))))
 
   ;; Compact helper updating UiHwInputBridge SAK table & HWM while preserving all other fields.
   (def- upd-ibr-sak ((b UiHwInputBridge) (st (map str UiHwSakEntry)) (hwm (map str i64))) -> UiHwInputBridge
@@ -787,7 +1088,8 @@
       (uihwinputbridge-expected-in-seq b) (uihwinputbridge-watermark-us b) (uihwinputbridge-seen-loss-req-gen b)
       (uihwinputbridge-att-unknown b) (uihwinputbridge-att-auth b) (uihwinputbridge-att-epochs b) st hwm
       (uihwinputbridge-lock-state b) (uihwinputbridge-fence-gen b) (uihwinputbridge-last-lock-trans-us b)
-      (uihwinputbridge-last-loss-us b) (uihwinputbridge-event-lo-hist b)))
+      (uihwinputbridge-last-loss-us b) (uihwinputbridge-event-lo-hist b)
+      (uihwinputbridge-hist-trunc-floor-us b) (uihwinputbridge-att-held b) (uihwinputbridge-dropped-count b)))
 
   ;; Handle one authenticated SAK copy: mismatch checked BEFORE auth_at_obs on PENDING/UNCLAIMED; terminal
   ;; NOOP/SHOW-LOCK cannot escalate; UNCLAIMED + matching signal arms PENDING; one-shot ALREADY-CLAIMED.
@@ -852,12 +1154,19 @@
               (make-uihwinputstep (upd-ibr-sak b (put (uihwinputbridge-sak-table b) pkey ne) (uihwinputbridge-sak-hwm b)) t "" nil (HW-SAK-LOCK)))
             (make-uihwinputstep b nil "ERR_AGAIN" nil (uihwsakentry-state e)))))))
 
-  ;; Reclaim a terminal SAK entry and advance per-(att, att_epoch) sak-hwm monotonically (max(hwm, sak-seq)).
-  (def os-ui-hw-sak-reclaim ((b UiHwInputBridge) (att i64) (att-ep i64) (sak-seq i64)) -> UiHwInputBridge
-    (let* ((akey (att-ep-key att att-ep)) (pkey (cat akey ":" (str sak-seq)))
-           (hwm (if (has (uihwinputbridge-sak-hwm b) akey) (get (uihwinputbridge-sak-hwm b) akey) 0))
-           (nhwm (if (fx> sak-seq hwm) sak-seq hwm)))
-      (upd-ibr-sak b (del (uihwinputbridge-sak-table b) pkey) (put (uihwinputbridge-sak-hwm b) akey nhwm))))
+  ;; Reclaim a terminal SAK entry (refuses missing, PENDING, or UNCLAIMED) and advance sak-hwm monotonically.
+  (def os-ui-hw-sak-reclaim ((b UiHwInputBridge) (att i64) (att-ep i64) (sak-seq i64))
+    -> (res/Result UiHwInputBridge str)
+    (let* ((akey (att-ep-key att att-ep)) (pkey (cat akey ":" (str sak-seq))))
+      (if (not (has (uihwinputbridge-sak-table b) pkey))
+        (res/Err "ERR_STALE: unknown SAK entry")
+        (let ((st (uihwsakentry-state (get (uihwinputbridge-sak-table b) pkey))))
+          (if (or (fx= st (HW-SAK-PENDING)) (fx= st (HW-SAK-UNCLAIMED)))
+            (res/Err "ERR_STATE: cannot reclaim non-terminal SAK entry")
+            (let* ((hwm (if (has (uihwinputbridge-sak-hwm b) akey) (get (uihwinputbridge-sak-hwm b) akey) 0))
+                   (nhwm (if (fx> sak-seq hwm) sak-seq hwm)))
+              (res/Ok (upd-ibr-sak b (del (uihwinputbridge-sak-table b) pkey)
+                                   (put (uihwinputbridge-sak-hwm b) akey nhwm)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. P6 Hardware Sensor (AOSCP1 Seqlock) & Speaker Flush Bridge
