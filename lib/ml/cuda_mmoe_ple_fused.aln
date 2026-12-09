@@ -96,7 +96,7 @@
 
   ;; True when a * b is non-negative and fits in unsigned 32-bit element index math (< 2^32).
   (def mmoe-ple-index-ok-p ((a i64) (b i64)) -> bool
-    (and (fx>= a 0) (fx>= b 0) (fx< (fx* a b) 4294967296)))
+    (and (fx>= a 0) (fx>= b 0) (or (fx= a 0) (fx<= b (fx/ 4294967295 a)))))
 
   ;; Per-task gated expert count E_k = E_s + E_t.
   (def mmoe-ple-e-k ((c MmoePleCfg)) -> i64
@@ -120,28 +120,35 @@
            (tw (mmoeplecfg-tw c))
            (tt (mmoeplecfg-n-task c))
            (es (mmoeplecfg-n-shared c))
-           (et (mmoeplecfg-n-task-exp c))
-           (ek (fx+ es et))
-           (etot (fx+ es (fx* tt et)))
-           (vw (dt-vec-w dt))
-           (d-gy (if (fx= (fxmod dd vw) 0) (ceil-div dd (fx* 256 vw)) (ceil-div dd 256))))
+           (et (mmoeplecfg-n-task-exp c)))
       (and (mmoe-ple-dt-ok-p dt) (mmoe-ple-loss-ok-p lk)
-           (fx>= bb 1) (fx>= id 1) (fx>= dd 1) (fx>= tw 1)
+           (fx>= bb 1) (fx<= bb 2147483647)
+           (fx>= id 1) (fx<= id 2147483647)
+           (fx>= dd 1) (fx<= dd 2147483647)
+           (fx>= tw 1) (fx<= tw 2147483647)
            (fx>= tt 1) (fx<= tt 16)
-           (fx>= es 1) (fx>= et 0) (fx>= ek 1) (fx<= ek 32)
-           (fx<= d-gy 65535)
-           (mmoe-ple-index-ok-p bb id)
-           (mmoe-ple-index-ok-p bb etot)
-           (fx<= (fx* bb etot) 2147483647)
-           (mmoe-ple-index-ok-p (fx* bb etot) dd)
-           (mmoe-ple-index-ok-p (fx* etot dd) id)
-           (mmoe-ple-index-ok-p bb tt)
-           (fx<= (fx* bb tt) 2147483647)
-           (mmoe-ple-index-ok-p (fx* bb tt) ek)
-           (mmoe-ple-index-ok-p (fx* tt ek) id)
-           (mmoe-ple-index-ok-p (fx* tt bb) dd)
-           (mmoe-ple-index-ok-p (fx* tt bb) tw)
-           (mmoe-ple-index-ok-p (fx* tt tw) dd))))
+           (fx>= es 1) (fx<= es 32)
+           (fx>= et 0) (fx<= et 32)
+           (let* ((ek (fx+ es et))
+                  (etot (fx+ es (fx* tt et)))
+                  (vw (dt-vec-w dt))
+                  (d-gy (if (fx= (fxmod dd vw) 0) (ceil-div dd (fx* 256 vw)) (ceil-div dd 256))))
+             (and (fx>= ek 1) (fx<= ek 32)
+                  (fx<= d-gy 65535)
+                  (mmoe-ple-index-ok-p bb id)
+                  (mmoe-ple-index-ok-p bb etot)
+                  (fx<= (fx* bb etot) 2147483647)
+                  (mmoe-ple-index-ok-p etot dd)
+                  (fx<= (fx* etot dd) 2147483647)
+                  (mmoe-ple-index-ok-p (fx* bb etot) dd)
+                  (mmoe-ple-index-ok-p (fx* etot dd) id)
+                  (mmoe-ple-index-ok-p bb tt)
+                  (fx<= (fx* bb tt) 2147483647)
+                  (mmoe-ple-index-ok-p (fx* bb tt) ek)
+                  (mmoe-ple-index-ok-p (fx* tt ek) id)
+                  (mmoe-ple-index-ok-p (fx* tt bb) dd)
+                  (mmoe-ple-index-ok-p (fx* tt bb) tw)
+                  (mmoe-ple-index-ok-p (fx* tt tw) dd))))))
 
   ;; Fails closed on an invalid MmoePleCfg.
   (def- check-cfg! ((who str) (c MmoePleCfg)) -> bool
@@ -536,6 +543,7 @@
            ;; %rd1=partials, %rd2=loss_out; %r80=N
            (needs (list '("%rd20" "%r80") '("%rd21" "1")))
            (extra (list '("setp.eq.u32 %p29, %r80, 0")
+                        '("setp.gt.u32 %p29, %r80, 4294967040")
                         '("mov.u32 %r91, %nctaid.x" "setp.ne.u32 %p29, %r91, 1")
                         '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, 1")
                         (ptr-align-chk "%rd1" 3)
@@ -783,6 +791,7 @@
                         '("%rd23" "%r80" "%r82" "%r85")))
            (extra (list '("setp.eq.u32 %p29, %r80, 0")
                         '("setp.eq.u32 %p29, %r81, 0")
+                        '("setp.gt.u32 %p29, %r81, 4294967040")
                         '("setp.eq.u32 %p29, %r82, 0")
                         '("setp.gt.u32 %p29, %r82, 16")
                         '("setp.eq.u32 %p29, %r83, 0")
@@ -1337,8 +1346,11 @@
                  (let* ((kids (cdr kr))
                         (plan (funcall build-fn c kids refs))
                         (pr (funcall create-fn n-in (mmoepleplan-out-regs plan) (mmoepleplan-lines plan))))
-                   (if (eq (car pr) 'err) pr
-                     (cons 'ok (make-mmoeplehandle (cdr pr) plan kids)))))))))))
+                   (cond
+                     ((eq (car pr) 'err) pr)
+                     ((not (fx> (cdr pr) 0))
+                      (cons 'err (cat who ": non-positive plan id")))
+                     (t (cons 'ok (make-mmoeplehandle (cdr pr) plan kids))))))))))))
 
   ;; Compiles a live CUDA-Graph-capturable MMoE / PLE inference plan via caller-supplied callbacks.
   (def (mmoe-ple-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
