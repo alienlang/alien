@@ -199,6 +199,54 @@
        (check "ml_bridge valid top-1 returns id 20"
          (match r-ok ((res/Ok xs) (and (= (len xs) 1) (= (car (car xs)) 20))) (_ nil)) (show r-ok)))))
 
+;; Verify dw-ann-topk-filtered skips rows where either id-col or emb-col is NULL (SOL-14).
+(def- check-ml-bridge-nulls () -> i64 !io
+  (let* ((sc (match (s/dw-make-schema "emb_null"
+                      (s/dw-pvec-from-list
+                        (list (s/make-dwcoldef "id" (s/DwI64) t)
+                              (s/make-dwcoldef "emb" (s/DwFixedF32 2) t)))
+                      (pvec-empty))
+               ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+         (id-bm (i64-vec-from-list (list 14)))
+         (emb-bm (i64-vec-from-list (list 13)))
+         (ch (c/make-dwchunk 4
+               (s/dw-pvec-from-list
+                 (list (c/ChunkI64 (i64-vec-from-list (list 999 10 20 30)) id-bm)
+                       (c/ChunkFixedF32 2
+                         (f32-vec-from-list (list 100.0 100.0 200.0 200.0 0.0 2.0 1.0 1.0)) emb-bm)))))
+         (st (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc (pvec-push (pvec-empty) ch) 0))
+         (tbl (c/dw-table-from-stripes sc (pvec-push (pvec-empty) st)))
+         (q (f32-vec-from-list (list 0.0 1.0)))
+         (r (mlb/dw-ann-topk-filtered tbl 0 1 q nil 10)))
+    (check "ml_bridge skips NULL id and NULL embedding rows"
+      (match r
+        ((res/Ok xs)
+         (and (= (len xs) 2)
+              (= (car (car xs)) 20)
+              (f64= (cdr (car xs)) 2.0)
+              (= (car (car (cdr xs))) 30)
+              (f64= (cdr (car (cdr xs))) 1.0)))
+        (_ nil))
+      (show r))))
+
+;; Verify dw-gpu-ht-build fmix32 matches dw_gpu_hash_join_agg_f64 kernel probe on CPU runtime (OPUS-1/SOL-1).
+(def- check-gpu-hash-join-parity (gctx) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((bkeys (i32-vec-from-list (list 2 100 200 2 -5 42)))
+         (bmult (f64-vec-from-list (list 1.5 2.0 3.0 0.5 4.0 10.0)))
+         (ht-res (ge/dw-gpu-ht-build bkeys bmult 16)))
+    (match ht-res
+      ((res/Err e) (check "gpu-ht-build cap 16" nil (s/dw-err-msg e)))
+      ((res/Ok pr)
+       (let* ((hk-col (match (ge/dw-gpu-upload-i32 gctx (car pr)) ((res/Ok c) c) ((res/Err e) (error (s/dw-err-msg e)))))
+              (hm-col (match (ge/dw-gpu-upload-f64 gctx (cdr pr)) ((res/Ok c) c) ((res/Err e) (error (s/dw-err-msg e)))))
+              (fk-col (col-i32 gctx (list 2 100 999 -5 42 -1 200 2)))
+              (ep-col (col-f64 gctx (list 10.0 20.0 50.0 10.0 5.0 100.0 10.0 10.0)))
+              (dc-col (col-f64 gctx (list 0.1 0.0 0.0 0.5 0.0 0.0 0.2 0.0)))
+              (jr (ge/dw-gpu-hash-join-agg-exec gctx fk-col ep-col dc-col hk-col hm-col 8)))
+         (check "gpu hash-join fmix32 build/probe parity = 172.0"
+           (match jr ((res/Ok v) (and (f64> (f64- v 172.0) -1.0e-9) (f64< (f64- v 172.0) 1.0e-9))) (_ nil))
+           (show jr)))))))
+
 ;; Smoke/contract tests for dw.gpu_ml_bridge and dw.gpu_multi on CPU runtime (NEON-M6).
 (def- check-gpu-ml-and-multi (gctx) -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((ml-res (gml/dw-gpu-ml-open gctx))
@@ -257,6 +305,8 @@
                    (check-dtype-rejects ectx vals keys codes lut)
                    (check-neg-out-cnt gctx)
                    (check-ml-bridge-validation)
+                   (check-ml-bridge-nulls)
+                   (check-gpu-hash-join-parity gctx)
                    (check-gpu-ml-and-multi gctx)))
          (_c (ge/dw-gpu-close gctx)))
     (if (= fails 0)
