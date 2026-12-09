@@ -4461,7 +4461,16 @@ def xa_air_rt_w2s_jit_helpers_part_03():
                     [
                         sym("if"),
                         [sym("and"), [sym(">"), sym("m"), 0], [sym("u<="), sym("m"), -4096]],
-                        [sym("ret"), sym("m")]
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym("u<="), sym("m"), 1515870975],
+                                [sym("u>"), [sym("+"), sym("m"), 33554432], 1515870720]
+                            ],
+                            [sym("sys-void"), sym("munmap"), sym("m"), 33554432],
+                            [sym("ret"), sym("m")]
+                        ]
                     ]
                 ]
             ],

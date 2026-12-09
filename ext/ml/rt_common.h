@@ -556,6 +556,7 @@ typedef struct {
     /* Optional CUDA Graph driver symbols */
     CUresult (*cuStreamBeginCapture_v2)(CUstream, CUstreamCaptureMode);
     CUresult (*cuStreamEndCapture)(CUstream, CUgraph *);
+    CUresult (*cuStreamIsCapturing)(CUstream, int *);
     CUresult (*cuGraphInstantiateWithFlags)(CUgraphExec *, CUgraph, unsigned long long);
     CUresult (*cuGraphLaunch)(CUgraphExec, CUstream);
     CUresult (*cuGraphExecDestroy)(CUgraphExec);
@@ -740,6 +741,9 @@ typedef struct {
     /* Native W8A8 SmoothQuant INT8 Tensor Core state (rt_cuda_w8a8.h): opaque ctx + teardown hook */
     void *w8a8;
     void (*w8a8_teardown)(void *st);
+    /* Generic INT8 W8A16 / W8A8 quantized matmul state (rt_quant_matmul.h): opaque ctx + teardown hook */
+    void *qm_state;
+    void (*qm_teardown)(void *st);
     /* Hardware 2:4 structured sparse tensor core engine (rt_cuda_sparse24.h) */
     void *sparse24;
     void (*sparse24_teardown)(void *st);
@@ -1281,12 +1285,38 @@ typedef bool (*RtDistSyncCommFn)(RtState *st, bool abort_on_timeout, bool only_w
                                  char *errcode, char *errbuf, size_t errsz);
 RT_MAYBE_UNUSED static RtDistSyncCommFn g_rt_dist_sync_comm_fn = NULL;
 
+/* Queries active CUDA stream capture state: 0 = not capturing, 1 = capturing, -1 = driver query fault.
+ * Maps CUDA_ERROR_STREAM_CAPTURE_IMPLICIT (906) to capturing (1) so legacy stream 0 is not poisoned. */
+static inline int rt_cuda_capture_state(const RtState *st) {
+    if (!st || !st->is_cuda) return 0;
+    if (st->cu.is_capturing) return 1;
+    if (st->cu.cuStreamIsCapturing) {
+        int cap_status = 0;
+        CUresult cr = st->cu.cuStreamIsCapturing(st->cu.stream, &cap_status);
+        if (cr == (CUresult)906) return 1; /* CUDA_ERROR_STREAM_CAPTURE_IMPLICIT */
+        if (cr != CUDA_SUCCESS) return -1;
+        if (cap_status != 0) return 1;
+    }
+    return 0;
+}
+
+/* Returns true iff st's active CUDA stream is confirmed capturing (runtime-owned OR caller-owned). */
+static inline bool rt_cuda_any_capturing(const RtState *st) {
+    return rt_cuda_capture_state(st) > 0;
+}
+
 /* A failed synchronization may leave queued writes or a faulted CUDA context.
  * Do not let a later RPC continue using those allocations. */
 static inline CUresult rt_cuda_sync(RtState *st) {
     /* Synchronizing a capturing stream is illegal and would invalidate the capture: report
-     * it as a recoverable error (the failing RPC aborts the capture) instead of poisoning. */
-    if (st->cu.is_capturing) return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
+     * it as a recoverable error (the failing RPC aborts the capture) instead of poisoning.
+     * A sticky asynchronous CUDA fault reported by cuStreamIsCapturing MUST poison the session. */
+    int cap_st = rt_cuda_capture_state(st);
+    if (cap_st > 0) return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
+    if (cap_st < 0) {
+        st->poisoned = true;
+        return (CUresult)999; /* CUDA_ERROR_UNKNOWN */
+    }
     /* Only drain per-PG NCCL comm streams that st->cu.stream actually depends on (via
      * DIST_COMM_WAIT or sync-op ordering). Unrelated tensor downloads/ops skip this
      * completely so they never block on or abort healthy in-flight collectives. */

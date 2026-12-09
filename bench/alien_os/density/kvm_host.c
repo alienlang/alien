@@ -5,6 +5,9 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <linux/kvm.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -140,9 +143,131 @@ static void guest_init(struct guest *g) {
     g->vcpu = -1;
 }
 
+struct k4_watchdog {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t thread;
+    pthread_t main_thread;
+    struct kvm_run *run;
+    uint64_t timeout_sec;
+    bool started;
+    bool stop;
+    atomic_int timed_out;
+};
+
+static struct k4_watchdog g_wd = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .run = NULL,
+    .timeout_sec = 0u,
+    .started = false,
+    .stop = false,
+    .timed_out = 0,
+};
+
+static void k4_on_kick(int sig) { (void)sig; }
+
+static void *k4_watchdog_main(void *arg) {
+    (void)arg;
+    struct timespec dl;
+    clock_gettime(CLOCK_MONOTONIC, &dl);
+    dl.tv_sec += (time_t)g_wd.timeout_sec;
+    pthread_mutex_lock(&g_wd.mu);
+    while (!g_wd.stop) {
+        int rc = pthread_cond_timedwait(&g_wd.cv, &g_wd.mu, &dl);
+        if (rc == ETIMEDOUT) {
+            atomic_store_explicit(&g_wd.timed_out, 1, memory_order_release);
+            if (g_wd.run)
+                __atomic_store_n(&g_wd.run->immediate_exit, 1, __ATOMIC_RELEASE);
+            pthread_kill(g_wd.main_thread, SIGUSR1);
+            struct timespec grace;
+            clock_gettime(CLOCK_MONOTONIC, &grace);
+            grace.tv_sec += 1;
+            while (!g_wd.stop) {
+                if (pthread_cond_timedwait(&g_wd.cv, &g_wd.mu, &grace) == ETIMEDOUT) {
+                    static const char msg[] = "kvm_host: guest run timed out\n";
+                    ssize_t ignored = write(STDERR_FILENO, msg, sizeof(msg) - 1u);
+                    (void)ignored;
+                    _exit(124);
+                }
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_wd.mu);
+    return NULL;
+}
+
+static void k4_watchdog_start(uint64_t secs) {
+    if (secs == 0u)
+        return;
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) != 0 ||
+        pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) != 0 ||
+        pthread_cond_init(&g_wd.cv, &attr) != 0) {
+        fprintf(stderr, "kvm_host: cannot initialize watchdog condvar\n");
+        exit(EXIT_FAILURE);
+    }
+    pthread_condattr_destroy(&attr);
+    g_wd.main_thread = pthread_self();
+    g_wd.timeout_sec = secs;
+    g_wd.stop = false;
+    atomic_store(&g_wd.timed_out, 0);
+    if (pthread_create(&g_wd.thread, NULL, k4_watchdog_main, NULL) != 0) {
+        fprintf(stderr, "kvm_host: cannot start watchdog thread\n");
+        exit(EXIT_FAILURE);
+    }
+    g_wd.started = true;
+}
+
+static void k4_watchdog_stop(void) {
+    if (!g_wd.started || pthread_equal(pthread_self(), g_wd.thread))
+        return;
+    pthread_mutex_lock(&g_wd.mu);
+    g_wd.stop = true;
+    g_wd.run = NULL;
+    pthread_cond_broadcast(&g_wd.cv);
+    pthread_mutex_unlock(&g_wd.mu);
+    pthread_join(g_wd.thread, NULL);
+    pthread_cond_destroy(&g_wd.cv);
+    g_wd.started = false;
+}
+
+static void k4_set_vcpu_sigmask(int vcpu_fd) {
+    sigset_t kicks, cur;
+    sigemptyset(&kicks);
+    sigaddset(&kicks, SIGUSR1);
+    int mask_err = pthread_sigmask(SIG_SETMASK, NULL, &cur);
+    if (mask_err != 0) {
+        fprintf(stderr, "kvm_host: pthread_sigmask query: %s\n", strerror(mask_err));
+        exit(EXIT_FAILURE);
+    }
+    sigdelset(&cur, SIGUSR1);
+    _Static_assert(sizeof(sigset_t) >= 8, "sigset_t >= 8 bytes");
+    union {
+        struct kvm_signal_mask sm;
+        uint8_t raw[sizeof(struct kvm_signal_mask) + 8];
+    } smbuf;
+    memset(&smbuf, 0, sizeof(smbuf));
+    smbuf.sm.len = 8;
+    memcpy(smbuf.sm.sigset, &cur, 8);
+    if (ioctl(vcpu_fd, KVM_SET_SIGNAL_MASK, &smbuf.sm) != 0) {
+        fprintf(stderr, "kvm_host: KVM_SET_SIGNAL_MASK failed (%s); falling back to SIG_UNBLOCK\n",
+                strerror(errno));
+        mask_err = pthread_sigmask(SIG_UNBLOCK, &kicks, NULL);
+        if (mask_err != 0) {
+            fprintf(stderr, "kvm_host: pthread_sigmask SIG_UNBLOCK: %s\n", strerror(mask_err));
+            exit(EXIT_FAILURE);
+        }
+    }
+}
+
 static void guest_close(struct guest *g) {
     if (!g)
         return;
+    pthread_mutex_lock(&g_wd.mu);
+    if (g_wd.run == g->run)
+        g_wd.run = NULL;
+    pthread_mutex_unlock(&g_wd.mu);
     if (g->run != NULL && g->run != MAP_FAILED && g->run_size > 0) {
         munmap(g->run, g->run_size);
         g->run = NULL;
@@ -977,7 +1102,7 @@ static void guest_long_mode(struct guest *g) {
 
 static bool is_no_kvm_open_errno(int err) {
     return err == ENOENT || err == ENODEV || err == ENXIO ||
-           err == EACCES || err == EPERM || err == ENOTDIR;
+           err == EACCES || err == EPERM || err == EISDIR || err == ENOTDIR;
 }
 
 static bool is_no_kvm_vm_errno(int err) {
@@ -1000,7 +1125,7 @@ static void guest_open(struct guest *g, const struct k4_opts *opts) {
         exit(EXIT_FAILURE);
     }
 
-    g->kvm = open(opts->kvm_dev, O_RDWR | O_CLOEXEC);
+    g->kvm = open(opts->kvm_dev, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
     if (g->kvm == -1) {
         const int err = errno;
         if (is_no_kvm_open_errno(err)) {
@@ -1010,6 +1135,12 @@ static void guest_open(struct guest *g, const struct k4_opts *opts) {
         }
         errno = err;
         sys_fatal(g, "open /dev/kvm");
+    }
+    struct stat kst;
+    if (fstat(g->kvm, &kst) != 0 || !S_ISCHR(kst.st_mode)) {
+        if (opts->mode == K4_PROBE && !opts->custom_kvm_dev)
+            probe_skip(g, "KVM device is not a character device");
+        no_kvm_exit(g, "KVM device is not a character device", 0);
     }
     int api = ioctl(g->kvm, KVM_GET_API_VERSION, 0);
     if (api == -1) {
@@ -1055,6 +1186,12 @@ static void guest_open(struct guest *g, const struct k4_opts *opts) {
         g->run = NULL;
         sys_fatal(g, "mmap kvm_run");
     }
+    k4_set_vcpu_sigmask(g->vcpu);
+    pthread_mutex_lock(&g_wd.mu);
+    g_wd.run = g->run;
+    if (atomic_load_explicit(&g_wd.timed_out, memory_order_acquire))
+        __atomic_store_n(&g->run->immediate_exit, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_wd.mu);
 
     guest_cpuid(g, opts);
     guest_long_mode(g);
@@ -1119,10 +1256,27 @@ static _Noreturn void guest_fatal(struct guest *g, const char *what) {
 
 static void guest_run(struct guest *g, uint64_t mode, unsigned char expected,
                       uint64_t *stop_ns) {
+    sigset_t kicks;
+    sigemptyset(&kicks);
+    sigaddset(&kicks, SIGUSR1);
     for (;;) {
+        if (atomic_load_explicit(&g_wd.timed_out, memory_order_acquire)) {
+            fprintf(stderr, "kvm_host: guest run timed out\n");
+            guest_close(g);
+            exit(124);
+        }
         int rc;
         do {
             rc = ioctl(g->vcpu, KVM_RUN, 0);
+            if (rc == -1 && errno == EINTR) {
+                struct timespec zero = {0, 0};
+                (void)sigtimedwait(&kicks, NULL, &zero);
+                if (atomic_load_explicit(&g_wd.timed_out, memory_order_acquire)) {
+                    fprintf(stderr, "kvm_host: guest run timed out\n");
+                    guest_close(g);
+                    exit(124);
+                }
+            }
         } while (rc == -1 && errno == EINTR);
         if (rc == -1)
             sys_fatal(g, "KVM_RUN");
@@ -1572,8 +1726,25 @@ static void parse_args(int argc, char **argv, struct k4_opts *opts) {
 int main(int argc, char **argv) {
     struct k4_opts opts;
     parse_args(argc, argv, &opts);
-    if (opts.timeout_sec > 0u)
-        alarm((unsigned int)opts.timeout_sec);
+    struct sigaction sa_kick;
+    memset(&sa_kick, 0, sizeof(sa_kick));
+    sa_kick.sa_handler = k4_on_kick;
+    if (sigaction(SIGUSR1, &sa_kick, NULL) != 0) {
+        fprintf(stderr, "kvm_host: sigaction SIGUSR1: %s\n", strerror(errno));
+        return EXIT_FAILURE;
+    }
+    sigset_t kicks;
+    sigemptyset(&kicks);
+    sigaddset(&kicks, SIGUSR1);
+    if (pthread_sigmask(SIG_BLOCK, &kicks, NULL) != 0) {
+        fprintf(stderr, "kvm_host: pthread_sigmask SIGUSR1 failed\n");
+        return EXIT_FAILURE;
+    }
+    if (atexit(k4_watchdog_stop) != 0) {
+        fprintf(stderr, "kvm_host: atexit failed\n");
+        return EXIT_FAILURE;
+    }
+    k4_watchdog_start(opts.timeout_sec);
 
     struct guest g;
     guest_init(&g);
