@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 133 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 157 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -328,39 +328,110 @@ def xcb_addr_check(c: XaiCfgMap, st, b: int, ix: int, idx: int) -> XaiCfgMap:
         return c1
 
 # Abstract value loaded with width w bytes from taint s and range flag fx (signed-p: sign-extending load); raw-p
-# means the bytes come from raw data or header words, never from a stored pointer.
+# means the bytes come from raw data or header words, never from a stored pointer. Any other load may carry a
+# pointer's bytes back (a 16- or 32-byte load in a vector lane, or a sub-word load whose halves reassemble a pointer
+# to public data that xor with another pointer would re-attribute), so it is unattributed.
 def xcb_loaded_av(s, fx, w: int, signed_p: bool, raw_p: bool):
+    rs = (None if al_truthy(raw_p) else xct_unk_rs())
     if al_num_eq(w, 8):
-        return xct_mk(s, 0, 0, None, fx, (None if al_truthy(raw_p) else xct_unk_rs()), None)
+        return xct_mk(s, 0, 0, None, fx, rs, None)
+    elif (w > 8):
+        return xct_mk(s, 0, 0, None, None, rs, None)
     elif al_truthy(signed_p):
-        return xct_mk(s, 0, 0, None, True, None, None)
+        return xct_mk(s, 0, 0, None, True, rs, None)
     else:
-        return xct_zext(xct_mk(s, 0, 0, None, None, None, None), al_wrap((w * 8)))
+        return xct_zext(xct_mk(s, 0, 0, None, None, rs, None), al_wrap((w * 8)))
 
-# Narrow a stack slot value to a w-byte zero-extending load.
+# Narrow a stack or thread-context slot value to a w-byte load (signed-p: sign-extending). The low bytes of a
+# pointer keep its region set (xct-mem-rs), so a pointer reassembled from partial loads still reaches its regions.
 def xcb_narrow(v, w: int, signed_p: bool):
-    if al_num_eq(w, 8):
+    if (w >= 8):
         return v
     elif al_truthy(signed_p):
-        return xct_mk(xct_s(v), 0, 0, None, True, None, None)
+        return xct_mk(xct_s(v), 0, 0, None, True, xct_mem_rs(v), None)
     else:
-        return xct_zext(v, al_wrap((w * 8)))
+        return xct_zext(xct_with_rs(v, xct_mem_rs(v), None), al_wrap((w * 8)))
 
-# Load w bytes from [b + ix*scale + disp] (ix = -1 for none): (values c av).
+# Width- and alignment-aware TCB load: (values c av). A load outside the 128 KiB block fails closed, and so does any
+# load that overlaps the self-pointer word [0, 8) but the exact word, which reads the TCB address (xcb-tc-self-av).
+# Otherwise an aligned access within one word narrows the path-tracked slot (or its "gs" fallback, xcb-tc-path-load)
+# and any other access joins every overlapped aligned slot (xct-tc-load-span) and narrows a sub-word result; both
+# join the "tcb" region taint.
+def xcb_tc_load_w(c: XaiCfgMap, st, off: int, w: int, signed_p: bool, where: str):
+    if (not al_truthy(xct_tc_in_block_p(off, w))):
+        return (xct_viol(c, (where + ": thread-context load outside the 128 KiB block (fail closed)")), xcb_narrow(xct_top(), w, signed_p))
+    elif (al_num_eq(off, 0) and al_num_eq(w, 8)):
+        return xcb_tc_self_av(c, st, where)
+    elif al_truthy(xct_tc_self_overlap_p(off, w)):
+        return (xct_viol(
+            c,
+            (where + ": partial or unaligned load of the TCB self-pointer word [0, 8) (fail closed)")
+        ), xcb_narrow(xct_top(), w, signed_p))
+    elif (al_num_eq((off & 7), 0) and (w <= 8)):
+        c1, v0 = xcb_tc_path_load(c, st, off, where)
+        return (c1, xcb_narrow(xca_tc_region_join(c1, v0), w, signed_p))
+    else:
+        c1, v0 = xct_tc_load_span(c, off, w, where)
+        v1 = xca_tc_region_join(c1, v0)
+        return (c1, (xcb_narrow(v1, w, signed_p) if (w < 8) else v1))
+
+# The TCB address read from the self-pointer word [0, 8) (`mov r, gs:[0]`, or any exact load of the word through a
+# TCB pointer on either ISA): (values c av), the TCB pointer while this path still holds "tcself" (the entry state
+# seeds it; a store that may overwrite the word drops it, also in a callee whose exit state comes back), else a
+# violation and top. A sticky secret unattributed store ("unkst") joins the "tcb" region taint, as for every TCB read.
+def xcb_tc_self_av(c: XaiCfgMap, st, where: str):
+    sv = (al_at(st, 0)).get("tcself")
+    if ((sv is None) or al_truthy(xct_top_like_p(sv))):
+        return (xct_viol(
+            c,
+            (where + ": TCB self-pointer word [0, 8) read after a store that may have overwritten it (fail closed)")
+        ), xct_top())
+    else:
+        return (c, (xca_tc_region_join(c, xca_tc_av()) if al_truthy(c.get("unkst")) else xca_tc_av()))
+
+# Load w bytes from [b + ix*scale + disp] (ix = -1 for none): (values c av). A frame address in either register is a
+# stack access (an indexed one is top), and the regions an index register may point into join the base's
+# (xcb-access-base), so a pointer difference in ix cannot read another region's data as the base's. A load through a
+# TCB pointer at an unknown offset (indexed, or a computed base) may read any word, inside the block or not (a
+# secret stack slot, the self-pointer word, a partial word), so it is fail-closed top and never reads "tcb".
 def xcb_load(c: XaiCfgMap, st, b: int, ix: int, disp: int, w: int, signed_p: bool, idx: int):
     c1 = xcb_addr_check(c, st, b, ix, idx)
     base = xcb_reg(st, b)
+    ixv = (xcb_reg(st, ix) if (ix >= 0) else None)
     so = xct_so(base)
+    tc_p = al_or(xca_tc_p(base), lambda: (xca_tc_p(ixv) if (ix >= 0) else None))
+    tco = (xca_tc_off(base, disp) if (al_truthy(tc_p) and (ix < 0)) else None)
     if ((not (so is None)) and (ix < 0)):
         return (c1, xcb_stack_load(st, al_wrap((so + disp)), w, signed_p))
-    elif (not (so is None)):
+    elif ((not (so is None)) or ((ix >= 0) and (not (xct_so(ixv) is None)))):
         return (c1, xct_top())
+    elif (not (tco is None)):
+        return xcb_tc_load_w(c1, st, tco, w, signed_p, xcb_where(c, idx))
+    elif al_truthy(tc_p):
+        return (c1, (xcb_narrow(xct_top(), w, signed_p) if (w < 8) else xct_top()))
     else:
-        orel = xct_orel_w(xct_objrel(base, disp, al_bool((ix >= 0)), xcb_idx_nn_p(st, ix)), w)
-        s, fx = xct_rg_read_word(c1, xct_base_ids(base), orel, (w if (ix < 0) else 0))
-        v = xcb_loaded_av(s, fx, w, signed_p, xcb_raw_regions_p(c1, base))
-        fv = (xct_fld_load(c1, xct_base_ids(base), orel, w) if (ix < 0) else None)
-        return (c1, (fv if (not (fv is None)) else (xct_meta_av(v, orel) if ((ix < 0) and al_truthy(xct_meta_load_p(c1, base, orel))) else v)))
+        ab = xcb_access_base(base, ixv)
+        orel = xct_orel_w(xct_objrel(ab, disp, al_bool((ix >= 0)), xcb_idx_nn_p(st, ix)), w)
+        s, fx = xct_rg_read_word(c1, xct_base_ids(ab), orel, (w if (ix < 0) else 0))
+        v = xcb_loaded_av(s, fx, w, signed_p, xcb_raw_regions_p(c1, ab))
+        fv = (xct_fld_load(c1, xct_base_ids(ab), orel, w) if (ix < 0) else None)
+        return (c1, (fv if (not (fv is None)) else (xct_meta_av(v, orel) if ((ix < 0) and al_truthy(xct_meta_load_p(c1, ab, orel))) else v)))
+
+# Region-lookup base of an access [b + ix*scale + disp]: the base value itself, or, when the index register may hold a
+# pointer (a pointer difference in ix moves the address into its regions; a rewritten frame address adds "unk"), a
+# copy whose region set also holds the index's and whose object position is unknown.
+def xcb_access_base(base, ixv):
+    if ((ixv is None) or (xct_mem_rs(ixv) is None)):
+        return base
+    else:
+        return xct_with_po(
+            xct_with_rs(
+                base,
+                xct_rs_union((xct_unk_rs() if (xct_rs(base) is None) else xct_rs(base)), xct_mem_rs(ixv)),
+                None
+            ),
+            None
+        )
 
 # The 8-byte aligned stack slot offsets overlapping [off, off + w), in increasing order.
 def xcb_span(off: int, w: int) -> list[Any]:
@@ -374,17 +445,20 @@ def xcb_span_loop(a: int, end: int, acc: list[Any]) -> list[Any]:
         return xcb_span_loop(al_wrap((a + 8)), end, cons(a, acc))
 
 # Value of a w-byte stack load at frame offset off: an aligned load within one slot narrows that slot; any other
-# access joins the taint of every overlapped slot (caller-frame slots read as top).
+# access joins the taint of every overlapped slot (caller-frame slots read as top). An unaligned 8-byte load is
+# unattributed; any other keeps the overlapped slots' region sets (xct-span-rs), so a 16- or 32-byte reload of a
+# spilled pointer to secret data still reaches it once a lane moves back to a general register.
 def xcb_stack_load(st, off: int, w: int, signed_p: bool):
     sp = xcb_span(off, w)
     if (al_num_eq((off & 7), 0) and (w <= 8)):
         return xcb_narrow(xcb_slot(st, off), w, signed_p)
     else:
         s = xav_list_any_p((lambda a: al_bool((not (xct_s(xcb_slot(st, a)) is None)))), sp)
+        rs = xav_list_fold((lambda acc, a: xct_rs_union(acc, xct_mem_rs(xcb_slot(st, a)))), None, sp)
         if al_num_eq(w, 8):
             return xct_mk(s, 0, 0, None, None, xct_unk_rs(), None)
         else:
-            return xcb_narrow(xct_mk(s, 0, 0, None, None, None, None), w, signed_p)
+            return xcb_narrow(xct_mk(s, 0, 0, None, None, xct_span_rs(rs, off), None), w, signed_p)
 
 # True when every region base may point into holds raw bytes/integers (strings, i64 vectors, string buffers).
 def xcb_raw_regions_p(c: XaiCfgMap, base) -> bool:
@@ -409,10 +483,13 @@ def xcb_idx_nn_p(st, ix: int) -> bool:
     )
 
 # Store value v with width w bytes to [b + ix*scale + disp]: (values c st). Stack slots are tracked exactly;
-# heap stores join into every possibly aliased region.
+# heap stores join into every possibly aliased region, the index register's included (xcb-access-base). A store
+# through a TCB pointer at an unknown offset (indexed, or a computed base) may land anywhere, outside the block too (a
+# stack slot, any heap object's field slot), so besides the TCB sink check it is an unattributed store (xcb-unk-store).
 def xcb_store(c: XaiCfgMap, st, b: int, ix: int, disp: int, w: int, v, idx: int):
     c1 = xcb_addr_check(c, st, b, ix, idx)
     base = xcb_reg(st, b)
+    ixv = (xcb_reg(st, ix) if (ix >= 0) else None)
     so = xct_so(base)
     if ((not (so is None)) and (ix < 0)):
         off = al_wrap((so + disp))
@@ -420,46 +497,51 @@ def xcb_store(c: XaiCfgMap, st, b: int, ix: int, disp: int, w: int, v, idx: int)
             return (xct_viol(c1, (xcb_where(c, idx) + ": store into the caller frame (unmodeled, fail closed)")), st)
         else:
             return (c1, xcb_stack_store(st, off, w, v))
-    elif (not (so is None)):
+    elif ((not (so is None)) or ((ix >= 0) and (not (xct_so(ixv) is None)))):
         return (xct_viol(c1, (xcb_where(c, idx) + ": indexed stack store (unmodeled, fail closed)")), st)
     else:
-        ids = xct_base_ids(base)
-        unk = xav_list_any_p((lambda id: al_equal(id, "unk")), ids)
+        tc_p = al_or(xca_tc_p(base), lambda: (xca_tc_p(ixv) if (ix >= 0) else None))
+        tco = (xca_tc_off(base, disp) if (al_truthy(tc_p) and (ix < 0)) else None)
+        c1b = (xcb_tc_store_check(c1, tco, w, v, xcb_where(c, idx)) if al_truthy(tc_p) else c1)
+        ab = xcb_access_base(base, ixv)
+        ids0 = xct_base_ids(ab)
+        unk0 = xav_list_any_p((lambda id: al_equal(id, "unk")), ids0)
+        tcu = ((al_bool((tco is None)) and al_bool((not al_truthy(unk0)))) if al_truthy(tc_p) else None)
+        ids = (cons("unk", ids0) if al_truthy(tcu) else ids0)
         c2 = xct_heap_store(
-            c1,
+            c1b,
             ids,
-            xct_orel_w(xct_objrel(base, disp, al_bool((ix >= 0)), xcb_idx_nn_p(st, ix)), w),
+            xct_orel_w(xct_objrel(ab, disp, al_bool((ix >= 0)), xcb_idx_nn_p(st, ix)), w),
             (w if (ix < 0) else 0),
             v,
-            xct_store_taint(c1, v),
+            xct_store_taint(c1b, v),
             (xct_fx(v) if al_num_eq(w, 8) else None)
         )
-        if al_truthy(unk):
-            return xcb_unk_store(c2, st, v)
+        c3 = (xcb_tc_gs_store(c2, tco, w, v) if (not (tco is None)) else c2)
+        st1 = (xcb_tc_store_path(st, tco, w, v) if al_truthy(tc_p) else st)
+        if (al_truthy(unk0) or al_truthy(tcu)):
+            return xcb_unk_store(c3, st1, v)
         else:
-            return (c2, st)
+            return (c3, st1)
 
 # A store through an unattributed pointer (which may be a stack pointer whose exact offset was lost) may alias
-# any stack slot: join its taint into every tracked slot of this frame, and when it is secret set the sticky
-# "unkst" flag so callers also taint their own frames after every call (the pointer may reach a caller frame).
+# any stack slot or thread-context word: join its taint into every tracked slot of this frame, forget the
+# path-tracked thread-context words (xcb-drop-tc, "tcself" included), and record sticky flags that every caller mirrors
+# after each module call (xcb-after-call), since the pointer may reach a caller frame: "unkwr" for any such store,
+# "unkptr" when it stores a pointer or a stack address, and "unkst" when it is secret.
 def xcb_unk_store(c: XaiCfgMap, st, v):
     s = xct_store_taint(c, v)
-    d = xct_mk(
-        s,
-        0,
-        0,
-        None,
-        None,
-        (xct_unk_rs() if ((not (xct_rs(v) is None)) or (not (xct_so(v) is None))) else None),
-        None
-    )
-    st2 = xcb_taint_slots(st, d)
-    c2 = (
-        map_put(map_put(c, "unkst", True), "sver", al_wrap((al_map_get_or(c, "sver", 0) + 1)))
-        if (al_truthy(s) and (not al_truthy(c.get("unkst"))))
-        else c
-    )
-    return (c2, st2)
+    ptr = (al_bool((not (xct_rs(v) is None))) or al_bool((not (xct_so(v) is None))))
+    d = xct_mk(s, 0, 0, None, None, (xct_unk_rs() if al_truthy(ptr) else None), None)
+    st2 = xcb_drop_tc(xcb_taint_slots(st, d))
+    return (xcb_sticky(xcb_sticky(xcb_sticky(c, "unkwr", True), "unkptr", ptr), "unkst", s), st2)
+
+# Set sticky context flag k when p holds, bumping "sver" the first time so the rounds rerun with it set.
+def xcb_sticky(c: XaiCfgMap, k: str, p) -> XaiCfgMap:
+    if (al_truthy(p) and (not al_truthy(c.get(k)))):
+        return map_put(map_put(c, k, True), "sver", al_wrap((al_map_get_or(c, "sver", 0) + 1)))
+    else:
+        return c
 
 # Join d into every tracked stack slot of st.
 def xcb_taint_slots(st, d):
@@ -470,9 +552,10 @@ def xcb_taint_slots(st, d):
     )
 
 # Store w bytes of v at frame offset off into every overlapped slot: an aligned 8-byte store replaces its slot, a
-# wider store fully covering a slot replaces it with v's taint, and a partial overwrite joins v's taint into it.
+# wider store fully covering a slot replaces it with v's taint and region set (xct-span-rs), and a partial overwrite
+# joins them into it.
 def xcb_stack_store(st, off: int, w: int, v):
-    d = xct_mk(xct_s(v), 0, 0, None, None, xct_rs(v), None)
+    d = xct_mk(xct_s(v), 0, 0, None, None, xct_span_rs(xct_mem_rs(v), off), None)
     if (al_num_eq(w, 8) and al_num_eq((off & 7), 0)):
         return xcb_set_slot(st, off, v)
     else:
@@ -662,7 +745,8 @@ def xcb_step_cmp(c: XaiCfgMap, st, ins, idx: int):
     else:
         return (c, xcb_set_flags(st, s, xcb_logic_src((a if al_truthy(same) else xct_and(a, b)))), 0, None)
 
-# Flag consumers that are constant time: adc/sbb (carry into dst), cmovcc (select), setcc (byte from flags).
+# Flag consumers that are constant time: adc/sbb (carry into dst), cmovcc (select), setcc (byte from flags). adc/sbb
+# and setcc keep their operands' region sets (xct-mem-rs): a carry or low-byte rewrite of a pointer still points there.
 def xcb_step_flag_use(c: XaiCfgMap, st, ins, idx: int):
     op = nth(0, ins)
     fl = xcb_flags(st)
@@ -679,7 +763,12 @@ def xcb_step_flag_use(c: XaiCfgMap, st, ins, idx: int):
                 else None
             )
         )
-        return (c, xcb_set_flags(xcb_set(st, d, xct_mk(s, 0, 0, None, None, None, None)), s, None), 0, None)
+        rs = (
+            None
+            if (al_truthy(same) and al_num_eq(op, 30))
+            else xct_rs_union(xct_mem_rs(xcb_reg(st, d)), xct_mem_rs(xcb_reg(st, nth(2, ins))))
+        )
+        return (c, xcb_set_flags(xcb_set(st, d, xct_mk(s, 0, 0, None, None, rs, None)), s, None), 0, None)
     elif al_num_eq(op, 76):
         d = nth(2, ins)
         dec = xcb_decide(nth(1, ins), al_at(fl, 1))
@@ -698,7 +787,7 @@ def xcb_step_flag_use(c: XaiCfgMap, st, ins, idx: int):
             (xct_ko(old) & 65280),
             None,
             None,
-            None,
+            xct_mem_rs(old),
             None
         ), vn)
         return (c, [
@@ -708,12 +797,13 @@ def xcb_step_flag_use(c: XaiCfgMap, st, ins, idx: int):
             map_put(al_at(st1, 3), ("lb" + str(d)), cons(vn, bit))
         ], 0, None)
 
-# mov/lea/movzx/movsx register forms.
+# mov/lea/movzx/movsx register forms. A sign extension keeps its source's region set (xct-mem-rs), as AArch64 sbfm
+# does, so a pointer reassembled from sign-extended halves still reaches its regions.
 def xcb_step_mov(c: XaiCfgMap, st, ins, idx: int):
     op = nth(0, ins)
     if (al_num_eq(op, 1) and al_num_eq(nth(2, ins), 12) and al_truthy(xct_hp_reg_p(xcb_reg(st, 12)))):
-        c2, av = xct_hp_copy(c, idx)
-        return (c2, xcb_set_vn(st, nth(1, ins), av, xcb_fresh(idx)), 0, None)
+        c2, st2 = xcb_hp_copy(c, st, nth(1, ins), 12, idx)
+        return (c2, st2, 0, None)
     elif al_num_eq(op, 1):
         return (c, xcb_set_vn(st, nth(1, ins), xcb_reg(st, nth(2, ins)), xcb_vn(st, nth(2, ins))), 0, None)
     elif al_num_eq(op, 4):
@@ -741,9 +831,66 @@ def xcb_step_mov(c: XaiCfgMap, st, ins, idx: int):
     elif al_num_eq(op, 141):
         return (c, xcb_set(st, nth(1, ins), xcb_movzx8(st, nth(1, ins))), 0, None)
     elif al_num_eq(op, 145):
-        return (c, xcb_set(st, nth(2, ins), xct_mk(xct_s(xcb_reg(st, nth(3, ins))), 0, 0, None, al_bool((nth(1, ins) <= 32)), None, None)), 0, None)
+        a = xcb_reg(st, nth(3, ins))
+        return (c, xcb_set(st, nth(2, ins), xct_mk(xct_s(a), 0, 0, None, al_bool((nth(1, ins) <= 32)), xct_mem_rs(a), None)), 0, None)
     else:
         return (c, xcb_set(st, nth(1, ins), xct_data([xcb_reg(st, nth(2, ins))])), 0, None)
+
+# Copy of the pinned heap pointer hp into register d (x86-64 r12, AArch64 x27): (values c st). A copy of a fresh hp
+# starts a field-tracked bump object (xct-hp-copy) and leaves hp stale, recording hp's value number under "hpc" for
+# the bump that moves hp past the object (xcb-hp-fresh-norm); a copy of a stale hp is a plain untracked pointer into
+# "hp", since a second copy of one value would otherwise become a second object over the same words. The copy's own
+# value number is never recorded: anything derived from it lies in its own region, so it is never an hp value.
+def xcb_hp_copy(c: XaiCfgMap, st, d: int, hp: int, idx: int):
+    v = xcb_reg(st, hp)
+    vn = xcb_vn(st, hp)
+    if (not al_truthy(xct_hp_fresh_p(v))):
+        return (c, xcb_set_vn(st, d, xct_with_po(v, None), vn))
+    else:
+        c2, av = xct_hp_copy(c, idx)
+        st1 = xcb_set_vn(xcb_set_vn(st, d, av, xcb_fresh(idx)), hp, xct_with_po(v, None), vn)
+        return (c2, [al_at(st1, 0), al_at(st1, 1), al_at(st1, 2), map_put(al_at(st1, 3), "hpc", vn)])
+
+# Freshness of the pinned heap pointer after step `ins` at idx from st0 to st (nil when control left): a new hp value
+# h + k (k > 0, an "o" value-number record) of the copied value "hpc" or of the previous fresh value is fresh again
+# and retires "hpc", as every earlier object lies below it; any other new hp value is stale, so no later copy of it is
+# field-tracked. A direct call keeps the callee's exit value, whose own steps were judged the same way; an hp value
+# left without a value number (a call clears the block-local map) gets "c<idx>", so a later bump is still recognized.
+def xcb_hp_fresh_norm(c: XaiCfgMap, st0, st, ins, idx: int):
+    a64_p = al_equal(c.get("arch"), "a64")
+    hp = (27 if al_truthy(a64_p) else 12)
+    v0 = (al_at(st0, 0)).get(hp)
+    v = (None if (st is None) else (al_at(st, 0)).get(hp))
+    if ((v is None) or (not al_truthy(xct_hp_reg_p(v)))):
+        return st
+    elif (al_eq(v, v0) or
+        al_truthy((al_eq(head(ins), sym("bl")) if al_truthy(a64_p) else al_equal(head(ins), 9)))):
+        if (xcb_vn(st, hp) is None):
+            return xcb_set_vn(st, hp, v, ("c" + str(idx)))
+        else:
+            return st
+    else:
+        vn = xcb_vn(st, hp)
+        o = (None if (vn is None) else (al_at(st, 3)).get(("o" + str(vn))))
+        src = (head(o) if (pairp(o) and (tail(o) > 0)) else None)
+        fresh = (
+            (
+                True
+                if al_equal(src, (al_at(st, 3)).get("hpc"))
+                else (
+                    (al_equal(src, xcb_vn(st0, hp)) if al_truthy(xct_hp_fresh_p(v0)) else None)
+                    if (not (v0 is None))
+                    else None
+                )
+            )
+            if (not (src is None))
+            else None
+        )
+        st2 = xcb_set_vn(st, hp, xct_with_po(v, (0 if al_truthy(fresh) else None)), (("c" + str(idx)) if (vn is None) else vn))
+        if al_truthy(fresh):
+            return [al_at(st2, 0), al_at(st2, 1), al_at(st2, 2), map_del(al_at(st2, 3), "hpc")]
+        else:
+            return st2
 
 # movzx r32, r8 of register d: when the low byte is still the setcc result recorded for d's current value number,
 # the result is exactly that 0/1 bit (the stale upper bits and their taint are discarded), else a zero extension.
@@ -754,28 +901,28 @@ def xcb_movzx8(st, d: int):
     else:
         return xct_zext(xcb_reg(st, d), 8)
 
-# Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
+# Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, div-r32, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
+# neg and not keep their operand's region set (a double negation is the pointer again).
 def xcb_step_unary(c: XaiCfgMap, st, ins, idx: int):
     op = nth(0, ins)
     if al_num_eq(op, 62):
         return (c, xcb_set(st, nth(1, ins), xct_not(xcb_reg(st, nth(1, ins)))), 0, None)
     elif al_num_eq(op, 61):
         a = xcb_reg(st, nth(1, ins))
-        return (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mk(xct_s(a), xct_lomask(xct_tz(a, 0)), 0, None, None, None, None)), xct_s(a), None), 0, None)
+        return (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mk(xct_s(a), xct_lomask(xct_tz(a, 0)), 0, None, None, xct_mem_rs(a), None)), xct_s(a), None), 0, None)
     elif (al_num_eq(op, 63) or al_num_eq(op, 64)):
         a = xcb_reg(st, 0)
         b = xcb_reg(st, nth(1, ins))
         lo = xct_mul(a, b)
         hi = xct_data([a, b])
         return (c, xcb_set_flags(xcb_set(xcb_set(st, 0, lo), 2, hi), al_or(al_at(xcb_flags(st), 0), lambda: xct_s(hi)), None), 0, None)
-    elif (al_num_eq(op, 65) or al_num_eq(op, 66)):
+    elif (al_num_eq(op, 65) or al_num_eq(op, 66) or al_num_eq(op, 238)):
         avs = [xcb_reg(st, 0), xcb_reg(st, 2), xcb_reg(st, nth(1, ins))]
-        r = xct_data(avs)
+        r0 = xct_data(avs)
+        r = (xct_zext(r0, 32) if al_num_eq(op, 238) else r0)
+        nm = ("div" if al_num_eq(op, 65) else ("idiv" if al_num_eq(op, 66) else "div-r32"))
         c1 = (
-            xct_viol(
-                c,
-                (xcb_where(c, idx) + ": secret operand to variable-latency " + ("div" if al_num_eq(op, 65) else "idiv"))
-            )
+            xct_viol(c, (xcb_where(c, idx) + ": secret operand to variable-latency " + nm))
             if al_truthy(xct_s(r))
             else c
         )
@@ -803,11 +950,13 @@ def xcb_step_unary(c: XaiCfgMap, st, ins, idx: int):
     else:
         return xcb_step_rot(c, st, ins, idx)
 
-# ror r32, imm (137) changes only CF/OF (nothing when the count is 0) and bswap32 (138) changes no flags.
+# ror r32, imm (137) changes only CF/OF (nothing when the count is 0), bswap32 (138) and bswap64 (207) change no flags;
+# only 32-bit zero-extending forms (137/138) are guaranteed to stay in signed 61-bit fixnum range (fx = t). The result
+# keeps the operand's region set (xct-mem-rs): two bswap64 are the pointer again.
 def xcb_step_rot(c: XaiCfgMap, st, ins, idx: int):
     op = nth(0, ins)
     a = xcb_reg(st, nth(1, ins))
-    st1 = xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 0, 0, None, True, None, None))
+    st1 = xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 0, 0, None, al_bool((not al_num_eq(op, 207))), xct_mem_rs(a), None))
     if (al_num_eq(op, 138) or al_num_eq(op, 207) or al_num_eq((nth(2, ins) & 31), 0)):
         return (c, st1, 0, None)
     else:
@@ -834,6 +983,10 @@ def xcb_step_mem(c: XaiCfgMap, st, ins, idx: int):
         return xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 4, True)
     elif (al_num_eq(op, 196) or al_num_eq(op, 197)):
         return xcb_ld(c, st, idx, al_wrap((16 + nth(1, ins))), nth(2, ins), nth(3, ins), nth(4, ins), (8 if al_num_eq(op, 196) else 4), None)
+    elif al_num_eq(op, 210):
+        return xcb_ld(c, st, idx, al_wrap((16 + nth(1, ins))), nth(2, ins), nth(3, ins), nth(4, ins), xav_vsib_width(ins), None)
+    elif al_num_eq(op, 211):
+        return xcb_st(c, st, idx, nth(1, ins), nth(2, ins), nth(4, ins), xav_vsib_width(ins), xcb_reg(st, al_wrap((16 + nth(3, ins)))))
     elif al_truthy(xcb_xmm_load_w(op)):
         return xcb_ld_x(c, st, ins, idx)
     elif al_num_eq(op, 3):
@@ -956,30 +1109,99 @@ def xcb_tc_path_store(st, off: int, v):
     else:
         return [map_put(al_at(st, 0), k, v), al_at(st, 1), al_at(st, 2), al_at(st, 3)]
 
+# Join a w-byte store of v at exact thread-context byte offset off into the flow-insensitive "gs" map. An aligned
+# 8-byte store joins v into its slot; any other store rewrites a slot only in part or with another lane's bytes, so
+# it joins just v's taint and region set (xct-span-rs) into every overlapped slot, never bits a reload would misread.
+def xcb_tc_gs_store(c: XaiCfgMap, off: int, w: int, v) -> XaiCfgMap:
+    d = (
+        v
+        if (al_num_eq((off & 7), 0) and al_num_eq(w, 8))
+        else xct_mk(xct_s(v), 0, 0, None, None, xct_span_rs(xct_mem_rs(v), off), None)
+    )
+    return xav_list_fold(
+        (lambda acc, s: map_put(acc, "gs", map_put(acc.get("gs"), s, xct_join(acc.get("gs").get(s), d)))),
+        c,
+        xcb_span(off, w)
+    )
+
+# True when a w-byte thread-context store at byte offset off overlaps the self-pointer word [0, 8), from which x86-64
+# code (`mov r, gs:[0]`) and the runtime read the TCB address back; no compiled code writes it.
+def xct_tc_self_overlap_p(off: int, w: int) -> bool:
+    return (al_bool((off < 8)) and al_bool((al_wrap((off + w)) > 0)))
+
+# TCB sink check of a w-byte store of v at exact thread-context offset tco (nil when unknown, which xcb-store also
+# treats as an unattributed store): no store may leave the 128 KiB block or overlap the self-pointer word; a stack
+# address may only be the 8-byte multi-value marker at word 224 (the one frame address compiled code stores in the
+# TCB: anywhere else a reload, or the runtime, would dereference it unseen); and a value that is secret or reaches
+# secret data (xct-reach-taint) is a sink unless it is an exact 8-byte value-slot write of a tagged fixnum or of a
+# public value, whose taint the slot keeps for every reader.
+def xcb_tc_store_check(c: XaiCfgMap, tco, w: int, v, where: str) -> XaiCfgMap:
+    c0 = (
+        xct_viol(c, (where + ": store outside the 128 KiB thread-context block (fail closed)"))
+        if ((not (tco is None)) and (not al_truthy(xct_tc_in_block_p(tco, w))))
+        else c
+    )
+    c1 = (
+        xct_viol(c0, (where + ": store overlapping the TCB self-pointer word [0, 8) (fail closed)"))
+        if ((not (tco is None)) and al_truthy(xct_tc_self_overlap_p(tco, w)))
+        else c0
+    )
+    c2 = (
+        xct_viol(
+            c1,
+            (where + ": stack address stored into the thread control block outside the multi-value marker word 224")
+        )
+        if ((not (xct_so(v) is None)) and (not (al_equal(tco, 224) and al_num_eq(w, 8))))
+        else c1
+    )
+    fix_ok = (
+        (
+            al_or(
+                xct_tc_fix_slot_p(tco, v),
+                lambda: (al_bool((not al_truthy(xct_s(v)))) if al_truthy(xct_tc_val_slot_p(tco)) else None)
+            )
+            if al_num_eq(w, 8)
+            else None
+        )
+        if (not (tco is None))
+        else None
+    )
+    if (al_truthy(xct_reach_taint(c2, v)) and (not al_truthy(fix_ok))):
+        return xct_viol(c2, (where + ": secret store into the thread control block"))
+    else:
+        return c2
+
+# Path-tracked thread-context words after a w-byte store of v through a TCB pointer at exact offset tco (nil when
+# unknown): an aligned 8-byte store records v, any other store forgets every tracked word (a partial store joins only
+# into the flow-insensitive map), and a store that may overlap the self-pointer word (an unknown offset may) also
+# forgets "tcself", so a later `mov r, gs:[0]` fails closed.
+def xcb_tc_store_path(st, tco, w: int, v):
+    if ((tco is None) or al_truthy(xct_tc_self_overlap_p(tco, w))):
+        return xcb_drop_tc(st)
+    elif (al_num_eq((tco & 7), 0) and al_num_eq(w, 8)):
+        return xcb_tc_path_store(st, tco, v)
+    else:
+        return xcb_drop_tc_words(st)
+
 # Load thread-context word off: the path-tracked value when this path (or a caller or callee on it) stored it and
 # the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere
-# (including stores later in execution order, on sibling paths or before a runtime helper call), so a tracked word
-# read from it is widened to carry no known constant bits that could prune a reachable branch.
+# (including stores later in execution order, on sibling paths, before a runtime helper call or in another frame),
+# so every word read from it, tracked or not, is widened (xct-tc-widen).
 def xcb_tc_path_load(c: XaiCfgMap, st, off: int, where: str):
     k = xcb_tc_key(off)
     v = (None if (k is None) else (al_at(st, 0)).get(k))
     if ((not (v is None)) and (not al_truthy(xct_top_like_p(v)))):
         return (c, v)
-    elif (k is None):
-        return xct_tc_load(c, off, where)
     else:
         c1, gv = xct_tc_load(c, off, where)
-        return (c1, xct_tc_widen(gv, xct_tc_val_slot_p(off)))
+        return (c1, xct_tc_widen(gv))
 
-# Flow-insensitive fallback value of a tracked thread-context word: only v's taint, its fixnum tag and range for a
-# value slot (the tag the GC root scan relies on), and its region set (a frame address becomes unattributed).
-# Every other known bit, non-negativity and object position is dropped.
-def xct_tc_widen(v, slot_p: bool):
-    rs = (xct_unk_rs() if (not (xct_so(v) is None)) else (xct_rs(v) if al_truthy(slot_p) else None))
-    if (al_truthy(slot_p) and al_truthy(xct_fixnum_p(v))):
-        return xct_mk(xct_s(v), 7, 0, None, xct_fx(v), rs, None)
-    else:
-        return xct_mk(xct_s(v), 0, 0, None, (xct_fx(v) if al_truthy(slot_p) else None), rs, None)
+# Flow-insensitive fallback value of a thread-context word: only v's taint and its region set as its bytes carry it
+# (xct-mem-rs: a frame address stored in another frame is never rebased, so it becomes unattributed). The word may
+# still hold whatever it held before any store the map joins, so every known bit (a value slot's fixnum tag too), the
+# range flag, non-negativity and object position is dropped, and no reload of it can prune a reachable branch.
+def xct_tc_widen(v):
+    return xct_mk(xct_s(v), 0, 0, None, None, xct_mem_rs(v), None)
 
 # Seed the entry function's extra-argument words into the entry state's path-tracked pseudo registers as well, so
 # its prologue reloads them exactly (the "gs" fallback is widened).
@@ -1005,7 +1227,8 @@ def xct_top_like_p(v) -> bool:
         else None
     )
 
-# Forget every path-tracked thread-context word (a runtime helper may rewrite any of them).
+# Forget every path-tracked thread-context word, and the self-pointer flag "tcself" with them: the store that calls it
+# (through an unattributed pointer or a TCB pointer of unknown offset) may rewrite any of them, gs:[0] included.
 def xcb_drop_tc(st):
     return [
         xav_list_fold(
@@ -1018,22 +1241,27 @@ def xcb_drop_tc(st):
         al_at(st, 3)
     ]
 
-# GS (thread control block) and RIP-relative global accesses.
+# Forget every path-tracked thread-context word but "tcself": a runtime helper (or a TCB store at a known offset
+# outside [0, 8)) may rewrite any word except the self-pointer word gs:[0].
+def xcb_drop_tc_words(st):
+    sv = (al_at(st, 0)).get("tcself")
+    st2 = xcb_drop_tc(st)
+    if (sv is None):
+        return st2
+    else:
+        return [map_put(al_at(st2, 0), "tcself", sv), al_at(st2, 1), al_at(st2, 2), al_at(st2, 3)]
+
+# GS (thread control block) and RIP-relative global accesses. Every `mov r, gs:[off]` (the self-pointer word
+# gs:[0] included) is a TCB load at exact offset off (xcb-tc-load-w).
 def xcb_step_global(c: XaiCfgMap, st, ins, idx: int):
     op = nth(0, ins)
     if al_num_eq(op, 70):
-        c1, v = xcb_tc_path_load(c, st, nth(2, ins), xcb_where(c, idx))
+        c1, v = xcb_tc_load_w(c, st, nth(2, ins), 8, None, xcb_where(c, idx))
         return (c1, xcb_set_vn(st, nth(1, ins), v, xcb_fresh(idx)), 0, None)
-    elif al_num_eq(op, 71):
-        v = xcb_reg(st, nth(2, ins))
-        c1 = (
-            xct_viol(c, (xcb_where(c, idx) + ": secret store into the thread control block"))
-            if (al_truthy(xct_s(v)) and (not al_truthy(xct_tc_fix_slot_p(nth(1, ins), v))))
-            else c
-        )
-        return (map_put(c1, "gs", map_put(c1.get("gs"), nth(1, ins), xct_join(c1.get("gs").get(nth(1, ins)), v))), xcb_tc_path_store(st, nth(1, ins), v), 0, None)
-    elif al_num_eq(op, 150):
-        return (map_put(c, "gs", map_put(c.get("gs"), nth(1, ins), xct_join(c.get("gs").get(nth(1, ins)), xct_const(nth(2, ins))))), xcb_tc_path_store(st, nth(1, ins), xct_const(nth(2, ins))), 0, None)
+    elif (al_num_eq(op, 71) or al_num_eq(op, 150)):
+        off = nth(1, ins)
+        v = (xcb_reg(st, nth(2, ins)) if al_num_eq(op, 71) else xct_const(nth(2, ins)))
+        return (xcb_tc_gs_store(xcb_tc_store_check(c, off, 8, v, xcb_where(c, idx)), off, 8, v), xcb_tc_store_path(st, off, 8, v), 0, None)
     elif al_num_eq(op, 15):
         return (c, xcb_set(st, nth(1, ins), xct_ptr_av(("g:" + str(nth(2, ins))), "obj")), 0, None)
     elif al_num_eq(op, 16):
@@ -1063,7 +1291,10 @@ def xcb_step_simd(c: XaiCfgMap, st, ins, idx: int):
         al_num_eq(op, 167) or
         al_num_eq(op, 173) or
         al_num_eq(op, 112) or
-        al_num_eq(op, 133)) else ([xcb_reg(st, d), xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, al_wrap((16 + nth(3, ins))))] if al_truthy(xcb_fma_p(op)) else ([xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, al_wrap((16 + nth(3, ins))))] if al_truthy(three) else ([d, xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, 16)] if al_num_eq(op, 158) else [xcb_reg(st, d), xcb_reg(st, al_wrap((16 + nth(2, ins))))]))))))))
+        al_num_eq(op, 133) or
+        al_num_eq(op, 214) or
+        al_num_eq(op, 225) or
+        al_num_eq(op, 226)) else ([xcb_reg(st, d)] if al_num_eq(op, 220) else ([xcb_reg(st, d), xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, al_wrap((16 + nth(3, ins))))] if al_truthy(xcb_fma_p(op)) else ([xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, al_wrap((16 + nth(3, ins))))] if al_truthy(three) else ([d, xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, 16)] if al_num_eq(op, 158) else [xcb_reg(st, d), xcb_reg(st, al_wrap((16 + nth(2, ins))))])))))))))
     avs2 = xav_list_fold(
         (lambda acc, v: (cons(xcb_reg(st, v), acc) if numberp(v) else cons(v, acc))),
         None,
@@ -1121,6 +1352,7 @@ def xcb_simd_float_p(op: int) -> bool:
             170,
             175,
             176,
+            194,
             198,
             200,
             201,
@@ -1128,6 +1360,14 @@ def xcb_simd_float_p(op: int) -> bool:
             203,
             208,
             209,
+            212,
+            213,
+            214,
+            215,
+            216,
+            223,
+            225,
+            226,
             184,
             185
         ]
@@ -1135,13 +1375,13 @@ def xcb_simd_float_p(op: int) -> bool:
 
 # Fused multiply-add forms, which also read their destination.
 def xcb_fma_p(op: int) -> bool:
-    return xav_list_any_p((lambda x: al_bool(al_num_eq(x, op))), [110, 125, 161, 162, 175, 176])
+    return xav_list_any_p((lambda x: al_bool(al_num_eq(x, op))), [110, 125, 161, 162, 175, 176, 215, 216])
 
 # Three-operand AVX forms (dst, src1, src2).
 def xcb_simd_three_p(op: int) -> bool:
     return xav_list_any_p(
         (lambda x: al_bool(al_num_eq(x, op))),
-        [108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 161, 162, 172, 174, 175, 176]
+        [108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 161, 162, 172, 174, 175, 176, 212, 213]
     )
 
 # Modeled SIMD register opcodes.
@@ -1183,12 +1423,22 @@ def xcb_simd_op_p(op: int) -> bool:
                     181,
                     192,
                     193,
-                    194,
                     195,
                     199,
                     204,
                     205,
-                    206
+                    206,
+                    217,
+                    218,
+                    219,
+                    220,
+                    221,
+                    222,
+                    224,
+                    239,
+                    240,
+                    241,
+                    242
                 ]
             )
         )
@@ -1210,15 +1460,178 @@ def xcb_clobber(st, mask: int, base: int, r: int):
 # Apply an audited runtime helper call: (values c st-after-or-nil). Unaudited helpers always fail closed at
 # Level B (no blind whitelist), whatever the apparent register taint.
 def xcb_rt_call(c: XaiCfgMap, st, name: str, idx: int):
-    c2, r, handled = xct_rt_apply(c, name, xcb_arg_avs(st), (c.get("fn") + "@" + str(idx)), xcb_where(c, idx))
+    where = xcb_where(c, idx)
+    args = xcb_arg_avs(st)
+    site = (c.get("fn") + "@" + str(idx))
+    c2, r, handled = xct_rt_apply(xcb_rt_self_check(c, st, name, idx), name, args, site, where)
     if (not al_truthy(handled)):
-        return (xct_viol(c2, (xcb_where(c, idx) + ": call to unaudited runtime helper " + name + " (fail closed)")), None)
+        return (xct_viol(c2, (where + ": call to unaudited runtime helper " + name + " (fail closed)")), None)
     elif (r is None):
         return (c2, None)
     else:
         gset, gclr, xset, xclr = xav_call_clobber_masks(name, c.get("rt"), {})
-        st2 = xcb_clobber(xcb_clobber(xcb_drop_tc(st), gset, 0, 0), xset, 16, 0)
-        return (c2, xcb_set_flags(xcb_set(st2, 0, r), True, None))
+        st2 = xcb_clobber(xcb_clobber(xcb_drop_tc_words(st), gset, 0, 0), xset, 16, 0)
+        c3, st3 = xcb_rt_unk_write(c2, st2, name, args, where)
+        c4, st4, r4 = xcb_rt_consume(c3, st3, name, args, r, site, where)
+        return (c4, xcb_set_flags(xcb_set(st4, 0, r4), True, None))
+
+# x86-64 runtime helpers read the TCB address back from the self-pointer word gs:[0] for every indexed thread-context
+# access (GC root scans included), so a helper called after a store that may have overwritten that word ("tcself"
+# gone, xcb-tc-self-av) fails closed: it would read and write thread state at an address the model never sees.
+def xcb_rt_self_check(c: XaiCfgMap, st, name: str, idx: int) -> XaiCfgMap:
+    sv = (al_at(st, 0)).get("tcself")
+    if ((not (sv is None)) and (not al_truthy(xct_top_like_p(sv)))):
+        return c
+    else:
+        return xct_viol(
+            c,
+            (xcb_where(c, idx) + ": runtime helper " + name + " called after a store that may have overwritten the TCB self-pointer gs:[0] (fail closed)")
+        )
+
+# Value a runtime helper writes through its first argument (an element set, a strbuf push, an in-place vector
+# transform or the in-place `strbuf-to-str` retag), or nil when it writes nothing through it.
+def xcb_rt_write_av(name: str, args: list[Any]):
+    kind = xct_rt_kind(name)
+    if al_equal(kind, "vset"):
+        return xct_arg(args, 2)
+    elif al_equal(kind, "sbpush"):
+        return xct_arg(args, 1)
+    elif (al_truthy(xav_str_starts_with_p(name, "rt_fbip_")) and
+        (al_equal(kind, "vntt") or
+            al_equal(kind, "vpqmul") or
+            al_equal(kind, "vecc") or
+            al_equal(kind, "sbstr"))):
+        return xct_sec()
+    else:
+        return None
+
+# A runtime helper that writes through its first argument (xcb-rt-write-av) writes through a TCB pointer or an
+# unattributed pointer when that argument may be one: (values c st). A TCB pointer makes it a TCB store at an unknown
+# offset (the sink check), and since the helper picks that offset (an index past the block reaches a stack slot or
+# any object) also an unattributed store: every region's field slots are dropped and its bits joined (the "unk"
+# region write) and every stack slot and TCB word ("tcself" included) widened (xcb-unk-store). An unattributed
+# pointer may alias any stack slot or TCB word as a store through it would (xcb-unk-store).
+def xcb_rt_unk_write(c: XaiCfgMap, st, name: str, args: list[Any], where: str):
+    v = xcb_rt_write_av(name, args)
+    a0 = xct_arg(args, 0)
+    if (v is None):
+        return (c, st)
+    elif al_truthy(xca_tc_p(a0)):
+        c1 = xcb_tc_store_check(c, None, 8, v, where)
+        return xcb_unk_store(xct_rg_write_loop(c1, ["unk"], None, xct_store_taint(c1, v), None), st, v)
+    elif al_truthy(xav_list_any_p((lambda id: al_equal(id, "unk")), xct_base_ids(a0))):
+        return xcb_unk_store(c, st, v)
+    else:
+        return (c, st)
+
+# After `rt_fbip_strbuf_to_str` consumed its builder's block in place (xct-rt-sbstr): (values c st r). The block is
+# now the result string plus a tail the allocator may hand out again (and a collection may move or reuse it), so every
+# pointer into the builder's regions this frame still holds is retired (xcb-dangle), and so is every one a field slot
+# holds (xcb-dangle-fld: an object any frame reaches), the regions join "sbfree" so each caller retires its own frame's
+# pointers too (xcb-user-call), and the result is the fresh string region alone. A builder that may be unattributed
+# fails closed. Every other helper returns st and r unchanged.
+def xcb_rt_consume(c: XaiCfgMap, st, name: str, args: list[Any], r, site: str, where: str):
+    if (not al_equal(name, "rt_fbip_strbuf_to_str")):
+        return (c, st, r)
+    else:
+        all = xct_base_ids(xct_arg(args, 0))
+        ids = xav_list_fold(
+            (lambda acc, id: (acc if (al_equal(id, "unk") or al_equal(id, "tcb")) else cons(id, acc))),
+            None,
+            all
+        )
+        rs = xav_list_fold(
+            (lambda acc, id: (acc if al_truthy(xav_list_any_p((lambda d: al_equal(d, id)), ids)) else map_put(acc, id, True))),
+            map_put({}, site, True),
+            map_keys(xct_rs(r))
+        )
+        return (xcb_dangle_fld((
+            xct_viol(c, (where + ": " + name + " consumes a builder of unattributed region (fail closed)"))
+            if al_truthy(xav_list_any_p((lambda id: al_equal(id, "unk")), all))
+            else c
+        ), ids), xcb_sbfree_add(xcb_dangle(st, ids), ids), xct_with_rs(r, rs, None))
+
+# Retire every pointer into regions ids that st holds (registers, path-tracked TCB words and frame slots): it gains
+# the unattributed region, so a load through it reads secret and a store through it may reach anything.
+def xcb_dangle(st, ids: XaiStrList):
+    if (ids is None):
+        return st
+    else:
+        return [xcb_dangle_map(al_at(st, 0), ids), al_at(st, 1), xcb_dangle_map(al_at(st, 2), ids), al_at(st, 3)]
+
+# Retire every pointer into regions ids that a live field slot holds (xcb-dangle-map over each tracked object of
+# c["fld"]: rt_alloc, inline bump and entry struct objects), bumping "sver" when a slot changes so the rounds rerun
+# every load that read it. The slots are flow-insensitive, so loads before the consumption see the retired value too.
+def xcb_dangle_fld(c: XaiCfgMap, ids: XaiStrList) -> XaiCfgMap:
+    if (ids is None):
+        return c
+    else:
+        return xav_list_fold(
+            (lambda acc, id: (
+                acc
+                if (not al_truthy(xct_fld_live_p(acc, id)))
+                else (
+                    lambda m:
+                        (
+                            lambda m2:
+                                (
+                                    acc
+                                    if al_equal(xcb_ser_map(m), xcb_ser_map(m2))
+                                    else map_put(map_put(acc, "fld", map_put(acc.get("fld"), id, m2)), "sver", al_wrap((al_map_get_or(acc, "sver", 0) + 1)))
+                                )
+                        )(xcb_dangle_map(m, ids))
+                )(acc.get("fld").get(id))
+            )),
+            c,
+            map_keys(c.get("fld"))
+        )
+
+# xcb-dangle over one register or slot map ("sbfree" itself is kept); "unk" among ids matches every pointer.
+def xcb_dangle_map(m: XctAmap, ids: XaiStrList) -> XctAmap:
+    return xav_list_fold(
+        (lambda acc, k: (
+            lambda v:
+                (
+                    map_put(acc, k, xct_with_rs(v, xct_rs_add_unk(xct_rs(v)), xct_so(v)))
+                    if ((not al_equal(k, "sbfree")) and
+                        (not (xct_rs(v) is None)) and
+                        al_truthy(xav_list_any_p((lambda id: (al_equal(id, "unk") or al_bool((id in xct_rs(v))))), ids)))
+                    else acc
+                )
+        )(m.get(k))),
+        m,
+        map_keys(m)
+    )
+
+# Empty "sbfree" set (regions whose blocks this activation consumed): the dummy region "-" keeps it a pointer-like
+# region set, so a join is the union.
+def xcb_sbfree0():
+    return xct_mk(None, 0, 0, None, None, map_put({}, "-", True), None)
+
+# The regions of st's "sbfree" set, "-" excluded.
+def xcb_sbfree_ids(st) -> XaiStrList:
+    v = (al_at(st, 0)).get("sbfree")
+    if (v is None):
+        return None
+    else:
+        return xav_list_fold(
+            (lambda acc, id: (acc if al_equal(id, "-") else cons(id, acc))),
+            None,
+            map_keys(xct_rs(v))
+        )
+
+# Add regions ids to st's "sbfree" set.
+def xcb_sbfree_add(st, ids: XaiStrList):
+    if (ids is None):
+        return st
+    else:
+        v = al_map_get_or(al_at(st, 0), "sbfree", xcb_sbfree0())
+        return [
+            map_put(al_at(st, 0), "sbfree", xct_with_rs(v, xav_list_fold((lambda acc, id: map_put(acc, id, True)), xct_rs(v), ids), None)),
+            al_at(st, 1),
+            al_at(st, 2),
+            al_at(st, 3)
+        ]
 
 # Rebase stack-offset pointers in a register map by -delta (into a callee frame) or +delta (back to the caller,
 # where pointers below the caller's rsp are dead frames and become unattributed).
@@ -1237,24 +1650,41 @@ def xcb_rebase(m: XctAmap, delta: int, floor) -> XctAmap:
 
 # Call a module MIR function (direct call or tail jump) from state st with the callee entry stack pointer at caller
 # offset entry-off: (values c caller-state-after-or-nil). The stack pointer register key is the context's "spreg"
-# (rsp = 4 on x86-64, sp = 31 on AArch64).
+# (rsp = 4 on x86-64, sp = 31 on AArch64). The callee starts with an empty "sbfree" set; the builders it consumed
+# (xcb-rt-consume) retire the pointers to them in this frame's slots (its registers come back retired) and join this
+# activation's set.
 def xcb_user_call(c: XaiCfgMap, st, lbl: str, entry_off: int, tail_p: bool, idx: int):
     spk = al_map_get_or(c, "spreg", 4)
     cregs = xcb_rebase(al_at(st, 0), al_wrap((0 - entry_off)), None)
-    cst = [map_put(cregs, spk, xct_mk(None, 0, 0, None, None, None, 0)), [True, None, None], {}, {}]
+    cst = [
+        map_put(map_put(cregs, spk, xct_mk(None, 0, 0, None, None, None, 0)), "sbfree", xcb_sbfree0()),
+        [True, None, None],
+        {},
+        {}
+    ]
     c2, ex = xcb_call_fn(c, lbl, cst)
     if (ex is None):
         return (c2, None)
     else:
         back = xcb_rebase(al_at(ex, 0), entry_off, (None if al_truthy(tail_p) else xct_so(xcb_reg(st, spk))))
-        regs = (back if al_truthy(tail_p) else map_put(back, spk, xcb_reg(st, spk)))
-        return (c2, xcb_after_call(c2, [regs, [True, None, None], al_at(st, 2), {}]))
+        regs = map_put((back if al_truthy(tail_p) else map_put(back, spk, xcb_reg(st, spk))), "sbfree", al_map_get_or(al_at(st, 0), "sbfree", xcb_sbfree0()))
+        fr = xcb_sbfree_ids(ex)
+        return (c2, xcb_after_call(c2, xcb_sbfree_add([regs, [True, None, None], xcb_dangle_map(al_at(st, 2), fr), {}], fr)))
 
-# Caller slots after a module call: once any secret store went through an unattributed pointer, every caller
-# slot may have been overwritten with secret data.
+# Caller slots after a module call: once any store went through an unattributed pointer ("unkwr"), a callee may have
+# overwritten any caller slot, so each is joined with what xcb-unk-store joins into the storing frame: no known bits,
+# secret taint once such a store was secret ("unkst"), the unattributed region once one stored a pointer ("unkptr").
 def xcb_after_call(c: XaiCfgMap, st):
-    if al_truthy(c.get("unkst")):
-        return xcb_taint_slots(st, xct_sec())
+    if (al_truthy(c.get("unkwr")) or al_truthy(c.get("unkst"))):
+        return xcb_taint_slots(st, xct_mk(
+            c.get("unkst"),
+            0,
+            0,
+            None,
+            None,
+            (xct_unk_rs() if al_truthy(c.get("unkptr")) else None),
+            None
+        ))
     else:
         return st
 
@@ -1505,7 +1935,7 @@ def xcb_step(c: XaiCfgMap, st, ins, idx: int):
         return xcb_step_mov(c, st, ins, idx)
     elif al_truthy(xav_list_any_p(
         (lambda x: al_bool(al_num_eq(x, op))),
-        [52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 207, 139]
+        [52, 61, 62, 63, 64, 65, 66, 238, 69, 77, 78, 189, 137, 138, 207, 139]
     )):
         return xcb_step_unary(c, st, ins, idx)
     elif al_truthy(xav_list_any_p(
@@ -1529,6 +1959,8 @@ def xcb_step(c: XaiCfgMap, st, ins, idx: int):
             190,
             196,
             197,
+            210,
+            211,
             81,
             95,
             96,
@@ -1595,11 +2027,12 @@ def xcb_walk(c: XaiCfgMap, st, i: int, start: int) -> XaiCfgMap:
             xcb_entry_vns(start, 0, al_map_get_or(c, "nregs", 32), {})
         ], i, start)
     else:
-        c2, st2, ctl, tgt = (
+        c2, st1, ctl, tgt = (
     xca_step(c, st, al_at(iv, i), i)
     if al_equal(c.get("arch"), "a64")
     else xcb_step(c, st, al_at(iv, i), i)
 )
+        st2 = xcb_hp_fresh_norm(c, st, st1, al_at(iv, i), i)
         if al_num_eq(ctl, 0):
             return xcb_walk(c2, st2, al_wrap((i + 1)), start)
         elif al_num_eq(ctl, 1):
@@ -1711,10 +2144,39 @@ def xcb_rounds(c: XaiCfgMap, lbl: str, st, n: int) -> XaiCfgMap:
     else:
         return xcb_rounds(c2, lbl, st, al_wrap((n + 1)))
 
-# Entry register file: secret arguments in rdi, rsi, rdx, rcx, r8, r9 (later arguments are seeded into the
-# extra-argument words by xcb-seed-extra-args), the pinned heap pointer r12 a public pointer into the "hp" region
-# of inline-allocated objects, every other register public, rsp at offset 0.
-def xcb_entry_state(avs: list[Any]):
+# True when AIR-L parameter descriptor p has floating-point type f64 or f32 (passed in xmm/v registers).
+def xcb_fp_param_p(p) -> bool:
+    ty = (xav_air_type_str(nth(1, p)) if (pairp(p) and pairp(tail(p))) else "unknown")
+    return (al_equal(ty, "f64") or al_equal(ty, "f32"))
+
+# Bind argument values into GPRs (grs) and FP registers (frs) according to AIR-L parameter types ps
+# (or positionally into grs when ps is nil, for raw MIR tests without AIR-L).
+def xcb_bind_typed_args(regs: XctAmap, grs: list[Any], frs: list[Any], ps, avs: list[Any]) -> XctAmap:
+    if (avs is None):
+        return regs
+    elif (pairp(ps) and al_truthy(xcb_fp_param_p(head(ps)))):
+        if (frs is None):
+            return regs
+        else:
+            return xcb_bind_typed_args(map_put(regs, head(frs), head(avs)), grs, tail(frs), tail(ps), tail(avs))
+    elif (grs is None):
+        return regs
+    else:
+        return xcb_bind_typed_args(map_put(regs, head(grs), head(avs)), tail(grs), frs, (tail(ps) if pairp(ps) else None), tail(avs))
+
+# True when any parameter in ps has type f64/f32 and exceeds the register-passed FP or GPR argument count.
+def xcb_mixed_overflow_p(ps, nreg: int, ng: int, nf: int) -> bool:
+    if (ps is None):
+        return (al_bool((nf > 8)) or (al_bool((nf > 0)) and al_bool((ng > nreg))))
+    elif al_truthy(xcb_fp_param_p(head(ps))):
+        return xcb_mixed_overflow_p(tail(ps), nreg, ng, al_wrap((nf + 1)))
+    else:
+        return xcb_mixed_overflow_p(tail(ps), nreg, al_wrap((ng + 1)), nf)
+
+# Entry register file: integer arguments in rdi..r9 and FP arguments in xmm0..xmm7 (keys 16..23) according to AIR-L
+# parameter types (positional GPRs when ps is nil), r12 pinned heap, every other register public, rsp at offset 0,
+# "tcself" (gs:[0] holds the TCB address, xcb-tc-self-av) and an empty "sbfree" set (xcb-rt-consume).
+def xcb_entry_state(avs: list[Any], ps):
     regs = xav_list_fold(
         (lambda acc, r: map_put(acc, r, xct_pub())),
         {},
@@ -1753,9 +2215,10 @@ def xcb_entry_state(avs: list[Any]):
         ]
     )
     argr = [7, 6, 2, 1, 8, 9]
-    regs2 = xcb_bind_arg_regs(regs, argr, avs)
+    fpr = [16, 17, 18, 19, 20, 21, 22, 23]
+    regs2 = xcb_bind_typed_args(regs, argr, fpr, ps, avs)
     return [
-        map_put(map_put(regs2, 12, xct_hp_av()), 4, xct_mk(None, 0, 0, None, None, None, 0)),
+        map_put(map_put(map_put(map_put(regs2, 12, xct_hp_entry_av()), 4, xct_mk(None, 0, 0, None, None, None, 0)), "tcself", xca_tc_av()), "sbfree", xcb_sbfree0()),
         [None, None, None],
         {},
         {}
@@ -1802,6 +2265,8 @@ def xcb_check_mir(lmod, mir: list[Any], want: str, idxs: list[Any], ovr: XctAmap
         return (None, (("MIR function not found: " + want) if (rerr is None) else rerr), None)
     elif ((not (by_air is None)) and (not al_num_eq(xav_list_len(labels), xav_list_len(lnames)))):
         return (None, ("AIR-L/MIR function count mismatch (" + str(xav_list_len(lnames)) + " vs " + str(xav_list_len(labels)) + "): cannot map " + want + " to its MIR label"), None)
+    elif ((not (f is None)) and al_truthy(xcb_mixed_overflow_p(nth(2, f), xcb_nreg(arch), 0, 0))):
+        return (None, (want + ": mixed FP/GPR signature overflows register arguments (not modeled at Level B)"), None)
     elif (al_truthy(xav_list_any_p((lambda i: al_bool((i >= xcb_nreg(arch)))), idxs)) and
         ((f is None) or (not al_truthy(xcb_gpr_params_p(nth(2, f)))))):
         return (None, (want + ": secret parameter index >= " + str(xcb_nreg(arch)) + " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)"), None)
@@ -1809,9 +2274,11 @@ def xcb_check_mir(lmod, mir: list[Any], want: str, idxs: list[Any], ovr: XctAmap
         return (None, (want + ": secret parameter index out of range"), None)
     else:
         c0 = xct_hp_init(xcb_arch_ctx(map_put(map_put(map_put(map_put(xct_new_ctx(declass), "mfns", mfns), "mnames", mnames), "rt", rt_tbls), "gs", {}), arch))
+        ps = (None if (f is None) else nth(2, f))
         c1a, avs = xct_entry_args_loop(c0, kinds, 0, idxs, ovr, None)
         c1 = xcb_seed_extra_args(c1a, avs, 0, xcb_nreg(arch))
-        viols = reverse((xcb_rounds(c1, lbl, xcb_seed_tc_args((xca_entry_state(avs) if al_equal(arch, "a64") else xcb_entry_state(avs)), avs, 0, xcb_nreg(arch)), 0)).get("viol"))
+        est = (xca_entry_state(avs, ps) if al_equal(arch, "a64") else xcb_entry_state(avs, ps))
+        viols = reverse((xcb_rounds(c1, lbl, xcb_seed_tc_args(est, avs, 0, xcb_nreg(arch)), 0)).get("viol"))
         return (al_bool((viols is None)), ("OK" if (viols is None) else head(viols)), viols)
 
 # Number of register-passed integer arguments: six on x86-64 (rdi..r9), eight on AArch64 (x0..x7).
@@ -1887,16 +2354,22 @@ def xcb_read_dump(path: str):
                 return (True, head(al_at(pr, 1)), None)
 
 # Split a dump form into (values ok lmod mir err arch): an x86-64 (xa-air-mir-dump ...), an AArch64
-# (xa-air-a64-mir-dump ...) or a bare (air-module ...); arch is "x64" or "a64" and selects the Level B MIR model.
+# (xa-air-a64-mir-dump ...) or a bare (air-module ...); arch is "x64" or "a64" and selects the Level B MIR model. A
+# `-v2` root (xav-mir-dump-root-info) must carry the evidence element on every entry, which is then stripped.
 def xcb_split_dump(form):
+    ri = (xav_mir_dump_root_info(head(form)) if pairp(form) else None)
     if (not pairp(form)):
         return (None, None, None, "dump root must be a list", "x64")
     elif al_equal(xav_air_id(head(form)), "air-module"):
         return (True, form, None, None, "x64")
-    elif (al_equal(xav_air_id(head(form)), "xa-air-mir-dump") and al_num_eq(xav_list_len(form), 5)):
-        return (True, nth(3, form), nth(4, form), None, "x64")
-    elif (al_equal(xav_air_id(head(form)), "xa-air-a64-mir-dump") and al_num_eq(xav_list_len(form), 5)):
-        return (True, nth(3, form), nth(4, form), None, "a64")
+    elif (pairp(ri) and al_equal(head(ri), "x64") and al_num_eq(xav_list_len(form), 6)):
+        return (None, None, None, "rt-air-v1 requires linked-image verification with --image", "x64")
+    elif (pairp(ri) and al_truthy(xav_mir_dump_len_ok_p(ri, form))):
+        ee = xav_mir_dump_ev_err(nth(1, ri), nth(4, form))
+        if (ee is None):
+            return (True, nth(3, form), xav_mir_dump_strip_ev_fns(nth(4, form)), None, nth(0, ri))
+        else:
+            return (None, None, None, ee, nth(0, ri))
     else:
         return (None, None, None, "unknown dump head (expected xa-air-mir-dump, xa-air-a64-mir-dump or air-module)", "x64")
 

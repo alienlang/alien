@@ -947,13 +947,9 @@ pub fn xa_tref_reg(tlow: Val, trec: Val, pimpl: Val, ident: Val, comp: Val, ie: 
     if xa_tref_trec_eps(trec).is_none() {
         ctx
     } else if al_truthy(&(pimpl)) {
-        xa_avl_put(
-            concat("pe:", concat(tlow, concat("|", comp))),
-            vec![nth(2, ie), nth(1, ie), nth(3, ie)],
-            ctx
-        )
+        xa_avl_put(concat("pe:", xa_tr_k2(tlow, comp)), vec![nth(2, ie), nth(1, ie), nth(3, ie)], ctx)
     } else {
-        xa_avl_put(concat("ie:", concat(tlow, concat("|", ident))), nth(1, ie), ctx)
+        xa_avl_put(concat("ie:", xa_tr_k2(tlow, ident)), nth(1, ie), ctx)
     }
 }
 
@@ -965,7 +961,7 @@ pub fn xa_tref_inst_effs(tlow: Val, tys: Val, ctx: Val, d: Val) -> Val {
     let n = xa_list_len(xa_tref_trec_eps(trec));
     let ident = xa_trmp_tuple_ident(tys);
     let ie = if (al_truthy(&(ident)) && (n > 0)) {
-        xa_avl_get(concat("ie:", concat(tlow, concat("|", ident))), ctx)
+        xa_avl_get(concat("ie:", xa_tr_k2(tlow, ident)), ctx)
     } else {
         None
     };
@@ -974,8 +970,7 @@ pub fn xa_tref_inst_effs(tlow: Val, tys: Val, ctx: Val, d: Val) -> Val {
     } else if (!ie.is_none()) {
         tail(ie)
     } else if ((d > xa_tr_depth_cap()) ||
-        (al_truthy(&(ident)) &&
-            al_truthy(&(xa_sb_has_p(concat("i:", concat(tlow, concat("|", ident))), ctx))))) {
+        (al_truthy(&(ident)) && al_truthy(&(xa_sb_has_p(concat("i:", xa_tr_k2(tlow, ident)), ctx))))) {
         xa_tref_pad(None, n, None)
     } else {
         xa_tref_pimpl_effs(tlow, tys, n, ctx, d)
@@ -988,10 +983,7 @@ pub fn xa_tref_pimpl_effs(tlow: Val, tys: Val, n: Val, ctx: Val, d: Val) -> Val 
     let pe = if pm.is_none() {
         None
     } else {
-        xa_avl_get(
-            concat("pe:", concat(tlow, concat("|", xa_trmp_patterns_comp(head(head(pm)), None)))),
-            ctx
-        )
+        xa_avl_get(concat("pe:", xa_tr_k2(tlow, xa_trmp_patterns_comp(head(head(pm)), None))), ctx)
     };
     if pe.is_none() {
         xa_tref_pad(None, n, None)
@@ -1969,7 +1961,7 @@ pub fn xa_tref_seed_impl(f: Val, tlow: Val, trec: Val, pats: Val, tys: Val, ctx:
         ctx
     } else if pairp(nth(4, f)) {
         xa_avl_put(
-            concat("pe:", concat(tlow, concat("|", xa_trmp_patterns_comp(pats, None)))),
+            concat("pe:", xa_tr_k2(tlow, xa_trmp_patterns_comp(pats, None))),
             vec![
                 nth(1, s),
                 xa_tref_pad(xa_tref_unpub_sets(nth(2, s), None), n, None),
@@ -1979,7 +1971,7 @@ pub fn xa_tref_seed_impl(f: Val, tlow: Val, trec: Val, pats: Val, tys: Val, ctx:
         )
     } else {
         xa_avl_put(
-            concat("ie:", concat(tlow, concat("|", xa_trmp_tuple_ident(tys)))),
+            concat("ie:", xa_tr_k2(tlow, xa_trmp_tuple_ident(tys))),
             xa_tref_pad(xa_tref_unpub_sets(nth(2, s), None), n, None),
             ctx
         )

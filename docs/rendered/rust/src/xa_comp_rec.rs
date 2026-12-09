@@ -273,7 +273,7 @@ pub fn xa_rec_tparam_p(low: Val, tpctx: Val) -> Val {
             true
         } else {
             if al_truthy(&(nth(3, tpctx))) {
-                xa_all_tparams_has_p(low, nth(0, tpctx), nth(1, tpctx))
+                xa_all_tparams_type_p(low, nth(0, tpctx), nth(1, tpctx))
             } else {
                 None
             }
@@ -1659,7 +1659,12 @@ pub fn xa_rec_cw_bi_frame(bn: Val, args: Val, argc: Val) -> Val {
     } else if ((bn == "map") && (!(al_eq(xa_rec_cw_lit_keys(args, None), sym("bad"))))) {
         vec![sym("rlit"), xa_rec_cw_lit_keys(args, None)]
     } else {
-        vec![sym("bi"), bn, argc]
+        let vf = xa_vlin_sv_cw_frame(bn, args, argc);
+        if vf.is_none() {
+            vec![sym("bi"), bn, argc]
+        } else {
+            vf
+        }
     }
 }
 
@@ -1758,7 +1763,9 @@ pub fn xa_rec_cw_get_kind(k: Val, bn: Val, ks: Val, ctx: Val) -> Val {
 /// Run one closed-world record frame (`rput`, `rget`, `rlit`) over kind stack `vs`, returning `(new-stack . ctx)` (the
 /// context's field-table memo slot 9 is filled for the record a `put`/`get` reads).
 pub fn xa_rec_cw_step(fr: Val, vs: Val, ctx: Val) -> Val {
-    if al_eq(head(fr), sym("rlit")) {
+    if al_eq(head(fr), sym("vop")) {
+        xa_vlin_sv_cw_step(fr, vs, ctx)
+    } else if al_eq(head(fr), sym("rlit")) {
         let pr = xa_air_l_cw_take(vs, al_wrap((2 * xa_list_len(nth(1, fr)))), None);
         cons(cons(xa_rec_cw_lit_kind(nth(1, fr), head(pr), None), tail(pr)), ctx)
     } else {

@@ -12,7 +12,7 @@
           split-on ls-lf ls-any line-of line-content-end units walk-units pct-loop dot-seg-p pct-enc-loop
           mod-name-loop dot-split delim-end unescape comment-end docblock first-line json-line between dir-of
           safe-caps completion-kind prefix-start Cand make-cand cand-label cand-kind cand-detail cand-doc cand-group
-          cand-add cands-locals enc-name json-max-depth rev-onto)
+          cand-add cands-locals enc-name json-max-depth rev-onto span-pos-step span-poss qual-name-p fn-kind-p)
 
   ;; True for an ASCII decimal digit byte.
   (def digit-p ((b i64)) -> bool
@@ -384,6 +384,41 @@
            ((fx= k 0) (units s (fx+ i 1) e enc (fx+ acc 1)))
            ((fx> (fx+ i k) e) acc)
            (t (units s (fx+ i k) e enc (fx+ acc (if (and (fx= k 4) (fx= enc 16)) 2 1)))))))))
+
+  ;; LSP position cursor (offset . (line . character)) at offset off0 (clamped to the text), counted on from cursor st
+  ;; on st's line at or after it (no line search), else from the line start: offset-to-pos in time linear in a long
+  ;; line across ascending offsets that never split a code point (token and form bounds never do).
+  (def span-pos-step ((s str) (ls (vec i64)) (off0 i64) (enc i64) (st (pair i64 (pair i64 i64)))) -> (pair i64 (pair i64 i64))
+    (let* ((off (clamp off0 0 (len s)))
+           (p (car st))
+           (ln (car (cdr st))))
+      (if (and (fx>= off p) (or (fx>= (fx+ ln 1) (len ls)) (fx< off (at ls (fx+ ln 1)))))
+        (cons off (cons ln (units s p off enc (cdr (cdr st)))))
+        (let ((k (line-of ls off))) (cons off (cons k (units s (at ls k) off enc 0)))))))
+
+  ;; (start . end) LSP positions of the [start, end) spans of xs (ascending, never splitting a code point), by one
+  ;; cursor walk (span-pos-step): many spans on one long line cost time linear in the line.
+  (def (span-poss a) ((s str) (ls (vec i64)) (xs (list a)) (s-of (fn (a) i64)) (e-of (fn (a) i64)) (enc i64))
+    -> (list (pair (pair i64 i64) (pair i64 i64)))
+    (span-poss-loop s ls xs s-of e-of enc (cons 0 (cons 0 0)) nil))
+
+  ;; span-poss over the remaining items from cursor st.
+  (def- (span-poss-loop a) ((s str) (ls (vec i64)) (xs (list a)) (s-of (fn (a) i64)) (e-of (fn (a) i64)) (enc i64)
+                            (st (pair i64 (pair i64 i64))) (acc (list (pair (pair i64 i64) (pair i64 i64)))))
+    -> (list (pair (pair i64 i64) (pair i64 i64)))
+    (if (null xs)
+      (reverse acc)
+      (let* ((a (span-pos-step s ls (funcall s-of (car xs)) enc st))
+             (b (span-pos-step s ls (funcall e-of (car xs)) enc a)))
+        (span-poss-loop s ls (cdr xs) s-of e-of enc b (cons (cons (cdr a) (cdr b)) acc)))))
+
+  ;; True for definition kinds that carry effects.
+  (def fn-kind-p ((k str)) -> bool
+    (or (equal k "def") (equal k "def-") (equal k "defun") (equal k "defun-local") (equal k "extern-c")))
+
+  ;; True when name is module-qualified (a '/' strictly inside it), as resolve treats it.
+  (def qual-name-p ((name str)) -> bool
+    (let ((k (string-find name "/" 0))) (and (fx> k 0) (fx< k (fx- (len name) 1)))))
 
   ;; Byte offset after want code units from i, stopping at e; a target inside a code point floors to its start.
   (def walk-units ((s str) (i i64) (e i64) (enc i64) (want i64)) -> i64

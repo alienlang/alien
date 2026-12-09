@@ -1,0 +1,437 @@
+;;; lib/ml_mobile/ref_tok.aln -- Pure Alien normative reference for AMPK byte-level BPE tokenization
+;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 7.8 and Appendix A.8).
+;;; Implements special-token longest-match splitting, Family 1 (Llama 3), Family 2 (Qwen2/Qwen3), and
+;;; Family 3 (SmolLM2) pre-tokenizers over the pinned Unicode range table, leftmost-first BPE merging,
+;;; and Appendix A.8 TOKENIZER section encoding. Compiles under `--strict-types --caps none`.
+
+(module ml_mobile.ref_tok
+  (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.tok_unicode :as tu)
+  (export RefTok init-reftok init-reftok-flags decode-utf8-at ref-pretokenize ref-bpe-piece ref-tokenize
+          build-tok-section build-tok-section-flags)
+
+  ;; Pure tokenizer model: family (1=Llama3, 2=Qwen2/3, 3=SmolLM2, 4=Whisper), byte-tok (byte -> id map),
+  ;; specials list of (bytes . id) [control+user-defined], user-defined list of (bytes . id) [always matched],
+  ;; merge map (left<<24|right -> (rank . result)), range vec & count.
+  (struct RefTok
+    (family i64)
+    (byte-tok (map i64 i64))
+    (whole-tok (map str i64))
+    (has-merges bool)
+    (specials (list (pair str i64)))
+    (user-defined (list (pair str i64)))
+    (merges (map i64 (pair i64 i64)))
+    (ranges (vec i64))
+    (n-ranges i64))
+
+  ;; Convert legacy (bytes . bool) vocab to (bytes . flag) vocab (nil->0, t->1).
+  (def- bool-vocab->flags ((vs (list (pair str bool))) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (if (null vs) (reverse acc)
+      (bool-vocab->flags (cdr vs) (cons (cons (car (car vs)) (if (cdr (car vs)) 1 0)) acc))))
+
+  ;; Construct a RefTok from family, vocab list of (bytes . flag) [0=ordinary, 1=control, 2=user-defined],
+  ;; merges list of (left right result rank) in any order, and range vec + count.
+  (def init-reftok-flags ((fam i64) (vocab (list (pair str i64))) (merges (list (list i64)))
+                          (ranges (vec i64)) (n-ranges i64)) -> RefTok
+    (let* ((bt (build-byte-tok-f vocab 0 (map)))
+           (wt (build-whole-tok-f vocab 0 (map)))
+           (sps (collect-flagged vocab 0 1 nil))
+           (uds (collect-flagged vocab 0 2 nil))
+           (mm (build-merge-map merges (map))))
+      (make-reftok fam bt wt (pairp merges) sps uds mm ranges n-ranges)))
+
+  ;; Backward-compatible RefTok constructor taking (bytes . is-special-bool).
+  (def init-reftok ((fam i64) (vocab (list (pair str bool))) (merges (list (list i64)))
+                    (ranges (vec i64)) (n-ranges i64)) -> RefTok
+    (init-reftok-flags fam (bool-vocab->flags vocab nil) merges ranges n-ranges))
+
+  ;; Fill whole ordinary-token lookup map with lowest non-special token id per byte string (for Llama 3 ignore_merges).
+  (def- build-whole-tok-f ((vs (list (pair str i64))) (id i64) (wt (map str i64))) -> (map str i64)
+    (if (null vs)
+      wt
+      (let ((b (car (car vs))) (fl (cdr (car vs))))
+        (if (and (fx= fl 0) (null (get wt b)))
+          (build-whole-tok-f (cdr vs) (fx+ id 1) (put wt b id))
+          (build-whole-tok-f (cdr vs) (fx+ id 1) wt)))))
+
+  ;; Fill single-byte token lookup map with lowest ordinary token id per byte 0..255.
+  (def- build-byte-tok-f ((vs (list (pair str i64))) (id i64) (bt (map i64 i64))) -> (map i64 i64)
+    (if (null vs)
+      bt
+      (let ((b (car (car vs))) (fl (cdr (car vs))))
+        (if (and (fx= fl 0) (fx= (len b) 1) (null (get bt (byte b 0))))
+          (build-byte-tok-f (cdr vs) (fx+ id 1) (put bt (byte b 0) id))
+          (build-byte-tok-f (cdr vs) (fx+ id 1) bt)))))
+
+  ;; Collect (bytes . id) pairs for tokens with flag >= min-fl (1 = control+user-defined, 2 = user-defined only).
+  (def- collect-flagged ((vs (list (pair str i64))) (id i64) (min-fl i64)
+                         (acc (list (pair str i64)))) -> (list (pair str i64))
+    (cond
+      ((null vs) (reverse acc))
+      ((fx>= (cdr (car vs)) min-fl)
+       (collect-flagged (cdr vs) (fx+ id 1) min-fl (cons (cons (car (car vs)) id) acc)))
+      (t (collect-flagged (cdr vs) (fx+ id 1) min-fl acc))))
+
+  ;; Pack merge key (left << 24) | right (vocab <= 262,144 < 2^19, fits comfortably in signed fixnum).
+  (def- merge-key ((l i64) (r i64)) -> i64
+    (fxor (fxshl l 24) r))
+
+  ;; Build merge lookup map from list of (left right result rank).
+  (def- build-merge-map ((ms (list (list i64))) (acc (map i64 (pair i64 i64))))
+    -> (map i64 (pair i64 i64))
+    (if (null ms)
+      acc
+      (let* ((m (car ms))
+             (k (merge-key (at m 0) (at m 1)))
+             (v (cons (at m 3) (at m 2))))
+        (build-merge-map (cdr ms) (put acc k v)))))
+
+  ;; Decode one UTF-8 code point at byte index pos in s[0..end): returns (cp . nbytes).
+  ;; Invalid/truncated/overlong/surrogate bytes return (0xFFFD . 1).
+  (def decode-utf8-at ((s str) (pos i64) (end i64)) -> (pair i64 i64)
+    (let ((b0 (byte s pos)))
+      (cond
+        ((fx< b0 128) (cons b0 1))
+        ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ pos 1) end))
+         (let ((b1 (byte s (fx+ pos 1))))
+           (if (fx= (fxand b1 192) 128)
+             (cons (fxor (fxshl (fxand b0 31) 6) (fxand b1 63)) 2)
+             (cons 65533 1))))
+        ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ pos 2) end))
+         (let ((b1 (byte s (fx+ pos 1))) (b2 (byte s (fx+ pos 2))))
+           (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128)
+                    (not (and (fx= b0 224) (fx< b1 160)))
+                    (not (and (fx= b0 237) (fx>= b1 160))))
+             (cons (fxor (fxshl (fxand b0 15) 12) (fxor (fxshl (fxand b1 63) 6) (fxand b2 63))) 3)
+             (cons 65533 1))))
+        ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ pos 3) end))
+         (let ((b1 (byte s (fx+ pos 1))) (b2 (byte s (fx+ pos 2))) (b3 (byte s (fx+ pos 3))))
+           (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128) (fx= (fxand b3 192) 128)
+                    (not (and (fx= b0 240) (fx< b1 144)))
+                    (not (and (fx= b0 244) (fx>= b1 144))))
+             (cons (fxor (fxshl (fxand b0 7) 18)
+                         (fxor (fxshl (fxand b1 63) 12) (fxor (fxshl (fxand b2 63) 6) (fxand b3 63))))
+                   4)
+             (cons 65533 1))))
+        (t (cons 65533 1)))))
+
+  ;; Unicode category (1=Letter, 2=Number, 3=Space, 0=Other) via range table or ASCII fallback.
+  (def- ucat ((rt RefTok) (cp i64)) -> i64
+    (cond
+      ((fx> (reftok-n-ranges rt) 0)
+       (tu/unicode-cat (reftok-ranges rt) (reftok-n-ranges rt) cp))
+      ((or (and (fx>= cp 65) (fx<= cp 90)) (and (fx>= cp 97) (fx<= cp 122))) 1)
+      ((and (fx>= cp 48) (fx<= cp 57)) 2)
+      ((or (fx= cp 32) (and (fx>= cp 9) (fx<= cp 13))) 3)
+      (t 0)))
+
+  ;; ASCII lowercase helper for case-insensitive contractions.
+  (def- ascii-lo ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; Match English contraction at pos ('s|'t|'re|'ve|'m|'ll|'d), case-insensitive (incl. U+017F) when ci is true.
+  ;; Returns end position (> pos) on match, or pos on no match.
+  (def- match-contraction ((s str) (pos i64) (end i64) (ci bool)) -> i64
+    (if (or (fx>= pos end) (not (fx= (byte s pos) 39)))
+      pos
+      (let* ((rem (fx- end pos))
+             (raw1 (if (fx>= rem 2) (byte s (fx+ pos 1)) 0))
+             (raw2 (if (fx>= rem 3) (byte s (fx+ pos 2)) 0))
+             (b1 (if ci (ascii-lo raw1) raw1))
+             (b2 (if ci (ascii-lo raw2) raw2)))
+        (cond
+          ((and ci (fx>= rem 3) (fx= raw1 197) (fx= raw2 191)) (fx+ pos 3))
+          ((and (fx>= rem 2) (or (fx= b1 115) (fx= b1 116) (fx= b1 109) (fx= b1 100))) (fx+ pos 2))
+          ((and (fx>= rem 3)
+                (or (and (fx= b1 114) (fx= b2 101))
+                    (and (fx= b1 118) (fx= b2 101))
+                    (and (fx= b1 108) (fx= b2 108))))
+           (fx+ pos 3))
+          (t pos)))))
+
+  ;; Advance while code points satisfy category want-cat (up to max-cnt, or unlimited if max-cnt <= 0).
+  (def- scan-cat ((rt RefTok) (s str) (pos i64) (end i64) (want-cat i64) (max-cnt i64) (cnt i64)) -> i64
+    (if (or (fx>= pos end) (and (fx> max-cnt 0) (fx>= cnt max-cnt)))
+      pos
+      (let ((d (decode-utf8-at s pos end)))
+        (if (fx= (ucat rt (car d)) want-cat)
+          (scan-cat rt s (fx+ pos (cdr d)) end want-cat max-cnt (fx+ cnt 1))
+          pos))))
+
+  ;; Advance past trailing CR (13) or LF (10) bytes.
+  (def- scan-crlf ((s str) (pos i64) (end i64)) -> i64
+    (if (and (fx< pos end) (or (fx= (byte s pos) 13) (fx= (byte s pos) 10)))
+      (scan-crlf s (fx+ pos 1) end)
+      pos))
+
+  ;; Scan maximal whitespace run starting at pos: returns (ws-end . (prev-ws-start . last-nl-end)).
+  (def- scan-ws ((rt RefTok) (s str) (pos i64) (end i64) (prev i64) (last-nl i64))
+    -> (pair i64 (pair i64 i64))
+    (if (fx>= pos end)
+      (cons pos (cons prev last-nl))
+      (let* ((d (decode-utf8-at s pos end))
+             (cp (car d))
+             (nxt (fx+ pos (cdr d))))
+        (if (fx= (ucat rt cp) 3)
+          (scan-ws rt s nxt end pos (if (or (fx= cp 10) (fx= cp 13)) nxt last-nl))
+          (cons pos (cons prev last-nl))))))
+
+  ;; Compute end offset of next pre-tokenizer piece starting at pos < end for Families 1 & 2 (Llama3 / Qwen2/3).
+  (def- next-piece-f12 ((rt RefTok) (s str) (pos i64) (end i64) (max-dig i64)) -> i64
+    (let ((c-end (match-contraction s pos end t)))
+      (if (fx> c-end pos)
+        c-end
+        (let* ((d0 (decode-utf8-at s pos end))
+               (cp0 (car d0))
+               (p1 (fx+ pos (cdr d0)))
+               (cat0 (ucat rt cp0)))
+          (cond
+            ;; [^\r\n\p{L}\p{N}]?\p{L}+
+            ((fx= cat0 1) (scan-cat rt s p1 end 1 0 1))
+            ((and (not (fx= cp0 13)) (not (fx= cp0 10)) (not (fx= cat0 2)) (fx< p1 end)
+                  (fx= (ucat rt (car (decode-utf8-at s p1 end))) 1))
+             (scan-cat rt s p1 end 1 0 0))
+            ;; \p{N}{1,max-dig}
+            ((fx= cat0 2) (scan-cat rt s p1 end 2 max-dig 1))
+            ;;  ?[^\s\p{L}\p{N}]+[\r\n]*
+            ((and (fx= cp0 32) (fx< p1 end) (fx= (ucat rt (car (decode-utf8-at s p1 end))) 0))
+             (scan-crlf s (scan-cat rt s p1 end 0 0 0) end))
+            ((fx= cat0 0) (scan-crlf s (scan-cat rt s p1 end 0 0 1) end))
+            ;; \s*[\r\n]+ | \s+(?!\S) | \s+
+            (t (let* ((ws (scan-ws rt s pos end pos pos))
+                      (ws-end (car ws))
+                      (prev-s (car (cdr ws)))
+                      (last-nl (cdr (cdr ws))))
+                 (cond
+                   ((fx> last-nl pos) last-nl)
+                   ((fx= ws-end end) ws-end)
+                   ((fx> prev-s pos) prev-s)
+                   (t ws-end)))))))))
+
+  ;; Compute end offset of next pre-tokenizer piece starting at pos < end for Family 3 (SmolLM2 / GPT-2 + single digits).
+  (def- next-piece-f3 ((rt RefTok) (s str) (pos i64) (end i64)) -> i64
+    (let ((c-end (match-contraction s pos end nil)))
+      (if (fx> c-end pos)
+        c-end
+        (let* ((d0 (decode-utf8-at s pos end))
+               (cp0 (car d0))
+               (p1 (fx+ pos (cdr d0)))
+               (cat0 (ucat rt cp0)))
+          (cond
+            ;;  ?\p{L}+
+            ((fx= cat0 1) (scan-cat rt s p1 end 1 0 1))
+            ((and (fx= cp0 32) (fx< p1 end) (fx= (ucat rt (car (decode-utf8-at s p1 end))) 1))
+             (scan-cat rt s p1 end 1 0 0))
+            ;; \p{N}
+            ((fx= cat0 2) p1)
+            ;;  ?[^\s\p{L}\p{N}]+
+            ((and (fx= cp0 32) (fx< p1 end) (fx= (ucat rt (car (decode-utf8-at s p1 end))) 0))
+             (scan-cat rt s p1 end 0 0 0))
+            ((fx= cat0 0) (scan-cat rt s p1 end 0 0 1))
+            ;; \s+(?!\S) | \s+ (SmolLM2 splits digits before GPT-2, so whitespace before a digit stays whole)
+            (t (let* ((ws (scan-ws rt s pos end pos pos))
+                      (ws-end (car ws))
+                      (prev-s (car (cdr ws)))
+                      (stop-dig (and (fx< ws-end end)
+                                     (fx= (ucat rt (car (decode-utf8-at s ws-end end))) 2))))
+                 (cond
+                   ((or (fx= ws-end end) stop-dig) ws-end)
+                   ((fx> prev-s pos) prev-s)
+                   (t ws-end)))))))))
+
+  ;; Split literal text s[pos..end) into pre-tokenizer byte pieces.
+  (def ref-pretokenize ((rt RefTok) (s str)) -> (list str)
+    (pretok-loop rt s 0 (len s) nil))
+
+  ;; Loop for ref-pretokenize.
+  (def- pretok-loop ((rt RefTok) (s str) (pos i64) (end i64) (acc (list str))) -> (list str)
+    (if (fx>= pos end)
+      (reverse acc)
+      (let* ((fam (reftok-family rt))
+             (nxt (cond ((fx= fam 1) (next-piece-f12 rt s pos end 3))
+                        ((fx= fam 2) (next-piece-f12 rt s pos end 1))
+                        (t (next-piece-f3 rt s pos end))))
+             (step (if (fx> nxt pos) nxt (fx+ pos 1))))
+        (pretok-loop rt s step end (cons (sub s pos step) acc)))))
+
+  ;; Convert byte string piece into initial single-byte token list.
+  (def- piece->toks ((bt (map i64 i64)) (s str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((hit (get bt (byte s i))))
+        (piece->toks bt s (fx+ i 1) n (cons (if (null hit) 0 hit) acc)))))
+
+  ;; Find lowest-rank (leftmost on equal rank) mergeable adjacent pair in toks:
+  ;; returns (best-idx . (best-rank . best-dst)) or (-1 . (0 . 0)).
+  (def- find-best-pair ((mm (map i64 (pair i64 i64))) (ts (list i64)) (idx i64)
+                        (bi i64) (br i64) (bd i64)) -> (pair i64 (pair i64 i64))
+    (if (or (null ts) (null (cdr ts)))
+      (cons bi (cons br bd))
+      (let* ((k (merge-key (car ts) (car (cdr ts))))
+             (hit (get mm k)))
+        (if (null hit)
+          (find-best-pair mm (cdr ts) (fx+ idx 1) bi br bd)
+          (let ((rk (car hit)) (dst (cdr hit)))
+            (if (or (fx< bi 0) (fx< rk br))
+              (find-best-pair mm (cdr ts) (fx+ idx 1) idx rk dst)
+              (find-best-pair mm (cdr ts) (fx+ idx 1) bi br bd)))))))
+
+  ;; Merge pair at exact index target-idx into dst.
+  (def- apply-merge-at ((ts (list i64)) (i i64) (target i64) (dst i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((null ts) (reverse acc))
+      ((fx= i target) (append (reverse acc) (cons dst (cdr (cdr ts)))))
+      (t (apply-merge-at (cdr ts) (fx+ i 1) target dst (cons (car ts) acc)))))
+
+  ;; Iteratively merge lowest-rank leftmost pair until no pair merges.
+  (def- bpe-loop ((mm (map i64 (pair i64 i64))) (ts (list i64))) -> (list i64)
+    (let ((best (find-best-pair mm ts 0 -1 0 0)))
+      (if (fx< (car best) 0)
+        ts
+        (bpe-loop mm (apply-merge-at ts 0 (car best) (cdr (cdr best)) nil)))))
+
+  ;; Reference leftmost-first BPE encoding of one pre-tokenized piece (Section 7.8).
+  ;; Family 1 (Llama 3, ignore_merges=true) checks for an exact ordinary-vocab match first.
+  (def ref-bpe-piece ((rt RefTok) (piece str)) -> (list i64)
+    (let ((hit (if (and (fx= (reftok-family rt) 1) (reftok-has-merges rt) (fx<= (len piece) 256))
+                 (get (reftok-whole-tok rt) piece)
+                 nil)))
+      (if (not (null hit))
+        (list hit)
+        (bpe-loop (reftok-merges rt) (piece->toks (reftok-byte-tok rt) piece 0 (len piece) nil)))))
+
+  ;; Longest matching special token at s[pos..end): returns (tok-id . match-len) or (-1 . 0).
+  (def- longest-special-at ((sps (list (pair str i64))) (s str) (pos i64) (end i64)
+                             (bt i64) (bl i64)) -> (pair i64 i64)
+    (if (null sps)
+      (cons bt bl)
+      (let* ((sp (car (car sps)))
+             (id (cdr (car sps)))
+             (sl (len sp)))
+        (if (and (fx> sl bl) (fx<= (fx+ pos sl) end) (equal (sub s pos (fx+ pos sl)) sp))
+          (longest-special-at (cdr sps) s pos end id sl)
+          (longest-special-at (cdr sps) s pos end bt bl)))))
+
+  ;; Encode all pieces of a literal span and prepend in reverse to acc.
+  (def- encode-pieces ((rt RefTok) (ps (list str)) (acc (list i64))) -> (list i64)
+    (if (null ps)
+      acc
+      (encode-pieces rt (cdr ps) (append (reverse (ref-bpe-piece rt (car ps))) acc))))
+
+  ;; Tokenize s with optional control-special parsing (user-defined tokens are always matched; Section 7.8).
+  (def ref-tokenize ((rt RefTok) (s str) (parse-special bool)) -> (list i64)
+    (let ((active (if parse-special (reftok-specials rt) (reftok-user-defined rt))))
+      (if (null active)
+        (reverse (encode-pieces rt (ref-pretokenize rt s) nil))
+        (tok-special-loop rt active s 0 0 (len s) nil))))
+
+  ;; Scan s for longest-match active special/user-defined tokens, flushing literal spans in between.
+  (def- tok-special-loop ((rt RefTok) (active (list (pair str i64))) (s str) (lit i64) (pos i64) (end i64)
+                          (acc (list i64))) -> (list i64)
+    (if (fx>= pos end)
+      (reverse (if (fx> end lit) (encode-pieces rt (ref-pretokenize rt (sub s lit end)) acc) acc))
+      (let ((hit (longest-special-at active s pos end -1 0)))
+        (if (fx>= (car hit) 0)
+          (let ((acc1 (if (fx> pos lit) (encode-pieces rt (ref-pretokenize rt (sub s lit pos)) acc) acc)))
+            (tok-special-loop rt active s (fx+ pos (cdr hit)) (fx+ pos (cdr hit)) end (cons (car hit) acc1)))
+          (tok-special-loop rt active s lit (fx+ pos 1) end acc)))))
+
+  ;; Lexicographic unsigned byte comparison a < b.
+  (def- bytes-lt ((a str) (b str) (i i64)) -> bool
+    (cond
+      ((and (fx>= i (len a)) (fx>= i (len b))) nil)
+      ((fx>= i (len a)) t)
+      ((fx>= i (len b)) nil)
+      ((not (fx= (byte a i) (byte b i))) (fx< (byte a i) (byte b i)))
+      (t (bytes-lt a b (fx+ i 1)))))
+
+  ;; Merge-sort special (bytes . id) pairs strictly by bytes.
+  (def- sort-specials ((xs (list (pair str i64)))) -> (list (pair str i64))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((p (split-sp xs nil nil)))
+        (merge-sp (sort-specials (car p)) (sort-specials (cdr p)) nil))))
+
+  ;; Split helper for sort-specials.
+  (def- split-sp ((xs (list (pair str i64))) (a (list (pair str i64))) (b (list (pair str i64))))
+    -> (pair (list (pair str i64)) (list (pair str i64)))
+    (if (null xs) (cons a b) (split-sp (cdr xs) b (cons (car xs) a))))
+
+  ;; Merge helper for sort-specials.
+  (def- merge-sp ((a (list (pair str i64))) (b (list (pair str i64))) (acc (list (pair str i64))))
+    -> (list (pair str i64))
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((bytes-lt (car (car a)) (car (car b)) 0) (merge-sp (cdr a) b (cons (car a) acc)))
+      (t (merge-sp a (cdr b) (cons (car b) acc)))))
+
+  ;; Merge-sort merge records (left right result rank) by (left, right).
+  (def- sort-merges ((xs (list (list i64)))) -> (list (list i64))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((p (split-mg xs nil nil)))
+        (merge-mg (sort-merges (car p)) (sort-merges (cdr p)) nil))))
+
+  ;; Split helper for sort-merges.
+  (def- split-mg ((xs (list (list i64))) (a (list (list i64))) (b (list (list i64))))
+    -> (pair (list (list i64)) (list (list i64)))
+    (if (null xs) (cons a b) (split-mg (cdr xs) b (cons (car xs) a))))
+
+  ;; Compare two merge records by (left, right).
+  (def- mg-lt ((a (list i64)) (b (list i64))) -> bool
+    (or (fx< (at a 0) (at b 0)) (and (fx= (at a 0) (at b 0)) (fx< (at a 1) (at b 1)))))
+
+  ;; Merge helper for sort-merges.
+  (def- merge-mg ((a (list (list i64))) (b (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((mg-lt (car a) (car b)) (merge-mg (cdr a) b (cons (car a) acc)))
+      (t (merge-mg a (cdr b) (cons (car b) acc)))))
+
+  ;; Encode token table + blob from (bytes . flag) vocab: returns ((tab-bytes . blob-bytes) . (sp-cnt . sp-bytes)).
+  (def- encode-vocab-f ((vs (list (pair str i64))) (off i64) (tab (list str)) (blob (list str))
+                        (sc i64) (sb i64)) -> (pair (pair str str) (pair i64 i64))
+    (if (null vs)
+      (cons (cons (bytes-concat (reverse tab)) (bytes-concat (reverse blob))) (cons sc sb))
+      (let* ((s (car (car vs))) (fl (cdr (car vs))) (sl (len s)) (is-sp (fx>= fl 1))
+             (e (cat (ad/le32 off) (cat (ad/le32 sl) (ad/le32 fl)))))
+        (encode-vocab-f (cdr vs) (fx+ off sl) (cons e tab) (cons s blob)
+                        (if is-sp (fx+ sc 1) sc) (if is-sp (fx+ sb sl) sb)))))
+
+  ;; Encode sorted special ids (4 B each).
+  (def- encode-sp-idx ((sps (list (pair str i64))) (acc (list str))) -> str
+    (if (null sps) (bytes-concat (reverse acc)) (encode-sp-idx (cdr sps) (cons (ad/le32 (cdr (car sps))) acc))))
+
+  ;; Encode sorted merge entries (16 B each).
+  (def- encode-merges ((ms (list (list i64))) (acc (list str))) -> str
+    (if (null ms)
+      (bytes-concat (reverse acc))
+      (let ((m (car ms)))
+        (encode-merges (cdr ms)
+                       (cons (cat (ad/le32 (at m 0)) (cat (ad/le32 (at m 1))
+                                  (cat (ad/le32 (at m 2)) (ad/le32 (at m 3)))))
+                             acc)))))
+
+  ;; Build an Appendix A.8 TOKENIZER section binary from (bytes . flag) vocab [0=ordinary, 1=control, 2=user-defined].
+  ;; Returns (section-bytes . (n-merges . sp-bytes)).
+  (def build-tok-section-flags ((fam i64) (vocab (list (pair str i64))) (merges (list (list i64)))
+                                (range-bytes str) (n-ranges i64)) -> (pair str (pair i64 i64))
+    (let* ((ev (encode-vocab-f vocab 0 nil nil 0 0))
+           (tab-b (car (car ev)))
+           (blob-b (cdr (car ev)))
+           (sp-cnt (car (cdr ev)))
+           (sp-bytes (cdr (cdr ev)))
+           (sps (sort-specials (collect-flagged vocab 0 1 nil)))
+           (mgs (sort-merges merges))
+           (nm (len mgs))
+           (hdr (bytes-concat (list (ad/le32 fam) (ad/le32 (len vocab)) (ad/le32 nm) (ad/le32 n-ranges)
+                                    (ad/le32 (len blob-b)) (ad/le32 sp-cnt) (ad/le32 sp-bytes) (ad/le32 0))))
+           (sec (bytes-concat (list hdr tab-b (encode-sp-idx sps nil) (encode-merges mgs nil) range-bytes blob-b))))
+      (cons sec (cons nm sp-bytes))))
+
+  ;; Backward-compatible TOKENIZER section builder taking (bytes . is-special-bool).
+  (def build-tok-section ((fam i64) (vocab (list (pair str bool))) (merges (list (list i64)))
+                          (range-bytes str) (n-ranges i64)) -> (pair str (pair i64 i64))
+    (build-tok-section-flags fam (bool-vocab->flags vocab nil) merges range-bytes n-ranges)))

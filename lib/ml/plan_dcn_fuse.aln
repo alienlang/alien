@@ -1,0 +1,1273 @@
+;;; lib/ml/plan_dcn_fuse.aln -- Pure DCN-V2 cross fusion, LT_GEMM_ACC and bgradb plan rewriting
+;;;
+;;; Pure (no effect tags, checked with --caps none) builders and rewriters for compiled CUDA plans:
+;;;   * fuse-acc-bgrad-lines rewrites PLAN_CREATE lines: GEMM | LT_GEMM none|bias -> [CAST f32] -> EW_BINARY add C
+;;;     becomes one "LT_GEMM_ACC ep A B bias|none C M N K ta tb [odt]" (cuBLASLt beta = 1), and a GEMM paired with
+;;;     "REDUCE_AXIS sum B" over the GEMM's K axis becomes "ALLOC dt N" + "LT_GEMM bgradb A B r:dbias ...". The add
+;;;     operand C must have exactly the GEMM's M * N elements and its dtype; every intermediate has one consumer and
+;;;     is not an output; a fusion is refused when a line between the first and last line it touches may update
+;;;     memory in place (a KERNEL_LAUNCH w: arg, an in-place LT_GEMM epilogue or a verb outside the pure allowlist).
+;;;     The bias gradient always lands in a fresh plan register (r:), never in a plan input (p:).
+;;;   * dcn-collect finds DCN-V2 cross layers x' = x0 * (x W^T + b) + x in a lazy Tensor DAG (strict f32, and the
+;;;     16-bit form cast_dt(f32(x0) * (f32(x W^T) + f32(b)) + f32(x))) so exec_rt lowers each one as LT_GEMM none
+;;;     (the GEMM in the operand dtype) plus ONE fused cross kernel instead of an f32 GEMM result and a generic
+;;;     elementwise kernel.
+;;;   * dcn-fused-plan builds the whole 16-layer DCN-V2 infer (or train: loss + every gradient) plan from a DcnCfg:
+;;;     in-precision LT_GEMM forward + fused cross kernel, head LT_GEMM, a fused BCE loss / dlogit kernel, and a
+;;;     backward of one dy = g * x0 kernel with deterministic split-row dbias partials, dW = dy^T x and
+;;;     dX = g + dy W as LT_GEMM_ACC (beta = 1), so no residual add, cast or weight cast kernel is left in the step.
+;;; The GPU kernels are Alien GPU IR ASTs (16-bit buffers as u64 / u32 words, f32 math, one rounding per output).
+
+(module ml.plan_dcn_fuse
+  (import str :as s)
+  (import ml.tensor :as ten)
+  (import ml.bin_codec :as bc)
+  (import ml.cuda_dcn_fused :as dcn)
+  (export PdFused make-pdfused pdfused-p pdfused-lines pdfused-out-regs pdfused-n-acc pdfused-n-bgrad
+          fuse-acc-bgrad-lines plan-fuse-gates
+          DcnMatch dcnmatch-p dcnmatch-root dcnmatch-x0 dcnmatch-x dcnmatch-a dcnmatch-b dcnmatch-bias
+          dcnmatch-dt dcnmatch-bias-dt dcnmatch-m dcnmatch-n dcnmatch-k dcn-collect
+          AccMatch accmatch-p accmatch-root accmatch-a accmatch-b accmatch-c accmatch-m accmatch-n accmatch-k
+          accmatch-flat accmatch-dt acc-collect
+          BgMatch bgmatch-p bgmatch-mm bgmatch-sum bgmatch-a bgmatch-b bgmatch-m bgmatch-n bgmatch-k bgmatch-dt bg-collect
+          dcn-fwd-kernel-key dcn-fwd-kernel-ast dcn-fwd-launch dcn-dy-kernel-key dcn-dy-kernel-ast
+          dcn-bce-kernel-key dcn-bce-kernel-ast dcn-fin-kernel-key dcn-fin-kernel-ast
+          DcnCfg make-dcncfg dcncfg-p dcncfg-dt dcncfg-x-dt dcncfg-b-dt dcncfg-rows dcncfg-cols dcncfg-layers
+          dcncfg-train dcncfg-grad-dt dcncfg-w-kn dcn-prepack-kernel-key dcn-prepack-kernel-ast dcn-prepack-lines
+          dcn-transpose-launch dcn-f32-nn-p
+          dcn-cfg-error dcn-n-inputs dcn-w-input dcn-b-input dcn-hw-input
+          dcn-hb-input dcn-y-input dcn-kernel-specs
+          DcnPlan make-dcnplan dcnplan-p dcnplan-lines dcnplan-out-regs dcnplan-out-dtypes dcnplan-out-shapes
+          dcn-fused-plan)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when v is one of vs.
+  (def- str-in-p ((v str) (vs (list str))) -> bool
+    (cond ((null vs) nil) ((equal v (car vs)) t) (t (str-in-p v (cdr vs)))))
+
+  ;; True for the floating dtypes LT_GEMM operands and results may have.
+  (def- fp-dt-p ((dt sym)) -> bool
+    (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; True for the 16-bit floating dtypes.
+  (def- half-p ((dt sym)) -> bool
+    (or (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; Positive integer ceiling division.
+  (def- cdiv ((a i64) (b i64)) -> i64
+    (if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b)))
+
+  ;; "r:i".
+  (def- rref ((i i64)) -> str
+    (cat "r:" (str i)))
+
+  ;; True when positive m * n * k < 2^27 (134217728) without overflowing 61-bit signed fixnums.
+  (def- small-f32-fma-p ((m i64) (n i64) (k i64)) -> bool
+    (and (fx> m 0) (fx> n 0) (fx> k 0)
+         (let ((lim (fx/ 134217727 k)))
+           (and (fx> lim 0) (fx<= n lim) (fx<= m (fx/ lim n))))))
+
+  ;; True unless a default-on switch value is "0", "off", "false" or "no" (nil when unset).
+  (def- flag-on-p ((v (? str))) -> bool
+    (not (and (not (null v)) (or (equal v "0") (equal v "off") (equal v "false") (equal v "no")))))
+
+  ;; CR13-W1 plan fusion switches from the values (nil when unset) of ALIEN_ML_PLAN_DCN_FUSE, ALIEN_ML_PLAN_ACC_FUSE,
+  ;; ALIEN_ML_PLAN_BGRAD_FUSE and ALIEN_ML_PLAN_LT_GEMM_NO_LT: (dcn acc acc-half bgrad). Every pass emits LT_GEMM,
+  ;; so each needs fuse-p and lt-p; bgradb has no classic route, so a NO_LT value other than "" / "0" disables it.
+  (def plan-fuse-gates ((fuse-p bool) (lt-p bool) (dcn (? str)) (acc (? str)) (bgrad (? str)) (no-lt (? str)))
+    -> (list bool)
+    (let ((on (and fuse-p lt-p)))
+      (list (and on (flag-on-p dcn)) (and on (flag-on-p acc)) (and on (flag-on-p acc) (equal acc "all"))
+            (and on (flag-on-p bgrad) (or (null no-lt) (equal no-lt "") (equal no-lt "0"))))))
+
+  ;; Strict non-negative integer token, or -1.
+  (def- tok-int ((tok str)) -> i64
+    (let ((v (s/parse-int-strict tok)))
+      (if (and (not (null v)) (fixnump v) (fx>= v 0)) v -1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Plan-line pass: tokenized plan, use counts, dtype and numel inference
+  ;; ---------------------------------------------------------------------------
+
+  ;; Result of fuse-acc-bgrad-lines: rewritten lines, remapped outputs and the LT_GEMM_ACC / bgradb ops formed.
+  (struct PdFused (lines (list str)) (out-regs (list i64)) (n-acc i64) (n-bgrad i64))
+
+  ;; Tokenized plan: lines by index, register use counts (outputs count 1000000), last consumer, dtypes, numels.
+  (struct Pc (tab any) (cnt any) (cons any) (n i64) (dts any) (nels any))
+
+  ;; One rewrite: line at takes repl (or is dropped when repl is ""), pre lines are inserted before it (q:k names
+  ;; the k-th pre line), dead lines vanish, and alias maps an old register to (position . pre-index), where
+  ;; pre-index -1 names the replacement line at that position itself.
+  (struct Rw (at i64) (repl str) (pre (list str)) (dead (list i64)) (alias any))
+
+  ;; Splits a register token into (prefix . index): "r:N" or a KERNEL_LAUNCH arg "k:dt:r:N"; nil otherwise.
+  (def- tok-reg-split ((tok str)) -> any
+    (let* ((n (len tok))
+           (kl (if (and (fx> n 4) (or (s/starts-with tok "r:") (s/starts-with tok "w:"))) (string-find tok ":r:" 1) -1))
+           (i (cond ((fx>= kl 0) (fx+ kl 3)) ((s/starts-with tok "r:") 2) (t -1)))
+           (v (if (or (fx< i 0) (fx>= i n)) nil (s/parse-int-strict (sub tok i n)))))
+      (if (or (null v) (not (fixnump v)) (fx< v 0)) nil (cons (sub tok 0 i) v))))
+
+  ;; Register index of a plain "r:N" token, or -1.
+  (def- plain-reg ((tok str)) -> i64
+    (let ((r (tok-reg-split tok)))
+      (if (and (not (null r)) (equal (car r) "r:")) (cdr r) -1)))
+
+  ;; Indexes the tokenized lines by position.
+  (def- index-lines ((lines (list str)) (i i64) (acc any)) -> any
+    (if (null lines) acc (index-lines (cdr lines) (fx+ i 1) (put acc i (s/split-ws (car lines))))))
+
+  ;; Adds one use per register token, recording line i as the last consumer.
+  (def- count-toks ((toks (list str)) (i i64) (cnt any) (cm any)) -> (pair any any)
+    (if (null toks)
+      (cons cnt cm)
+      (let ((r (tok-reg-split (car toks))))
+        (if (null r)
+          (count-toks (cdr toks) i cnt cm)
+          (count-toks (cdr toks) i (put cnt (cdr r) (fx+ (map-get-or cnt (cdr r) 0) 1)) (put cm (cdr r) i))))))
+
+  ;; Counts the uses of every line in [i, n).
+  (def- count-lines ((tab any) (i i64) (n i64) (acc (pair any any))) -> (pair any any)
+    (if (fx>= i n)
+      acc
+      (count-lines tab (fx+ i 1) n (count-toks (cdr (map-get-or tab i nil)) i (car acc) (cdr acc)))))
+
+  ;; Marks output registers as never fusable intermediates.
+  (def- bump-outs ((regs (list i64)) (cnt any)) -> any
+    (if (null regs) cnt (bump-outs (cdr regs) (put cnt (car regs) (fx+ (map-get-or cnt (car regs) 0) 1000000)))))
+
+  ;; Token list of line i.
+  (def- ln ((c Pc) (i i64)) -> (list str)
+    (map-get-or (pc-tab c) i nil))
+
+  ;; The only consumer of register i, or -1 when it has none, several, or is an output.
+  (def- sole ((c Pc) (i i64)) -> i64
+    (if (fx= (map-get-or (pc-cnt c) i 0) 1) (map-get-or (pc-cons c) i -1) -1))
+
+  ;; Known dtype string of a ref, or "".
+  (def- dt-of ((c Pc) (ref str)) -> str
+    (map-get-or (pc-dts c) ref ""))
+
+  ;; Known element count of a ref, or -1.
+  (def- nel-of ((c Pc) (ref str)) -> i64
+    (map-get-or (pc-nels c) ref -1))
+
+  ;; Result dtype of tokenized line tk from already-inferred dtypes dm, or "" when unknown.
+  (def- line-dt ((tk (list str)) (dm any)) -> str
+    (let ((v (if (null tk) "" (car tk))) (k (length tk)))
+      (cond
+        ((and (fx>= k 3) (equal v "CAST")) (cadr tk))
+        ((and (fx>= k 3) (str-in-p v '("FILL" "ARANGE" "ALLOC"))) (cadr tk))
+        ((and (fx= k 8) (equal v "GEMM")) (map-get-or dm (cadr tk) ""))
+        ((and (fx>= k 10) (equal v "LT_GEMM"))
+         (cond
+           ((s/starts-with (cadr tk) "drelu_bgrad") (if (fx>= k 12) (at tk 11) (map-get-or dm (at tk 2) "")))
+           ((fx>= k 11) (at tk 10))
+           (t (map-get-or dm (at tk 2) ""))))
+        ((and (fx>= k 11) (equal v "LT_GEMM_ACC")) (if (fx>= k 12) (at tk 11) (map-get-or dm (at tk 2) "")))
+        ((and (fx>= k 3) (or (equal v "EW_UNARY") (equal v "REDUCE_AXIS"))) (map-get-or dm (at tk 2) ""))
+        ((and (fx= k 4) (equal v "EW_BINARY"))
+         (if (str-in-p (cadr tk) '("eq" "ne" "lt" "le" "gt" "ge")) "bool" (map-get-or dm (at tk 2) "")))
+        (t ""))))
+
+  ;; Product of two non-negative element counts, or -1 when either is unknown.
+  (def- nel-mul ((a i64) (b i64)) -> i64
+    (if (or (fx< a 0) (fx< b 0) (and (fx> b 0) (fx> a (fx/ 1152921504606846975 b)))) -1 (fx* a b)))
+
+  ;; Result element count of tokenized line tk from inferred counts nm, or -1 when unknown.
+  (def- line-nel ((tk (list str)) (nm any)) -> i64
+    (let ((v (if (null tk) "" (car tk))) (k (length tk)))
+      (cond
+        ((and (fx= k 3) (equal v "CAST")) (map-get-or nm (at tk 2) -1))
+        ((and (fx>= k 3) (str-in-p v '("FILL" "ARANGE" "ALLOC"))) (tok-int (at tk 2)))
+        ((and (fx= k 8) (equal v "GEMM")) (nel-mul (tok-int (at tk 3)) (tok-int (at tk 4))))
+        ((and (fx>= k 10) (equal v "LT_GEMM"))
+         (if (s/starts-with (cadr tk) "drelu_bgrad")
+           (if (fx>= k 11) (nel-mul (tok-int (at tk 6)) (tok-int (at tk 7))) -1)
+           (nel-mul (tok-int (at tk 5)) (tok-int (at tk 6)))))
+        ((and (fx>= k 11) (equal v "LT_GEMM_ACC")) (nel-mul (tok-int (at tk 6)) (tok-int (at tk 7))))
+        ((and (fx= k 3) (equal v "EW_UNARY")) (map-get-or nm (at tk 2) -1))
+        ((and (fx= k 4) (equal v "EW_BINARY"))
+         (let ((a (map-get-or nm (at tk 2) -1)) (b (map-get-or nm (at tk 3) -1))) (if (fx= a b) a -1)))
+        ((and (fx= k 6) (equal v "REDUCE_AXIS")) (nel-mul (tok-int (at tk 3)) (tok-int (at tk 5))))
+        (t -1))))
+
+  ;; Propagates register dtypes and element counts forward across lines [i, n).
+  (def- infer-types ((tab any) (i i64) (n i64) (dm any) (nm any)) -> (pair any any)
+    (if (fx>= i n)
+      (cons dm nm)
+      (let* ((tk (map-get-or tab i nil)) (dt (line-dt tk dm)) (ne (line-nel tk nm)))
+        (infer-types tab (fx+ i 1) n (if (equal dt "") dm (put dm (rref i) dt)) (if (fx< ne 0) nm (put nm (rref i) ne))))))
+
+  ;; Seeds a ref -> value map from caller (ref . value) pairs, values through f.
+  (def- seed-map ((ps (list any)) (num bool) (acc any)) -> any
+    (if (null ps)
+      acc
+      (seed-map (cdr ps) num (put acc (str (car (car ps))) (if num (cdr (car ps)) (str (cdr (car ps))))))))
+
+  ;; True when some token is a KERNEL_LAUNCH write arg "w:...".
+  (def- write-tok-p ((toks (list str))) -> bool
+    (cond ((null toks) nil) ((s/starts-with (car toks) "w:") t) (t (write-tok-p (cdr toks)))))
+
+  ;; Plan verbs that only read their operands and write a fresh result register.
+  (def- pure-verb-p ((v str)) -> bool
+    (str-in-p v '("FILL" "ARANGE" "EW_UNARY" "EW_BINARY" "EW_TERNARY" "EW_CHAIN" "CAST" "COPY_STRIDED" "CONCAT2"
+                  "GEMM" "BMM" "QGEMM" "GEMM_EPI" "LT_GEMM" "LT_GEMM_ACC" "REDUCE_AXIS" "GATHER" "QGATHER"
+                  "EMBEDDING_BAG" "JAGGED_TO_PADDED" "PADDED_TO_JAGGED" "ARGSORT" "BUCKETIZE" "UNIQUE_CONSECUTIVE"
+                  "HSTU_ATTN_FWD" "TBE_FWD" "TBE_QUANT_FWD" "INTERACT_DOT_FWD" "LAYERNORM_FWD" "KERNEL_LAUNCH"
+                  "ALLOC")))
+
+  ;; True when line j may update memory in place.
+  (def- barrier-line-p ((c Pc) (j i64)) -> bool
+    (let ((tk (ln c j)))
+      (or (null tk)
+          (not (pure-verb-p (car tk)))
+          (and (equal (car tk) "LT_GEMM") (fx>= (length tk) 2)
+               (or (s/starts-with (cadr tk) "bgradb") (s/starts-with (cadr tk) "drelu_bgrad")
+                   (s/starts-with (cadr tk) "dgelu_bgrad")))
+          (write-tok-p (cdr tk)))))
+
+  ;; True when j is in is.
+  (def- has-int-p ((is (list i64)) (j i64)) -> bool
+    (cond ((null is) nil) ((fx= (car is) j) t) (t (has-int-p (cdr is) j))))
+
+  ;; True when a line in [j, hi) outside is is a barrier.
+  (def- barrier-in-p ((c Pc) (is (list i64)) (j i64) (hi i64)) -> bool
+    (cond
+      ((fx>= j hi) nil)
+      ((and (not (has-int-p is j)) (barrier-line-p c j)) t)
+      (t (barrier-in-p c is (fx+ j 1) hi))))
+
+  ;; Smallest (or, with big, largest) element of a non-empty list.
+  (def- extreme ((is (list i64)) (big bool) (acc i64)) -> i64
+    (cond
+      ((null is) acc)
+      ((if big (fx> (car is) acc) (fx< (car is) acc)) (extreme (cdr is) big (car is)))
+      (t (extreme (cdr is) big acc))))
+
+  ;; True when a barrier lies strictly between the first and last line the fusion touches.
+  (def- crosses-barrier-p ((c Pc) (is (list i64))) -> bool
+    (barrier-in-p c is (fx+ (extreme is nil (car is)) 1) (extreme is t (car is))))
+
+  ;; GEMM-like line g as (A B bias ep M N K ta tb odt): a 2-D GEMM verb or an LT_GEMM with a bias-only epilogue
+  ;; (eps lists the accepted epilogue tokens), or nil.
+  (def- gemm-parts ((c Pc) (g i64) (eps (list str))) -> any
+    (let* ((tk (ln c g)) (k (length tk)) (v (if (null tk) "" (car tk)))
+           (gemm (and (fx= k 8) (equal v "GEMM")))
+           (lt (and (or (fx= k 10) (fx= k 11)) (equal v "LT_GEMM") (str-in-p (cadr tk) eps)))
+           (o (if lt 5 3))
+           (m (if (or gemm lt) (tok-int (at tk o)) -1))
+           (n (if (or gemm lt) (tok-int (at tk (fx+ o 1))) -1))
+           (kk (if (or gemm lt) (tok-int (at tk (fx+ o 2))) -1))
+           (ta (if (or gemm lt) (at tk (fx+ o 3)) ""))
+           (tb (if (or gemm lt) (at tk (fx+ o 4)) "")))
+      (if (and (or gemm lt) (fx> m 0) (fx> n 0) (fx> kk 0) (fx<= m 2147483647) (fx<= n 2147483647)
+               (fx<= kk 2147483647) (fx> (nel-mul m n) 0) (str-in-p ta '("0" "1")) (str-in-p tb '("0" "1")))
+        (list (cadr (if lt (cdr tk) tk)) (at tk (if lt 3 2)) (if (and lt (not (equal (at tk 4) "none"))) (at tk 4) "")
+              (if lt (cadr tk) "none") m n kk (equal ta "1") (equal tb "1") (if (and lt (fx= k 11)) (at tk 10) ""))
+        nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Plan-line pass: GEMM [+ CAST f32] + EW_BINARY add C -> LT_GEMM_ACC
+  ;; ---------------------------------------------------------------------------
+
+  ;; The ref added to register cur by EW_BINARY add line j (either order), or "".
+  (def- add-other ((c Pc) (j i64) (cur i64)) -> str
+    (let* ((tk (if (fx>= j 0) (ln c j) nil)) (me (rref cur)))
+      (cond
+        ((not (and (fx= (length tk) 4) (equal (car tk) "EW_BINARY") (equal (cadr tk) "add"))) "")
+        ((and (equal (at tk 2) me) (not (equal (at tk 3) me))) (at tk 3))
+        ((and (equal (at tk 3) me) (not (equal (at tk 2) me))) (at tk 2))
+        (t ""))))
+
+  ;; LT_GEMM_ACC rewrite of GEMM-like line g with parts gp, or nil. big-f32 admits strict-f32 GEMMs of 2^27 or more
+  ;; multiply-adds (by default they keep the GEMM verb, which A100 cuBLAS serves faster than a beta = 1 cuBLASLt plan).
+  ;; A 16-bit GEMM result (added in its dtype or widened to f32) is rounded once instead of twice, so it fuses only
+  ;; with half; strict-f32 rewrites keep every rounding of the original lines.
+  (def- match-acc ((c Pc) (g i64) (gp (list any)) (big-f32 bool) (half bool)) -> (? Rw)
+    (let* ((a (at gp 0)) (adt (dt-of c a)) (m (at gp 4)) (n (at gp 5)) (k (at gp 6))
+           (gdt (if (equal (at gp 9) "") adt (at gp 9)))
+           (w (sole c g))
+           (wtk (if (fx>= w 0) (ln c w) nil))
+           (widen (and (not (equal gdt "f32")) (equal wtk (list "CAST" "f32" (rref g)))))
+           (cur (if widen w g))
+           (odt (if widen "f32" (at gp 9)))
+           (rdt (if widen "f32" gdt))
+           (j (sole c cur))
+           (cref (add-other c j cur))
+           (ok (and (fp-dt-p (sym adt)) (equal adt (dt-of c (at gp 1))) (not (equal cref "")) (or half (equal gdt "f32"))
+                    (equal (dt-of c cref) rdt) (fx= (nel-of c cref) (fx* m n))
+                    (or big-f32 (not (equal adt "f32")) (small-f32-fma-p m n k)))))
+      (if (not ok)
+        nil
+        (make-rw j (cat "LT_GEMM_ACC " (at gp 3) " " a " " (at gp 1) " " (if (equal (at gp 2) "") "none" (at gp 2))
+                        " " cref " " (str m) " " (str n) " " (str k) (if (at gp 7) " 1" " 0") (if (at gp 8) " 1" " 0")
+                        (if (equal odt "") "" (cat " " odt)))
+                 nil (if widen (list g w) (list g)) (map)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Plan-line pass: GEMM + REDUCE_AXIS sum B over K -> ALLOC + LT_GEMM bgradb
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when tokenized line tk is "REDUCE_AXIS sum bref" over the K axis of B for transpose flag tb.
+  (def- k-reduce-p ((tk (list str)) (bref str) (n i64) (k i64) (tb bool)) -> bool
+    (and (fx= (length tk) 6) (equal (car tk) "REDUCE_AXIS") (equal (cadr tk) "sum") (equal (at tk 2) bref)
+         (if tb
+           (and (fx= (tok-int (at tk 3)) n) (fx= (tok-int (at tk 4)) k) (fx= (tok-int (at tk 5)) 1))
+           (and (fx= (tok-int (at tk 3)) 1) (fx= (tok-int (at tk 4)) k) (fx= (tok-int (at tk 5)) n)))))
+
+  ;; First line in [j, n) other than g reducing B over K, or -1.
+  (def- find-k-reduce ((c Pc) (j i64) (g i64) (bref str) (n i64) (k i64) (tb bool)) -> i64
+    (cond
+      ((fx>= j (pc-n c)) -1)
+      ((and (not (fx= j g)) (k-reduce-p (ln c j) bref n k tb)) j)
+      (t (find-k-reduce c (fx+ j 1) g bref n k tb))))
+
+  ;; bgradb rewrite of GEMM-like line g with parts gp, or nil: the fused op takes the earlier of the two lines,
+  ;; behind an ALLOC of the dbias register; the reduce result becomes an alias of that register.
+  (def- match-bgrad ((c Pc) (g i64) (gp (list any))) -> (? Rw)
+    (let* ((a (at gp 0)) (b (at gp 1)) (adt (dt-of c a)) (bdt (dt-of c b))
+           (m (at gp 4)) (n (at gp 5)) (k (at gp 6)) (tb (at gp 8))
+           (j (if (and (fp-dt-p (sym adt)) (equal adt bdt) (not (equal a b))) (find-k-reduce c 0 g b n k tb) -1)))
+      (if (or (fx< j 0) (not (before-p a (if (fx< j g) j g))) (not (before-p b (if (fx< j g) j g))))
+        nil
+        (let* ((early (fx< j g)) (p (if early j g)) (d (if early g j))
+               (line (cat "LT_GEMM bgradb " a " " b " q:0 " (str m) " " (str n) " " (str k) (if (at gp 7) " 1" " 0")
+                          (if tb " 1" " 0") (if (equal (at gp 9) "") "" (cat " " (at gp 9)))))
+               (al (put (map) j (cons p 0))))
+          (make-rw p line (list (cat "ALLOC " bdt " " (str n))) (list d) (if early (put al g (cons p -1)) al))))))
+
+  ;; True when ref is not a plan register defined at or after line lim.
+  (def- before-p ((ref str) (lim i64)) -> bool
+    (fx< (plain-reg ref) lim))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Plan-line pass: scan, renumber and emit
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lines a rewrite touches.
+  (def- rw-lines ((r Rw)) -> (list i64)
+    (cons (rw-at r) (rw-dead r)))
+
+  ;; True when any line is already claimed.
+  (def- claimed-p ((claimed any) (is (list i64))) -> bool
+    (cond ((null is) nil) ((has claimed (car is)) t) (t (claimed-p claimed (cdr is)))))
+
+  ;; Claims every line.
+  (def- claim-all ((claimed any) (is (list i64))) -> any
+    (if (null is) claimed (claim-all (put claimed (car is) t) (cdr is))))
+
+  ;; Scans GEMM-like lines in [g, n), collecting non-overlapping rewrites of kind 'acc, 'acc-half (16-bit results
+  ;; too) or 'bgrad.
+  (def- scan ((c Pc) (g i64) (kind sym) (big-f32 bool) (claimed any) (acc (list Rw))) -> (list Rw)
+    (if (fx>= g (pc-n c))
+      (reverse acc)
+      (let* ((eps (if (eq kind 'bgrad) '("none") '("none" "bias" "none_tf32" "bias_tf32")))
+             (gp (if (has claimed g) nil (gemm-parts c g eps)))
+             (r (cond ((null gp) nil) ((eq kind 'bgrad) (match-bgrad c g gp)) (t (match-acc c g gp big-f32 (eq kind 'acc-half)))))
+             (is (if (null r) nil (rw-lines r))))
+        (if (or (null r) (claimed-p claimed is) (crosses-barrier-p c is))
+          (scan c (fx+ g 1) kind big-f32 claimed acc)
+          (scan c (fx+ g 1) kind big-f32 (claim-all claimed is) (cons r acc))))))
+
+  ;; Merges the rewrites into (at -> Rw, dead set, alias map).
+  (def- rw-maps ((rs (list Rw)) (ats any) (dead any) (alias any)) -> (list any)
+    (if (null rs)
+      (list ats dead alias)
+      (let ((r (car rs)))
+        (rw-maps (cdr rs) (put ats (rw-at r) r) (claim-all dead (rw-dead r)) (merge-alias (map-keys (rw-alias r)) (rw-alias r) alias)))))
+
+  ;; Copies alias entries ks of src into dst.
+  (def- merge-alias ((ks (list any)) (src any) (dst any)) -> any
+    (if (null ks) dst (merge-alias (cdr ks) src (put dst (car ks) (get src (car ks))))))
+
+  ;; Number of new pre lines k.
+  (def- pre-count ((ats any) (i i64)) -> i64
+    (if (has ats i) (length (rw-pre (get ats i))) 0))
+
+  ;; Assigns new register indices: old line i -> its index, (i . k) -> the k-th pre line before it.
+  (def- renumber ((ats any) (dead any) (i i64) (n i64) (next i64) (om any) (pm any)) -> (pair any any)
+    (if (fx>= i n)
+      (cons om pm)
+      (let* ((np (pre-count ats i))
+             (pm2 (pre-index pm i 0 np next))
+             (nx (fx+ next np))
+             (drop (or (has dead i) (and (has ats i) (equal (rw-repl (get ats i)) "")))))
+        (if drop
+          (renumber ats dead (fx+ i 1) n nx om pm2)
+          (renumber ats dead (fx+ i 1) n (fx+ nx 1) (put om i nx) pm2)))))
+
+  ;; Records the indices of the np pre lines of line i.
+  (def- pre-index ((pm any) (i i64) (k i64) (np i64) (next i64)) -> any
+    (if (fx>= k np) pm (pre-index (put pm (cons i k) (fx+ next k)) i (fx+ k 1) np next)))
+
+  ;; New index of old register r through the alias map (checked first) and the renumbering, or -1 when deleted.
+  (def- map-reg ((om any) (pm any) (alias any) (r i64)) -> i64
+    (cond
+      ((has alias r)
+       (let ((tg (get alias r))) (if (fx< (cdr tg) 0) (map-get-or om (car tg) -1) (map-get-or pm tg -1))))
+      ((has om r) (get om r))
+      (t -1)))
+
+  ;; Rewrites register tokens of one line; q:k names pre line k of position pos. nil on a dangling reference.
+  (def- remap-toks ((toks (list str)) (om any) (pm any) (alias any) (pos i64) (acc (list str))) -> any
+    (if (null toks)
+      (string-join (reverse acc) " ")
+      (let* ((tok (car toks))
+             (q (if (s/starts-with tok "q:") (tok-int (sub tok 2 (len tok))) -1))
+             (r (if (fx>= q 0) nil (tok-reg-split tok)))
+             (nr (cond ((fx>= q 0) (map-get-or pm (cons pos q) -1)) ((null r) 0) (t (map-reg om pm alias (cdr r))))))
+        (cond
+          ((fx< nr 0) nil)
+          ((fx>= q 0) (remap-toks (cdr toks) om pm alias pos (cons (rref nr) acc)))
+          ((null r) (remap-toks (cdr toks) om pm alias pos (cons tok acc)))
+          (t (remap-toks (cdr toks) om pm alias pos (cons (cat (car r) (str nr)) acc)))))))
+
+  ;; Remaps a list of lines (pre lines then the line itself) at position pos, appending to acc; nil on failure.
+  (def- remap-all ((ls (list str)) (om any) (pm any) (alias any) (pos i64) (acc (list str))) -> any
+    (if (null ls)
+      acc
+      (let ((t2 (remap-toks (s/split-ws (car ls)) om pm alias pos nil)))
+        (if (null t2) nil (remap-all (cdr ls) om pm alias pos (cons t2 acc))))))
+
+  ;; Emits the rewritten lines in [i, n); nil on a dangling reference.
+  (def- emit-lines ((c Pc) (mp (list any)) (om any) (pm any) (i i64) (acc (list str))) -> any
+    (if (fx>= i (pc-n c))
+      (reverse acc)
+      (let* ((ats (at mp 0)) (dead (at mp 1)) (alias (at mp 2))
+             (r (if (has ats i) (get ats i) nil))
+             (own (cond ((has dead i) nil)
+                        ((null r) (list (string-join (ln c i) " ")))
+                        ((equal (rw-repl r) "") nil)
+                        (t (list (rw-repl r)))))
+             (ls (append (if (null r) nil (rw-pre r)) own))
+             (a2 (remap-all ls om pm alias i acc)))
+        (if (and (null a2) (not (null ls))) nil (emit-lines c mp om pm (fx+ i 1) (if (null ls) acc a2))))))
+
+  ;; Remaps output registers; nil when one was deleted.
+  (def- remap-outs ((regs (list i64)) (om any) (pm any) (alias any) (acc (list i64))) -> any
+    (if (null regs)
+      (reverse acc)
+      (let ((nr (map-reg om pm alias (car regs))))
+        (if (fx< nr 0) nil (remap-outs (cdr regs) om pm alias (cons nr acc))))))
+
+  ;; True when some line uses a verb whose operands this pass cannot renumber safely.
+  (def- opaque-p ((lines (list str))) -> bool
+    (cond ((null lines) nil) ((s/starts-with (car lines) "CPU_FUSED") t) (t (opaque-p (cdr lines)))))
+
+  ;; Builds the tokenized plan context.
+  (def- make-ctx ((lines (list str)) (out-regs (list i64)) (dtypes (list any)) (numels (list any))) -> Pc
+    (let* ((n (length lines))
+           (tab (index-lines lines 0 (map)))
+           (uses (count-lines tab 0 n (cons (map) (map))))
+           (tys (infer-types tab 0 n (seed-map dtypes nil (map)) (seed-map numels t (map)))))
+      (make-pc tab (bump-outs out-regs (car uses)) (cdr uses) n (car tys) (cdr tys))))
+
+  ;; One pass of kind 'acc or 'bgrad: (lines out-regs count).
+  (def- run-pass ((lines (list str)) (out-regs (list i64)) (dtypes (list any)) (numels (list any)) (kind sym)
+                  (big-f32 bool)) -> (list any)
+    (let* ((c (make-ctx lines out-regs dtypes numels))
+           (rs (scan c 0 kind big-f32 (map) nil)))
+      (if (null rs)
+        (list lines out-regs 0)
+        (let* ((mp (rw-maps rs (map) (map) (map)))
+               (nm (renumber (at mp 0) (at mp 1) 0 (pc-n c) 0 (map) (map)))
+               (nl (emit-lines c mp (car nm) (cdr nm) 0 nil))
+               (no (remap-outs out-regs (car nm) (cdr nm) (at mp 2) nil)))
+          (if (or (null nl) (and (null no) (not (null out-regs))))
+            (list lines out-regs 0)
+            (list nl no (length rs)))))))
+
+  ;; Fuses GEMM + residual add into LT_GEMM_ACC (when acc) and GEMM + K-axis REDUCE_AXIS sum of B into LT_GEMM bgradb
+  ;; (when bgrad). dtypes / numels are (ref . dtype-str) / (ref . count) pairs for plan inputs ("p:i"); big-f32 also admits
+  ;; strict-f32 GEMMs of 2^27 or more multiply-adds into LT_GEMM_ACC and half 16-bit GEMM results (rounded once
+  ;; instead of twice). Returns the input unchanged when nothing fuses or a line is opaque.
+  (def fuse-acc-bgrad-lines ((lines (list str)) (out-regs (list i64)) (dtypes (list any)) (numels (list any))
+                             (acc bool) (bgrad bool) (big-f32 bool) (half bool)) -> PdFused
+    (if (or (opaque-p lines) (not (or acc bgrad)))
+      (make-pdfused lines out-regs 0 0)
+      (let* ((r1 (if acc (run-pass lines out-regs dtypes numels (if half 'acc-half 'acc) big-f32) (list lines out-regs 0)))
+             (r2 (if bgrad (run-pass (at r1 0) (at r1 1) dtypes numels 'bgrad big-f32) (list (at r1 0) (at r1 1) 0))))
+        (make-pdfused (at r2 0) (at r2 1) (at r1 2) (at r2 2)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; GPU kernels: fused cross forward with an f32 bias, dy = g * x0 with dbias partials, BCE loss
+  ;; ---------------------------------------------------------------------------
+
+  ;; Widens half h (0..3) of a packed u64 word w to f32.
+  (def- wid ((dt sym) (w any) (h i64)) -> any
+    (let* ((w32 (if (fx< h 2) `(cast u32 ,w) `(cast u32 (shr ,w (cast u64 32)))))
+           (bits (if (fx= (fxmod h 2) 1) `(shr ,w32 (cast u32 16)) w32)))
+      (if (eq dt 'bf16) `(bf16-u32-to-f32 ,bits) `(f16-u32-to-f32 ,bits))))
+
+  ;; Rounds an f32 expression into the low 16 bits of a u32 in dt.
+  (def- nar ((dt sym) (e any)) -> any
+    (if (eq dt 'bf16) `(f32-to-bf16-u32 ,e) `(f32-to-f16-u32 ,e)))
+
+  ;; Packs four f32 expressions into one u64 word of dt.
+  (def- pack4 ((dt sym) (a any) (b any) (c any) (d any)) -> any
+    `(bit-or (cast u64 (bit-or ,(nar dt a) (shl ,(nar dt b) (cast u32 16))))
+             (shl (cast u64 (bit-or ,(nar dt c) (shl ,(nar dt d) (cast u32 16)))) (cast u64 32))))
+
+  ;; One u64 word w of the f32-bias cross forward: out = fma(x0, y + bias[c], x) for its 4 halves.
+  (def- fwd-word ((dt sym) (w sym)) -> any
+    (let ((e0 `(fma ,(wid dt 'x0w 0) (+ ,(wid dt 'yw 0) (at bias cb)) ,(wid dt 'xw 0)))
+          (e1 `(fma ,(wid dt 'x0w 1) (+ ,(wid dt 'yw 1) (at bias (+ cb 1))) ,(wid dt 'xw 1)))
+          (e2 `(fma ,(wid dt 'x0w 2) (+ ,(wid dt 'yw 2) (at bias (+ cb 2))) ,(wid dt 'xw 2)))
+          (e3 `(fma ,(wid dt 'x0w 3) (+ ,(wid dt 'yw 3) (at bias (+ cb 3))) ,(wid dt 'xw 3))))
+      `(let* ((cb i64 (shl (% ,w qw) 2)) (x0w u64 (at x0 ,w)) (yw u64 (at y ,w)) (xw u64 (at x ,w)))
+         (put! out ,w ,(pack4 dt e0 e1 e2 e3)))))
+
+  ;; 16-bit cross forward with an f32 bias (cols % 4 == 0): 256 threads, two 128-bit words per thread per step.
+  (def- fwd-f32b-ast ((dt sym)) -> any
+    `(def-kernel ,(sym (cat "pdf_dcn_fwd_vec8_" (str dt) "_f32b"))
+       ((x0 (slice u64 global)) (y (slice u64 global)) (bias (slice f32 global)) (x (slice u64 global))
+        (out (slice u64 global mut)) (rows i32) (cols i32))
+       (:block (256 1 1))
+       (let* ((qw i64 (shr (cast i64 cols) 2))
+              (total i64 (* (cast i64 rows) qw))
+              (tid i64 (cast i64 (tid-x)))
+              (stride i64 (* (cast i64 (gdim-x)) 512))
+              (base i64 (* (cast i64 (bid-x)) 512)))
+         (while (< base total)
+           (let* ((w0 i64 (+ base tid)) (w1 i64 (+ w0 256)))
+             (if (< w0 total) ,(fwd-word dt 'w0))
+             (if (< w1 total) ,(fwd-word dt 'w1)))
+           (set! base (+ base stride))))))
+
+  ;; Kernel cache key of the cross forward for (dt, bias dtype, cols).
+  (def dcn-fwd-kernel-key ((dt sym) (bdt sym) (cols i64)) -> str
+    (cat "pdf_dcn_fwd_" (str dt) "_" (str bdt)
+         (cond
+           ((eq dt 'f32) (if (dcn/dcn-f32-2d-p cols) "_2d" "_flat"))
+           ((and (half-p dt) (fx= (fxmod cols 4) 0)) "_v8")
+           (t "_u32"))))
+
+  ;; Cross forward AST out = round(fma(x0, y + b, x)) for (dt, bias dtype, cols), or nil when unsupported
+  ;; (a 16-bit f32-bias form needs cols % 4 == 0; otherwise the bias dtype must equal dt).
+  (def dcn-fwd-kernel-ast ((dt sym) (bdt sym) (cols i64)) -> any
+    (cond
+      ((not (and (fp-dt-p dt) (fp-dt-p bdt) (fx> cols 0))) nil)
+      ((eq bdt dt) (dcn/dcn-cross-fwd-ast dt t 'none cols))
+      ((and (half-p dt) (eq bdt 'f32) (fx= (fxmod cols 4) 0)) (fwd-f32b-ast dt))
+      (t nil)))
+
+  ;; KERNEL_LAUNCH line of the cross forward kernel kid writing out from x0, y, bias, x.
+  (def dcn-fwd-launch ((kid i64) (dt sym) (bdt sym) (rows i64) (cols i64) (x0 str) (y str) (b str) (x str) (out str)) -> str
+    (let* ((g
+             (if (and (half-p dt) (not (eq bdt dt)))
+               (let ((raw (cdiv (fx* rows (fx/ cols 4)) 512)))
+                 (list
+                   (cond
+                     ((fx> raw 65535) 65535)
+                     ((fx< raw 1) 1)
+                     (t raw))
+                   1
+                   1))
+               (dcn/dcn-cross-fwd-grid dt rows cols)))
+           (d (str dt)))
+      (string-join (list "KERNEL_LAUNCH" (str kid) (str (car g)) (str (cadr g)) "1 256 1 1 0 7"
+                         (cat "r:" d ":" x0) (cat "r:" d ":" y) (cat "r:" (str bdt) ":" b) (cat "r:" d ":" x)
+                         (cat "w:" d ":" out) (cat "s:i32:" (str rows)) (cat "s:i32:" (str cols)))
+                   " ")))
+
+  ;; One 128-bit row word of dy = g * x0 for the vec8 dy kernel, accumulating the 4 dbias lanes.
+  (def- dy-word ((dt sym) (idx any)) -> any
+    `(let* ((gw u64 (at g ,idx)) (xw u64 (at x0 ,idx))
+            (v0 f32 (* ,(wid dt 'gw 0) ,(wid dt 'xw 0))) (v1 f32 (* ,(wid dt 'gw 1) ,(wid dt 'xw 1)))
+            (v2 f32 (* ,(wid dt 'gw 2) ,(wid dt 'xw 2))) (v3 f32 (* ,(wid dt 'gw 3) ,(wid dt 'xw 3))))
+       (set! db0 (+ db0 v0)) (set! db1 (+ db1 v1)) (set! db2 (+ db2 v2)) (set! db3 (+ db3 v3))
+       (put! dy ,idx ,(pack4 dt 'v0 'v1 'v2 'v3))))
+
+  ;; Fixed-order 8-warp shared-memory fold of lane accumulator component h.
+  (def- smem-fold ((h i64)) -> any
+    (let ((off `(+ (shl lane32 2) ,h)))
+      `(+ (+ (+ (shared-at sm ,off) (shared-at sm (+ ,off 128))) (+ (shared-at sm (+ ,off 256)) (shared-at sm (+ ,off 384))))
+          (+ (+ (shared-at sm (+ ,off 512)) (shared-at sm (+ ,off 640))) (+ (shared-at sm (+ ,off 768)) (shared-at sm (+ ,off 896)))))))
+
+  ;; Shared-memory spill and fold of the 4 dbias lanes into db_part[s, col0 .. col0 + 3] (cond guards the store).
+  (def- db-tail ((cond-e any) (col0 any)) -> (list any)
+    `((let ((sb i32 (+ (shl warp32 7) (shl lane32 2))))
+        (shared-put! sm sb db0) (shared-put! sm (+ sb 1) db1) (shared-put! sm (+ sb 2) db2) (shared-put! sm (+ sb 3) db3))
+      (sync-threads)
+      (if (and (= warp32 0) ,cond-e)
+        (let ((po i64 (+ (* s d) ,col0)))
+          (put! db_part po ,(smem-fold 0)) (put! db_part (+ po 1) ,(smem-fold 1))
+          (put! db_part (+ po 2) ,(smem-fold 2)) (put! db_part (+ po 3) ,(smem-fold 3))))))
+
+  ;; 16-bit dy kernel (cols % 4 == 0): 8 warps x 32 lanes, one 128-bit word (4 cols) per lane, split-row tiles.
+  (def- dy-vec8-ast ((dt sym)) -> any
+    `(def-kernel ,(sym (cat "pdf_dcn_dy_vec8_" (str dt)))
+       ((g (slice u64 global)) (x0 (slice u64 global)) (dy (slice u64 global mut)) (db_part (slice f32 global mut))
+        (rows i32) (cols i32) (tile_rows i32))
+       (:block (256 1 1) :smem ((sm f32 1024)))
+       (let* ((d i64 (cast i64 cols)) (qw i64 (shr d 2)) (q8 i64 (shl qw 3)) (q16 i64 (shl qw 4))
+              (tid32 i32 (tid-x)) (lane32 i32 (bit-and tid32 31)) (warp32 i32 (shr tid32 5))
+              (cw i64 (+ (* (cast i64 (bid-x)) 32) (cast i64 lane32)))
+              (s i64 (cast i64 (bid-y))) (tr i64 (cast i64 tile_rows))
+              (rstart i64 (* s tr)) (rend i64 (min (+ rstart tr) (cast i64 rows)))
+              (db0 f32 0.0) (db1 f32 0.0) (db2 f32 0.0) (db3 f32 0.0)
+              (row i64 (+ rstart (cast i64 warp32))) (idx i64 (+ (* row qw) cw)))
+         (if (< cw qw)
+           (progn
+             (while (< (+ row 8) rend)
+               ,(dy-word dt 'idx)
+               ,(dy-word dt '(+ idx q8))
+               (set! row (+ row 16))
+               (set! idx (+ idx q16)))
+             (if (< row rend) ,(dy-word dt 'idx))))
+         ,@(db-tail '(< cw qw) '(shl cw 2)))))
+
+  ;; One f32 column strip k of the f32 dy kernel at row base rb.
+  (def- dy-f32-strip ((k i64) (rb any)) -> any
+    (let ((ck (sym (cat "c" (str k)))) (dk (sym (cat "db" (str k)))))
+      `(let* ((ix i64 (+ ,rb ,ck)) (v f32 (* (at g ix) (at x0 ix))))
+         (set! ,dk (+ ,dk v))
+         (put! dy ix v))))
+
+  ;; Four batched f32 column strips (c0..c3) of the f32 dy kernel at row base rb, issuing all 8 loads before stores.
+  (def- dy-f32-row4 ((rb any)) -> any
+    `(let* ((i0 i64 (+ ,rb c0)) (i1 i64 (+ ,rb c1)) (i2 i64 (+ ,rb c2)) (i3 i64 (+ ,rb c3))
+            (g0 f32 (at g i0)) (x0v f32 (at x0 i0))
+            (g1 f32 (at g i1)) (x1v f32 (at x0 i1))
+            (g2 f32 (at g i2)) (x2v f32 (at x0 i2))
+            (g3 f32 (at g i3)) (x3v f32 (at x0 i3))
+            (v0 f32 (* g0 x0v)) (v1 f32 (* g1 x1v)) (v2 f32 (* g2 x2v)) (v3 f32 (* g3 x3v)))
+       (set! db0 (+ db0 v0)) (set! db1 (+ db1 v1)) (set! db2 (+ db2 v2)) (set! db3 (+ db3 v3))
+       (put! dy i0 v0) (put! dy i1 v1) (put! dy i2 v2) (put! dy i3 v3)))
+
+  ;; f32 dy kernel: 8 warps x 32 lanes, 4 strided columns per lane (any cols), hoisted bounds + 2x row unroll.
+  (def- dy-f32-ast () -> any
+    `(def-kernel pdf_dcn_dy_f32
+       ((g (slice f32 global)) (x0 (slice f32 global)) (dy (slice f32 global mut)) (db_part (slice f32 global mut))
+        (rows i32) (cols i32) (tile_rows i32))
+       (:block (256 1 1) :smem ((sm f32 1024)))
+       (let* ((d i64 (cast i64 cols)) (d8 i64 (shl d 3)) (d16 i64 (shl d 4))
+              (tid32 i32 (tid-x)) (lane32 i32 (bit-and tid32 31)) (warp32 i32 (shr tid32 5))
+              (c0 i64 (+ (* (cast i64 (bid-x)) 128) (cast i64 lane32)))
+              (c1 i64 (+ c0 32)) (c2 i64 (+ c0 64)) (c3 i64 (+ c0 96))
+              (s i64 (cast i64 (bid-y))) (tr i64 (cast i64 tile_rows))
+              (rstart i64 (* s tr)) (rend i64 (min (+ rstart tr) (cast i64 rows)))
+              (db0 f32 0.0) (db1 f32 0.0) (db2 f32 0.0) (db3 f32 0.0)
+              (row i64 (+ rstart (cast i64 warp32))) (rbase i64 (* row d)))
+         (if (< c3 d)
+           (progn
+             (while (< (+ row 8) rend)
+               ,(dy-f32-row4 'rbase)
+               (let ((rb1 i64 (+ rbase d8)))
+                 ,(dy-f32-row4 'rb1))
+               (set! row (+ row 16))
+               (set! rbase (+ rbase d16)))
+             (if (< row rend)
+               ,(dy-f32-row4 'rbase)))
+           (while (< row rend)
+             (if (< c0 d) ,(dy-f32-strip 0 'rbase))
+             (if (< c1 d) ,(dy-f32-strip 1 'rbase))
+             (if (< c2 d) ,(dy-f32-strip 2 'rbase))
+             (set! row (+ row 8))
+             (set! rbase (+ rbase d8))))
+         (let ((sb i32 (+ (shl warp32 7) (shl lane32 2))))
+           (shared-put! sm sb db0) (shared-put! sm (+ sb 1) db1) (shared-put! sm (+ sb 2) db2) (shared-put! sm (+ sb 3) db3))
+         (sync-threads)
+         (if (= warp32 0)
+           (let ((pb i64 (* s d)))
+             (if (< c0 d) (put! db_part (+ pb c0) ,(smem-fold 0)))
+             (if (< c1 d) (put! db_part (+ pb c1) ,(smem-fold 1)))
+             (if (< c2 d) (put! db_part (+ pb c2) ,(smem-fold 2)))
+             (if (< c3 d) (put! db_part (+ pb c3) ,(smem-fold 3))))))))
+
+  ;; Kernel cache key of the dy kernel for dt.
+  (def dcn-dy-kernel-key ((dt sym)) -> str
+    (cat "pdf_dcn_dy_" (str dt)))
+
+  ;; dy = g * x0 with deterministic [splits, cols] f32 dbias partials, or nil when unsupported (16-bit needs
+  ;; cols % 4 == 0). Grid (ceil(cols / 128), splits), 256 threads, tile_rows from ml.cuda_dcn_fused.
+  (def dcn-dy-kernel-ast ((dt sym) (cols i64)) -> any
+    (cond
+      ((eq dt 'f32) (dy-f32-ast))
+      ((and (half-p dt) (fx> cols 0) (fx= (fxmod cols 4) 0)) (dy-vec8-ast dt))
+      (t nil)))
+
+  ;; Kernel cache key of the dbias stage-2 kernel for the gradient dtype.
+  (def dcn-fin-kernel-key ((gdt sym)) -> str
+    (cat "pdf_dcn_fin_" (str gdt)))
+
+  ;; Deterministic dbias stage 2 [splits, cols] f32 -> [cols] in gdt (ml.cuda_dcn_fused).
+  (def dcn-fin-kernel-ast ((gdt sym)) -> any
+    (dcn/dcn-cross-bwd-dbias-final-ast gdt))
+
+  ;; Kernel cache key of the BCE kernel.
+  (def dcn-bce-kernel-key () -> str
+    "pdf_dcn_bce_f32")
+
+  ;; One tree step of the 256-lane fixed-order shared reductions.
+  (def- tree-step ((h i64)) -> any
+    `(progn
+       (if (< tid32 ,h)
+         (progn
+           (shared-put! sl tid32 (+ (shared-at sl tid32) (shared-at sl (+ tid32 ,h))))
+           (shared-put! sd tid32 (+ (shared-at sd tid32) (shared-at sd (+ tid32 ,h))))))
+       (sync-threads)))
+
+  ;; Mean BCE-with-logits in one 256-thread block: loss[0] = mean(max(z, 0) - z y + log1p(exp(-|z|))),
+  ;; dz[i] = (sigmoid(z) - y) / n and dsum[0] = sum(dz) (the bias gradient of the logit layer), fixed-order sums.
+  (def dcn-bce-kernel-ast () -> any
+    `(def-kernel pdf_dcn_bce_f32
+       ((z (slice f32 global)) (y (slice f32 global)) (dz (slice f32 global mut)) (loss (slice f32 global mut))
+        (dsum (slice f32 global mut)) (n i32) (inv_n f32))
+       (:block (256 1 1) :smem ((sl f32 256) (sd f32 256)))
+       (let* ((tid32 i32 (tid-x)) (i i64 (cast i64 tid32)) (nn i64 (cast i64 n)) (al f32 0.0) (ad f32 0.0))
+         (while (< i nn)
+           (let* ((zv f32 (at z i)) (yv f32 (at y i))
+                  (e f32 (exp2-approx (* (neg (abs zv)) 1.4426950408889634)))
+                  (sp f32 (* (log2-approx (+ 1.0 e)) 0.6931471805599453))
+                  (sg f32 (if (>= zv 0.0) (/ 1.0 (+ 1.0 e)) (/ e (+ 1.0 e))))
+                  (gv f32 (* (- sg yv) inv_n)))
+             (put! dz i gv)
+             (set! al (+ al (+ (- (max zv 0.0) (* zv yv)) sp)))
+             (set! ad (+ ad gv)))
+           (set! i (+ i 256)))
+         (shared-put! sl tid32 al)
+         (shared-put! sd tid32 ad)
+         (sync-threads)
+         ,(tree-step 128) ,(tree-step 64) ,(tree-step 32) ,(tree-step 16)
+         ,(tree-step 8) ,(tree-step 4) ,(tree-step 2) ,(tree-step 1)
+         (if (= tid32 0)
+           (progn
+             (put! loss 0 (* (shared-at sl 0) inv_n))
+             (put! dsum 0 (shared-at sd 0)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tensor-DAG matcher: DCN-V2 cross layers
+  ;; ---------------------------------------------------------------------------
+
+  ;; One matched cross layer: root, x0 / x (activation dtype dt), matmul operands a and b, bias [N], dims.
+  (struct DcnMatch (root ten/Tensor) (x0 ten/Tensor) (x ten/Tensor) (a ten/Tensor) (b ten/Tensor) (bias ten/Tensor)
+    (dt sym) (bias-dt sym) (m i64) (n i64) (k i64))
+
+  ;; Op symbol of a lazy op node, or nil.
+  (def- node-op ((tn ten/Tensor)) -> any
+    (let ((nd (ten/tensor-node tn)))
+      (if (and (pairp nd) (eq (car nd) 'op)) (cadr nd) nil)))
+
+  ;; Inputs of an op node.
+  (def- node-ins ((tn ten/Tensor)) -> (list ten/Tensor)
+    (at (ten/tensor-node tn) 2))
+
+  ;; Two inputs of a binary op node with operator op, or nil.
+  (def- bin-ins ((tn ten/Tensor) (op sym)) -> any
+    (if (eq (node-op tn) op)
+      (let ((ins (node-ins tn))) (if (fx= (length ins) 2) ins nil))
+      nil))
+
+  ;; True when x is a lazy op node with exactly one consumer, no graph-output occurrence and no lowered ref.
+  (def- inner-p ((x ten/Tensor) (ctx any) (memo any)) -> bool
+    (let ((id (ten/tensor-id x)))
+      (and (null (ten/tensor-storage x)) (not (null (node-op x))) (not (has memo id))
+           (fx= (map-get-or (car ctx) id 0) 1) (fx= (map-get-or (cdr ctx) id 0) 0))))
+
+  ;; Source of a widening cast to f32 of a dt tensor, or nil.
+  (def- unwiden ((x ten/Tensor) (dt sym)) -> any
+    (if (and (eq (node-op x) 'cast) (eq (ten/tensor-dtype x) 'f32))
+      (let ((src (car (node-ins x)))) (if (eq (ten/tensor-dtype src) dt) src nil))
+      nil))
+
+  ;; Bias [N] behind a row-broadcast expand of an add operand e (any float dtype), or nil.
+  (def- bias-of ((e ten/Tensor) (n i64)) -> any
+    (if (eq (node-op e) 'expand)
+      (let* ((src (car (node-ins e))) (sh (ten/tensor-shape src)))
+        (if (and (fx= (length sh) 1) (fx= (car sh) n) (fp-dt-p (ten/tensor-dtype src))) src nil))
+      nil))
+
+  ;; Bias of a widened 16-bit bias (cast f32 of a dt [N] tensor) or the f32 [N] bias itself.
+  (def- bias-source ((b any) (dt sym)) -> any
+    (cond
+      ((null b) nil)
+      ((and (half-p dt) (eq (node-op b) 'cast) (eq (ten/tensor-dtype (car (node-ins b))) dt)) (car (node-ins b)))
+      ((eq (ten/tensor-dtype b) 'f32) b)
+      (t nil)))
+
+  ;; The matmul node and bias of Q = add(Y, expand(b)) (either order), Y = [cast f32] matmul in dt.
+  (def- q-parts ((q ten/Tensor) (dt sym) (n i64) (ctx any) (memo any)) -> any
+    (let* ((ins (bin-ins q 'add))
+           (b2 (if (null ins) nil (bias-of (cadr ins) n)))
+           (b1 (if (or (null ins) (not (null b2))) nil (bias-of (car ins) n)))
+           (yf (cond ((not (null b2)) (car ins)) ((not (null b1)) (cadr ins)) (t nil)))
+           (mm
+             (cond
+               ((null yf) nil)
+               ((eq dt 'f32) yf)
+               (t
+                (let ((u (unwiden yf dt)))
+                  (cond
+                    ((null u) nil)
+                    ((inner-p yf ctx memo) u)
+                    (t nil))))))
+           (bs (bias-source (if (null b2) b1 b2) dt)))
+      (if (and (not (null mm)) (not (null bs)) (eq (node-op mm) 'matmul) (inner-p mm ctx memo) (eq (ten/tensor-dtype mm) dt))
+        (list mm bs)
+        nil)))
+
+  ;; Leaf of a P / Z operand: the f32 tensor itself (strict f32) or the dt source of its widening cast.
+  (def- leaf-of ((xa ten/Tensor) (dt sym) (sh (list i64))) -> any
+    (let ((x (if (eq dt 'f32) (if (eq (ten/tensor-dtype xa) 'f32) xa nil) (unwiden xa dt))))
+      (if (and (not (null x)) (equal (ten/tensor-shape x) sh)) x nil)))
+
+  ;; (x0 mm bias) of P = mul(X0, Q) with X0 = leaf-of operand xa and Q = q operand, or nil.
+  (def- p-try ((xa ten/Tensor) (q ten/Tensor) (dt sym) (sh (list i64)) (ctx any) (memo any)) -> any
+    (let ((x0 (leaf-of xa dt sh)))
+      (if (and (not (null x0)) (inner-p q ctx memo))
+        (let ((qp (q-parts q dt (cadr sh) ctx memo))) (if (null qp) nil (cons x0 qp)))
+        nil)))
+
+  ;; (x0 mm bias) of an inner mul node p in either operand order, or nil.
+  (def- p-parts ((p ten/Tensor) (dt sym) (sh (list i64)) (ctx any) (memo any)) -> any
+    (let ((ins (if (inner-p p ctx memo) (bin-ins p 'mul) nil)))
+      (if (null ins)
+        nil
+        (let ((r1 (p-try (car ins) (cadr ins) dt sh ctx memo)))
+          (if (null r1) (p-try (cadr ins) (car ins) dt sh ctx memo) r1)))))
+
+  ;; (x x0 mm bias) of Z = add(P, X) with X = leaf-of operand xa and P = p operand, or nil.
+  (def- z-try ((p ten/Tensor) (xa ten/Tensor) (dt sym) (sh (list i64)) (ctx any) (memo any)) -> any
+    (let ((x (leaf-of xa dt sh)))
+      (if (null x) nil (let ((pp (p-parts p dt sh ctx memo))) (if (null pp) nil (cons x pp))))))
+
+  ;; (x x0 mm bias) of Z = add in either operand order, or nil.
+  (def- z-parts ((z ten/Tensor) (dt sym) (sh (list i64)) (ctx any) (memo any)) -> any
+    (let ((ins (bin-ins z 'add)))
+      (if (null ins)
+        nil
+        (let ((r1 (z-try (car ins) (cadr ins) dt sh ctx memo)))
+          (if (null r1) (z-try (cadr ins) (car ins) dt sh ctx memo) r1)))))
+
+  ;; DcnMatch rooted at tn, or nil.
+  (def- dcn-match ((tn ten/Tensor) (ctx any) (memo any)) -> (? DcnMatch)
+    (let* ((sh (ten/tensor-shape tn))
+           (dt (ten/tensor-dtype tn))
+           (z (cond ((eq dt 'f32) tn)
+                    ((and (half-p dt) (eq (node-op tn) 'cast)) (car (node-ins tn)))
+                    (t nil)))
+           (ok-z (and (not (null z)) (fx= (length sh) 2) (eq (ten/tensor-dtype z) 'f32)
+                      (or (eq dt 'f32) (inner-p z ctx memo))))
+           (zp (if ok-z (z-parts z dt sh ctx memo) nil))
+           (mm (if (null zp) nil (at zp 2)))
+           (bias (if (null zp) nil (at zp 3)))
+           (ins (if (null mm) nil (node-ins mm)))
+           (sa (if (fx= (length ins) 2) (ten/tensor-shape (car ins)) nil))
+           (sb (if (fx= (length ins) 2) (ten/tensor-shape (cadr ins)) nil)))
+      (if (and (not (null mm)) (fx= (length sa) 2) (fx= (length sb) 2) (equal (ten/tensor-shape mm) sh)
+               (fx= (cadr sa) (car sb)) (eq (ten/tensor-dtype (car ins)) dt) (eq (ten/tensor-dtype (cadr ins)) dt)
+               (not (null (dcn-fwd-kernel-ast dt (ten/tensor-dtype bias) (cadr sh))))
+               (fx< (car sh) 2147483648) (fx< (cadr sh) 2147483648) (fx< (car sb) 2147483648))
+        (make-dcnmatch tn (at zp 1) (at zp 0) (car ins) (cadr ins) bias dt (ten/tensor-dtype bias)
+                       (car sh) (cadr sh) (car sb))
+        nil)))
+
+  ;; Operands a matched layer depends on (its intermediates are never visited).
+  (def- match-operands ((mt DcnMatch)) -> (list ten/Tensor)
+    (list (dcnmatch-x0 mt) (dcnmatch-x mt) (dcnmatch-a mt) (dcnmatch-b mt) (dcnmatch-bias mt)))
+
+  ;; Wraps nodes as walk entry frames.
+  (def- enter-frames ((ts (list ten/Tensor)) (rest (list any))) -> (list any)
+    (if (null ts) rest (cons (cons 'enter (car ts)) (enter-frames (cdr ts) rest))))
+
+  ;; Post-order DFS with (enter . node) / (exit . match) frames, so inner layers are recorded first.
+  (def- collect-walk ((stack (list any)) (seen any) (ctx any) (memo any) (acc (list DcnMatch))) -> (list DcnMatch)
+    (if (null stack)
+      (reverse acc)
+      (let ((fr (car stack)))
+        (if (eq (car fr) 'exit)
+          (collect-walk (cdr stack) seen ctx memo (cons (cdr fr) acc))
+          (let* ((tn (cdr fr)) (id (ten/tensor-id tn)))
+            (if (or (has seen id) (has memo id) (null (node-op tn)))
+              (collect-walk (cdr stack) (put seen id t) ctx memo acc)
+              (let ((mt (dcn-match tn ctx memo)))
+                (if (null mt)
+                  (collect-walk (enter-frames (node-ins tn) (cdr stack)) (put seen id t) ctx memo acc)
+                  (collect-walk (enter-frames (match-operands mt) (cons (cons 'exit mt) (cdr stack)))
+                                (put seen id t) ctx memo acc)))))))))
+
+  ;; Every DCN-V2 cross layer reachable from outputs, inner layers first. ctx is cuda_fuse_lower's
+  ;; (use-counts . output-counts) context and memo the lowering memo.
+  (def dcn-collect ((outputs (list ten/Tensor)) (ctx any) (memo any)) -> (list DcnMatch)
+    (collect-walk (enter-frames outputs nil) (map) ctx memo nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tensor-DAG matcher: matmul + full-shape residual -> LT_GEMM_ACC
+  ;; ---------------------------------------------------------------------------
+
+  ;; One add(matmul(a, b), c) lowered as LT_GEMM_ACC: root, operands, residual c, dims (M flattened over leading
+  ;; batch dims when flat) and the shared dtype.
+  (struct AccMatch (root ten/Tensor) (a ten/Tensor) (b ten/Tensor) (c ten/Tensor) (m i64) (n i64) (k i64) (flat bool)
+    (dt sym))
+
+  ;; Product of a shape.
+  (def- numel ((sh (list i64)) (acc i64)) -> i64
+    (if (null sh) acc (numel (cdr sh) (fx* acc (car sh)))))
+
+  ;; Last element of a non-empty shape.
+  (def- last-dim ((sh (list i64))) -> i64
+    (if (null (cdr sh)) (car sh) (last-dim (cdr sh))))
+
+  ;; AccMatch of root tn = add(p, c) where p is an inner [.., M, K] @ [K, N] matmul of tn's dtype and c a full-shape
+  ;; operand of the same dtype that is not a broadcast, or nil. big-f32 admits strict-f32 GEMMs of 2^27 or more
+  ;; multiply-adds; a 16-bit sum (rounded once instead of twice) needs half.
+  (def- acc-try ((tn ten/Tensor) (p ten/Tensor) (c ten/Tensor) (ctx any) (memo any) (big-f32 bool) (half bool))
+    -> (? AccMatch)
+    (let* ((dt (ten/tensor-dtype tn)) (sh (ten/tensor-shape tn))
+           (ins (if (and (eq (node-op p) 'matmul) (inner-p p ctx memo)) (node-ins p) nil))
+           (a (if (fx= (length ins) 2) (car ins) nil)) (b (if (null a) nil (cadr ins)))
+           (sa (if (null a) nil (ten/tensor-shape a))) (sb (if (null b) nil (ten/tensor-shape b)))
+           (ok (and (not (null a)) (fp-dt-p dt) (or half (eq dt 'f32)) (fx>= (length sa) 2) (fx= (length sb) 2)
+                    (eq (ten/tensor-dtype a) dt) (eq (ten/tensor-dtype b) dt) (eq (ten/tensor-dtype c) dt)
+                    (equal (ten/tensor-shape c) sh) (equal (ten/tensor-shape p) sh) (not (eq (node-op c) 'expand))
+                    (not (equal (ten/tensor-id c) (ten/tensor-id p)))
+                    (fx= (last-dim sa) (car sb)) (fx> (car sb) 0) (fx> (cadr sb) 0) (fx> (numel sa 1) 0)
+                    (fx< (numel sa 1) 2147483648) (fx< (cadr sb) 2147483648) (fx< (car sb) 2147483648)))
+           (m (if ok (fx/ (numel sa 1) (car sb)) 0)))
+      (if (and ok (or big-f32 (not (eq dt 'f32)) (small-f32-fma-p m (cadr sb) (car sb))))
+        (make-accmatch tn a b c m (cadr sb) (car sb) (fx> (length sa) 2) dt)
+        nil)))
+
+  ;; AccMatch rooted at an add node in either operand order, or nil.
+  (def- acc-match ((tn ten/Tensor) (ctx any) (memo any) (big-f32 bool) (half bool)) -> (? AccMatch)
+    (let ((ins (bin-ins tn 'add)))
+      (if (null ins)
+        nil
+        (let ((r1 (acc-try tn (car ins) (cadr ins) ctx memo big-f32 half)))
+          (if (null r1) (acc-try tn (cadr ins) (car ins) ctx memo big-f32 half) r1)))))
+
+  ;; Post-order walk of acc-collect (operands recorded before the matches that consume them).
+  (def- acc-walk ((stack (list any)) (seen any) (ctx any) (memo any) (big-f32 bool) (half bool) (acc (list AccMatch)))
+    -> (list AccMatch)
+    (if (null stack)
+      (reverse acc)
+      (let ((fr (car stack)))
+        (if (eq (car fr) 'exit)
+          (acc-walk (cdr stack) seen ctx memo big-f32 half (cons (cdr fr) acc))
+          (let* ((tn (cdr fr)) (id (ten/tensor-id tn)))
+            (if (or (has seen id) (has memo id) (null (node-op tn)))
+              (acc-walk (cdr stack) (put seen id t) ctx memo big-f32 half acc)
+              (let ((mt (acc-match tn ctx memo big-f32 half)))
+                (if (null mt)
+                  (acc-walk (enter-frames (node-ins tn) (cdr stack)) (put seen id t) ctx memo big-f32 half acc)
+                  (acc-walk (enter-frames (list (accmatch-a mt) (accmatch-b mt) (accmatch-c mt))
+                                          (cons (cons 'exit mt) (cdr stack)))
+                            (put seen id t) ctx memo big-f32 half acc)))))))))
+
+  ;; Every matmul + full-shape residual add reachable from outputs, inner matches first (16-bit ones only with half).
+  (def acc-collect ((outputs (list ten/Tensor)) (ctx any) (memo any) (big-f32 bool) (half bool)) -> (list AccMatch)
+    (acc-walk (enter-frames outputs nil) (map) ctx memo big-f32 half nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tensor-DAG matcher: matmul(A, B) + sum(B, axis 0) -> LT_GEMM bgradb
+  ;; ---------------------------------------------------------------------------
+
+  ;; One matmul(a, b) paired with sum(b, axis 0): both are lowered by one LT_GEMM bgradb whose in-place bias
+  ;; gradient (a fresh ALLOC register) is the sum. b is a plain [K, N] tensor (tb = 0).
+  (struct BgMatch (mm ten/Tensor) (sum ten/Tensor) (a ten/Tensor) (b ten/Tensor) (m i64) (n i64) (k i64) (dt sym))
+
+  ;; True for a positive multiple of 8 (the cuBLASLt bgradb shapes the CR13 gates cover).
+  (def- mul8-p ((x i64)) -> bool
+    (and (fx> x 0) (fx= (fxmod x 8) 0) (fx< x 2147483648)))
+
+  ;; Source of tn = sum(src, axis 0) over a 2-D float src, or nil.
+  (def- sum0-src ((tn ten/Tensor)) -> any
+    (if (eq (node-op tn) 'sum)
+      (let* ((nd (ten/tensor-node tn)) (attrs (at nd 3)) (src (car (node-ins tn))))
+        (if (and (pairp attrs) (fixnump (car attrs)) (fx= (car attrs) 0) (fx= (length (ten/tensor-shape src)) 2)
+                 (fp-dt-p (ten/tensor-dtype src)))
+          src nil))
+      nil))
+
+  ;; BgMatch of matmul node p with sum node q, or nil.
+  (def- bg-pair ((p ten/Tensor) (q ten/Tensor)) -> (? BgMatch)
+    (let* ((ins (node-ins p)) (a (car ins)) (b (cadr ins)) (dt (ten/tensor-dtype p))
+           (sa (ten/tensor-shape a)) (sb (ten/tensor-shape b)))
+      (if (and (fx= (length sa) 2) (fx= (length sb) 2) (fp-dt-p dt) (eq (ten/tensor-dtype a) dt) (eq (ten/tensor-dtype b) dt)
+               (eq (ten/tensor-dtype q) dt) (fx= (cadr sa) (car sb)) (mul8-p (car sa)) (mul8-p (car sb)) (mul8-p (cadr sb)))
+        (make-bgmatch p q a b (car sa) (cadr sb) (car sb) dt)
+        nil)))
+
+  ;; Walks every op node reachable from the stack once, collecting matmul nodes by B id and sum(., 0) nodes.
+  (def- bg-walk ((stack (list ten/Tensor)) (seen any) (memo any) (mms any) (sums (list ten/Tensor))) -> (pair any any)
+    (if (null stack)
+      (cons mms (reverse sums))
+      (let* ((tn (car stack)) (id (ten/tensor-id tn)))
+        (if (or (has seen id) (has memo id) (null (node-op tn)))
+          (bg-walk (cdr stack) (put seen id t) memo mms sums)
+          (let* ((op (node-op tn)) (ins (node-ins tn))
+                 (mm-p (and (eq op 'matmul) (fx= (length ins) 2)))
+                 (bid (if mm-p (ten/tensor-id (cadr ins)) nil)))
+            (bg-walk (append ins (cdr stack)) (put seen id t) memo
+                     (if (and mm-p (not (has mms bid))) (put mms bid tn) mms)
+                     (if (null (sum0-src tn)) sums (cons tn sums))))))))
+
+  ;; Pairs each sum(B, 0) with the matmul whose B operand it reduces (each node at most once).
+  (def- bg-pairs ((sums (list ten/Tensor)) (mms any) (used any) (acc (list BgMatch))) -> (list BgMatch)
+    (if (null sums)
+      (reverse acc)
+      (let* ((q (car sums)) (bid (ten/tensor-id (sum0-src q)))
+             (p (if (has mms bid) (get mms bid) nil))
+             (mt (if (or (null p) (has used (ten/tensor-id p))) nil (bg-pair p q))))
+        (if (null mt)
+          (bg-pairs (cdr sums) mms used acc)
+          (bg-pairs (cdr sums) mms (put used (ten/tensor-id p) t) (cons mt acc))))))
+
+  ;; Every matmul(A, B) + sum(B, axis 0) pair reachable from outputs that one LT_GEMM bgradb can produce.
+  (def bg-collect ((outputs (list ten/Tensor)) (memo any)) -> (list BgMatch)
+    (let ((w (bg-walk outputs (map) memo (map) nil)))
+      (bg-pairs (cdr w) (car w) (map) nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Explicit DCN-V2 plan builder
+  ;; ---------------------------------------------------------------------------
+
+  ;; DCN-V2 stack: activation / weight dtype dt, input x dtype, bias dtype, rows x cols activations, layers
+  ;; full-rank cross layers, a [1, cols] logit head and (train) mean BCE with every parameter gradient in grad-dt.
+  ;; w-kn: the cross weights (and their gradients) use the [in, out] layout W^T (x' = x0 * (x W + b) + x), the
+  ;; layout dcn-prepack-line produces once for inference (A100 strict-f32 cuBLAS runs x W 5% faster than x W^T).
+  (struct DcnCfg (dt sym) (x-dt sym) (b-dt sym) (rows i64) (cols i64) (layers i64) (train bool) (grad-dt sym)
+    (w-kn bool))
+
+  ;; Error message for an unsupported configuration, or "".
+  (def dcn-cfg-error ((c DcnCfg)) -> str
+    (let ((dt (dcncfg-dt c)) (cols (dcncfg-cols c)) (rows (dcncfg-rows c)))
+      (cond
+        ((not (and (fp-dt-p dt) (fp-dt-p (dcncfg-x-dt c)) (fp-dt-p (dcncfg-b-dt c)) (fp-dt-p (dcncfg-grad-dt c))))
+         "dtypes must be f32 / bf16 / f16")
+        ((not (and (fx> rows 1) (fx> cols 0) (fx>= (dcncfg-layers c) 1) (fx<= (dcncfg-layers c) 64)
+                   (fx< rows 65536) (fx< cols 65536)))
+         "rows in 2..65535, cols in 1..65535, layers in 1..64")
+        ((and (half-p dt) (not (fx= (fxmod cols 4) 0))) "16-bit DCN needs cols % 4 == 0")
+        ((null (dcn-fwd-kernel-ast dt (dcncfg-b-dt c) cols)) "bias dtype must be f32 or the activation dtype")
+        (t ""))))
+
+  ;; Kernel cache key of the f32 weight prepack transpose.
+  (def dcn-prepack-kernel-key () -> str
+    "pdf_transpose_f32")
+
+  ;; f32 [rows, cols] -> [cols, rows] transpose through a padded 32 x 33 shared tile (32 x 8 threads per block).
+  (def dcn-prepack-kernel-ast () -> any
+    '(def-kernel pdf_transpose_f32
+       ((src (slice f32 global)) (dst (slice f32 global mut)) (rows i32) (cols i32))
+       (:block (32 8 1) :smem ((tile f32 1056)))
+       (let* ((tx i32 (tid-x)) (ty i32 (tid-y))
+              (c0 i64 (* (cast i64 (bid-x)) 32)) (r0 i64 (* (cast i64 (bid-y)) 32))
+              (nr i64 (cast i64 rows)) (nc i64 (cast i64 cols)) (j i32 0))
+         (while (< j 32)
+           (let* ((r i64 (+ r0 (cast i64 (+ ty j)))) (c i64 (+ c0 (cast i64 tx))))
+             (if (and (< r nr) (< c nc)) (shared-put! tile (+ (* (+ ty j) 33) tx) (at src (+ (* r nc) c)))))
+           (set! j (+ j 8)))
+         (sync-threads)
+         (set! j 0)
+         (while (< j 32)
+           (let* ((orow i64 (+ c0 (cast i64 (+ ty j)))) (ocol i64 (+ r0 (cast i64 tx))))
+             (if (and (< orow nc) (< ocol nr)) (put! dst (+ (* orow nr) ocol) (shared-at tile (+ (* tx 33) (+ ty j))))))
+           (set! j (+ j 8))))))
+
+  ;; KERNEL_LAUNCH line transposing the f32 [n, k] matrix src into the ALLOC register dst with kernel kid.
+  (def dcn-transpose-launch ((kid i64) (n i64) (k i64) (src str) (dst str)) -> str
+    (string-join (list "KERNEL_LAUNCH" (str kid) (str (cdiv k 32)) (str (cdiv n 32)) "1 32 8 1 0 4" (cat "r:f32:" src)
+                       (cat "w:f32:" dst) (cat "s:i32:" (str n)) (cat "s:i32:" (str k)))
+                 " "))
+
+  ;; ALLOC + KERNEL_LAUNCH plan lines transposing the f32 [n, k] weight p:0 into the [k, n] W^T layout of w-kn
+  ;; (output register r:0).
+  (def dcn-prepack-lines ((kid i64) (n i64) (k i64)) -> (list str)
+    (list (cat "ALLOC f32 " (str (fx* n k)) " UNINIT") (dcn-transpose-launch kid n k "p:0" "r:0")))
+
+  ;; True when a strict-f32 [out, in] plan transposes each weight in-plan so forward and backward GEMMs run in the
+  ;; NN layout (enabled for cols < 1024 and cols >= 4096; widths 1024..2048 use direct NT without transposes).
+  (def dcn-f32-nn-p ((c DcnCfg)) -> bool
+    (let ((cols (dcncfg-cols c)))
+      (and (eq (dcncfg-dt c) 'f32) (not (dcncfg-w-kn c)) (or (fx< cols 1024) (fx>= cols 4096)))))
+
+  ;; Plan input count: x, W_0.., b_0.., head.w, head.b and (train) y.
+  (def dcn-n-inputs ((c DcnCfg)) -> i64
+    (fx+ (fx+ 3 (fx* 2 (dcncfg-layers c))) (if (dcncfg-train c) 1 0)))
+
+  ;; Plan input index of W_l.
+  (def dcn-w-input ((c DcnCfg) (l i64)) -> i64
+    (fx+ 1 l))
+
+  ;; Plan input index of b_l.
+  (def dcn-b-input ((c DcnCfg) (l i64)) -> i64
+    (fx+ (fx+ 1 (dcncfg-layers c)) l))
+
+  ;; Plan input index of head.w.
+  (def dcn-hw-input ((c DcnCfg)) -> i64
+    (fx+ 1 (fx* 2 (dcncfg-layers c))))
+
+  ;; Plan input index of head.b.
+  (def dcn-hb-input ((c DcnCfg)) -> i64
+    (fx+ 2 (fx* 2 (dcncfg-layers c))))
+
+  ;; Plan input index of the f32 labels y (train only).
+  (def dcn-y-input ((c DcnCfg)) -> i64
+    (fx+ 3 (fx* 2 (dcncfg-layers c))))
+
+  ;; (key . ast) of every kernel the plan launches, in the kid order dcn-fused-plan takes: fwd [dy fin bce] [transpose
+  ;; when dcn-f32-nn-p].
+  (def dcn-kernel-specs ((c DcnCfg)) -> (list any)
+    (let* ((dt (dcncfg-dt c)) (cols (dcncfg-cols c))
+           (fwd (cons (dcn-fwd-kernel-key dt (dcncfg-b-dt c) cols) (dcn-fwd-kernel-ast dt (dcncfg-b-dt c) cols)))
+           (tr (if (dcn-f32-nn-p c) (list (cons (dcn-prepack-kernel-key) (dcn-prepack-kernel-ast))) nil)))
+      (if (dcncfg-train c)
+        (append (list fwd (cons (dcn-dy-kernel-key dt) (dcn-dy-kernel-ast dt cols))
+                      (cons (dcn-fin-kernel-key (dcncfg-grad-dt c)) (dcn-fin-kernel-ast (dcncfg-grad-dt c)))
+                      (cons (dcn-bce-kernel-key) (dcn-bce-kernel-ast)))
+                tr)
+        (cons fwd tr))))
+
+  ;; Built plan: lines, output registers and output dtypes / shapes.
+  (struct DcnPlan (lines (list str)) (out-regs (list i64)) (out-dtypes (list sym)) (out-shapes (list (list i64))))
+
+  ;; Line accumulator: reversed lines and next register.
+  (struct La (rev (list str)) (n i64))
+
+  ;; Appends one line, returning (ref . accumulator).
+  (def- emit ((a La) (line str)) -> (pair str La)
+    (cons (rref (la-n a)) (make-la (cons line (la-rev a)) (fx+ (la-n a) 1))))
+
+  ;; "p:i".
+  (def- pref ((i i64)) -> str
+    (cat "p:" (str i)))
+
+  ;; LT_GEMM none line.
+  (def- lt-none ((a str) (b str) (m i64) (n i64) (k i64) (ta bool) (tb bool) (odt str)) -> str
+    (cat "LT_GEMM none " a " " b " none " (str m) " " (str n) " " (str k) (if ta " 1" " 0") (if tb " 1" " 0")
+         (if (equal odt "") "" (cat " " odt))))
+
+  ;; GEMM or LT_GEMM none line: strict f32 without an output cast uses GEMM (routing through rt_cublas_gemm:
+  ;; strict-f32 skinny-M kernel for M <= 64, ta=0 -> symbolic GEMM if enabled -> cuBLASLt -> classic cuBLAS fallback
+  ;; with graph-capture workspace); 16-bit and mixed-output GEMMs use LT_GEMM none.
+  (def- gemm-none ((dt sym) (a str) (b str) (m i64) (n i64) (k i64) (ta bool) (tb bool) (odt str)) -> str
+    (if (and (eq dt 'f32) (equal odt ""))
+      (cat "GEMM " a " " b " " (str m) " " (str n) " " (str k) (if ta " 1" " 0") (if tb " 1" " 0"))
+      (lt-none a b m n k ta tb odt)))
+
+  ;; Forward cross layers l .. layers - 1 from x; returns (list x-refs-rev accumulator) with x_l refs prepended.
+  ;; ktr is the transpose kernel id (-1 unless dcn-f32-nn-p).
+  (def- fwd-layers ((c DcnCfg) (kf i64) (ktr i64) (x0 str) (x str) (l i64) (xs (list str)) (a La)) -> (list any)
+    (if (fx>= l (dcncfg-layers c))
+      (list (cons x xs) a)
+      (let* ((dt (dcncfg-dt c)) (m (dcncfg-rows c)) (n (dcncfg-cols c)) (w (pref (dcn-w-input c l)))
+             (nn (fx> ktr 0))
+             (et (if nn (emit a (cat "ALLOC f32 " (str (fx* n n)) " UNINIT")) (cons w a)))
+             (ek0 (if nn (emit (cdr et) (dcn-transpose-launch ktr n n w (car et))) et))
+             (ey (emit (cdr ek0) (gemm-none dt x (car et) m n n nil (not (or nn (dcncfg-w-kn c))) "")))
+             (eo (emit (cdr ey) (cat "ALLOC " (str dt) " " (str (fx* m n)) " UNINIT")))
+             (ek (emit (cdr eo) (dcn-fwd-launch kf dt (dcncfg-b-dt c) m n x0 (car ey) (pref (dcn-b-input c l)) x (car eo)))))
+        (fwd-layers c kf ktr x0 (car eo) (fx+ l 1) (cons x xs) (cdr ek)))))
+
+  ;; One backward cross layer l from g = dL/dx_{l+1}: dy kernel, dbias stage 2, dW and (l > 0) dX = g + dy W.
+  ;; Returns (list g' dW-ref db-ref accumulator).
+  (def- bwd-layer ((c DcnCfg) (kids (list i64)) (x0 str) (xl str) (g str) (l i64) (a La)) -> (list any)
+    (let* ((dt (dcncfg-dt c)) (gdt (dcncfg-grad-dt c)) (m (dcncfg-rows c)) (n (dcncfg-cols c))
+           (sp (dcn/dcn-bwd-splits m n)) (tr (dcn/dcn-bwd-tile-rows m sp)) (d (str dt))
+           (edy (emit a (cat "ALLOC " d " " (str (fx* m n)) " UNINIT")))
+           (ebp (emit (cdr edy) (cat "ALLOC f32 " (str (fx* sp n)) " UNINIT")))
+           (gx (cdiv n 128))
+           (ek (emit (cdr ebp) (string-join (list "KERNEL_LAUNCH" (str (at kids 1)) (str gx) (str sp) "1 256 1 1 0 7"
+                                                  (cat "r:" d ":" g) (cat "r:" d ":" x0) (cat "w:" d ":" (car edy))
+                                                  (cat "w:f32:" (car ebp)) (cat "s:i32:" (str m)) (cat "s:i32:" (str n))
+                                                  (cat "s:i32:" (str tr))) " ")))
+           (edb (emit (cdr ek) (cat "ALLOC " (str gdt) " " (str n) " UNINIT")))
+           (fg (dcn/dcn-cross-bwd-dbias-final-grid gdt n))
+           (ef (emit (cdr edb) (string-join (list "KERNEL_LAUNCH" (str (at kids 2)) (str (car fg)) "1 1 128 1 1 0 4"
+                                                  (cat "r:f32:" (car ebp)) (cat "w:" (str gdt) ":" (car edb))
+                                                  (cat "s:i32:" (str n)) (cat "s:i32:" (str sp))) " ")))
+           (kn (dcncfg-w-kn c))
+           (ew (emit (cdr ef) (gemm-none dt (if kn xl (car edy)) (if kn (car edy) xl) n n m t nil
+                                         (if (eq gdt dt) "" (str gdt)))))
+           (eg (if (fx> l 0)
+                 (emit (cdr ew) (cat "LT_GEMM_ACC none " (car edy) " " (pref (dcn-w-input c l)) " none " g " "
+                                     (str m) " " (str n) " " (str n) (if kn " 0 1" " 0 0")))
+                 (cons "" (cdr ew)))))
+      (list (car eg) (car ew) (car edb) (cdr eg))))
+
+  ;; Backward layers l .. 0 (xs holds x_l refs for l = layers - 1 .. 0); returns (list grads accumulator) with the
+  ;; (dW_l db_l) refs of layers 0 .. l prepended in layer order.
+  (def- bwd-layers ((c DcnCfg) (kids (list i64)) (x0 str) (xs (list str)) (g str) (l i64) (gs (list str)) (a La)) -> (list any)
+    (if (fx< l 0)
+      (list gs a)
+      (let ((r (bwd-layer c kids x0 (car xs) g l a)))
+        (bwd-layers c kids x0 (cdr xs) (at r 0) (fx- l 1) (cons (at r 1) (cons (at r 2) gs)) (at r 3)))))
+
+  ;; Head + BCE: logits, loss, dlogits, head gradients and g16 = dz head.w; returns (list loss dhw dhb g16 acc).
+  (def- head-train ((c DcnCfg) (kb i64) (xl str) (a La)) -> (list any)
+    (let* ((dt (dcncfg-dt c)) (gdt (dcncfg-grad-dt c)) (m (dcncfg-rows c)) (n (dcncfg-cols c))
+           (ez (emit a (cat "LT_GEMM bias " xl " " (pref (dcn-hw-input c)) " " (pref (dcn-hb-input c)) " "
+                            (str m) " 1 " (str n) " 0 1 f32")))
+           (edz (emit (cdr ez) (cat "ALLOC f32 " (str m))))
+           (el (emit (cdr edz) "ALLOC f32 1"))
+           (es (emit (cdr el) "ALLOC f32 1"))
+           (ek (emit (cdr es) (string-join (list "KERNEL_LAUNCH" (str kb) "1 1 1 256 1 1 0 7" (cat "r:f32:" (car ez))
+                                                 (cat "r:f32:" (pref (dcn-y-input c))) (cat "w:f32:" (car edz))
+                                                 (cat "w:f32:" (car el)) (cat "w:f32:" (car es)) (cat "s:i32:" (str m))
+                                                 (cat "s:f32:" (f32-hex (f64/ 1.0 (f64 m))))) " ")))
+           (ezh (if (eq dt 'f32) (cons (car edz) (cdr ek)) (emit (cdr ek) (cat "CAST " (str dt) " " (car edz)))))
+           (ehw (emit (cdr ezh) (lt-none (car ezh) xl 1 n m t nil (if (eq gdt dt) "" (str gdt)))))
+           (ehb (if (eq gdt 'f32) (cons (car es) (cdr ehw)) (emit (cdr ehw) (cat "CAST " (str gdt) " " (car es)))))
+           (eg (emit (cdr ehb) (lt-none (car ezh) (pref (dcn-hw-input c)) m n 1 nil nil ""))))
+      (list (car el) (car ehw) (car ehb) (car eg) (cdr eg))))
+
+  ;; IEEE-754 binary32 bits of x as 8 lowercase hex digits with a 0x prefix (KERNEL_LAUNCH s:f32: form).
+  (def- f32-hex ((x f64)) -> str
+    (cat "0x" (hex8 (bc/f32-to-bits x) 8 "")))
+
+  ;; Lowercase hex of the low 4 * k bits of v.
+  (def- hex8 ((v i64) (k i64) (acc str)) -> str
+    (if (fx<= k 0) acc (hex8 (fxshr v 4) (fx- k 1) (cat (string-ref "0123456789abcdef" (fxand v 15)) acc))))
+
+  ;; Flattens (dW_l db_l) grads.
+  (def- grad-shapes ((c DcnCfg) (l i64) (acc (list (list i64)))) -> (list (list i64))
+    (if (fx>= l (dcncfg-layers c))
+      (reverse acc)
+      (grad-shapes c (fx+ l 1) (cons (list (dcncfg-cols c)) (cons (list (dcncfg-cols c) (dcncfg-cols c)) acc)))))
+
+  ;; Repeats x n times.
+  (def- rep ((x sym) (n i64) (acc (list sym))) -> (list sym)
+    (if (fx<= n 0) acc (rep x (fx- n 1) (cons x acc))))
+
+  ;; Last element of a non-empty list.
+  (def- last-i64 ((xs (list i64))) -> i64
+    (if (null (cdr xs)) (car xs) (last-i64 (cdr xs))))
+
+  ;; Register indices of "r:i" refs.
+  (def- reg-ids ((refs (list str)) (acc (list i64))) -> (list i64)
+    (if (null refs) (reverse acc) (reg-ids (cdr refs) (cons (plain-reg (car refs)) acc))))
+
+  ;; True when every kernel id in kids is positive.
+  (def- kids-pos-p ((kids (list i64))) -> bool
+    (cond ((null kids) t) ((not (fx> (car kids) 0)) nil) (t (kids-pos-p (cdr kids)))))
+
+  ;; The whole DCN-V2 plan for cfg c with kernel ids kids (fwd [dy fin bce], dcn-kernel-specs order). Infer:
+  ;; one output, the f32 [rows, 1] logits. Train: loss f32 [1], then dW_l [cols, cols] and db_l [cols] for
+  ;; l = 0 .. layers - 1, then head.w [1, cols] and head.b [1] grads, all in grad-dt.
+  (def dcn-fused-plan ((c DcnCfg) (kids (list i64))) -> DcnPlan
+    (let* ((cerr (dcn-cfg-error c))
+           (_ec (if (equal cerr "") t (error (cat "dcn-fused-plan: invalid DcnCfg: " cerr))))
+           (need-k (fx+ (if (dcncfg-train c) 4 1) (if (dcn-f32-nn-p c) 1 0)))
+           (_ek (if (and (fx= (length kids) need-k) (kids-pos-p kids))
+                  t
+                  (error (cat "dcn-fused-plan: expected " (str need-k) " positive kernel ids, got " (str (length kids))))))
+           (dt (dcncfg-dt c)) (gdt (dcncfg-grad-dt c)) (m (dcncfg-rows c)) (n (dcncfg-cols c))
+           (e0 (if (eq (dcncfg-x-dt c) dt) (cons "p:0" (make-la nil 0)) (emit (make-la nil 0) (cat "CAST " (str dt) " p:0"))))
+           (fw (fwd-layers c (car kids) (if (dcn-f32-nn-p c) (last-i64 kids) -1) (car e0) (car e0) 0 nil (cdr e0)))
+           (xs (car fw)))
+      (if (not (dcncfg-train c))
+        (let ((ez (emit (at fw 1) (cat "LT_GEMM bias " (car xs) " " (pref (dcn-hw-input c)) " " (pref (dcn-hb-input c))
+                                       " " (str m) " 1 " (str n) " 0 1 f32"))))
+          (make-dcnplan (reverse (la-rev (cdr ez))) (list (plain-reg (car ez))) (list 'f32) (list (list m 1))))
+        (let* ((h (head-train c (at kids 3) (car xs) (at fw 1)))
+               (bw (bwd-layers c kids (car e0) (cdr xs) (at h 3) (fx- (dcncfg-layers c) 1) nil (at h 4)))
+               (refs (cons (at h 0) (append (car bw) (list (at h 1) (at h 2))))))
+          (make-dcnplan (reverse (la-rev (at bw 1))) (reg-ids refs nil)
+                        (cons 'f32 (rep gdt (fx+ 2 (fx* 2 (dcncfg-layers c))) nil))
+                        (cons (list 1) (append (grad-shapes c 0 nil) (list (list 1 n) (list 1))))))))))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 245 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 249 fns, 0 structs | 4 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -162,14 +162,14 @@ pub fn xa_be_x64_sh_slot_touch(ins: Val, off: Val, groot: Val) -> Val {
                 None
             }
         }
-        148 | 40 | 42 | 44 | 187 | 196 | 197 | 120 => {
+        148 | 40 | 42 | 44 | 187 | 196 | 197 | 210 | 120 => {
             if ((nth(2, ins) == 5) || (nth(3, ins) == 5)) {
                 sym("use")
             } else {
                 None
             }
         }
-        41 | 43 | 45 | 188 | 190 => {
+        41 | 43 | 45 | 188 | 190 | 211 => {
             if ((nth(1, ins) == 5) || (nth(2, ins) == 5)) {
                 sym("use")
             } else {
@@ -2325,48 +2325,68 @@ pub fn xa_be_x64_emit_fn_body_sv_td(air_l_fn: Val, ra_res: Val, loc_map: Val, vm
     } else {
         xa_be_x64_collect_fn_arities(blks, 0, xa_air_v_nblks(blks), fn_lbl_map, HashMap::new())
     };
-    let ir_peep = xa_be_x64_peephole_sv(
-        ir_raw,
-        fr,
-        has_sw,
-        has_fp_get,
-        cmod1,
-        nth(2, st3),
-        cold_first,
-        call_ar_m,
-        sv_m
-    );
-    let ir_rcs = xa_be_x64_remap_callee_saved(ir_peep, fr, clo_self_vids, has_fp_get, call_ar_m);
-    let ir_gcd = xa_be_x64_gcd(xa_be_x64_trim_frame(ir_rcs, fr), fr, cmod1, nth(2, st3), gcd_cold_m);
-    let ccw_res = xa_be_x64_cold_call_wrap(
-        ir_gcd,
-        air_l_fn,
-        fr,
-        gcd_cold_m,
-        clo_self_vids,
-        has_sw,
-        has_fp_get,
-        call_ar_m,
-        nth(2, st3)
-    );
-    let sw_res = xa_be_x64_shrink_wrap_ex(
-        head(ccw_res),
-        air_l_fn,
-        fr,
-        fn_lbl,
-        noguard_p,
-        sv_m,
-        use_cnt_m,
-        tail(ccw_res)
-    );
+    let isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "isr");
+    let ir_peep = if al_truthy(&(isr_p)) {
+        ir_raw
+    } else {
+        xa_be_x64_peephole_sv(
+            ir_raw,
+            fr,
+            has_sw,
+            has_fp_get,
+            cmod1,
+            nth(2, st3),
+            cold_first,
+            call_ar_m,
+            sv_m
+        )
+    };
+    let ir_rcs = if al_truthy(&(isr_p)) {
+        ir_peep
+    } else {
+        xa_be_x64_remap_callee_saved(ir_peep, fr, clo_self_vids, has_fp_get, call_ar_m)
+    };
+    let ir_gcd = if al_truthy(&(isr_p)) {
+        xa_be_x64_trim_frame(ir_rcs, fr)
+    } else {
+        xa_be_x64_gcd(xa_be_x64_trim_frame(ir_rcs, fr), fr, cmod1, nth(2, st3), gcd_cold_m)
+    };
+    let ccw_res = if al_truthy(&(isr_p)) {
+        cons(ir_gcd, nth(2, st3))
+    } else {
+        xa_be_x64_cold_call_wrap(
+            ir_gcd,
+            air_l_fn,
+            fr,
+            gcd_cold_m,
+            clo_self_vids,
+            has_sw,
+            has_fp_get,
+            call_ar_m,
+            nth(2, st3)
+        )
+    };
+    let sw_res = if al_truthy(&(isr_p)) {
+        ccw_res
+    } else {
+        xa_be_x64_shrink_wrap_ex(
+            head(ccw_res),
+            air_l_fn,
+            fr,
+            fn_lbl,
+            noguard_p,
+            sv_m,
+            use_cnt_m,
+            tail(ccw_res)
+        )
+    };
     let fx_res = xa_be_x64_fix_ext_jcc(head(sw_res), fr, tail(sw_res), (!(al_eq(ir_rcs, ir_peep))));
-    let ir_clean = xa_be_x64_compact_raw_frame(
-        xa_be_x64_drop_dead_blks(head(fx_res), None),
-        air_l_fn,
-        fr,
-        noguard_p,
-        has_fp_get
-    );
+    let ir_dead = xa_be_x64_drop_dead_blks(head(fx_res), None);
+    let ir_clean = if al_truthy(&(isr_p)) {
+        ir_dead
+    } else {
+        xa_be_x64_compact_raw_frame(ir_dead, air_l_fn, fr, noguard_p, has_fp_get)
+    };
     cons(
         xa_dws_x64_label(xa_be_x64_guard_sink(ir_clean, tail(fx_res)), dbg_m, fn_lbl),
         xa_dws_x64_reset(tail(fx_res))
@@ -3619,10 +3639,31 @@ pub fn xa_be_x64_ra_remat(air_fn0: Val, fast_ra_p: Val, check_p: Val, target: Va
     xa_be_x64_ra_remat_ipra(air_fn0, fast_ra_p, check_p, target, nogc_fns, None)
 }
 
-/// xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). The
-/// function's product tags are legalized for GC-root rule R1 first (xa-air-l-r1w-fn).
+/// xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). A
+/// function holding a dual-width AVX2 select (xa-air-opt-lv-avx2-p) whose allocation leaves a 256-bit instruction
+/// without a register-resident lowering (the fast allocator, or xa-be-x64-wide-unlowered-p: a spilled vector, or a
+/// load / store whose base and offset both spilled) is allocated again with every select sent to its 128-bit arm
+/// (xa-air-opt-lv-avx2-strip-fn), so it never fails to compile.
 pub fn xa_be_x64_ra_remat_ipra(air_fn00: Val, fast_ra_p: Val, check_p: Val, target: Val, nogc_fns: Val, ipra_m: Val) -> Val {
-    let air_fn0 = xa_air_l_r1w_fn(air_fn00);
+    let dual = xa_air_opt_lv_avx2_p(air_fn00);
+    let r = if (al_truthy(&(dual)) && al_truthy(&(fast_ra_p))) {
+        None
+    } else {
+        xa_be_x64_ra_remat_core(air_fn00, fast_ra_p, check_p, target, nogc_fns, ipra_m)
+    };
+    if (al_truthy(&(dual)) &&
+        (r.is_none() ||
+            al_truthy(&(xa_be_x64_wide_unlowered_p(nth(0, r), nth(1, nth(1, r)), xa_air_ra_res_loc_map(nth(2, r))))))) {
+        xa_be_x64_ra_remat_core(xa_air_opt_lv_avx2_strip_fn(air_fn00), fast_ra_p, check_p, target, nogc_fns, ipra_m)
+    } else {
+        r
+    }
+}
+
+/// xa-be-x64-ra-remat-ipra without the AVX2 retry: the function's product tags are legalized for GC-root rule R1
+/// first (xa-air-l-r1w-fn), then its vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn).
+pub fn xa_be_x64_ra_remat_core(air_fn00: Val, fast_ra_p: Val, check_p: Val, target: Val, nogc_fns: Val, ipra_m: Val) -> Val {
+    let air_fn0 = xa_be_x64_vsib_fold_fn(xa_air_l_r1w_fn(air_fn00));
     let air_fn = (if al_truthy(&(fast_ra_p)) { air_fn0 } else { xa_air_ra_remat_presplit(air_fn0, target) });
     let mir0 = xa_be_x64_ipra_apply(xa_be_x64_build_mir_nogc(air_fn, target, nogc_fns), air_fn, ipra_m);
     let ra0 = if al_truthy(&(fast_ra_p)) {
@@ -3654,106 +3695,184 @@ pub fn xa_be_x64_compile_fn_ra_sv_td_nhr(air_l_fn0: Val, fn_lbl_map: Val, data_m
     xa_be_x64_compile_fn_ra_sv_td_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target0, sv_m, td, nogc_fns, nhr_ctx, None)
 }
 
-/// xa-be-x64-compile-fn-ra-sv-td-nhr with interprocedural clobber masks `ipra-m` for raw leaf calls (or nil).
+/// Attach internal proof metadata once per module compilation, never under a user function's string key.
+pub fn xa_be_x64_fpx_label_map(labels: Val) -> Val {
+    let m = (if labels.is_none() { HashMap::new() } else { labels });
+    if m.contains_key(sym("xa-fpx-preconditions")) {
+        m
+    } else {
+        map_put(m, sym("xa-fpx-preconditions"), xa_be_x64_fpx_user_table())
+    }
+}
+
+/// Legalize before RA. Only the private full-runtime XAO label map carries the trusted proof key.
 pub fn xa_be_x64_compile_fn_ra_sv_td_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target0: Val, sv_m: Val, td: Val, nogc_fns: Val, nhr_ctx: Val, ipra_m: Val) -> Val {
-    let fn0_name = xa_air_fn_name(air_l_fn0);
-    let nhr_tag = (if pairp(nhr_ctx) { head(nhr_ctx) } else { nhr_ctx });
-    let nhr_tgt = (if pairp(nhr_ctx) { tail(nhr_ctx) } else { None });
-    let is_nhr = if (!al_truthy(&(fast_ra_p))) {
-        if (!al_truthy(&(xa_cmod_sandbox_p(cmod)))) {
-            if (xa_air_ra_tgt_name(target0) == "x86-64") {
-                (if al_eq(nhr_tag, sym("local")) { xa_be_x64_fn_local_nhr_p(air_l_fn0) } else { (if nhr_tag.is_none() { None } else { nhr_tag.contains_key(fn0_name) }) })
+    let rt = if al_truthy(&(fn_lbl_map)) {
+        fn_lbl_map.get(sym("xa-fpx-runtime-preconditions"))
+    } else {
+        None
+    };
+    let p = if al_truthy(&(rt)) {
+        rt
+    } else {
+        (if al_truthy(&(fn_lbl_map)) { fn_lbl_map.get(sym("xa-fpx-preconditions")) } else { None })
+    };
+    xa_be_x64_compile_fn_legalized(xa_be_x64_legalize_fpx(air_l_fn0, p, (!rt.is_none())), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target0, sv_m, td, nogc_fns, nhr_ctx, ipra_m)
+}
+
+/// Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
+pub fn xa_be_x64_compile_fn_legalized(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target0: Val, sv_m: Val, td: Val, nogc_fns: Val, nhr_ctx: Val, ipra_m: Val) -> Val {
+    if (al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "x64-hw-leaf"))) &&
+        (td.is_none() || (!al_truthy(&(xa_tgt_windows_p(td)))))) {
+        xa_x64_compile_media_leaf(xa_air_fn_name(air_l_fn0), cmod)
+    } else if ((xa_air_fn_name(air_l_fn0) == "rt_sha1_blocks_shani") &&
+        al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "hw-sha1"))) &&
+        al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "noguard"))) &&
+        (td.is_none() || (!al_truthy(&(xa_tgt_windows_p(td)))))) {
+        let bl = xa_be_x64_reserve_blk_lbls(2, cmod);
+        xa_air_ok(
+            vec![
+                xa_be_x64_sha1_hw_ir(
+                    xa_be_x64_fn_lbl("rt_sha1_blocks_shani", fn_lbl_map),
+                    head(bl),
+                    al_wrap((head(bl) + 1))
+                ),
+                tail(bl),
+                vec![0, 0, 0, sym("fast"), (if al_truthy(&(check_p)) { vec![None, 0, true, 0] } else { None })]
+            ]
+        )
+    } else {
+        let fn0_name = xa_air_fn_name(air_l_fn0);
+        let nhr_tag = (if pairp(nhr_ctx) { head(nhr_ctx) } else { nhr_ctx });
+        let nhr_tgt = (if pairp(nhr_ctx) { tail(nhr_ctx) } else { None });
+        let is_nhr = if (!al_truthy(&(fast_ra_p))) {
+            if (!al_truthy(&(xa_cmod_sandbox_p(cmod)))) {
+                if (xa_air_ra_tgt_name(target0) == "x86-64") {
+                    (if al_eq(nhr_tag, sym("local")) { xa_be_x64_fn_local_nhr_p(air_l_fn0) } else { (if nhr_tag.is_none() { None } else { nhr_tag.contains_key(fn0_name) }) })
+                } else {
+                    None
+                }
             } else {
                 None
             }
         } else {
             None
-        }
-    } else {
-        None
-    };
-    let target = if al_truthy(&(is_nhr)) {
-        (if nhr_tgt.is_none() { xa_air_ra_target_x64_for_nhr(target0) } else { nhr_tgt })
-    } else {
-        target0
-    };
-    let eff_nogc = (if (!al_truthy(&(is_nhr))) { nogc_fns } else { (if nogc_fns.is_none() { map_put(HashMap::new(), fn0_name, true) } else { (if nogc_fns.contains_key(fn0_name) { nogc_fns } else { map_put(nogc_fns, fn0_name, true) }) }) });
-    let rm = xa_be_x64_ra_remat_ipra(air_l_fn0, fast_ra_p, check_p, target, eff_nogc, ipra_m);
-    let air_l_fn = nth(0, rm);
-    let mir_res = nth(1, rm);
-    let mfn = nth(0, mir_res);
-    let vmap = nth(1, mir_res);
-    let vrep_m = nth(2, mir_res);
-    let bmap = nth(3, mir_res);
-    let clo_self_vids = nth(4, mir_res);
-    let ra_res = nth(2, rm);
-    let ra_chk = if al_truthy(&(check_p)) {
-        xa_air_ra_check_result(mfn, target, ra_res)
-    } else {
-        vec![true, None]
-    };
-    if (nth(0, ra_chk)).is_none() {
-        xa_air_err(concat("Post-RA check failed in ", concat(xa_air_fn_name(air_l_fn), concat(": ", xa_be_x64_join_errs(nth(1, ra_chk))))))
-    } else {
-        let fname = xa_air_fn_name(air_l_fn);
-        let fn_lbl = xa_be_x64_fn_lbl(fname, fn_lbl_map);
-        let fattrs = xa_air_fn_attrs(air_l_fn);
-        let noguard_p = xa_air_v_has_attr_p(fattrs, "noguard");
-        let entry_aliases = xa_be_x64_fn_entry_aliases(fattrs, None);
-        let blks = xa_air_fn_blocks(air_l_fn);
-        let nblks = xa_air_v_nblks(blks);
-        let bl_res = xa_be_x64_reserve_blk_lbls(nblks, cmod);
-        let blk_lbl_map = head(bl_res);
-        let cmod1 = tail(bl_res);
-        let loc_map = xa_air_ra_res_loc_map(ra_res);
-        let use_cnt_m = xa_be_x64_count_fn_uses(blks, nblks, vmap, xa_air_ra_mfn_vregs(mfn).len());
-        let bjoin_m = xa_be_x64_map_or_nil(xa_be_x64_build_bool_joins(blks, 0, nblks, use_cnt_m, HashMap::new()));
-        let emit_ord = xa_be_x64_partition_cold_order_ex(xa_air_ra_res_order(ra_res), blks, bjoin_m, None, None);
-        let fr0 = xa_be_x64_fr_with_scratch(
-            xa_be_x64_build_frame_opts(air_l_fn, mfn, ra_res, vrep_m, sym("try-frameless")),
-            target
-        );
-        let res0 = xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr0, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, target, clo_self_vids, cmod1, sv_m, td);
-        let need_retry = if al_truthy(&(xa_be_x64_fr_frameless_p(fr0))) {
-            xa_be_x64_ir_uses_neg_rbp_p(head(res0))
-        } else {
-            None
         };
-        let fr = if al_truthy(&(need_retry)) {
-            xa_be_x64_fr_with_scratch(
-                xa_be_x64_build_frame_opts(air_l_fn, mfn, ra_res, vrep_m, sym("force-frame")),
+        let target = if al_truthy(&(is_nhr)) {
+            (if nhr_tgt.is_none() { xa_air_ra_target_x64_for_nhr(target0) } else { nhr_tgt })
+        } else {
+            target0
+        };
+        let eff_nogc = (if (!al_truthy(&(is_nhr))) { nogc_fns } else { (if nogc_fns.is_none() { map_put(HashMap::new(), fn0_name, true) } else { (if nogc_fns.contains_key(fn0_name) { nogc_fns } else { map_put(nogc_fns, fn0_name, true) }) }) });
+        let rm = xa_be_x64_ra_remat_ipra(air_l_fn0, fast_ra_p, check_p, target, eff_nogc, ipra_m);
+        let air_l_fn = nth(0, rm);
+        let mir_res = nth(1, rm);
+        let mfn = nth(0, mir_res);
+        let vmap = nth(1, mir_res);
+        let vrep_m = nth(2, mir_res);
+        let bmap = nth(3, mir_res);
+        let clo_self_vids = nth(4, mir_res);
+        let ra_res = nth(2, rm);
+        let ra_chk = if al_truthy(&(check_p)) {
+            xa_air_ra_check_result(mfn, target, ra_res)
+        } else {
+            vec![true, None]
+        };
+        if (nth(0, ra_chk)).is_none() {
+            xa_air_err(concat("Post-RA check failed in ", concat(xa_air_fn_name(air_l_fn), concat(": ", xa_be_x64_join_errs(nth(1, ra_chk))))))
+        } else {
+            let fname = xa_air_fn_name(air_l_fn);
+            let fn_lbl = xa_be_x64_fn_lbl(fname, fn_lbl_map);
+            let fattrs = xa_air_fn_attrs(air_l_fn);
+            let noguard_p = xa_air_v_has_attr_p(fattrs, "noguard");
+            let entry_aliases = xa_be_x64_fn_entry_aliases(fattrs, None);
+            let blks = xa_air_fn_blocks(air_l_fn);
+            let nblks = xa_air_v_nblks(blks);
+            let bl_res = xa_be_x64_reserve_blk_lbls(nblks, cmod);
+            let blk_lbl_map = head(bl_res);
+            let cmod1 = tail(bl_res);
+            let loc_map = xa_air_ra_res_loc_map(ra_res);
+            let use_cnt_m = xa_be_x64_count_fn_uses(blks, nblks, vmap, xa_air_ra_mfn_vregs(mfn).len());
+            let bjoin_m = xa_be_x64_map_or_nil(xa_be_x64_build_bool_joins(blks, 0, nblks, use_cnt_m, HashMap::new()));
+            let emit_ord = xa_be_x64_partition_cold_order_ex(xa_air_ra_res_order(ra_res), blks, bjoin_m, None, None);
+            let fr0 = xa_be_x64_fr_with_scratch(
+                xa_be_x64_build_frame_opts(air_l_fn, mfn, ra_res, vrep_m, sym("try-frameless")),
                 target
-            )
-        } else {
-            fr0
-        };
-        let res1 = if al_truthy(&(need_retry)) {
-            xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, target, clo_self_vids, cmod1, sv_m, td)
-        } else {
-            res0
-        };
-        let ir_list = head(res1);
-        let new_cmod = tail(res1);
-        let n_vregs = xa_air_ra_mfn_vregs(mfn).len();
-        let n_gc_slots = xa_be_x64_fr_n_tot(fr);
-        let tot_bytes = xa_be_x64_fr_tot_bytes(fr);
-        let pushi0 = xa_be_x64_ir_first_pushi(ir_list);
-        let n_gc_min = if (numberp(pushi0) && (pushi0 < n_gc_slots) && al_truthy(&(xa_cmod_o2_p(cmod1)))) {
-            xa_list_len(xa_be_x64_fr_saved_roots(fr))
-        } else {
-            n_gc_slots
-        };
-        let min_guard = (if al_truthy(&(xa_be_x64_fr_frameless_p(fr))) { 0 } else { al_wrap((tot_bytes + 16)) });
-        let chk = if al_truthy(&(check_p)) {
-            xa_be_x64_check_ir_full(ir_list, xa_be_x64_fr_counted_p(fr), n_gc_min, noguard_p, min_guard)
-        } else {
-            cons(true, None)
-        };
-        if head(chk).is_none() {
-            xa_air_err(concat("Post-emission IR check failed in ", concat(fname, concat(": ", xa_be_x64_join_errs(tail(chk))))))
-        } else {
-            xa_air_ok(vec![ir_list, new_cmod, vec![n_vregs, n_gc_slots, tot_bytes, xa_air_ra_res_mode(ra_res)]])
+            );
+            let res0 = xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr0, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, target, clo_self_vids, cmod1, sv_m, td);
+            let need_retry = if al_truthy(&(xa_be_x64_fr_frameless_p(fr0))) {
+                xa_be_x64_ir_uses_neg_rbp_p(head(res0))
+            } else {
+                None
+            };
+            let fr = if al_truthy(&(need_retry)) {
+                xa_be_x64_fr_with_scratch(
+                    xa_be_x64_build_frame_opts(air_l_fn, mfn, ra_res, vrep_m, sym("force-frame")),
+                    target
+                )
+            } else {
+                fr0
+            };
+            let res1 = if al_truthy(&(need_retry)) {
+                xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, target, clo_self_vids, cmod1, sv_m, td)
+            } else {
+                res0
+            };
+            let ir_list = head(res1);
+            let new_cmod = tail(res1);
+            let n_vregs = xa_air_ra_mfn_vregs(mfn).len();
+            let n_gc_slots = xa_be_x64_fr_n_tot(fr);
+            let tot_bytes = xa_be_x64_fr_tot_bytes(fr);
+            let pushi0 = xa_be_x64_ir_first_pushi(ir_list);
+            let n_gc_min = if (numberp(pushi0) && (pushi0 < n_gc_slots) && al_truthy(&(xa_cmod_o2_p(cmod1)))) {
+                xa_list_len(xa_be_x64_fr_saved_roots(fr))
+            } else {
+                n_gc_slots
+            };
+            let min_guard = (if al_truthy(&(xa_be_x64_fr_frameless_p(fr))) { 0 } else { al_wrap((tot_bytes + 16)) });
+            let chk = if al_truthy(&(check_p)) {
+                xa_be_x64_check_ir_full(ir_list, xa_be_x64_fr_counted_p(fr), n_gc_min, noguard_p, min_guard)
+            } else {
+                cons(true, None)
+            };
+            if head(chk).is_none() {
+                xa_air_err(concat("Post-emission IR check failed in ", concat(fname, concat(": ", xa_be_x64_join_errs(tail(chk))))))
+            } else {
+                xa_air_ok(
+                    vec![
+                        ir_list,
+                        new_cmod,
+                        vec![
+                            n_vregs,
+                            n_gc_slots,
+                            tot_bytes,
+                            xa_air_ra_res_mode(ra_res),
+                            if al_truthy(&(check_p)) {
+                                vec![xa_be_x64_fr_counted_p(fr), n_gc_min, noguard_p, min_guard]
+                            } else {
+                                None
+                            }
+                        ]
+                    ]
+                )
+            }
         }
+    }
+}
+
+/// Re-run the post-emission check on a checked function's peepholed IR, the instructions the assembler encodes, with
+/// the frame facts its compile meta carries; nil when it passes, else the diagnostic (also when the facts are absent).
+pub fn xa_be_x64_final_ir_err(fname: Val, ir: Val, meta: Val) -> Val {
+    let ca = xa_nth_safe(4, meta);
+    let chk = if pairp(ca) {
+        xa_be_x64_check_ir_full(ir, nth(0, ca), nth(1, ca), nth(2, ca), nth(3, ca))
+    } else {
+        cons(None, vec!["no post-emission frame facts"])
+    };
+    if al_truthy(&(head(chk))) {
+        None
+    } else {
+        concat("Post-peephole IR check failed in ", concat(fname, concat(": ", xa_be_x64_join_errs(tail(chk)))))
     }
 }
 
@@ -3812,7 +3931,8 @@ pub fn xa_be_x64_data_quote(kind: Val, lbl: Val, payload: Val, cm: Val) -> Val {
 }
 
 /// Compile each function with the same module facts, while threading updated intern tables and, for raw-ABI leaves,
-/// the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse.
+/// the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse. The
+/// caller peepholes the returned IR, so checked builds also check that peepholed form (xa-be-x64-final-ir-err).
 // local
 fn xa_be_x64_compile_mod_loop_facts(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, nogc_fns: Val, nhr_ctx: Val, ipra: Val, acc: Val) -> Val {
     if funcs.is_none() {
@@ -3825,7 +3945,16 @@ fn xa_be_x64_compile_mod_loop_facts(funcs: Val, fn_lbl_map: Val, data_map: Val, 
             let payload = tail(res);
             let fn_ir = nth(0, payload);
             let cmod1 = nth(1, payload);
-            xa_be_x64_compile_mod_loop_facts(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx, xa_be_x64_ipra_record(ipra, head(funcs), fn_ir), cons(xa_be_x64_ipra_align(ipra, head(funcs), fn_ir), acc))
+            let e = if al_truthy(&(check_p)) {
+                xa_be_x64_final_ir_err(xa_air_fn_name(head(funcs)), xa_peephole_for_mod(fn_ir, cmod1), nth(2, payload))
+            } else {
+                None
+            };
+            if al_truthy(&(e)) {
+                xa_air_err(e)
+            } else {
+                xa_be_x64_compile_mod_loop_facts(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx, xa_be_x64_ipra_record(ipra, head(funcs), fn_ir), cons(xa_be_x64_ipra_align(ipra, head(funcs), fn_ir), acc))
+            }
         }
     }
 }
@@ -3843,7 +3972,7 @@ pub fn xa_be_x64_ipra_align(ipra: Val, fn_: Val, ir: Val) -> Val {
 /// Compute the GC and no-heap-regs facts once for all functions supplied to the module backend.
 pub fn xa_be_x64_compile_mod_loop_tgt_sv(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, acc: Val) -> Val {
     let nhr_ctx = xa_be_x64_mk_nhr_ctx(funcs, target);
-    xa_be_x64_compile_mod_loop_facts(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, xa_be_x64_compute_nogc_fns(funcs), nhr_ctx, (if al_truthy(&(fast_ra_p)) { None } else { xa_be_x64_ipra_init(funcs, nhr_ctx) }), acc)
+    xa_be_x64_compile_mod_loop_facts(funcs, xa_be_x64_fpx_label_map(fn_lbl_map), data_map, cmod, fast_ra_p, check_p, target, sv_m, xa_be_x64_compute_nogc_fns(funcs), nhr_ctx, (if al_truthy(&(fast_ra_p)) { None } else { xa_be_x64_ipra_init(funcs, nhr_ctx) }), acc)
 }
 
 /// Compile every function in an AIR-L module sequentially using a hoisted target descriptor.
@@ -3907,8 +4036,13 @@ pub fn xa_be_x64_nogc_fixture_cli() -> Val {
 /// Compile an AIR-L module form + raw x86-64 driver + data forms into a standalone Linux x86-64 ELF64 binary.
 pub fn xa_be_x64_emit_air_raw_elf(forms: Val) -> Val {
     let pr = xa_air_parse_mod(head(forms));
+    let unit = if (al_truthy(&(head(pr))) && al_truthy(&(nth(3, forms)))) {
+        xa_air_rt_link_fixture(tail(pr))
+    } else {
+        cons(tail(pr), HashMap::new())
+    };
     let cr = if al_truthy(&(head(pr))) {
-        xa_be_x64_compile_mod_opts(tail(pr), HashMap::new(), xa_cmod_new(), None, true)
+        xa_be_x64_compile_mod_opts(head(unit), tail(unit), xa_cmod_new(), None, true)
     } else {
         xa_air_err(concat("parse: ", tail(pr).to_string()))
     };
@@ -4676,6 +4810,7 @@ pub fn xa_be_x64_jit_frontend(forms: Val) -> Val {
         mod0a
     };
     let mod1r = xa_scan_top_loop_pre(mforms, mod0);
+    let _ffi = xa_ffi_validate_mod(mod1r);
     let mod1 = xa_rstl_lower_cmod(mod1r);
     let mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), None)), None);
     let mod1f = xa_infer_fixparams(mod1s);

@@ -15,6 +15,14 @@ static int rt_sk_gemm_f32(RtState *st, CUdeviceptr a, CUdeviceptr b, CUdeviceptr
                           int lda, int ldb, int ldc, float alpha, float beta, bool defer_m2_8_nt,
                           char *errcode, char *errbuf, size_t errsz);
 
+/* CR11-W8: ALIEN_ML_GEMM_FP32_REDUCTION=1 keeps every bf16 / f16 split-K partial sum in FP32 (cuBLASLt
+ * COMPUTE_TYPE reductions, classic cuBLAS without reduced-precision reductions). The default lets both
+ * libraries reduce split-K partials in the 16-bit output type, as PyTorch's default cuBLAS settings do. */
+static bool rt_gemm_fp32_reduction(void) {
+    const char *e = getenv("ALIEN_ML_GEMM_FP32_REDUCTION");
+    return e && strcmp(e, "1") == 0;
+}
+
 static bool rt_cublas_load_sym(void *h, const char *name, void *dst) {
     void *sym = dlsym(h, name);
     if (!sym) return false;
@@ -224,15 +232,37 @@ static bool rt_cublas_zero_slot(RtState *st, RtSlot *C, size_t zero_bytes,
     if (zero_bytes == 0) return true;
     CUresult r = st->cu.cuMemsetD8Async(C->dev_ptr, 0, zero_bytes, st->cu.stream);
     if (r != CUDA_SUCCESS) {
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuMemsetD8Async zeroing C failed: %d", r);
         return false;
     }
     return true;
 }
 
+/* CR11-W8: bf16 / f16 Tensor Core GEMMs run under CUBLAS_DEFAULT_MATH, so cuBLAS picks its split-K kernels the
+ * way PyTorch's handle does (adding CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION, 16, under
+ * ALIEN_ML_GEMM_FP32_REDUCTION=1). The handle otherwise stays CUBLAS_PEDANTIC_MATH: strict IEEE FP32, no TF32.
+ * True when the mode changed; a library that refuses it simply keeps pedantic math for the call. */
+static bool rt_cublas_math16_enter(RtState *st) {
+    cublasMath_t mode = rt_gemm_fp32_reduction() ? (cublasMath_t)16 : CUBLAS_DEFAULT_MATH;
+    return st->cublas.cublasSetMathMode(st->cublas.handle, mode) == CUBLAS_STATUS_SUCCESS;
+}
+
+/* Restores CUBLAS_PEDANTIC_MATH after a 16-bit call (when entered) and passes its status through. A failed
+ * restore would leave later FP32 GEMMs without the pedantic guarantee, so it poisons the session. */
+static cublasStatus_t rt_cublas_math16_leave(RtState *st, bool entered, cublasStatus_t status) {
+    if (!entered) return status;
+    cublasStatus_t restored = st->cublas.cublasSetMathMode(st->cublas.handle, CUBLAS_PEDANTIC_MATH);
+    if (restored == CUBLAS_STATUS_SUCCESS) return status;
+    st->poisoned = true;
+    return status == CUBLAS_STATUS_SUCCESS ? restored : status;
+}
+
 /* Launches a validated GEMM via classic cuBLAS, also used as the autotune baseline. */
 static cublasStatus_t rt_cublas_classic_gemm(RtState *st, const RtSlot *a, const RtSlot *b, const RtSlot *c,
                                              int m, int n, int k, bool ta, bool tb, int lda, int ldb, int ldc) {
+    if (!a || !b || !c || a->dtype != b->dtype || a->dtype != c->dtype)
+        return (cublasStatus_t)7; /* CUBLAS_STATUS_INVALID_VALUE */
     /* Row-major C[M,N] = op(A) @ op(B) is column-major C[N,M] = op(B) @ op(A). */
     cublasOperation_t opb = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
     cublasOperation_t opa = ta ? CUBLAS_OP_T : CUBLAS_OP_N;
@@ -249,8 +279,11 @@ static cublasStatus_t rt_cublas_classic_gemm(RtState *st, const RtSlot *a, const
     }
     if (!st->cublas.cublasGemmEx) return (cublasStatus_t)15; /* CUBLAS_STATUS_NOT_SUPPORTED */
     cudaDataType_t dt = a->dtype == DT_F16 ? CUDA_R_16F : CUDA_R_16BF;
-    return st->cublas.cublasGemmEx(st->cublas.handle, opb, opa, n, m, k, &alpha, bp, dt, ldb, ap, dt, lda,
-                                   &beta, cp, dt, ldc, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    bool entered = rt_cublas_math16_enter(st);
+    cublasStatus_t status = st->cublas.cublasGemmEx(st->cublas.handle, opb, opa, n, m, k, &alpha, bp, dt, ldb, ap,
+                                                    dt, lda, &beta, cp, dt, ldc, CUBLAS_COMPUTE_32F,
+                                                    CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    return rt_cublas_math16_leave(st, entered, status);
 }
 
 /* Classic-cuBLAS capture discipline shared by GEMM and BMM: inside a capture the handle records against a private
@@ -476,7 +509,8 @@ static bool rt_cublas_bmm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
         cudaDataType_t dt_cu = (A->dtype == DT_F16) ? CUDA_R_16F : CUDA_R_16BF;
         float alpha = 1.0f;
         float beta = 0.0f;
-        status = st->cublas.cublasGemmStridedBatchedEx(
+        bool entered = rt_cublas_math16_enter(st);
+        status = rt_cublas_math16_leave(st, entered, st->cublas.cublasGemmStridedBatchedEx(
             st->cublas.handle, opB, opA, m, n, k,
             &alpha,
             (const void *)(uintptr_t)B->dev_ptr, dt_cu, ldb, strideB,
@@ -485,13 +519,153 @@ static bool rt_cublas_bmm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
             (void *)(uintptr_t)C->dev_ptr, dt_cu, ldc, strideC,
             (int)batch,
             CUBLAS_COMPUTE_32F,
-            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
     if (!rt_cublas_capture_ws_end(st, graph_ws, original, "BMM", errbuf, errsz)) return false;
 
     if (status != CUBLAS_STATUS_SUCCESS) {
         if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS BMM failed: status=%d", status);
+        return false;
+    }
+    st->cublas_calls++;
+    return true;
+}
+
+/* True when two CUDA slots refer to the same slot or overlapping device byte ranges. */
+static bool rt_cublas_slots_overlap(const RtSlot *a, const RtSlot *b) {
+    if (!a || !b) return false;
+    if (a == b) return true;
+    if (!a->is_cuda || !b->is_cuda || !a->dev_ptr || !b->dev_ptr) return false;
+    size_t na = a->nbytes ? a->nbytes : 1u;
+    size_t nb = b->nbytes ? b->nbytes : 1u;
+    if (a->dev_ptr <= b->dev_ptr) return (size_t)(b->dev_ptr - a->dev_ptr) < na;
+    return (size_t)(a->dev_ptr - b->dev_ptr) < nb;
+}
+
+/* Low-level row-major batched GEMM via cublasGemmStridedBatchedEx with explicit output dtype
+ * and FP32 alpha scale (beta = 0). Supports only hardware-valid cuBLAS dtype tuples:
+ *   - (bf16, bf16) -> bf16 | f32  (CUBLAS_COMPUTE_32F, Tensor Core)
+ *   - (f16,  f16)  -> f16  | f32  (CUBLAS_COMPUTE_32F, Tensor Core)
+ *   - (f32,  f32)  -> f32         (CUBLAS_COMPUTE_32F_PEDANTIC, used after lossless A/B widening)
+ * Mixed A/B formats and cross-16-bit outputs are handled explicitly by rt_cuda_op_bmm_ex. */
+static bool rt_cublas_bmm_ex_raw(RtState *st, const RtSlot *A, const RtSlot *B, RtSlot *C,
+                                 int64_t batch, int64_t M, int64_t N, int64_t K,
+                                 bool ta, bool tb, float alpha,
+                                 char *errbuf, size_t errsz) {
+    if (!st || !st->is_cuda || !st->cu.loaded || !st->cublas.loaded) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS not initialized");
+        return false;
+    }
+    if (!st->cublas.cublasGemmStridedBatchedEx) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cublasGemmStridedBatchedEx not available");
+        return false;
+    }
+    if (!A || !B || !C || !A->is_cuda || !B->is_cuda || !C->is_cuda) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS BMM_EX requires CUDA slots");
+        return false;
+    }
+    if (!isfinite(alpha)) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS BMM_EX alpha must be finite");
+        return false;
+    }
+    cudaDataType_t dt_ab = CUDA_R_32F, dt_c = CUDA_R_32F;
+    bool is_half = false;
+    if (A->dtype == DT_BF16 && B->dtype == DT_BF16 && (C->dtype == DT_BF16 || C->dtype == DT_F32)) {
+        dt_ab = CUDA_R_16BF;
+        dt_c = (C->dtype == DT_F32) ? CUDA_R_32F : CUDA_R_16BF;
+        is_half = true;
+    } else if (A->dtype == DT_F16 && B->dtype == DT_F16 && (C->dtype == DT_F16 || C->dtype == DT_F32)) {
+        dt_ab = CUDA_R_16F;
+        dt_c = (C->dtype == DT_F32) ? CUDA_R_32F : CUDA_R_16F;
+        is_half = true;
+    } else if (A->dtype == DT_F32 && B->dtype == DT_F32 && C->dtype == DT_F32) {
+        dt_ab = CUDA_R_32F;
+        dt_c = CUDA_R_32F;
+        is_half = false;
+    } else {
+        if (errbuf && errsz > 0) {
+            snprintf(errbuf, errsz, "unsupported cublasGemmStridedBatchedEx dtype combination");
+        }
+        return false;
+    }
+    if (batch < 0 || M < 0 || N < 0 || K < 0 ||
+        batch > INT_MAX || M > INT_MAX || N > INT_MAX || K > INT_MAX) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS BMM_EX dimensions out of int range");
+        return false;
+    }
+    int64_t mk = 0, bmk = 0, kn = 0, bkn = 0, mn = 0, bmn = 0;
+    if (__builtin_mul_overflow(M, K, &mk) || __builtin_mul_overflow(batch, mk, &bmk) ||
+        __builtin_mul_overflow(K, N, &kn) || __builtin_mul_overflow(batch, kn, &bkn) ||
+        __builtin_mul_overflow(M, N, &mn) || __builtin_mul_overflow(batch, mn, &bmn) ||
+        A->numel < bmk || B->numel < bkn || C->numel < bmn) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS BMM_EX buffer size mismatch");
+        return false;
+    }
+    if (batch == 0 || M == 0 || N == 0) {
+        return true;
+    }
+    if (rt_cublas_slots_overlap(C, A) || rt_cublas_slots_overlap(C, B)) {
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS BMM_EX output aliases input");
+        return false;
+    }
+    /* BLAS rule: empty K or alpha == 0 yields exact zero without reading A/B (no 0 * NaN). */
+    if (K == 0 || alpha == 0.0f) {
+        size_t elem_bytes = rt_dtype_size(C->dtype);
+        size_t zero_bytes = 0;
+        if (__builtin_mul_overflow((size_t)bmn, elem_bytes, &zero_bytes)) {
+            zero_bytes = C->nbytes;
+        }
+        return rt_cublas_zero_slot(st, C, zero_bytes, errbuf, errsz);
+    }
+
+    /* Row-major C[M,N] = alpha * op(A) @ op(B) is column-major C[N,M] = alpha * op(B) @ op(A). */
+    cublasOperation_t opB = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
+    cublasOperation_t opA = ta ? CUBLAS_OP_T : CUBLAS_OP_N;
+    int m = (int)N;
+    int n = (int)M;
+    int k = (int)K;
+    int ldb = (int)(tb ? K : N);
+    int lda = (int)(ta ? M : K);
+    int ldc = (int)N;
+    long long int strideB = (long long int)kn;
+    long long int strideA = (long long int)mk;
+    long long int strideC = (long long int)mn;
+    float beta = 0.0f;
+
+    CUdeviceptr original = 0, graph_ws = 0;
+    if (!rt_cublas_capture_ws_begin(st, &graph_ws, &original, "BMM_EX", errbuf, errsz)) return false;
+    cublasStatus_t status;
+    if (is_half) {
+        bool entered = rt_cublas_math16_enter(st);
+        status = rt_cublas_math16_leave(st, entered, st->cublas.cublasGemmStridedBatchedEx(
+            st->cublas.handle, opB, opA, m, n, k,
+            &alpha,
+            (const void *)(uintptr_t)B->dev_ptr, dt_ab, ldb, strideB,
+            (const void *)(uintptr_t)A->dev_ptr, dt_ab, lda, strideA,
+            &beta,
+            (void *)(uintptr_t)C->dev_ptr, dt_c, ldc, strideC,
+            (int)batch,
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    } else {
+        status = st->cublas.cublasGemmStridedBatchedEx(
+            st->cublas.handle, opB, opA, m, n, k,
+            &alpha,
+            (const void *)(uintptr_t)B->dev_ptr, CUDA_R_32F, ldb, strideB,
+            (const void *)(uintptr_t)A->dev_ptr, CUDA_R_32F, lda, strideA,
+            &beta,
+            (void *)(uintptr_t)C->dev_ptr, CUDA_R_32F, ldc, strideC,
+            (int)batch,
+            CUBLAS_COMPUTE_32F_PEDANTIC,
+            CUBLAS_GEMM_DEFAULT);
+    }
+    if (!rt_cublas_capture_ws_end(st, graph_ws, original, "BMM_EX", errbuf, errsz)) return false;
+
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS BMM_EX failed: status=%d", status);
         return false;
     }
     st->cublas_calls++;

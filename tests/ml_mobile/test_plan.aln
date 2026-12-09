@@ -1,0 +1,561 @@
+#!/usr/bin/env alien-run
+;;; Plan and memory-plan suite (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 6.1 to 6.3, Section 7.3 step 6,
+;;; Section 10.2 and Appendix A.5/A.6/A.9). Exercises ext/ml_mobile/ampk_plan.c, ext/ml_mobile/ampk_plan_ops.c,
+;;; lib/ml_mobile/ampk_plan_check.aln and lib/ml_mobile/ampk_plan_ops_check.aln over all predicates 1 to 7 and
+;;; canonical/tight layouts, full positive plans across all four model kinds, 1,024-buffer scale fixtures,
+;;; encoder refusals, 50,000 random plan mutants in --full under MemoryMax=4G, and mutation self-checks over
+;;; ampk_plan.c, ampk_plan_ops.c and ampk_internal.h.
+;;; Usage: test_plan.aln [--fast|--full] SCRATCH_DIR
+;;;        test_plan.aln --emit DIR   (writes DIR/plan_fixtures.bin and DIR/plan_expected.txt)
+
+(import sh :as sh)
+(import str :as s)
+(import ml_mobile.ampk_defs :as ad)
+(import ml_mobile.ampk_format :as af)
+(import ml_mobile.ampk_plan_check :as pc)
+(import mlm_test_common :as tc)
+(import mlm_fixture_lib :as fx)
+(import mlm_plan_cases :as pc3)
+
+;; The test files this suite executes, by group. The manifest audit (tools/scripts/check-test-hygiene.aln)
+;; reads only this table, and the builds below take every tests/ml_mobile path from it through inputs-of.
+(def- suite-inputs () -> (list (pair str (list str)))
+  (list (cons "format-hosted" (list "tests/ml_mobile/format_harness.c" "tests/ml_mobile/harness_hosted.c"))
+        (cons "format-nolibc" (list "tests/ml_mobile/format_harness.c" "tests/ml_mobile/nolibc_start.c"))
+        (cons "format-wasm" (list "tests/ml_mobile/format_harness.c" "tests/ml_mobile/harness_wasm.c"))
+        (cons "wasm-driver" (list "tests/ml_mobile/wasm_harness.js"))))
+
+;; The files of one input group; an unknown group is an error.
+(def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))
+
+;; The single file of a one-file group.
+(def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
+
+;;; ---- Constants, kind sets and hand-computed Appendix A.6 role sizes ----
+
+;; PLAN and MEMPLAN constants shared with ext/ml_mobile/ampk_plan.h.
+(def- shared-constants () -> (list (pair str i64))
+  (list (cons "AMPK_OP_MAX" 34) (cons "AMPK_ROLE_MAX" 13) (cons "AMPK_BUF_ALIGN_MIN" 6) (cons "AMPK_BUF_ALIGN_MAX" 14)
+        (cons "AMPK_TOKENIZER_INPUT_CAP" 65536) (cons "AMPK_TOKENIZER_SCRATCH_PER_BYTE" 24)
+        (cons "AMPK_ROLE_TOKENIZER_SCRATCH" 12) (cons "AMPK_PROG_IMAGE_ENCODE" 4)
+        (cons "AMPK_BUF_MAX_OPS_PER_PROG" 256) (cons "AMPK_INIT_RECENT_WRITES" 16)))
+
+;; Every plan constant and rule id must match ext/ml_mobile/ampk_plan.h; returns failures.
+(def- check-constants () -> i64 (!io !fs-ro)
+  (tc/check-header-constants "plan" (read-file "ext/ml_mobile/ampk_plan.h") (shared-constants) (fx/plan-rule-ids)))
+
+;; The plan checker's program and role sets must equal Appendix A.6's literal sets; returns failures.
+(def- check-kind-sets () -> i64 !io
+  (let ((bad (kind-sets-loop (list (cons 1 nil) (cons 1 t) (cons 2 nil) (cons 2 t) (cons 3 nil) (cons 4 nil)))))
+    (if (fx= bad 0) (print "[PASS] plan kind sets: the plan checker's program and role sets equal Appendix A.6's, written out") nil)
+    bad))
+
+;; Compare each (kind . tokenizer) pair.
+(def- kind-sets-loop ((ks (list (pair i64 bool)))) -> i64 !io
+  (if (null ks)
+    0
+    (let* ((k (car (car ks))) (tok (cdr (car ks))) (sets (fx/kind-sets k tok)))
+      (fx+ (if (and (fx= (pc/kind-programs k) (fx/bits-of (car sets) -1)) (fx= (pc/kind-roles k tok) (fx/bits-of (cdr sets) 0))) 0
+             (progn (print-err (cat "[FAIL] plan kind sets: kind " (cat (str k) " differs from Appendix A.6"))) 1))
+           (kind-sets-loop (cdr ks))))))
+
+;; Hand-computed Appendix A.6 role sizes as (package index, role, bytes) over role-size-packages.
+(def- expected-role-sizes () -> (list (list i64))
+  (list (list 0 1 16) (list 0 4 1024) (list 0 7 64) (list 0 11 3104) (list 1 12 1572864)
+        (list 2 1 16) (list 2 2 1920000) (list 2 4 1200) (list 2 7 64) (list 2 8 204000) (list 2 11 3638) (list 2 13 38)
+        (list 3 8 768000) (list 4 2 2048) (list 4 6 4) (list 4 9 1280) (list 4 10 1280) (list 5 3 150528) (list 5 5 256)))
+
+;; Packages indexed by expected-role-sizes.
+(def- role-size-packages () -> (list str) !io
+  (list (fx/base-package) (fx/text-tok-package) (fx/whisper-package) (fx/whisper16-package) (fx/vad-package) (fx/vision-package)))
+
+;; The plan checker's role sizes must equal the hand-computed Appendix A.6 values; returns failures.
+(def- check-role-sizes () -> i64 !io
+  (let ((bad (role-size-loop (role-size-packages) (expected-role-sizes))))
+    (if (fx= bad 0) (print "[PASS] plan role sizes: every role size of every kind equals the hand-computed value of Appendix A.6") nil)
+    bad))
+
+;; Compare each expected role size.
+(def- role-size-loop ((ps (list str)) (es (list (list i64)))) -> i64 !io
+  (if (null es)
+    0
+    (let* ((e (car es)) (pkg (at ps (car e))) (got (pc/role-size (fx/pre pkg) (cadr e))))
+      (fx+ (if (fx= got (at e 2)) 0
+             (progn (print-err (cat "[FAIL] plan role size of role " (cat (str (cadr e)) (cat " in package " (cat (str (car e)) (cat ": " (cat (str got) (cat ", want " (str (at e 2)))))))))) 1))
+           (role-size-loop ps (cdr es))))))
+
+;;; ---- Targeted structural PLAN and MEMPLAN fixtures (predicates 1 and 2) ----
+
+;; PLAN structural cases (rules 80..88) computed from the live package layouts (base-package: 1 program, 5 views at
+;; 32, 4 ops at 192; whisper-package: 2 programs, 12 views at 48, 10 ops at 432; vad-package: 1 program, 10 views at 32).
+(def- plan-cases ((b str) (w str) (v str) (a str)) -> (list fx/Case)
+  (let* ((q (fx/parts4 b)) (p (at q 0)) (ts (at q 1)) (pl (at q 2)) (mp (at q 3))
+         (wq (fx/parts4 w)) (wpl (at wq 2)) (vq (fx/parts4 v)) (vpl (at vq 2)) (aq (fx/parts4 a))
+         (two31 2147483648) (v0 32) (v1 64) (o0 192)
+         (more-ops (cat (fx/p32 pl 4 5) (sub pl o0 (fx+ o0 64))))
+         ;; Swap whisper's two program descriptors (still disjoint, covering all ops, in reverse order).
+         (wrev (cat (sub wpl 0 16) (cat (sub wpl 32 48) (cat (sub wpl 16 32) (sub wpl 48 (len wpl))))))
+         ;; Whisper AUDIO_ENCODE first op is at offset 48 + 32*12 + 64*6 = 816; give it view 1 (row mode n).
+         (wa0 (fx+ 48 (fx+ (fx* 32 12) (fx* 64 6))))
+         ;; VAD with an extra unreferenced view 10 in row mode n (tests check_views has_step independently of check_op_records).
+         (v-unv (cat (fx/p32 (sub vpl 0 352) 8 11) (cat (bytes-concat (list (af/le32 0) (af/le32 1) (af/le64 0) (af/le32 4) (af/le32 4) (af/le32 0) (af/le32 0)))
+                                                        (sub vpl 352 (len vpl))))))
+    (append
+      (list (fx/fc (fx/fx-plan p ts (fx/p32 pl 0 2) mp) "PLAN_HEADER" "program count unlike META")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl 4 9) mp) "PLAN_HEADER" "op count unlike META")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl 8 9) mp) "PLAN_HEADER" "view count unlike META")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl 12 1) mp) "PLAN_HEADER" "PLAN reserved")
+            (fx/fc (fx/fx-plan p ts (sub pl 0 (fx- (len pl) 1)) mp) "PLAN_HEADER" "PLAN bytes short of the descriptor")
+            (fx/fc (fx/fx-plan p ts (cat pl (af/zeros 1)) mp) "PLAN_HEADER" "PLAN bytes past the descriptor")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl 16 0) mp) "PROGRAM" "program kind 0")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl 16 5) mp) "PROGRAM" "program kind 5")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl 28 1) mp) "PROGRAM" "program reserved")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl 24 0) mp) "PROGRAM" "empty program")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl 20 1) mp) "PROGRAM_COVER" "program past the last op")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl 24 5) mp) "PROGRAM_COVER" "program count past the ops")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl 20 5) mp) "PROGRAM_COVER" "program starting past the ops")
+            (fx/fcw (fx/fx-plan (fx/relayout (fx/p32 p (fx+ 640 28) 5) 2 (len more-ops)) ts more-ops mp) "PROGRAM_COVER" 1 "an op outside every program")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl 16 2) mp) "PROGRAM_SET" "a text package with AUDIO_ENCODE")
+            (fx/fc (fx/fx-plan (at wq 0) (at wq 1) (fx/p32 wpl 32 1) (at wq 3)) "PROGRAM_SET" "STEP twice")
+            (fx/fc (fx/fx-plan (at wq 0) (at wq 1) (fx/p32 wpl 36 0) (at wq 3)) "PROGRAM_COVER" "programs sharing op 0")
+            (fx/fc (fx/fx-plan (at wq 0) (at wq 1) wrev (at wq 3)) "OK" "programs listed out of op order")
+            (fx/fc (fx/fx-plan (at wq 0) (at wq 1) (fx/p32 wpl 32 3) (at wq 3)) "PROGRAM_SET" "Whisper with VAD_STEP")
+            (fx/fc (extra-program b 4) "PROGRAM_SET" "a text package with STEP and IMAGE_ENCODE")
+            (fx/fc (extra-program v 4) "PROGRAM_SET" "a VAD package with VAD_STEP and IMAGE_ENCODE")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl (fx+ v1 28) 1) mp) "VIEW" "view reserved")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl (fx+ v1 4) 3) mp) "VIEW" "row mode 3")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl v1 5) mp) "VIEW_TARGET" "buffer 5 of 5")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl v0 (fx+ two31 4)) mp) "VIEW_TARGET" "tensor 4 of 4")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl (fx+ v0 24) 0) mp) "VIEW_ROWS" "constant mode without rows")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl (fx+ v1 24) 1) mp) "VIEW_ROWS" "row mode n with a row count")
+            (fx/fc (fx/fx-plan (at vq 0) (at vq 1) (fx/p32 (fx/p32 vpl (fx+ 32 4) 1) (fx+ 32 24) 0) (at vq 3)) "VIEW_ROWS" "row mode n in a VAD package")
+            (fx/fcw (fx/fx-plan (fx/relayout (fx/p32 (at vq 0) (fx+ 640 32) 11) 2 (len v-unv)) (at vq 1) v-unv (at vq 3)) "VIEW_ROWS" 10 "unreferenced row mode n view in VAD")
+            (fx/fcw (fx/fx-plan (at wq 0) (at wq 1) (fx/p32 wpl (fx+ wa0 8) 1) (at wq 3)) "VIEW_ROWS" 1 "row mode n in an AUDIO_ENCODE op")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl (fx+ v1 20) 0) mp) "VIEW_BYTES" "zero row bytes")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl (fx+ v1 20) 5) mp) "VIEW_BYTES" "row bytes past the stride")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl (fx+ v1 12) 65536) mp) "VIEW_BYTES" "buffer view at 2^48")
+            (fx/fc (fx/fx-plan p ts (fx/p16 pl o0 0) mp) "OP_RECORD" "opcode 0")
+            (fx/fc (fx/fx-plan p ts (fx/p16 pl o0 35) mp) "OP_RECORD" "opcode 35")
+            (fx/fc (fx/fx-plan p ts (fx/set-byte pl (fx+ o0 4) 7) mp) "OP_RECORD" "7 operands")
+            (fx/fc (fx/fx-plan p ts (fx/set-byte pl (fx+ o0 5) 1) mp) "OP_RECORD" "op reserved byte")
+            (fx/fc (fx/fx-plan p ts (fx/p16 pl (fx+ o0 6) 1) mp) "OP_RECORD" "op reserved half")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl (fx+ o0 8) 5) mp) "OP_RECORD" "operand view 5 of 5")
+            (fx/fc (fx/fx-plan p ts (fx/p32 (fx/set-byte pl (fx+ o0 4) 6) (fx+ o0 28) 5) mp) "OP_RECORD" "sixth operand view 5 of 5")
+            (fx/fc (fx/fx-plan p ts (fx/p32 pl (fx+ o0 28) 99) mp) "OK" "an unused operand slot is not read")
+            (fx/fc (fx/fx-plan p ts (fx/p32 (fx/p32 pl (fx+ v1 8) 4294967295) (fx+ v1 12) 65535) mp) "OP_SIG" "buffer view at 2^48 - 1 passes VIEW_BYTES"))
+      (tensor-view-cases p ts pl mp aq))))
+
+;; Tensor view structural cases (Section 6.2, VIEW_ROWS and VIEW_BYTES). Patching view 0 (tensor 3 of base-package)
+;; or view 0 of every-type package a lets us test every tensor layout/slice rule directly at check_views.
+(def- tensor-view-cases ((p str) (ts str) (pl str) (mp str) (aq (list str))) -> (list fx/Case)
+  (let* ((two31 2147483648)
+         (tv (lambda ((id i64) (off i64) (stride i64) (rb i64) (rows i64)) -> str
+               (fx/p32 (fx/p32 (fx/p32 (fx/p64 (fx/p32 (fx/p32 pl 32 (fx+ two31 id)) 36 0) 40 off) 48 stride) 52 rb) 56 rows)))
+         (apl (at aq 2))
+         (av (lambda ((id i64) (rows i64)) -> str
+               (fx/p32 (fx/p32 (fx/p32 (fx/p64 (fx/p32 (fx/p32 apl 32 (fx+ two31 id)) 36 0) 40 0) 48 0) 52 0) 56 rows))))
+    (list (fx/fc (fx/fx-plan p ts (tv 0 0 256 256 1) mp) "OP_SIG" "F32 tensor view passes VIEW_BYTES")
+          (fx/fc (fx/fx-plan p ts (tv 0 0 4 4 1) mp) "VIEW_BYTES" "F32 view with a short stride")
+          (fx/fc (fx/fx-plan p ts (tv 0 0 0 0 1) mp) "VIEW_BYTES" "plain tensor with zero stride")
+          (fx/fc (fx/fx-plan p ts (tv 1 0 68 68 2) mp) "OP_SIG" "Q8_0 tensor view passes VIEW_BYTES")
+          (fx/fc (fx/fx-plan p ts (tv 1 68 68 68 1) mp) "OP_SIG" "Q8_0 slice of its second row passes VIEW_BYTES")
+          (fx/fc (fx/fx-plan p ts (tv 1 68 68 68 2) mp) "VIEW_BYTES" "slice past the last row")
+          (fx/fc (fx/fx-plan p ts (tv 1 204 68 68 1) mp) "VIEW_BYTES" "slice starting past the tensor")
+          (fx/fc (fx/fx-plan p ts (tv 1 34 68 68 1) mp) "VIEW_BYTES" "slice off a row boundary")
+          (fx/fc (fx/fx-plan p ts (tv 1 0 68 34 2) mp) "VIEW_BYTES" "plain view with short rows")
+          (fx/fc (fx/fx-plan p ts (tv 1 0 136 68 1) mp) "VIEW_BYTES" "plain view with a wide stride")
+          (fx/fc (fx/fx-plan p ts (tv 1 0 0 0 2) mp) "VIEW_BYTES" "Q8_0 layout 0 named as interleaved")
+          (fx/fc (fx/fx-plan p ts (fx/p32 (tv 1 0 68 68 2) 36 1) mp) "VIEW_ROWS" "tensor view in row mode n")
+          (fx/fc (fx/fx-plan p ts (fx/p32 (fx/p32 (tv 1 0 68 68 2) 36 2) 56 0) mp) "VIEW_ROWS" "tensor view in one-row mode")
+          (fx/fc (fx/fx-plan p ts (tv 2 0 0 0 6) mp) "OP_SIG" "whole view of an interleaved tensor passes VIEW_BYTES")
+          (fx/fc (fx/fx-plan p ts (tv 2 0 0 0 5) mp) "VIEW_BYTES" "interleaved view short of its rows")
+          (fx/fc (fx/fx-plan p ts (tv 2 0 0 0 7) mp) "VIEW_BYTES" "interleaved view past its rows")
+          (fx/fc (fx/fx-plan p ts (tv 2 0 4 0 6) mp) "VIEW_BYTES" "interleaved view with a stride")
+          (fx/fc (fx/fx-plan p ts (tv 2 0 0 4 6) mp) "VIEW_BYTES" "interleaved view with row bytes")
+          (fx/fc (fx/fx-plan p ts (tv 2 64 0 0 6) mp) "VIEW_BYTES" "interleaved view at an offset")
+          (fx/fc (fx/fx-plan p ts (tv 2 4294967296 0 0 6) mp) "VIEW_BYTES" "interleaved view at 2^32")
+          (fx/fc (fx/fx-plan (at aq 0) (at aq 1) (av 10 3) (at aq 3)) "OP_SIG" "whole view of a layout 3 tensor passes VIEW_BYTES")
+          (fx/fc (fx/fx-plan (at aq 0) (at aq 1) (av 6 9) (at aq 3)) "OP_SIG" "whole view of a layout 2 tensor passes VIEW_BYTES")
+          (fx/fc (fx/fx-plan (at aq 0) (at aq 1) (av 6 8) (at aq 3)) "VIEW_BYTES" "layout 2 view short of its rows")
+          (fx/fc (fx/fx-plan (at aq 0) (at aq 1) (av 11 4) (at aq 3)) "OP_SIG" "whole view of a 3-D layout 3 tensor passes VIEW_BYTES")
+          (fx/fc (fx/fx-plan (at aq 0) (at aq 1) (av 11 2) (at aq 3)) "VIEW_BYTES" "3-D layout 3 view counting one dimension")
+          (fx/fc (fx/fx-plan (at aq 0) (at aq 1) (fx/p32 (fx/p32 (fx/p32 (fx/p64 (fx/p32 (fx/p32 apl 32 (fx+ two31 12)) 36 0) 40 0) 48 64) 52 64) 56 8) (at aq 3))
+                 "OP_SIG" "view of all 8 rows of a 4-D tensor passes VIEW_BYTES")
+          (fx/fc (fx/fx-plan (at aq 0) (at aq 1) (fx/p32 (fx/p32 (fx/p32 (fx/p64 (fx/p32 (fx/p32 apl 32 (fx+ two31 12)) 36 0) 40 256) 48 64) 52 64) 56 4) (at aq 3))
+                 "OP_SIG" "slice of the last 4 rows of a 4-D tensor passes VIEW_BYTES"))))
+
+;; A plan of pkg with an extra program of kind k and a second op for it.
+(def- extra-program ((pkg str) (k i64)) -> fx/Fixture
+  (let* ((q (fx/parts4 pkg)) (pl (at q 2)) (np (ad/u32 pl 0)) (nv (ad/u32 pl 8)) (ops-at (fx+ 16 (fx+ (fx* 16 np) (fx* 32 nv))))
+         (pl2 (bytes-concat (list (fx/p32 (fx/p32 (sub pl 0 16) 0 (fx+ np 1)) 4 (fx+ (ad/u32 pl 4) 1)) (sub pl 16 (fx+ 16 (fx* 16 np)))
+                                  (bytes-concat (list (af/le32 k) (af/le32 (ad/u32 pl 4)) (af/le32 1) (af/le32 0)))
+                                  (sub pl (fx+ 16 (fx* 16 np)) (len pl)) (sub pl ops-at (fx+ ops-at 64)))))
+         (m 640) (p2 (fx/p32 (fx/p32 (at q 0) (fx+ m 24) (fx+ np 1)) (fx+ m 28) (fx+ (ad/u32 pl 4) 1))))
+    (fx/fx-plan (fx/relayout p2 (fx/kind-slot p2 4 0) (len pl2)) (at q 1) pl2 (at q 3))))
+
+;; MEMPLAN structural cases (rules 100..110) on base-package (5 buffers: 0..3 roles, 4 h_buf, region 5312, role
+;; entries at 176), VAD (6 buffers, role entries at 208) and whisper16 (11 buffers, buf 4 is ENCODER_KV 768000 B).
+(def- memplan-cases ((b str) (k str) (v str) (w16 str)) -> (list fx/Case)
+  (let* ((q (fx/parts4 b)) (p (at q 0)) (ts (at q 1)) (pl (at q 2)) (mp (at q 3))
+         (vq (fx/parts4 v)) (vmp (at vq 3)) (wq (fx/parts4 w16)) (wmp (at wq 3))
+         (region 5312) (r0 176) (vr0 (fx+ 16 (fx* 32 (fx/u16-at vmp 8))))
+         (kv-at (fx+ 16 (fx+ (fx* 32 4) 16))))
+    (list (fx/fc (fx/fx-plan p ts pl (fx/p32 mp 0 (fx+ region 64))) "MEMPLAN_HEADER" "region unlike META")
+          (fx/fc (fx/fx-plan p ts pl (fx/p32 mp 4 1)) "MEMPLAN_HEADER" "region high word")
+          (fx/fc (fx/fx-plan p ts pl (fx/p16 mp 8 6)) "MEMPLAN_HEADER" "buffer count unlike META")
+          (fx/fc (fx/fx-plan p ts pl (fx/p16 mp 10 5)) "MEMPLAN_HEADER" "role count unlike META")
+          (fx/fc (fx/fx-plan p ts pl (fx/p32 mp 12 1)) "MEMPLAN_HEADER" "MEMPLAN reserved")
+          (fx/fc (fx/fx-plan p ts pl (sub mp 0 (fx- (len mp) 1))) "MEMPLAN_HEADER" "MEMPLAN bytes short of the descriptor")
+          (fx/fc (fx/fx-plan p ts pl (cat mp (af/zeros 8))) "MEMPLAN_HEADER" "MEMPLAN bytes past the descriptor")
+          (fx/fc (fx/fx-plan p ts pl (fx/p32 mp 16 1)) "BUFFER_ID" "buffer id 1 at index 0")
+          (fx/fc (fx/fx-plan p ts pl (fx/p32 mp 20 3)) "BUFFER_FLAGS" "buffer flag bit 1")
+          (fx/fc (fx/fx-plan p ts pl (fx/p32 mp 44 1)) "BUFFER_FLAGS" "buffer reserved")
+          (fx/fc (fx/fx-plan p ts pl (fx/p32 mp 40 5)) "BUFFER_ALIGN" "alignment 5")
+          (fx/fc (fx/fx-plan p ts pl (fx/p32 mp 40 15)) "BUFFER_ALIGN" "alignment 15")
+          (fx/fc (fx/fx-plan (fx/p64 p (fx+ 640 8) 16384) ts pl (fx/p64 (fx/p32 mp 40 14) 0 16384)) "OK" "alignment 14 at offset 0 (tight to 16 KiB)")
+          (fx/fc (fx/fx-plan p ts pl (fx/p64 mp 32 (fx+ region 1))) "BUFFER_PLACE" "buffer larger than the region")
+          (fx/fc (fx/fx-plan p ts pl (fx/p64 mp 56 region)) "BUFFER_PLACE" "buffer past the region")
+          (fx/fc (fx/fx-plan p ts pl (fx/p32 mp 72 7)) "BUFFER_PLACE" "offset not aligned")
+          (fx/fc (fx/fx-plan p ts pl (fx/p64 (fx/p32 (fx/p32 mp 24 4294967232) 28 4294967295) 32 64)) "BUFFER_PLACE" "offset 2^64 - 64 that wraps to the region")
+          (fx/fc (fx/fx-plan p ts pl (fx/p16 mp r0 0)) "ROLE_ENTRY" "role 0")
+          (fx/fc (fx/fx-plan p ts pl (fx/p16 mp r0 14)) "ROLE_ENTRY" "role 14")
+          (fx/fc (fx/fx-plan p ts pl (fx/p16 mp (fx+ r0 2) 1)) "ROLE_ENTRY" "role reserved")
+          (fx/fc (fx/fx-plan p ts pl (fx/p32 mp (fx+ r0 4) 5)) "ROLE_ENTRY" "role buffer 5 of 5")
+          (fx/fc (fx/fx-plan p ts pl (fx/p16 mp r0 2)) "ROLE_SET" "PCM_IN in a text package")
+          (fx/fc (fx/fx-plan p ts pl (fx/p16 mp (fx+ r0 24) 8)) "ROLE_SET" "ENCODER_KV in a text package")
+          (fx/fc (fx/fx-plan p ts pl (fx/p16 mp (fx+ r0 8) 1)) "ROLE_DUPLICATE" "TOKENS_IN twice")
+          (fx/fc (fx/fx-plan p ts pl (fx/p32 mp (fx+ r0 12) 0)) "ROLE_SHARED" "two roles on buffer 0")
+          (fx/fc (fx/fx-plan p ts pl (fx/p64 mp 32 32)) "ROLE_SIZE" "TOKENS_IN of 32 bytes")
+          (fx/fc (fx/fx-plan p ts pl (fx/p32 mp 20 0)) "ROLE_PERSISTENT" "role buffer not persistent")
+          (fx/fc (fx/fx-plan p ts pl (fx/p32 mp (fx+ 16 (fx+ (fx* 32 4) 4)) 1)) "ROLE_PERSISTENT" "a persistent buffer without a role")
+          (fx/fc (fx/fx-plan (at vq 0) (at vq 1) (at vq 2) (fx/p32 vmp (fx+ vr0 28) 2)) "ROLE_SHARED" "VAD_STATE and VAD_STAGE on one buffer")
+          (fx/fc (fx/fx-plan (at wq 0) (at wq 1) (at wq 2) (fx/p64 wmp kv-at 768001)) "ROLE_SIZE" "F16 ENCODER_KV one byte over")
+          (fx/fc (fx/fx-plan (at wq 0) (at wq 1) (at wq 2) (fx/p64 wmp kv-at 767999)) "ROLE_SIZE" "F16 ENCODER_KV one byte under"))))
+
+;; Generated missing-role cases for every role entry of a package's memory plan.
+(def- missing-role-cases ((pkg str) (j i64) (acc (list fx/Case))) -> (list fx/Case)
+  (let* ((q (fx/parts4 pkg)) (mp (at q 3)) (nb (fx/u16-at mp 8)) (nr (fx/u16-at mp 10)))
+    (if (fx>= j nr)
+      (reverse acc)
+      (let* ((r (fx+ 16 (fx+ (fx* 32 nb) (fx* 8 j)))) (role (fx/u16-at mp r)) (buf (ad/u32 mp (fx+ r 4)))
+             (mp2 (fx/p16 (fx/p32 (cat (sub mp 0 r) (sub mp (fx+ r 8) (len mp))) (fx+ 16 (fx+ (fx* 32 buf) 4)) 0) 10 (fx- nr 1)))
+             (p2 (fx/p32 (at q 0) (fx+ 640 20) (fx- nr 1))))
+        (missing-role-cases pkg (fx+ j 1)
+                            (cons (fx/fcw (fx/fx-plan (fx/relayout p2 (fx/kind-slot p2 5 0) (len mp2)) (at q 1) (at q 2) mp2) "ROLE_SET" role (cat "role " (cat (str role) " missing"))) acc))))))
+
+;; Generated extra-role cases for every role of 1..13 a kind does not bind.
+(def- extra-role-cases ((pkg str) (kind i64) (tok bool)) -> (list fx/Case)
+  (extra-role-loop pkg (cdr (fx/kind-sets kind tok)) 1 nil))
+
+;; Roles r .. 13.
+(def- extra-role-loop ((pkg str) (allowed (list i64)) (r i64) (acc (list fx/Case))) -> (list fx/Case)
+  (if (fx> r 13)
+    (reverse acc)
+    (let* ((q (fx/parts4 pkg)) (mp (at q 3)) (first-entry (fx+ 16 (fx* 32 (fx/u16-at mp 8)))))
+      (extra-role-loop pkg allowed (fx+ r 1)
+                       (if (ad/member-p r allowed) acc
+                         (cons (fx/fcw (fx/fx-plan (at q 0) (at q 1) (at q 2) (fx/p16 mp first-entry r)) "ROLE_SET" r (cat "role " (cat (str r) (cat " in kind " (str (fx/u16-at (at q 0) 640))))))
+                               acc))))))
+
+;; Missing-role cases across all packages.
+(def- missing-roles ((ps (list str))) -> (list fx/Case)
+  (if (null ps) nil (append (missing-role-cases (car ps) 0 nil) (missing-roles (cdr ps)))))
+
+;; Every targeted PLAN and MEMPLAN case (predicates 1 to 7 + canonical/tight + positive + scale).
+(def- targeted-cases () -> (list fx/Case) !io
+  (let ((b (fx/base-package)) (k (fx/text-tok-package)) (w (fx/whisper-package)) (w16 (fx/whisper16-package))
+        (v (fx/vad-package)) (i (fx/vision-package)) (a (fx/text-package)))
+    (append (append (plan-cases b w v a) (memplan-cases b k v w16))
+            (append (missing-roles (list b k w w16 v i))
+                    (append (append (extra-role-cases b 1 nil) (extra-role-cases k 1 t))
+                            (append (extra-role-cases w 2 t)
+                                    (append (extra-role-cases v 3 nil)
+                                            (append (extra-role-cases i 4 nil)
+                                                    (append (pc3/positive-plan-cases)
+                                                            (append (pc3/op-negative-cases b w w16 v i)
+                                                                    (pc3/scale-cases b)))))))))))
+
+;;; ---- Encoder checks and plan packer refusals ----
+
+;; Golden specification with its PLAN and MEMPLAN bytes modified by f.
+(def- golden-with ((f (fn (str str) (pair str str)))) -> af/AmpkSpec
+  (let* ((gs (fx/golden-spec "g" (fx/golden-tensors)))
+         (r (af/pack-ampk gs))
+         (pkg (if (car r) (cdr r) ""))
+         (q (fx/parts4 pkg))
+         (pm (f (at q 2) (at q 3)))
+         (m-bytes (fx/kind-bytes pkg 1)))
+    (af/make-ampkspec "g" m-bytes (fx/golden-tensors) (car pm) (cdr pm) (fx/pattern 40 4) nil)))
+
+;; Plan and MEMPLAN specifications pack-ampk must refuse via the plan checker (both structural and op rules).
+(def- plan-refusals () -> (list (pair af/AmpkSpec str))
+  (list (cons (golden-with (lambda ((pl str) (mp str)) -> (pair str str) (cons (fx/p32 pl 12 1) mp))) "the structural checker rejects it: rule 80 at 12")
+        (cons (golden-with (lambda ((pl str) (mp str)) -> (pair str str) (cons pl (fx/p64 mp 32 32)))) "the structural checker rejects it: rule 109 at 0")
+        (cons (golden-with (lambda ((pl str) (mp str)) -> (pair str str) (cons pl (fx/p16 mp 208 2)))) "the structural checker rejects it: rule 110 at 2")
+        (cons (golden-with (lambda ((pl str) (mp str)) -> (pair str str) (cons (fx/p16 pl 192 12) mp))) "the structural checker rejects it: rule 120 at 0")))
+
+;; Every plan refusal must be refused with its reason by pack-ampk-full; returns failures.
+(def- check-plan-refusals ((rs (list (pair af/AmpkSpec str))) (i i64)) -> i64 !io
+  (if (null rs)
+    (progn (print (cat "[PASS] plan packer: every one of " (cat (str i) " invalid plan specifications refused with its reason"))) 0)
+    (let ((r (af/pack-ampk-full (car (car rs)))))
+      (if (or (car r) (not (s/contains (cdr r) (cdr (car rs)))))
+        (progn (print-err (cat "[FAIL] plan packer: refusal " (cat (str i) (cat " gave '" (cat (if (car r) "accepted" (cdr r)) (cat "', want '" (cat (cdr (car rs)) "'")))))))
+               (fx+ 1 (check-plan-refusals (cdr rs) (fx+ i 1))))
+        (check-plan-refusals (cdr rs) (fx+ i 1))))))
+
+;; Records the PLAN and MEMPLAN encoders must refuse rather than narrow, plus byte-exact op/view layout check; returns failures.
+(def- check-encoder-refusals () -> i64 !io
+  (let* ((v1 (list (af/make-ampkview 0 0 0 4 4 1))) (op (lambda ((o af/AmpkOp)) -> bool (refused-plan (list (af/make-ampkprogram 1 0 1)) v1 (list o))))
+         (cases (list (op (af/make-ampkop 65536 0 nil nil 0 0)) (op (af/make-ampkop 1 65536 nil nil 0 0)) (op (af/make-ampkop 1 0 (list 0 0 0 0 0 0 0) nil 0 0))
+                      (op (af/make-ampkop 1 0 nil (list 0 0 0 0 0 0 0) 0 0)) (op (af/make-ampkop 1 0 (list 4294967296) nil 0 0)) (op (af/make-ampkop 1 0 nil nil 4294967296 0))
+                      (refused-plan (list (af/make-ampkprogram 4294967296 0 1)) v1 nil) (refused-plan nil (list (af/make-ampkview 0 0 281474976710656 4 4 1)) nil)
+                      (refused-plan nil (list (af/make-ampkview -1 0 0 4 4 1)) nil)
+                      (refused-memplan 281474976710656 nil nil) (refused-memplan 64 (list (af/make-ampkbuffer t 0 64 4294967302)) nil)
+                      (refused-memplan 64 (list (af/make-ampkbuffer t 281474976710656 64 6)) nil) (refused-memplan 64 nil (list (af/make-ampkrole 65537 0)))
+                      (refused-memplan 64 nil (list (af/make-ampkrole 1 4294967296)))
+                      (not (refused-plan (list (af/make-ampkprogram 1 0 1)) v1 (list (af/make-ampkop 34 65535 (list 0 0 0 0 0 0) (list 1 2 3 4 5 6) 4294967295 0)))))))
+    (if (and (all-true cases) (records-exact))
+      (progn (print (cat "[PASS] plan packer encoders: " (cat (str (len cases)) " records refused rather than narrowed; a full op and view record match their byte layouts"))) 0)
+      (progn (print-err "[FAIL] plan packer encoders: a record that does not fit was written, or one that fits was refused") 1))))
+
+;; Byte-exact Appendix A.5 op and view encoding check.
+(def- records-exact () -> bool
+  (let* ((pl (af/plan-section (list (af/make-ampkprogram 1 0 1)) (list (af/make-ampkview 2147483651 2 4294967300 72 68 0))
+                              (list (af/make-ampkop 34 513 (list 0 0 0 0 0 0) (list 1 2 3 4 5 6) 1065353216 3212836864))))
+         (view (bytes-concat (list (af/le32 2147483651) (af/le32 2) (af/le32 4) (af/le32 1) (af/le32 72) (af/le32 68) (af/le32 0) (af/le32 0))))
+         (op (bytes-concat (list (af/le16 34) (af/le16 513) (bytes-byte 6) (bytes-byte 0) (af/le16 0) (af/zeros 24)
+                                 (af/le32 1) (af/le32 2) (af/le32 3) (af/le32 4) (af/le32 5) (af/le32 6) (af/le32 1065353216) (af/le32 3212836864)))))
+    (and (equal (sub pl 32 64) view) (equal (sub pl 64 128) op))))
+
+;; Whether every element is true.
+(def- all-true ((xs (list bool))) -> bool (cond ((null xs) t) ((car xs) (all-true (cdr xs))) (t nil)))
+
+;; Whether plan-error refuses the records and plan-section writes nothing.
+(def- refused-plan ((ps (list af/AmpkProgram)) (vs (list af/AmpkView)) (os (list af/AmpkOp))) -> bool
+  (and (not (null (af/plan-error ps vs os))) (equal (af/plan-section ps vs os) "")))
+
+;; Whether memplan-error refuses the records and memplan-section writes nothing.
+(def- refused-memplan ((region i64) (bs (list af/AmpkBuffer)) (rs (list af/AmpkRole))) -> bool
+  (and (not (null (af/memplan-error region bs rs))) (equal (af/memplan-section region bs rs) "")))
+
+;;; ---- Random plan mutants and 50,000-plan shards ----
+
+;; n random mutants of PLAN and MEMPLAN bytes of the valid packages, as mode-2 fixtures.
+(def- random-plan-fixtures ((bases (list str)) (all-bases (list str)) (n i64) (s0 i64) (acc (list fx/Fixture))) -> (list fx/Fixture)
+  (cond
+    ((fx<= n 0) (reverse acc))
+    ((null bases) (random-plan-fixtures all-bases all-bases n s0 acc))
+    (t (let* ((q (fx/parts4 (car bases))) (s1 (fx/xs s0)) (mem (fx= (fxand s1 1) 1)) (part (at q (if mem 3 2)))
+              (m (fx/mutate part (fx/xs s1) (len part))) (pl (if mem (at q 2) m)) (mp (if mem m (at q 3))))
+         (random-plan-fixtures (cdr bases) all-bases (fx- n 1) (fx/xs (fx/xs s1)) (cons (fx/fx-plan (at q 0) (at q 1) pl mp) acc))))))
+
+;; Full-tier 50,000 random plan mutants in five shards of 10,000 under MemoryMax=4G when systemd-run is present.
+(def- run-plan-shards ((dir str) (bin-dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((cap (tc/memory-cap)) (cap-skip (if (null cap) (tc/skip "plan mutants memory cap: systemd-run --user is unavailable, so the shards run uncapped") 0))
+         (res (shards-loop (fx/valid-packages) 0 5 dir bin-dir cap 0 0)) (bad (car res)) (ran (cdr res)) (fails (tc/fails-of bad)))
+    (cond
+      ((fx= ran 0) (fx+ cap-skip (fx+ bad (tc/skip "plan mutants replay: no C harness was built to replay the 50,000 plan mutants"))))
+      ((fx= fails 0)
+       (progn (print (cat "[PASS] plan mutants: 50000 random plan mutants (" (cat (str ran) " shard replays), the C validator and the Alien checker agree on every one")))
+              (fx+ cap-skip bad)))
+      (t (fx+ cap-skip bad)))))
+
+;; Shards k .. n - 1; returns (combined fails+skips . executed shard replays).
+(def- shards-loop ((valid (list str)) (k i64) (n i64) (dir str) (bin-dir str) (cap (list str)) (acc i64) (ran i64)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (if (fx>= k n)
+    (cons acc ran)
+    (let* ((fxs (random-plan-fixtures valid valid 10000 (fx+ 1000003 (fx* k 7919)) nil))
+           (fix (cat dir (cat "/plan_shard_" (cat (str k) ".bin")))) (exp (cat dir (cat "/plan_shard_" (cat (str k) ".txt"))))
+           (want (fx/write-fixtures fxs fix exp))
+           (r0 (shard-run (cat bin-dir "/plan-clang-O2") fix want k "clang-O2" cap))
+           (r1 (shard-run (cat bin-dir "/plan-gcc-O2") fix want k "gcc-O2" cap))
+           (r2 (shard-run (cat bin-dir "/plan-ubsan") fix want k "trapping UBSan" cap))
+           (r3 (shard-run (cat bin-dir "/plan-asan") fix want k "ASan+UBSan" cap))
+           (bad (fx+ (fx+ (car r0) (car r1)) (fx+ (car r2) (car r3))))
+           (done (fx+ (fx+ (cdr r0) (cdr r1)) (fx+ (cdr r2) (cdr r3)))))
+      (shards-loop valid (fx+ k 1) n dir bin-dir cap (fx+ acc bad) (fx+ ran done)))))
+
+;; One shard under one harness build; returns (fails-or-skip . 1 if executed else 0).
+(def- shard-run ((bin str) (fix str) (want (list str)) (k i64) (label str) (cap (list str))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (not (sh/file-p bin))
+    (cons (tc/skip (cat "plan shard " (cat (str k) (cat " " (cat label ": the harness was not built"))))) 0)
+    (cons (tc/compare-verdicts "plan" (cat "shard " (cat (str k) (cat " " label))) (vec 0 "" "") (append cap (list bin fix)) want) 1)))
+
+;;; ---- Mutation self-check ----
+
+;; Source mutations of ext/ml_mobile/ampk_plan.c.
+(def- plan-mutations () -> (list (pair str str))
+  (list (cons "if (np != ampk_meta32(pi, AMPK_M_PROGRAM_COUNT)) return" "if (0) return")
+        (cons "if (no != ampk_meta32(pi, AMPK_M_OP_COUNT)) return" "if (0) return")
+        (cons "if (nv != ampk_meta32(pi, AMPK_M_VIEW_COUNT)) return" "if (0) return")
+        (cons "if (ampk_le32(p + AMPK_P_RESERVED) != 0) return" "if (0) return")
+        (cons "k < AMPK_PROG_STEP || " "") (cons " || k > AMPK_PROG_IMAGE_ENCODE" "") (cons " || ampk_le32(e + AMPK_PG_RESERVED) != 0" "")
+        (cons " || count == 0) {" ") {") (cons "if (first > no || count > no - first) return" "if (count > no - first) return")
+        (cons "if (first > no || count > no - first) return" "if (first > no) return") (cons "if (first < f0 + fc && f0 < first + count) return" "if (0) return")
+        (cons "if ((seen & (1u << (k - 1))) != 0) return" "if (0) return") (cons "if (total != no) return" "if (0) return")
+        (cons "for (uint32_t k = 1; k <= 4; k++)" "for (uint32_t k = 1; k <= 3; k++)")
+        (cons "if (((seen ^ want) & (1u << (k - 1))) != 0) return" "if (0) return") (cons "case AMPK_KIND_WHISPER: return 3u;" "case AMPK_KIND_WHISPER: return 1u;")
+        (cons "if (ampk_le32(v + AMPK_V_RESERVED) != 0 || mode > AMPK_ROWS_ONE)" "if (mode > AMPK_ROWS_ONE)")
+        (cons "if (ampk_le32(v + AMPK_V_RESERVED) != 0 || mode > AMPK_ROWS_ONE)" "if (ampk_le32(v + AMPK_V_RESERVED) != 0)")
+        (cons "tensor ? id >= nt : id >= nbuf" "tensor ? 0 : id >= nbuf") (cons "tensor ? id >= nt : id >= nbuf" "tensor ? id >= nt : 0")
+        (cons "mode == AMPK_ROWS_CONST ? rows == 0 : rows != 0" "mode == AMPK_ROWS_CONST ? 0 : rows != 0")
+        (cons "mode == AMPK_ROWS_CONST ? rows == 0 : rows != 0" "mode == AMPK_ROWS_CONST ? rows == 0 : 0")
+        (cons " || (mode == AMPK_ROWS_N && !has_step) ||" " ||") (cons "(tensor && mode != AMPK_ROWS_CONST)) {" "0) {")
+        (cons "return rb != 0 && rb <= stride && off < AMPK_VALUE_LIMIT;" "return rb <= stride && off < AMPK_VALUE_LIMIT;")
+        (cons "return rb != 0 && rb <= stride && off < AMPK_VALUE_LIMIT;" "return rb != 0 && off < AMPK_VALUE_LIMIT;")
+        (cons "return rb != 0 && rb <= stride && off < AMPK_VALUE_LIMIT;" "return rb != 0 && rb <= stride;")
+        (cons "return off == 0 && stride == 0 && rb == 0 && rows == trows;" "return stride == 0 && rb == 0 && rows == trows;")
+        (cons "return off == 0 && stride == 0 && rb == 0 && rows == trows;" "return off == 0 && rb == 0 && rows == trows;")
+        (cons "return off == 0 && stride == 0 && rb == 0 && rows == trows;" "return off == 0 && stride == 0 && rows == trows;")
+        (cons "return off == 0 && stride == 0 && rb == 0 && rows == trows;" "return off == 0 && stride == 0 && rb == 0;")
+        (cons "return stride == row_size && rb == row_size && " "return rb == row_size && ") (cons "&& rb == row_size && off % row_size == 0" "&& off % row_size == 0")
+        (cons " && off % row_size == 0 && " " && ") (cons " && off / row_size <= trows && " " && ")
+        (cons " && rows <= trows - off / row_size;" ";") (cons "AMPK_TENSOR_ENTRY * id + 6) != AMPK_LAYOUT_GGUF) {" "AMPK_TENSOR_ENTRY * id + 4) != AMPK_LAYOUT_GGUF) {")
+        (cons "*rows = (uint64_t)ampk_le32(e + 20) * ampk_le32(e + 24) * ampk_le32(e + 28);" "*rows = (uint64_t)ampk_le32(e + 20) * ampk_le32(e + 24);")
+        (cons "*row_bytes = (uint64_t)(ampk_le32(e + 16) / elems) * bytes;" "*row_bytes = (uint64_t)ampk_le32(e + 16) * bytes;")
+        (cons "opcode < AMPK_OP_EMBED || " "") (cons "opcode > AMPK_OP_MAX || " "")
+        (cons "opcode > AMPK_OP_MAX || " "opcode >= AMPK_OP_MAX || ") (cons "n > AMPK_OP_SLOTS || " "")
+        (cons "o[AMPK_O_RESERVED8] != 0 ||" "0 ||") (cons "ampk_le16(o + AMPK_O_RESERVED16) != 0) {" "0) {")
+        (cons "if (vid >= nv) return ampk_reject(d, AMPK_CHK_OP_RECORD, i);" "if (0) return ampk_reject(d, AMPK_CHK_OP_RECORD, i);")
+        (cons "if (kind != AMPK_PROG_STEP && ampk_le32(v0 + 32u * vid + AMPK_V_MODE) == AMPK_ROWS_N) return" "if (0) return")
+        (cons "if (i >= first && i - first < count) return" "if (i >= first) return")
+        (cons "if (ampk_le64(m + AMPK_MP_REGION) != ampk_le64(pi->meta + AMPK_M_STATIC_REGION)) return" "if (0) return")
+        (cons "if (nb != ampk_meta32(pi, AMPK_M_BUFFER_COUNT)) return" "if (0) return") (cons "if (nr != ampk_meta32(pi, AMPK_M_ROLE_COUNT)) return" "if (0) return")
+        (cons "if (ampk_le32(m + AMPK_MP_RESERVED) != 0) return" "if (0) return") (cons "if (ampk_le32(b + AMPK_B_ID) != i) return" "if (0) return")
+        (cons "(ampk_le32(b + AMPK_B_FLAGS) & ~AMPK_BUF_PERSISTENT) != 0 || " "") (cons " || ampk_le32(b + AMPK_B_RESERVED) != 0) {" ") {")
+        (cons "align < AMPK_BUF_ALIGN_MIN || " "") (cons " || align > AMPK_BUF_ALIGN_MAX) return" ") return")
+        (cons "align > AMPK_BUF_ALIGN_MAX) return" "align >= AMPK_BUF_ALIGN_MAX) return")
+        (cons "size > region || off > region - size" "off > region - size") (cons " || off > region - size || " " || ")
+        (cons "if (size > region || off > region - size || " "if (off + size > region || ") (cons " || (off & (((uint64_t)1 << align) - 1)) != 0) {" ") {")
+        (cons "role < AMPK_ROLE_TOKENS_IN || " "") (cons " || role > AMPK_ROLE_MAX" "") (cons " || ampk_le16(r + AMPK_R_RESERVED) != 0" "")
+        (cons " || buf >= nb) {" ") {") (cons "if ((want & (1u << role)) == 0) return" "if (0) return") (cons "if ((seen & (1u << role)) != 0) return" "if (0) return")
+        (cons "if ((bound[buf / 8] & (1u << (buf % 8))) != 0) return" "if (0) return") (cons "!= role_size(role, pi)) return" "!= role_size(role, pi) && 0) return")
+        (cons "if (persistent != ((bound[i / 8] >> (i % 8)) & 1u)) return" "if (0) return") (cons "if ((want & ~seen & (1u << role)) != 0) return" "if (0) return")
+        (cons "role <= AMPK_ROLE_MAX; role++)" "role < AMPK_ROLE_MAX; role++)") (cons "(has_tok ? 1u << AMPK_ROLE_TOKENIZER_SCRATCH : 0u)" "0u")
+        (cons " | (1u << AMPK_ROLE_PCM_IN);" ";") (cons "return 4u * (uint64_t)ampk_meta32(pi, AMPK_M_P);" "return 8u * (uint64_t)ampk_meta32(pi, AMPK_M_P);")
+        (cons "return 12u * vocab + (vocab + 7u) / 8u;" "return 12u * vocab;") (cons "34u * head / 32u" "32u * head / 32u") (cons ": 2u * head;" ": 4u * head;")
+        (cons "ampk_meta32(pi, AMPK_M_LAYERS) * ampk_meta32(pi, AMPK_M_KV_HEADS)" "ampk_meta32(pi, AMPK_M_ENCODER_LAYERS) * ampk_meta32(pi, AMPK_M_KV_HEADS)")
+        (cons "ampk_meta32(pi, AMPK_M_KV_HEADS) * ampk_meta32(pi, AMPK_M_T_SRC)" "ampk_meta32(pi, AMPK_M_HEADS) * ampk_meta32(pi, AMPK_M_T_SRC)")
+        (cons "return 3u * image * image;" "return 3u * image;") (cons "return 4u * (uint64_t)ampk_meta32(pi, AMPK_M_VAD_STATE);" "return 4u;")))
+
+;; Source mutations of ext/ml_mobile/ampk_plan_ops.c covering every rule 120..132.
+(def- plan-ops-mutations () -> (list (pair str str))
+  (list (cons "if ((prog_allowlist(prog) & ((uint64_t)1u << op)) == 0u) return" "if (0) return")
+        (cons "if ((op == AMPK_OP_CROSS_ATTN || op == AMPK_OP_CROSS_KV || op == AMPK_OP_LOGIT_RULES) && kind != AMPK_KIND_WHISPER)" "if (0)")
+        (cons "if ((prog == AMPK_PROG_STEP && amode == 1u) || (prog != AMPK_PROG_STEP && amode == 0u))" "if (0)")
+        (cons "if (!decode_op(o, v0, ts, pi, prog, &desc)) return" "if (0) return")
+        (cons "if (desc.s[s].src == SRC_BUF ? is_t : !is_t) return" "if (0) return")
+        (cons "if (desc.scratch > per_thread) return" "if (0) return")
+        (cons "if (prog == AMPK_PROG_STEP && (mode != AMPK_ROWS_N || rb > st || off > st - rb))" "if (0)")
+        (cons "if (vr1 != sl->rows1 || vrN != sl->rowsN || (sl->acc == ACC_R ? rb < sl->row_bytes : rb != sl->row_bytes))" "if (0)")
+        (cons "if (endN == UINT64_MAX || endN > bsize) return" "if (0) return")
+        (cons "if (unit == 0u || off % unit != 0u || st % unit != 0u || rb % unit != 0u) return" "if (0) return")
+        (cons "if (sl->req_role != 0u && bs->role != sl->req_role) return" "if (0) return")
+        (cons "if (sl->rep != role_rep(bs->role)) return" "if (0) return")
+        (cons "if (sl->acc != ACC_R && !role_write_allowed(bs->role, prog)) return" "if (0) return")
+        (cons "if (sl->acc != ACC_W && !role_read_allowed(bs->role, op)) return" "if (0) return")
+        (cons "if (bs->rep != 0u && bs->rep != sl->rep) return" "if (0) return")
+        (cons "if (bs->stride != 0u && bs->stride != st)" "if (0)")
+        (cons "if (!allowed || !views_identical(va, vb)) return" "if (0) return")
+        (cons "if (bs->ref_count > AMPK_BUF_MAX_OPS_PER_PROG) return" "if (0) return")
+        (cons "if (!check_init_read(ampk_le32(v + AMPK_V_TARGET), v, &desc.s[s], v0, p_max, wc)) return" "if (0) return")
+        (cons "if (*logits_s && op != AMPK_OP_LOGIT_RULES) return" "if (0) return")
+        (cons "if (kv_w[l] || attn_s[l]) return" "if (0) return")
+        (cons "if (!kv_w[l] || attn_s[l]) return" "if (0) return")
+        (cons "if (!logits_s) return ampk_reject(d, AMPK_CHK_OP_ROLE, AMPK_ROLE_LOGITS_OUT);" "")
+        (cons "if (bsz != 0u && aoff < boff + bsz && boff < aoff + asz) return" "if (0) return")
+        (cons "return check_canonical_prog(prog, v0, p_max, wc, d);" "return AMPK_OK;")
+        (cons "if (!wc->bufs[b].used_ever) return" "if (0) return")
+        (cons "if (sz != align_up64(wc->bufs[b].global_max_end, al)) return" "if (0) return")
+        (cons "if (region != max_end) return" "if (0) return")
+        (cons "if (next_lo - reach >= max_al) return" "if (0) return")
+        (cons "if (k < 1u || (uint64_t)k > meta_max_k(pi) || nr < 1u || nr > meta_max_n(pi)) return 0;" "if (k < 1u || nr < 1u) return 0;")
+        (cons "bs->wcount < AMPK_INIT_RECENT_WRITES ? bs->wcount : AMPK_INIT_RECENT_WRITES" "bs->wcount < 1u ? bs->wcount : 1u")
+        (cons "wr1 >= sl->rows1 && wrN >= sl->rowsN;" "1;")
+        (cons "rrb <= wrb && roff - woff <= wrb - rrb &&" "")
+        (cons "if (!check_role_written(AMPK_ROLE_EMBEDDING_OUT, m, v0, p_max, wc))" "if (0)")
+        (cons "if (!whole && !(lay == AMPK_LAYOUT_GGUF && (dt == AMPK_DT_F32 || dt == AMPK_DT_F16))) return 0;" "")
+        (cons "if (ar0[i] < br1[j] && br0[j] < ar1[i] && ac0[i] < bc1[j] && bc0[j] < ac1[i]) return 1;" "if (ar0[i] < br1[j] && br0[j] < ar1[i]) return 1;")
+        (cons "if (!spans_cover_all(wc->spans, ns, need_cols)) return 0;" "if (0) return 0;")
+        (cons "if (prog != AMPK_PROG_STEP && (r1 != rN || (r1 != 1u && r1 != tsrc))) return 0;" "if (0) return 0;")
+        (cons "if (im < ps || i0 < 1u || i0 > grid || (i0 != tsrc && i0 + 1u != tsrc)) return 0;" "if (i0 < 1u || i0 > tsrc) return 0;")
+        (cons "uint32_t need_samples = (i0 - 1u) * 160u + 400u;" "uint32_t need_samples = 400u;")
+        (cons "bs->stride != bs->max_row_end)" "0)")))
+
+;; Shared block-geometry mutation in ext/ml_mobile/ampk_internal.h exercised by tensor_rows in ampk_plan.c.
+(def- internal-mutations () -> (list (pair str str))
+  (list (cons "case AMPK_DT_Q8_0: *elems = 32; *bytes = 34;" "case AMPK_DT_Q8_0: *elems = 32; *bytes = 36;")))
+
+;; Build and run every plan, plan-ops and internal-helper mutation; returns failures.
+(def- run-mutations ((fix str) (expected str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((gc (sh/sys-which "gcc")) (cc (if (null gc) (sh/sys-which "clang") gc)))
+    (if (null cc)
+      (tc/skip "plan mutation self-check: no gcc or clang")
+      (let* ((hosted (inputs-of "format-hosted"))
+             (b1 (fx/run-c-mutations "plan" cc "ext/ml_mobile/ampk_plan.c"
+                                     (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan_ops.c")
+                                     hosted (plan-mutations) fix expected dir))
+             (b2 (fx/run-c-mutations "plan" cc "ext/ml_mobile/ampk_plan_ops.c"
+                                     (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c")
+                                     hosted (plan-ops-mutations) fix expected dir))
+             (b3 (fx/run-hdr-mutations "plan" cc "ext/ml_mobile/ampk_internal.h" "ext/ml_mobile/ampk_plan.c"
+                                       (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan_ops.c")
+                                       hosted (internal-mutations) fix expected dir))
+             (bad (fx+ b1 (fx+ b2 b3)))
+             (tot (fx+ (len (plan-mutations)) (fx+ (len (plan-ops-mutations)) (len (internal-mutations))))))
+        (if (fx= bad 0)
+          (print (cat "[PASS] plan mutation self-check: every one of " (cat (str tot) " plan validator mutations changes a verdict")))
+          nil)
+        bad))))
+
+;;; ---- Entry ----
+
+;; Every plan fixture: the valid packages as mode-2 fixtures, targeted plan/memplan/op cases and n random plan mutants.
+(def- all-fixtures ((cases (list fx/Case)) (n i64)) -> (list fx/Fixture) !io
+  (let ((valid (fx/valid-packages)))
+    (append (fx/full-fixtures valid) (append (fx/case-fixtures cases) (random-plan-fixtures valid valid n 362436069 nil)))))
+
+;; Entry: --emit DIR writes the plan fixtures for tests/run_sanitizers_test.aln; otherwise run the full plan suite.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
+  (let* ((args (cdr (sys-argv)))
+         (emit (and (pairp args) (equal (car args) "--emit")))
+         (full (and (pairp args) (equal (car args) "--full")))
+         (rest (if (and (pairp args) (or emit full (equal (car args) "--fast"))) (cdr args) args))
+         (dir0 (if (null rest) "/tmp/ampk-plan" (car rest)))
+         (dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
+         (_ (sh/mkdir-p dir))
+         (cases (targeted-cases))
+         (nrand (if full 6000 1500))
+         (fxs (all-fixtures cases nrand))
+         (fix (cat dir "/plan_fixtures.bin"))
+         (expected (cat dir "/plan_expected.txt"))
+         (want (fx/write-fixtures fxs fix expected)))
+    (if emit
+      (let ((bad (fx+ (fx/check-valid "plan" (fx/valid-packages) 0) (fx/check-cases "plan" cases))))
+        (if (fx= bad 0)
+          (progn (print (cat "[PASS] plan fixtures written: " (cat (str (len want)) (cat " records in " dir)))) 0)
+          (progn (print-err (cat "[FAIL] plan fixtures: " (cat (str bad) " expectation(s) failed, so the verdicts were not confirmed"))) 1)))
+      (let* ((_i (print (cat "[INFO] " (cat (str (len (fx/valid-packages))) (cat " valid packages, " (cat (str (len cases)) (cat " targeted plan cases, "
+                                     (cat (str nrand) " random plan mutants"))))))))
+             (expect-fails (fx+ (fx/check-valid "plan" (fx/valid-packages) 0) (fx/check-cases "plan" cases)))
+             (_e (if (fx= expect-fails 0) (print "[PASS] plan expectations: every valid package accepted, every plan case gives its written rule (Alien checker)") nil))
+             (hosted (inputs-of "format-hosted"))
+             (bin-dir (cat dir "/bins"))
+             (_cln (sh/rm-rf bin-dir))
+             (_mkb (sh/mkdir-p bin-dir))
+             (opts (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2")))
+             (total (fx+ (fx+ (fx+ (fx+ expect-fails (check-kind-sets)) (fx+ (check-role-sizes) (check-constants)))
+                              (fx+ (check-encoder-refusals) (check-plan-refusals (plan-refusals) 0)))
+                         (fx+ (fx+ (fx/run-native "plan" "clang" opts hosted fix want bin-dir) (fx/run-native "plan" "gcc" opts hosted fix want bin-dir))
+                              (fx+ (fx+ (fx/run-ubsan "plan" hosted fix want bin-dir) (fx/run-asan "plan" hosted fix want bin-dir))
+                                   (fx+ (fx+ (fx/run-aarch64 "plan" (inputs-of "format-nolibc") fix want dir)
+                                             (fx/run-wasm "plan" (inputs-of "format-wasm") (input-of "wasm-driver") fix want dir))
+                                        (fx+ (fx+ (run-mutations fix expected dir) (fx/run-archive "plan" hosted fix want dir))
+                                             (if full (run-plan-shards dir bin-dir) (tc/skip "plan mutants: the 50,000 random plan mutants run in the full tier (--full)"))))))))
+             (fails (tc/fails-of total))
+             (skips (tc/skips-of total)))
+        (cond
+          ((not (fx= fails 0)) (print-err (cat "[FAIL] plan: " (cat (str fails) " check(s) failed"))) 1)
+          ((fx> skips 0) (print (cat "[PASS-WITH-SKIPS] plan: " (cat (str skips) " skipped checks above are NOT verified"))) 0)
+          (t (print "[PASS] plan: both checkers agree on every fixture, 0 skipped") 0))))))

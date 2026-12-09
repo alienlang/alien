@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 230 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 229 fns, 0 structs | 1 effectful]
 -module(alien_mod).
 -export([xae_t15_kw_sym_p/1, xae_t15_record_head_p/1, xae_t15_record_form_p/1, xae_t15_assoc_form_p/1, xae_t15_chk_no_lead_space/1, xae_t15_chk_decl_type_name/2, xae_t15_impl_par_form_p/1, xae_t15_parse_where_tail/3, xae_t15_merge_unary_wcons/3, xae_t15_parse_record/1, xae_t15_validate_record/7, xae_t15_record_type_expr_p/3, xae_t15_alias_refs_record/4, xae_t15_expand_record_in/6, xae_t15_norm_record/3, xae_t15_rec_ok_p/3, xae_t15_rec_refine_preds/4, xae_t15_mod_add_trait_assocs/2, xae_t15_mod_rw_record/4, xae_t15_mod_rw_assoc_decl/4, xae_t15_mod_rw_assoc_bind/2, xae_t15_mod_rw_where_list/3, xae_t15_mp_trait_p/1, xae_t15_trec_tps/1, xae_t15_trec_assocs/1, xae_t15_trait_needs_mp_p/1, xae_t15_impl_needs_mp_p/2, xae_t15_prescan_assocs/2, xae_t15_lookup_assoc/2, xae_t15_assoc_proj_valid_p/5, xae_t15_assoc_proj_shape_p/4, xae_t15_eval_trait/2, xae_t15_tuple_key/1, xae_t15_eval_impl/2, xae_t15_disp_mp/7, xae_t15_validate_where_cons/4, xae_t15_chk_def_hdr_and_body/9, xae_t15_static_and_rewrite/2, xae_t15_ty_norm_str/1, xae_t15_infer_arg_tys/4, xae_t15_eval_assoc_proj/3, xae_t15_all_tps_bound_p/2]).
 
@@ -378,7 +378,7 @@ xae_t15_validate_record(Texpr, Smap, Tpset, Effset, Intarg, Isb, Depth) ->
             Rec = xae_t15_parse_record(Texpr),
             Fields = al_at(Rec, 1),
             Rvar = al_at(Rec, 2),
-            case ((not (Rvar =:= nil orelse Rvar =:= [])) andalso (not maps:is_key(Rvar, Tpset))) of
+            case ((not (Rvar =:= nil orelse Rvar =:= [])) andalso (not al_truthy(xae_lr_tp_p(Tpset, Rvar)))) of
                 true -> xae_raise(("Type error: row variable " ++ Rvar ++ " is not declared in the header"));
                 false -> xae_t15_validate_rec_fields(Fields, Smap, Tpset, Effset, Depth)
             end
@@ -1880,7 +1880,7 @@ xae_t15_parse_pat_pos(P, Tpset, Tname, Smap, Seen) ->
             case al_truthy(xae_t15_record_head_p(Ctor)) of
                 true -> xae_raise("Impl error: a structural record type cannot be an impl target; wrap it in a struct");
                 false ->
-                    {values, Kind, Arity} = xae_t15_par_ctor(Ctor, Smap),
+                    {values, Kind, Arity} = xae_impl_par_ctor(Ctor, Smap),
                     case (Kind =:= "") of
                         true -> xae_raise(("Impl error: invalid target type " ++ xae_format_sexp(P) ++ " for trait " ++ Tname));
                         false -> case (not (xae_proper_list_len_loop(al_cdr(P), 0) =:= Arity)) of
@@ -1892,15 +1892,6 @@ xae_t15_parse_pat_pos(P, Tpset, Tname, Smap, Seen) ->
             end;
             false -> xae_raise(("Impl error: invalid target type " ++ xae_format_sexp(P) ++ " for trait " ++ Tname))
         end
-    end.
-
-%% Supported constructor heads for parameterized impls (`list`, `vec`, `pvec`, `pair`, `?`, generic struct/ADT).
-% local
-% -spec xae_t15_par_ctor(string(), any()) -> any().
-xae_t15_par_ctor(Ctor, Smap) ->
-    case ((Ctor =:= "pvec") orelse (Ctor =:= "?")) of
-        true -> {values, Ctor, 1};
-        false -> xae_impl_par_ctor(Ctor, Smap)
     end.
 
 %% Validates constructor pattern arguments are distinct impl type variables.

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 246 fns, 0 structs | 47 effectful]
+# [Alien pure view (python) | 253 fns, 0 structs | 48 effectful]
 # effects: sys-exec=5, spawn=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -358,6 +358,8 @@ def xal_xao6_entry_name(fn: str):
         return "xa-compile-rt-xao7-a64"
     elif al_equal(fn, "xa-compile-rt-xao-air-x64"):
         return "xa-compile-rt-xao7-air-x64"
+    elif al_equal(fn, "xa-compile-rt-acr-xao-air-x64"):
+        return "xa-compile-rt-acr-xao7-air-x64"
     else:
         return None
 
@@ -451,27 +453,35 @@ def xal_xao6_missing_err_p(out_s: str, err_s: str) -> bool:
     )
 
 # Execute the compiler to emit an object file, preferring direct XAO7 with automatic fallback to XAO1.
+# `dd` lists the compiler flags passed after `--` (`--verify-ir`, `--fp-contract=fast`).
 # !caps: (!io !fs !exec)
-def xal_compile_one_xao_exec(cmd: XalStrlist, tmp_xao1: str):
+def xal_compile_one_xao_exec(cmd: XalStrlist, tmp_xao1: str, dd: XalStrlist):
+    tail_2 = append(["--raw", "--out", tmp_xao1], (None if (dd is None) else cons("--", dd)))
     x6_cmd = xal_xao6_cmd(cmd)
     if (x6_cmd is None):
-        return sys_exec(append(cmd, ["--raw", "--out", tmp_xao1]), "")
+        return sys_exec(append(cmd, tail_2), "")
     else:
-        r6 = sys_exec(append(x6_cmd, ["--raw", "--out", tmp_xao1]), "")
+        r6 = sys_exec(append(x6_cmd, tail_2), "")
         rc6 = head(r6)
         if al_num_eq(rc6, 0):
             return r6
         elif al_truthy(xal_xao6_missing_err_p(head(tail(r6)), nth(2, r6))):
             sys_unlink(tmp_xao1)
-            return sys_exec(append(cmd, ["--raw", "--out", tmp_xao1]), "")
+            return sys_exec(append(cmd, tail_2), "")
         else:
             return r6
 
 # Invoke the compiler into a temp file, convert XAO1 to XAO7 if needed, and atomically write an HMAC-signed .xao2.
 # !caps: (!io !fs !exec)
 def xal_compile_one_xao_nt(cmd: XalStrlist, out_xao2: str, label: str, cache_dir: str, tag: str, key: str, ts: str):
+    return xal_compile_one_xao_mode(cmd, out_xao2, label, cache_dir, tag, key, ts, None)
+
+# Compile and authenticate a cache object under the job's explicit compiler flags `dd` (passed after `--`).
+# local
+# !caps: (!io !fs !exec)
+def xal_compile_one_xao_mode(cmd: XalStrlist, out_xao2: str, label: str, cache_dir: str, tag: str, key: str, ts: str, dd: XalStrlist):
     tmp_xao1 = xal_path_join(cache_dir, (".tmp_x1_" + tag + "_" + ts + ".xao"))
-    res = xal_compile_one_xao_exec(cmd, tmp_xao1)
+    res = xal_compile_one_xao_exec(cmd, tmp_xao1, dd)
     rc = head(res)
     out_s = head(tail(res))
     err_s = nth(2, res)
@@ -685,6 +695,42 @@ def xal_exec_mexp_job_nt(job: list[Any], ts: str):
                 else:
                     return ("Failed writing macro expansion for " + src_path)
 
+# Encode verification and float contraction in the compiler build mode used by both cache keys and worker jobs; the
+# `+fp-contract=fast` suffix mirrors the compiler's xa-xao-fp-contract-key and is absent for the default (off).
+def xal_compiler_build_mode(tc_mode: str, verify_ir: bool, fpc: str) -> str:
+    m = ((tc_mode + "+verify-ir") if al_truthy(verify_ir) else tc_mode)
+    if al_equal(fpc, "fast"):
+        return (m + "+fp-contract=fast")
+    else:
+        return m
+
+# Append `+a64-lse` or `+no-a64-lse` onto a compiler build mode when an AArch64 LSE override is active.
+def xal_compiler_build_mode_lse(mode: str, lse: str) -> str:
+    if al_equal(lse, "on"):
+        return (mode + "+a64-lse")
+    elif al_equal(lse, "off"):
+        return (mode + "+no-a64-lse")
+    else:
+        return mode
+
+# Detect the verification suffix in an internally constructed compiler build mode.
+def xal_verify_ir_mode_p(mode: str) -> bool:
+    return al_bool((string_find(mode, "+verify-ir", 0) >= 0))
+
+# Recover the typecheck mode (the text before the first `+` suffix) from an internally constructed build mode.
+# local
+def xal_build_tc_mode(mode: str) -> str:
+    i = string_find(mode, "+", 0)
+    if (i < 0):
+        return mode
+    else:
+        return al_sub(mode, 0, i)
+
+# Compiler flags after `--` that a user-unit or stdlib job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`, `-O2`, `--acr`/`--acr-coop`).
+# local
+def xal_build_dd_flags(mode: str) -> XalStrlist:
+    return xal_build_dd_flags_ext(mode)
+
 # Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
 # !caps: (!io !fs !exec)
 def xal_exec_compile_job_xao_nt(job: list[Any], ts: str):
@@ -695,7 +741,9 @@ def xal_exec_compile_job_xao_nt(job: list[Any], ts: str):
         call_fn = al_at(job, 2)
         label = al_at(job, 3)
         cdir = al_at(job, 4)
-        return xal_compile_one_xao_nt([comp, "--call", call_fn], out_xao2, label, cdir, label, al_at(job, 7), ts)
+        bmode = al_vec_get_or(job, 8, None)
+        dd = (xal_build_dd_flags_ext(bmode) if stringp(bmode) else (["--verify-ir"] if al_truthy(bmode) else None))
+        return xal_compile_one_xao_mode([comp, "--call", call_fn], out_xao2, label, cdir, label, al_at(job, 7), ts, dd)
     else:
         src_path = al_at(job, 2)
         obj_id = al_at(job, 3)
@@ -706,7 +754,8 @@ def xal_exec_compile_job_xao_nt(job: list[Any], ts: str):
         idx = al_at(meta, 3)
         orig_path = al_vec_get_or(meta, 5, src_path)
         mode_tag = al_vec_get_or(meta, 6, None)
-        tc_mode = al_vec_get_or(meta, 7, "")
+        mode = al_vec_get_or(meta, 7, "")
+        tc_mode = xal_build_tc_mode(mode)
         call_fn = xal_xme_call_fn(
             ("xa-compile-xao-a64" if (al_eq(mode_tag, True) or al_equal(mode_tag, "aarch64-linux")) else "xa-compile-xao-air-x64"),
             src_path
@@ -744,7 +793,7 @@ def xal_exec_compile_job_xao_nt(job: list[Any], ts: str):
         else:
             bytes_write_file(ext_b, ext_tmp, 420)
             bytes_write_file(source, src_tmp, 420)
-            err = xal_compile_one_xao_nt(tc_argv, out_xao2, (stem + " (" + orig_path + ")"), cdir, tag, al_at(job, 7), ts)
+            err = xal_compile_one_xao_mode(tc_argv, out_xao2, (stem + " (" + orig_path + ")"), cdir, tag, al_at(job, 7), ts, xal_build_dd_flags(mode))
             sys_unlink(ext_tmp)
             sys_unlink(src_tmp)
             return err
@@ -784,6 +833,8 @@ def xal_cleanup_job_tmps(job: list[Any], ts: str):
         sys_unlink(xal_path_join(cdir, (".tmp_mpre_" + suffix)))
         sys_unlink(xal_path_join(cdir, (".tmp_xme_" + suffix)))
         return xal_cleanup_atomic_tmps(out, ("xme" + str(idx)), ts)
+    elif al_eq(kind, sym("upre")):
+        return xal_cleanup_upre_tmps(job, ts)
     elif al_eq(kind, sym("base")):
         label = al_at(job, 3)
         cdir = al_at(job, 4)
@@ -802,13 +853,15 @@ def xal_cleanup_job_tmps(job: list[Any], ts: str):
         sys_unlink(xal_path_join(cdir, (".tmp_x1_" + tag + "_" + ts + ".xao")))
         return xal_cleanup_atomic_tmps(out, tag, ts)
 
-# Dispatch a tagged compile job ('iface, 'mexp, 'base, or 'user) without !try.
+# Dispatch a tagged compile job ('iface, 'mexp, 'upre, 'base, or 'user) without !try.
 # !caps: (!io !fs !exec)
 def xal_exec_compile_job_nt(job: list[Any], ts: str):
     if al_eq(al_at(job, 0), sym("iface")):
         return xal_exec_iface_job_nt(job, ts)
     elif al_eq(al_at(job, 0), sym("mexp")):
         return xal_exec_mexp_job_nt(job, ts)
+    elif al_eq(al_at(job, 0), sym("upre")):
+        return xal_exec_upre_job_nt(job, ts)
     else:
         return xal_exec_compile_job_xao_nt(job, ts)
 
@@ -1815,7 +1868,7 @@ def xal_xif_valid_meta_p(m: str) -> bool:
                                                 )
                                                 if al_num_eq(xal_list_len(f), 6)
                                                 else None
-                                            ) if al_equal(h, "__xa_mod_meta") else (xal_xif_valid_meta2_p(h, m, f) if al_truthy(xal_t15_member_p(h, ["__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat", "__xa_newtype_meta"])) else (xal_xu_valid_p(h, m, f) if al_truthy(xal_xu_head_p(h)) else None)))))))))))))
+                                            ) if al_equal(h, "__xa_mod_meta") else (xal_xif_valid_meta2_p(h, m, f) if al_truthy(xal_t15_member_p(h, ["__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat", "__xa_newtype_meta"])) else (xal_xu_valid_p(h, m, f) if al_truthy(xal_xu_head_p(h)) else (xa_xao_abi_entry_form_ok_p(f) if al_equal(h, "abi-entry") else None))))))))))))))
                                     )(string_downcase(str(head(f))))
                                     if symbolp(head(f))
                                     else None
@@ -2398,10 +2451,13 @@ def xal_xif_parse_loop(text: str, pos: int, n: int, seen_t: bool, trigs: XalStrl
             else:
                 return (None, "Unknown interface line")
 
-# Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures.
+# Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures; the
+# W13-C shard (xa-xao-abi-entry-check) vets the interface's `abi-entry` records first.
 def xal_xif_parse(text: str):
     if (not al_truthy(string_eq_at(text, 0, "XIF1\n"))):
         return (None, "Invalid interface header")
+    elif (not al_truthy(xa_xao_abi_entry_check(text))):
+        return (None, "Invalid interface abi-entry record")
     else:
         return xal_xif_parse_loop(text, 5, al_len(text), None, None, None, None)
 
@@ -3177,7 +3233,7 @@ def xal_xif_refine_plan(idx, mode, pins, imap, ictx, sums, orig_paths, paths, ha
             else None
         )
         sib = (
-            xal_xif_meta_text_for(idx, al_at(sum_2, 5), al_at(sum_2, 10), al_at(sum_2, 6), ictx)
+            xal_xif_meta_text_refine(idx, al_at(sum_2, 5), al_at(sum_2, 10), al_at(sum_2, 6), ictx)
             if al_truthy(needs_sib)
             else ""
         )
@@ -4181,6 +4237,13 @@ def xal_xif_union_keys(xs: XalStrlist, set_2: XalStrset) -> XalStrset:
 # Only the `(xif-meta ...)` items module `self`'s compile receives grouped by producer (or "" when none), the input of interface phase 2.
 def xal_xif_meta_text_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]) -> str:
     return xal_t21a_meta_text_for(al_at(xal_xif_mods_for(self, cbin, pbin, ibin, ictx), 0), ictx)
+
+# Phase-2 sibling items for module `self`. While some unit's isolated interface still names a sibling newtype without
+# the t21 marker only its own phase-2 re-derivation adds (`xal-t21a-any-pending-p`), those producers' groups are
+# marked as this build's own (`xal-t21a-relax-pending`), so mutually dependent units refine in the same round; the
+# strict producer check still runs on the final interfaces every object compile reads (fail closed).
+def xal_xif_meta_text_refine(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]) -> str:
+    return xal_xif_meta_text_for(self, cbin, pbin, ibin, (xal_t21a_relax_pending(ictx) if al_truthy(xal_t21a_any_pending_p(ictx)) else ictx))
 
 # Interface item text for module `self` (or "" when it references no sibling interface names)
 def xal_xif_text_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]) -> str:

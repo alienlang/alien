@@ -10,13 +10,20 @@
 ;;; stream is closed, a leader is SIGKILLed and its follower promoted, the stream resumes from the saved watermark
 ;;; vector, and the replayed events equal the final table exactly; subscriptions and open/close cycles leak no
 ;;; descriptor; an open stream polled between a leader SIGKILL and the promotion keeps rediscovering the leaderless
-;;; group and delivers every post-failover write exactly once. Every shard is a separate OS process of this binary under one mktemp -d root, removed on exit
-;;; (graceful shutdown, then pkill -9 as a safety net); lingering processes are counted by pgrep.
+;;; group and delivers every post-failover write exactly once, and a stream opened while a group is leaderless still
+;;; tracks it and delivers its writes after the promotion; (3) regressions over 2 groups x 1 replica: join pages
+;;; bounded by bytes (300 B document bodies, a 2000 B build value, 30000 build rows on one key), u32-overflowing
+;;; columns read as NULL, an empty pk range and a refused page answered at once, and a session that owes a pipelined
+;;; COMMIT reconnecting to a restarted secondary instead of reporting LOST. Every shard is a separate OS process of
+;;; this binary under one mktemp -d root, removed on exit (graceful shutdown, then pkill -9 as a safety net);
+;;; lingering processes are counted by pgrep.
 (import result :as res)
 (import db.types :as dbt)
+(import db.store :as st)
 (import db.aql :as aq)
 (import db.acr_dist_alnr :as da)
 (import db.acr_dist_aql_alnr :as daq)
+(import db.acr_dist_aql_push :as pq)
 (import db.acr_dist_aql_join :as dj)
 (import db.acr_dist_stream :as ds)
 
@@ -374,8 +381,8 @@
          (_s (check (cat "subscription pushed " (str (car sb)) " events and stopped cleanly") (and (fx= (len acked) 60) (fx= (car sb) 60) (cdr sb))))
          (_y (cycles eps 5)) (f1 (fds-settle me f0 100))
          (_f (check (cat "zero descriptor leaks across stream reconnect cycles (" (str f0) " -> " (str f1) ")") (fx<= f1 f0)))
-         (cl4 (leaderless-window cl eps 3)))
-    (check "stream cluster clean shutdown (9 surviving replicas)" (fx= (da/dist-alnr-shutdown cl4) 9))))
+         (cl4 (leaderless-window cl eps 3)) (cl5 (open-in-window cl4 0)))
+    (check "stream cluster clean shutdown (8 surviving replicas)" (fx= (da/dist-alnr-shutdown cl5) 8))))
 
 ;; True when g is one of gs.
 (def- has-gid ((gs (list i64)) (g i64)) -> bool (and (not (null gs)) (or (fx= (car gs) g) (has-gid (cdr gs) g))))
@@ -421,13 +428,192 @@
 ;; True when none of ks is a key of m.
 (def- none-of ((ks (list i64)) (m (map i64 i64))) -> bool (or (null ks) (and (not (has m (car ks))) (none-of (cdr ks) m))))
 
+;; Regression: a stream opened while group g is leaderless (its leader SIGKILLed, no promotion yet) must still track
+;; g from its followers' HEALTH and deliver every write of g once the follower is promoted; returns the cluster.
+(def- open-in-window ((cl da/DanCluster) (g i64)) -> da/DanCluster (!io !fs-ro !actors !try !exec)
+  (let* ((lead (primary-of (da/dancluster-procs cl) g))
+         (k (da/dist-alnr-kill9 cl g (da/danproc-rep lead)))
+         (_k (check (cat "SIGKILL of the group-" (str g) " leader before a stream opens (exit 137)") (fx= (cdr k) 137)))
+         (st (ds/dist-stream-open (daq/dist-aql-endpoints (car k)) nil))
+         (_o (check (cat "stream opened in the leaderless window tracks group " (str g) " (watermarked, not routed)")
+               (and (fx>= (wm-of (ds/dist-stream-watermarks st) g) 0) (not (has-gid (ds/dist-stream-groups st) g)))))
+         (p (must (da/dist-alnr-promote (car k) g)))
+         (acked (put-run (da/dancluster-seeds (car p)) 1509 5 8191 128))
+         (pr (poll-n st 128 2000 nil)) (evs (cdr pr))
+         (_e (check (cat "every write after the promotion delivered once, group " (str g) " included (" (str (gid-count evs g 0)) " of "
+                      (str (len evs)) " events)")
+               (and (fx= (len acked) 128) (fx= (len evs) 128) (fx> (gid-count evs g 0) 0) (equal (ds/distchangestream-err (car pr)) "")
+                    (ordered evs (map) (map)) (puts-seen acked (put-index evs (map))))))
+         (_c (ds/dist-stream-close (car pr))))
+    (car p)))
+
+;; ---------------------------------------------------------------------------
+;; 3. Page Size, Column, Empty-Range and Pipelined-Session Regressions
+;; ---------------------------------------------------------------------------
+
+;; Put keys i..n-1 with value i mod 7, returning the reference rows (id, val, 1) in key order.
+(def- load7 ((s da/DanSess) (i i64) (n i64) (acc (list (vec dbt/DbVal)))) -> (pair da/DanSess (list (vec dbt/DbVal))) (!io !actors)
+  (if (fx= i n) (cons s (reverse acc))
+    (let ((p (da/dist-alnr-put s i (fxmod i 7))))
+      (if (fx= (cdr p) 0) (load7 (car p) (fx+ i 1) n (cons (vec (dbt/DbInt i) (dbt/DbInt (fxmod i 7)) (dbt/DbInt 1)) acc)) (error "load7 put failed")))))
+
+;; Store a document with a body of pad plus the key on every key i..n-1, returning (pk . body).
+(def- docs-pad ((s da/DanSess) (i i64) (n i64) (pad str) (acc (list (pair i64 str)))) -> (pair da/DanSess (list (pair i64 str))) (!io !actors)
+  (if (fx= i n) (cons s (reverse acc))
+    (let* ((b (cat (str i) pad)) (p (da/dist-alnr-doc-put s i (f32-vec-from-list (list 1.0)) b)))
+      (if (fx= (cdr p) 0) (docs-pad (car p) (fx+ i 1) n pad (cons (cons i b) acc)) (error "docs-pad put failed")))))
+
+;; n copies of s.
+(def- rep ((n i64) (s str)) -> str
+  (cond
+    ((fx<= n 0) "")
+    ((fx= n 1) s)
+    (t
+     (let ((h (rep (fx/ n 2) s))) (if (fx= (fxmod n 2) 0) (cat h h) (cat h (cat h s)))))))
+
+;; Build rows (1, j) for j in [j, n): every row shares join key 1.
+(def- skewed ((j i64) (n i64) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+  (if (fx= j n) (reverse acc) (skewed (fx+ j 1) n (cons (vec (dbt/DbInt 1) (dbt/DbInt j)) acc))))
+
+;; p nested under n NOTs (deeper than a shard decodes once n exceeds 64).
+(def- nots ((n i64) (p aq/AqlPred)) -> aq/AqlPred (if (fx= n 0) p (nots (fx- n 1) (aq/AqlNot p))))
+
+;; Join pages bounded by bytes: long document bodies, a wide build value, skewed build keys (one probe row's matches
+;; span pages), out-of-u32 columns, an empty pk range and a refused page; returns the session.
+(def- page-checks ((s daq/DaqSess) (rows (list (vec dbt/DbVal))) (docs (list (pair i64 str)))) -> daq/DaqSess (!io !actors)
+  (let* ((c1 (dj/dist-aql-copart-join s 0 (KMAX) (aq/AqlTrue) -1))
+         (_1 (check (cat "co-partitioned join of 4200 documents with 300 B bodies on one shard == reference (" (str (len docs)) " rows)")
+               (equal (some (cdr c1) "long copart") (dj/dist-aql-oracle-copart rows docs 0 (KMAX) (aq/AqlTrue) -1))))
+         (wide (list (vec (dbt/DbInt 1) (dbt/DbText (rep 2000 "w")))))
+         (b1 (dj/dist-aql-broadcast-join (car c1) 0 (KMAX) (aq/AqlTrue) 2 wide 0 2 nil 600))
+         (_2 (check "broadcast join with a 2000 B build value, LIMIT 600 == reference (byte-bounded pages)"
+               (equal (some (cdr b1) "wide bjoin") (dj/dist-aql-oracle-join rows 0 (KMAX) (aq/AqlTrue) 2 wide 0 2 nil 600))))
+         (sk (skewed 0 30000 nil))
+         (b2 (dj/dist-aql-broadcast-join (car b1) 0 1 (aq/AqlTrue) 2 sk 0 2 nil -1))
+         (_3 (check "broadcast join with 30000 build rows on one key (each probe row's matches span pages) == reference (60000 rows)"
+               (equal (some (cdr b2) "skewed bjoin") (dj/dist-aql-oracle-join rows 0 1 (aq/AqlTrue) 2 sk 0 2 nil -1))))
+         (keys7 (list (vec (dbt/DbInt 0)) (vec (dbt/DbInt 3)) (vec (dbt/DbInt 6))))
+         (b3 (dj/dist-aql-broadcast-join (car b2) 0 (KMAX) (aq/AqlTrue) 4294967297 keys7 0 1 t 50))
+         (_4 (check "probe column 2^32 + 1 reads as NULL (LEFT pads every row) == reference, not column 1"
+               (equal (some (cdr b3) "pcol bjoin") (dj/dist-aql-oracle-join rows 0 (KMAX) (aq/AqlTrue) 4294967297 keys7 0 1 t 50))))
+         (c2 (dj/dist-aql-copart-join (car b3) 0 (KMAX) (aq/AqlIsNull 4294967296) 20))
+         (_5 (check "predicate column 2^32 IS NULL holds for every joined row == reference, not column 0"
+               (equal (some (cdr c2) "pred col copart") (dj/dist-aql-oracle-copart rows docs 0 (KMAX) (aq/AqlIsNull 4294967296) 20))))
+         (a1 (dj/dist-aql-copart-agg (car c2) -10 -1 (aq/AqlTrue)))
+         (_6 (check "co-partitioned aggregate over a negative pk range == reference (0, 0, 0)" (equal (cdr a1) (vec 0 0 0))))
+         (r0 (daq/daqsess-rounds (car a1)))
+         (e1 (dj/dist-aql-sec-idx-range (car a1) 0 10 500 100 -1))
+         (d1 (dj/dist-aql-copart-join (car e1) 0 (KMAX) (nots 65 (aq/AqlTrue)) -1))
+         (_7 (check (cat "empty pk range answered without a round and a refused page fails at once (" (str (fx- (daq/daqsess-rounds (car d1)) r0))
+                      " rounds)")
+               (and (null (cdr e1)) (null (cdr d1)) (fx= (daq/daqsess-rounds (car e1)) r0) (fx<= (fx- (daq/daqsess-rounds (car d1)) r0) 1)))))
+    (car d1)))
+
+;; Pipelined-session regression: after a transfer the session owes the secondary participant's COMMIT reply; once
+;; that node was SIGKILLed and restarted on its port, the session's next PUT to it must reconnect and succeed instead
+;; of reporting LOST for a request no node received.
+(def- piped-check ((cl da/DanCluster) (s da/DanSess)) -> (pair da/DanCluster da/DanSess) (!io !actors !exec !try)
+  (let* ((a (da/dist-alnr-put s 11 1000))
+         (b (da/dist-alnr-put (car a) 600013 1000))
+         (t1 (da/dist-alnr-transfer (car b) 11 600013 5))
+         (_t (check "cross-shard transfer committed (secondary COMMIT pipelined)" (match (cdr t1) ((da/TxCommitted _) t) (_ nil))))
+         (old (primary-of (da/dancluster-procs cl) 1))
+         (k (da/dist-alnr-kill9 cl 1 (da/danproc-rep old)))
+         (r (must (da/dist-alnr-restart (car k) old)))
+         (p (da/dist-alnr-put (car t1) 600099 77))
+         (_ (check (cat "PUT after the secondary's restart reconnects instead of reporting LOST (status " (str (cdr p)) ")") (fx= (cdr p) 0))))
+    (cons r (car p))))
+
+;; M1 regression: a shard group discovered for the first time during a view refresh must start at its discovered
+;; high-water seq (never falling back to 0 and replaying ancient history or triggering a permanent gap error).
+(def- late-discover-check ((cl da/DanCluster) (s da/DanSess)) -> (pair da/DanCluster da/DanSess) (!io !fs-ro !actors !exec !try)
+  (let* ((old1 (primary-of (da/dancluster-procs cl) 1))
+         (ep1 (daq/make-daqep (da/danproc-port old1) (da/danproc-tport old1)))
+         (k1 (da/dist-alnr-kill9 cl 1 (da/danproc-rep old1)))
+         (cs0 (ds/dist-stream-open (list ep1) nil))
+         (_0 (check "M1 stream opens with 0 watermarks while shard 1 is down" (null (ds/dist-stream-watermarks cs0))))
+         (cl1 (must (da/dist-alnr-restart (car k1) old1)))
+         (r1 (ds/dist-stream-poll cs0))
+         (wms (ds/dist-stream-watermarks (car r1)))
+         (_1 (check (cat "M1 late-discovered shard 1 adopts its discovered high-water seq (" (str wms) ")")
+               (and (fx= (len wms) 1) (fx= (car (car wms)) 1) (fx>= (cdr (car wms)) 4))))
+         (r2 (ds/dist-stream-poll (car r1)))
+         (_2 (check "M1 second poll replays zero ancient events and records no gap error"
+               (and (null (cdr r2)) (equal (ds/distchangestream-err (car r2)) ""))))
+         (s1 (da/dist-alnr-refresh s))
+         (p (da/dist-alnr-put s1 600123 42))
+         (r3 (ds/dist-stream-poll (car r2)))
+         (_3 (check "M1 subsequent write on shard 1 is delivered cleanly"
+               (and (fx= (cdr p) 0) (fx= (len (cdr r3)) 1) (fx= (ds/dstreamev-key (car (cdr r3))) 600123))))
+         (_c (ds/dist-stream-close (car r3))))
+    (cons cl1 (car p))))
+
+;; Insert n KV rows (pk=i, val=i, ver=1) into table 1 of snap for pure serve-agg unit tests.
+(def- fill-kv-snap ((snap st/DbSnap) (i i64) (n i64)) -> st/DbSnap
+  (if (fx>= i n) snap
+    (let* ((r (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt i) (dbt/DbInt 1))))
+           (next (match (st/db-snap-put snap 1 r) ((res/Ok s) s) ((res/Err e) (error (dbt/db-err-msg e))))))
+      (fill-kv-snap next (fx+ i 1) n))))
+
+;; L2 regression: serve-agg accepts exactly 16,384 groups (daq-max-groups) and fails closed on 16,385 groups.
+(def- agg-group-cap-check () -> bool (!io !try)
+  (let* ((sch (dbt/make-tableschema 1 "kv" 1 "id"
+                (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "val" 'i64 nil "") (dbt/make-coldef "ver" 'i64 nil ""))
+                nil 'none))
+         (s0 (match (st/db-create-table (st/db-empty-snap "agg-cap") sch)
+               ((res/Ok s) s) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (cap (pq/daq-max-groups))
+         (s-ok (fill-kv-snap s0 0 cap))
+         (body (pq/daq-agg-body 0 (fx+ cap 10) 1 0 1 (aq/AqlTrue)))
+         (all-own (lambda ((_k i64)) -> bool t))
+         (rep-ok (pq/daq-serve s-ok (pq/daq-op-agg) body all-own))
+         (_1 (check (cat "L2 serve-agg accepts exactly " (str cap) " groups") (fx= (len (pq/daq-dec-parts rep-ok)) cap)))
+         (s-over (fill-kv-snap s-ok cap (fx+ cap 1)))
+         (tr (res/from-try (xa-try (lambda () -> str (pq/daq-serve s-over (pq/daq-op-agg) body all-own)))))
+         (over-err (match tr ((res/Err msg) (not (fx< (string-find msg "too many groups" 0) 0))) ((res/Ok _) nil))))
+    (check (cat "L2 serve-agg fails closed on " (str (fx+ cap 1)) " groups (cap exceeded)") over-err)))
+
+;; L1 regression: dist-aql-copart-agg sum-parts fails closed on cross-shard i61 SUM overflow when each shard's local
+;; partial fits inside i61.
+(def- copart-overflow-check ((cl da/DanCluster) (s da/DanSess)) -> da/DanSess (!io !fs-ro !actors)
+  (let* ((big 1000000000000000000)
+         (p1 (da/dist-alnr-put s 500000 big))
+         (d1 (da/dist-alnr-doc-put (car p1) 500000 (f32-vec-from-list (list 1.0)) "ov0"))
+         (p2 (da/dist-alnr-put (car d1) 600000 big))
+         (d2 (da/dist-alnr-doc-put (car p2) 600000 (f32-vec-from-list (list 1.0)) "ov1"))
+         (_w (check "L1 seeded 10^18 KV+doc rows on shards 0 and 1"
+               (and (fx= (cdr p1) 0) (fx= (cdr d1) 0) (fx= (cdr p2) 0) (fx= (cdr d2) 0))))
+         (q0 (daq/dist-aql-open (daq/dist-aql-endpoints cl) nil))
+         (a0 (dj/dist-aql-copart-agg q0 500000 500000 (aq/AqlTrue)))
+         (a1 (dj/dist-aql-copart-agg (car a0) 600000 600000 (aq/AqlTrue)))
+         (ab (dj/dist-aql-copart-agg (car a1) 500000 600000 (aq/AqlTrue)))
+         (_c (daq/dist-aql-close (car ab)))
+         (_s (check "L1 single-shard copart-agg partials succeed within i61"
+               (and (equal (cdr a0) (vec 1 big 3)) (equal (cdr a1) (vec 1 big 3)))))
+         (_o (check "L1 cross-shard copart-agg sum-parts fails closed on i61 overflow" (null (cdr ab)))))
+    (car d2)))
+
+;; Phase 3: 2 groups x 1 replica; join page bounds, column clamps, empty range, refused page, session, M1 and L1/L2 checks.
+(def- regress-phase ((exe str) (base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
+  (let* ((_l2 (agg-group-cap-check))
+         (cl (must (da/dist-alnr-launch exe (cat base "/r") 2 0 1 1 nil (KMAX)))) (seeds (da/dancluster-seeds cl))
+         (ld (load7 (da/dist-alnr-session seeds nil 1601) 0 4200 nil))
+         (dd (docs-pad (car ld) 0 4200 (rep 300 "d") nil)) (_c (da/dist-alnr-close (car dd)))
+         (s (daq/dist-aql-open (daq/dist-aql-endpoints cl) nil))
+         (_x (daq/dist-aql-close (page-checks s (cdr ld) (cdr dd))))
+         (pc (piped-check cl (da/dist-alnr-session seeds nil 1602)))
+         (ldc (late-discover-check (car pc) (cdr pc)))
+         (s-ov (copart-overflow-check (car ldc) (cdr ldc)))
+         (_s (da/dist-alnr-close s-ov)))
+    (check "regression cluster clean shutdown (2 shard processes)" (fx= (da/dist-alnr-shutdown (car ldc)) 2))))
+
 ;; ---------------------------------------------------------------------------
 ;; Suite Driver
 ;; ---------------------------------------------------------------------------
 
 ;; Run every phase.
 (def- run-all ((exe str) (base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
-  (and (join-phase exe base) (stream-phase exe base)))
+  (and (join-phase exe base) (stream-phase exe base) (regress-phase exe base)))
 
 ;; Own the scratch root and remove it, and every node process, even when a phase fails.
 (def- run-suite () -> i64 (!fs !fs-ro !io !actors !try !exec)

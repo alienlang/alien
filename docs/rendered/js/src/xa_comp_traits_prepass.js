@@ -655,12 +655,12 @@ function xaScanPreMetas(forms, mod00) {
   return xaScanPreMetasLoop(forms, xaNtScanSeed(forms, mod0), null, 0n, strictP);
 }
 
-/** Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..10 (`mt-opts`, `acr-preempt`). */
+/** Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..11 (`mt-opts`, `acr-preempt`, fp-contract key). */
 function xaCflagsDropStrict(cf) {
   const mt = xaNthSafe(9n, cf);
   const acr = xaNthSafe(10n, cf);
-  if ((!(acr === null))) {
-    return [
+  return xaCflagsKeep11(
+    ((!(acr === null)) ? [
       xaNthSafe(0n, cf),
       xaNthSafe(1n, cf),
       xaNthSafe(2n, cf),
@@ -672,9 +672,7 @@ function xaCflagsDropStrict(cf) {
       null,
       mt,
       acr
-    ];
-  } else if ((!(mt === null))) {
-    return [
+    ] : ((!(mt === null)) ? [
       xaNthSafe(0n, cf),
       xaNthSafe(1n, cf),
       xaNthSafe(2n, cf),
@@ -685,9 +683,7 @@ function xaCflagsDropStrict(cf) {
       xaNthSafe(7n, cf),
       null,
       mt
-    ];
-  } else {
-    return [
+    ] : [
       xaNthSafe(0n, cf),
       xaNthSafe(1n, cf),
       xaNthSafe(2n, cf),
@@ -696,8 +692,9 @@ function xaCflagsDropStrict(cf) {
       xaNthSafe(5n, cf),
       xaNthSafe(6n, cf),
       xaNthSafe(7n, cf)
-    ];
-  }
+    ])),
+    cf
+  );
 }
 
 /** Full compiler scan entry point running pure/module/seeded-macro expansion before collecting functions and metadata. */
@@ -1190,7 +1187,7 @@ function xaScanRecordFfiRawFntype(fname, rawptypes, rawrtype, hasret, mod) {
   return xaCmodSetTyptbl(mod, __th_3);
 }
 
-/** Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`). */
+/** Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`) and slot 11. */
 function xaScanRecordDeclaredRetcnt(fname, hasret, rawret, mod) {
   const cf = xaCmodCflags(mod);
   const declared = xaNthSafe(5n, cf);
@@ -1241,11 +1238,11 @@ function xaScanRecordDeclaredRetcnt(fname, hasret, rawret, mod) {
       updated,
       xaNthSafe(6n, cf)
     ])));
-    return xaCmodSetCflags(mod, ncf);
+    return xaCmodSetCflags(mod, xaCflagsKeep11(ncf, cf));
   }
 }
 
-/** Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slots 8..9 (`strict-tc`, `mt-opts`). */
+/** Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slots 8..9 (`strict-tc`, `mt-opts`) and slot 11. */
 function xaScanRecordPendingContract(fname, spec, mod) {
   const cf = xaCmodCflags(mod);
   const pend = xaNthSafe(7n, cf);
@@ -1257,37 +1254,40 @@ function xaScanRecordPendingContract(fname, spec, mod) {
     const updated = xaSbPut(fname, spec, pend);
     return xaCmodSetCflags(
       mod,
-      ((!(mt === null)) ? [
-        xaNthSafe(0n, cf),
-        xaNthSafe(1n, cf),
-        xaNthSafe(2n, cf),
-        xaNthSafe(3n, cf),
-        xaNthSafe(4n, cf),
-        xaNthSafe(5n, cf),
-        xaNthSafe(6n, cf),
-        updated,
-        strict,
-        mt
-      ] : ((!(strict === null)) ? [
-        xaNthSafe(0n, cf),
-        xaNthSafe(1n, cf),
-        xaNthSafe(2n, cf),
-        xaNthSafe(3n, cf),
-        xaNthSafe(4n, cf),
-        xaNthSafe(5n, cf),
-        xaNthSafe(6n, cf),
-        updated,
-        strict
-      ] : [
-        xaNthSafe(0n, cf),
-        xaNthSafe(1n, cf),
-        xaNthSafe(2n, cf),
-        xaNthSafe(3n, cf),
-        xaNthSafe(4n, cf),
-        xaNthSafe(5n, cf),
-        xaNthSafe(6n, cf),
-        updated
-      ]))
+      xaCflagsKeep11(
+        ((!(mt === null)) ? [
+          xaNthSafe(0n, cf),
+          xaNthSafe(1n, cf),
+          xaNthSafe(2n, cf),
+          xaNthSafe(3n, cf),
+          xaNthSafe(4n, cf),
+          xaNthSafe(5n, cf),
+          xaNthSafe(6n, cf),
+          updated,
+          strict,
+          mt
+        ] : ((!(strict === null)) ? [
+          xaNthSafe(0n, cf),
+          xaNthSafe(1n, cf),
+          xaNthSafe(2n, cf),
+          xaNthSafe(3n, cf),
+          xaNthSafe(4n, cf),
+          xaNthSafe(5n, cf),
+          xaNthSafe(6n, cf),
+          updated,
+          strict
+        ] : [
+          xaNthSafe(0n, cf),
+          xaNthSafe(1n, cf),
+          xaNthSafe(2n, cf),
+          xaNthSafe(3n, cf),
+          xaNthSafe(4n, cf),
+          xaNthSafe(5n, cf),
+          xaNthSafe(6n, cf),
+          updated
+        ])),
+        cf
+      )
     );
   }
 }
@@ -1344,7 +1344,7 @@ function xaWrapPendingContractsLoop(names, pend, counts, declarations, state, fu
   }
 }
 
-/** Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7 and preserving slot 8 (`strict-tc`). */
+/** Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7 and preserving slot 8 (`strict-tc`) and slot 11. */
 function xaScanFinishPendingContracts(mod) {
   const cf = xaCmodCflags(mod);
   const pend = xaNthSafe(7n, cf);
@@ -1366,28 +1366,31 @@ function xaScanFinishPendingContracts(mod) {
     const mod1 = xaCmodWithV(mod, mapPut(v, 0n, nfuns));
     return xaCmodSetCflags(
       mod1,
-      (
-        (!(strict === null))
-          ? [
-            xaNthSafe(0n, cf),
-            xaNthSafe(1n, cf),
-            xaNthSafe(2n, cf),
-            xaNthSafe(3n, cf),
-            xaNthSafe(4n, cf),
-            declarations,
-            xaNthSafe(6n, cf),
-            null,
-            strict
-          ]
-          : [
-            xaNthSafe(0n, cf),
-            xaNthSafe(1n, cf),
-            xaNthSafe(2n, cf),
-            xaNthSafe(3n, cf),
-            xaNthSafe(4n, cf),
-            declarations,
-            xaNthSafe(6n, cf)
-          ]
+      xaCflagsKeep11(
+        (
+          (!(strict === null))
+            ? [
+              xaNthSafe(0n, cf),
+              xaNthSafe(1n, cf),
+              xaNthSafe(2n, cf),
+              xaNthSafe(3n, cf),
+              xaNthSafe(4n, cf),
+              declarations,
+              xaNthSafe(6n, cf),
+              null,
+              strict
+            ]
+            : [
+              xaNthSafe(0n, cf),
+              xaNthSafe(1n, cf),
+              xaNthSafe(2n, cf),
+              xaNthSafe(3n, cf),
+              xaNthSafe(4n, cf),
+              declarations,
+              xaNthSafe(6n, cf)
+            ]
+        ),
+        cf
       )
     );
   }
@@ -2259,7 +2262,8 @@ function xaOpRequiredCap(hname0) {
           al_equal(nm, "sys-lstat") ||
           al_equal(nm, "sys-readlink") ||
           al_equal(nm, "sys-getcwd") ||
-          al_equal(nm, "sys-random-bytes"))) {
+          al_equal(nm, "sys-random-bytes") ||
+          al_equal(nm, "secret-slot-random"))) {
           return "fs-ro";
         } else if ((al_equal(nm, "sys-mkdir") || al_equal(nm, "sys-rename") || al_equal(nm, "sys-unlink"))) {
           return "fs-rw";
@@ -3040,6 +3044,13 @@ function xaStaticFixExprP(expr, pfix, funs) {
             "bytes-scan-atom",
             "bytes-find-byte",
             "bytes-crc32c",
+            "bytes-find-html-special",
+            "crc32c-str",
+            "crc32c-u8-vec",
+            "crc32-ieee-str",
+            "crc32-ieee-u8-vec",
+            "adler32-update",
+            "adler32-combine",
             "slice-len",
             "slice-ref",
             "f64-vec-len",

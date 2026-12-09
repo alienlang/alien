@@ -990,9 +990,15 @@
          (f4g (chk (and (fx= (at r4l 0) 1) (s/contains (at r4l 2) a100diag)
                         (fx= (at r4m 0) 1) (s/contains (at r4m 2) a100diag))
                 "update-bench-docs rejects missing and non-regular explicit A100 ML files" f4f))
+         (r4n (sh/exec-env env-base (append bench (list "--check" "--ml-multigpu-results" missing)) ""))
+         (r4o (sh/exec-env env-base (append bench (list "--check" "--ml-multigpu-results" tdir)) ""))
+         (mgpudiag "A100 multi-GPU ML results not found or not a regular file")
+         (f4h (chk (and (fx= (at r4n 0) 1) (s/contains (at r4n 2) mgpudiag)
+                        (fx= (at r4o 0) 1) (s/contains (at r4o 2) mgpudiag))
+                "update-bench-docs rejects missing and non-regular explicit A100 multi-GPU ML files" f4g))
          (r5 (sh/exec-env env-base (append bench (list "--check")) "")))
-    (chk (and (fx= (at r5 0) 0) (s/contains (at r5 1) "134 benchmark output files"))
-         "update-bench-docs counts 12 combined SVGs, 118 responsive Light/Dark SVGs, plus 4 Markdown files (134 outputs)" f4g)))
+    (chk (and (fx= (at r5 0) 0) (s/contains (at r5 1) "136 benchmark output files"))
+         "update-bench-docs counts 12 combined SVGs, 120 responsive Light/Dark SVGs, plus 4 Markdown files (136 outputs)" f4h)))
 
 ;; Counts non-overlapping occurrences of needle in txt from byte offset pos.
 (def count-occurrences (txt needle pos acc)
@@ -1013,6 +1019,7 @@
                         "cp bench/verify/verif_results.json \"$d/bench/verify/\"; "
                         "if [ -f bench/ml/results.json ]; then cp bench/ml/results.json \"$d/bench/ml/\"; fi; "
                         "if [ -f bench/ml/results_a100_infer.json ]; then cp bench/ml/results_a100_infer.json \"$d/bench/ml/\"; fi; "
+                        "if [ -f bench/ml/results_a100_multigpu.json ]; then cp bench/ml/results_a100_multigpu.json \"$d/bench/ml/\"; fi; "
                         "if [ -f bench/db/results.json ]; then cp bench/db/results.json \"$d/bench/db/\"; fi; "
                         "if [ -f bench/web/results.json ]; then cp bench/web/results.json \"$d/bench/web/\"; fi; "
                         "if [ -f bench/web/techempower/results.json ]; then cp bench/web/techempower/results.json \"$d/bench/web/techempower/\"; fi; "
@@ -1078,7 +1085,11 @@
          (u-ffff (bytes-concat (list (bytes-byte 239) (bytes-byte 191) (bytes-byte 191))))
          (f1 (chk (and made (fx= (at r1 0) 0)
                        (fx= (count-occurrences md end-tag 0 0) 1)
-                       (s/contains md "| **Alien ACR** | Go | Erlang | Node.js | C (")
+                       (s/contains md "  - **Alien ACR:**")
+                       (s/contains md "  - **Go:**")
+                       (s/contains md "  - **Erlang:**")
+                       (s/contains md "  - **Node.js:**")
+                       (s/contains md "  - **C (")
                        (not (s/contains md "go1|x")) (not (s/contains md "abc1234"))
                        (not (s/contains svg u-ffff)))
                "update-bench-docs drops unsafe metadata instead of injecting markers, pipes, or non-XML characters" fail))
@@ -1130,8 +1141,8 @@
          (r6 (sh/exec-env env-base (append bench (list "--root" root2 "--quiet")) ""))
          (md2 (sh/read-file-or (sh/path-join root2 "docs/benchmarks.md") "")))
     (chk (and made2 (fx= (at r6 0) 0)
-              (s/contains md2 "| Erlang (`erlc`, BEAM OTP) |")
-              (s/contains md2 "| Python (CPython) |")
+              (s/contains md2 "- **Erlang (`erlc`, BEAM OTP):**")
+              (s/contains md2 "- **Python (CPython):**")
               (not (s/contains md2 "BEAM|26")) (not (s/contains md2 "CPython `3`")))
          "update-bench-docs falls back to default labels for unsafe ldd metadata" f5)))
 

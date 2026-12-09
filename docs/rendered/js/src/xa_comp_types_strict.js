@@ -1218,7 +1218,7 @@ function xaGtypEvalVecrefSlot(hn, arg0, idx, t0, arg_vals, env, st0, state, dyn)
   } else if ((stringp(t0) && al_truthy(xaTypIsStructP(t0)))) {
     const tm = xaSbGetVal((" ?typmeta:" + al_sub(t0, 7n, al_len(t0))), st0);
     if (((!(tm === null)) && (nth(3n, tm) === null) && (idx <= xaListLen(nth(2n, tm))))) {
-      return cons(xaGtypRawEval(nth((idx - 1n), nth(2n, tm)), null, st0, null), dyn1);
+      return cons(xaGtypRawEval(nth((idx - 1n), nth(2n, tm)), xaGtypTmOwnTmap(tm), st0, null), dyn1);
     } else {
       return xaGtypNomAtType(t0, idx, tm, st0, dyn1);
     }
@@ -1471,7 +1471,8 @@ function xaGtypApplyKnownEmptyP(remVals, remOrig, env, state, subst) {
 
 /**
  * Check an `apply`-shaped call (`apply` or strict-mode `spawn`) against callee type `ft0`: rejects non-function or
- * `functionp`-refined rigid callables with arguments, rejects untyped callables receiving typed `(pid ...)` under
+ * `functionp`-refined rigid callables with arguments (in every mode once the instance owes a negative effect
+ * obligation, `xa-gtyp-tp-fn-neg-chk`), rejects untyped callables receiving typed `(pid ...)` under
  * `--strict-types`, reconstructs positional arg types when typed pids participate, and checks claims/effects.
  */
 function xaGtypEvalApplyLike(hn, args_orig, arg_vals, env, state, dyn) {
@@ -1482,6 +1483,7 @@ function xaGtypEvalApplyLike(hn, args_orig, arg_vals, env, state, dyn) {
         (!(al_truthy(xaGtypApplyKnownEmptyP(tail(arg_vals), (pairp(args_orig) ? tail(args_orig) : null), env, state, head(dyn))))))) {
         throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": cannot " + (hn + (" functionp-refined type parameter of type " + (xaGtypFmtEval(ft0, head(dyn), null) + " with arguments under --strict-types")))))));
       } else {
+        const _ng = xaGtypTpFnNegChk(hn, ft0, state, head(dyn));
         const _sl0 = (pairp(args_orig) ? xaGtypChkStrictLamArgs([head(args_orig)], null, state, dyn) : true);
         return cons(
           (al_equal(hn, "spawn") ? "pid" : (al_truthy(al_vec_ref(state, 10n)) ? xaGtypTpElem(ft0, "#r") : null)),
@@ -1528,11 +1530,11 @@ function xaGtypEvalApplyLike(hn, args_orig, arg_vals, env, state, dyn) {
             ? (() => { throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": " + (hn + (" spread argument must be a typed list under --strict-types, got " + xaGtypFmtEval(tl, head(dyn), null))))))); })()
             : true
         );
-        const dyn1 = xaGtypChkApplyClaims(tail(arg_vals), remOrig, nth(1n, ft0), env, state, nth(2n, ap));
+        const dyn1 = xaGtypChkApplyClaims(hn, tail(arg_vals), remOrig, nth(1n, ft0), env, state, nth(2n, ap));
         return xaGtypCallFnType(hn, ft0, nth(0n, ap), nth(1n, ap), env, state, dyn1);
       }
     })() : (al_truthy(xaVluTypeHasVnP(ft0, head(dyn))) ? xaVluApplyVn(hn, ft0, args_orig, arg_vals, env, state, dyn) : (() => {
-      const dyn1 = xaGtypChkApplyClaims(tail(arg_vals), remOrig, nth(1n, ft0), env, state, dyn);
+      const dyn1 = xaGtypChkApplyClaims(hn, tail(arg_vals), remOrig, nth(1n, ft0), env, state, dyn);
       return xaGtypCallFnType(hn, ft0, nth(1n, ft0), null, env, state, dyn1);
     })()));
     if (al_equal(hn, "spawn")) {

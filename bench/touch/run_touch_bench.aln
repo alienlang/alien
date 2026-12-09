@@ -174,8 +174,11 @@
 
 ;; Helper `core-c-srcs`.
 (def- core-c-srcs () -> (list str)
-  (list "ext/touch/core/am_codec.c"
+  (list "ext/touch/core/am_ambp_stream.c"
+        "ext/touch/core/am_codec.c"
         "ext/touch/core/am_layout.c"
+        "ext/touch/core/am_layout_v2.c"
+        "ext/touch/core/am_primitives.c"
         "ext/touch/core/am_reconcile.c"
         "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"

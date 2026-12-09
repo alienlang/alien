@@ -17,7 +17,7 @@
  *   RL_PACK_QKV q k v qkv B qd kv
  *
  * RT_CUDA_RL_PTX is generated from the CUDA C device source below via
- * tools/scripts/verify_ptx_repro.py --write rt_cuda_rl.
+ * tools/scripts/verify-ptx-repro.aln --write rt_cuda_rl.
  * ------------------------------------------------------------------------- */
 
 #ifdef RT_CUDA_RL_DEVICE
@@ -173,6 +173,7 @@ RL_DEV float rl_row_lse(const void *logits, u64 row_off, int V, int is_bf16, u32
     }
     rl_bar();
     float row_max = smem[0];
+    rl_bar(); /* WAR fence: all threads read smem[0] before any writes smem[warp] */
 
     float se = 0.0f;
     if (is_bf16) {
@@ -1182,6 +1183,7 @@ static const char RT_CUDA_RL_PTX[] =
     "  setp.eq.s32   %p182, %r323, 0;\n"
     "  bar.sync 0;\n"
     "  ld.shared.f32   %f34, [_ZZ14rl_logprob_fwdE4smem];\n"
+    "  bar.sync 0;\n"
     "  @%p182 bra   $L__BB0_54;\n"
     "  and.b32    %r204, %r47, 7;\n"
     "  setp.eq.s32   %p147, %r204, 0;\n"
@@ -2729,6 +2731,7 @@ static const char RT_CUDA_RL_PTX[] =
     "  setp.eq.s32   %p271, %r70, 0;\n"
     "  bar.sync 0;\n"
     "  ld.shared.f32   %f35, [_ZZ20rl_weighted_xent_bwdE4smem];\n"
+    "  bar.sync 0;\n"
     "  @%p271 bra   $L__BB1_54;\n"
     "  and.b32    %r228, %r68, 7;\n"
     "  setp.eq.s32   %p149, %r228, 0;\n"
@@ -5096,6 +5099,7 @@ static const char RT_CUDA_RL_PTX[] =
     "$L__BB2_42:\n"
     "  bar.sync 0;\n"
     "  ld.shared.f32   %f34, [_ZZ15rl_grpo_fwd_bwdE4smem];\n"
+    "  bar.sync 0;\n"
     "  @%p7 bra   $L__BB2_54;\n"
     "  and.b32    %r240, %r79, 7;\n"
     "  setp.eq.s32   %p147, %r240, 0;\n"
@@ -11782,6 +11786,11 @@ static RtRlCtx *rt_rl_ensure(RtState *st, char *code, char *err, size_t sz) {
         rt_rl_err(code, err, sz, "ERR_CAPTURE", "RL_WARMUP must run before CUDA Graph capture");
         return NULL;
     }
+    if (!st->cu.cuModuleLoadDataEx || !st->cu.cuModuleGetFunction ||
+        !st->cu.cuModuleUnload || !st->cu.cuLaunchKernel) {
+        rt_rl_err(code, err, sz, "ERR_UNSUPPORTED", "RL requires CUDA driver module/launch symbols");
+        return NULL;
+    }
     RtRlCtx *cx = (RtRlCtx *)calloc(1, sizeof(RtRlCtx));
     if (!cx) {
         rt_rl_err(code, err, sz, "ERR_OOM", "rl ctx alloc failed");
@@ -11824,7 +11833,12 @@ static bool rt_rl_parse_arg(RtState *st, const char *tok, RtRlArg *out, char *co
         memcpy(hbuf, tok, n);
         hbuf[n] = '\0';
     } else {
-        snprintf(hbuf, sizeof(hbuf), "%s", tok);
+        size_t n = strlen(tok);
+        if (n == 0 || n >= sizeof(hbuf)) {
+            rt_rl_err(code, err, sz, "ERR_PARSE", "RL bad handle token");
+            return false;
+        }
+        memcpy(hbuf, tok, n + 1);
     }
     uint64_t hid = 0;
     if (!rt_parse_u64(hbuf, &hid) || hid == 0) {
@@ -11847,6 +11861,18 @@ static bool rt_rl_parse_arg(RtState *st, const char *tok, RtRlArg *out, char *co
     out->ptr = s->dev_ptr + (CUdeviceptr)((uint64_t)off * (uint64_t)rt_dtype_size(s->dtype));
     out->present = true;
     return true;
+}
+
+/* True when the bytes a kernel touches through a (na elements) and b (nb elements) overlap, or when both tokens name
+ * the same slot. Slot identity alone is not enough: distinct handles can alias one device buffer (two DLPack
+ * wrap_cuda / from_dlpack imports of one tensor, or of overlapping views). */
+static bool rt_rl_overlap(const RtRlArg *a, int64_t na, const RtRlArg *b, int64_t nb) {
+    if (!a->present || !b->present) return false;
+    if (a->slot == b->slot) return true;
+    uint64_t ea = (uint64_t)(na > 0 ? na : 1) * (uint64_t)rt_dtype_size(a->dt);
+    uint64_t eb = (uint64_t)(nb > 0 ? nb : 1) * (uint64_t)rt_dtype_size(b->dt);
+    uint64_t pa = (uint64_t)a->ptr, pb = (uint64_t)b->ptr;
+    return pa <= pb ? (pb - pa) < ea : (pa - pb) < eb;
 }
 
 static int rt_rl_launch(RtState *st, RtRlCtx *cx, RtRlFn fn, unsigned gx, unsigned bx,
@@ -11876,12 +11902,13 @@ static int rt_rl_dispatch_logprob(RtState *st, RtRlCtx *cx, char **a, int na, ch
     if (!rt_rl_parse_arg(st, a[0], &lg, code, err, sz) || !rt_rl_parse_arg(st, a[1], &tg, code, err, sz) ||
         !rt_rl_parse_arg(st, a[2], &lp, code, err, sz)) return -1;
     if (!rt_parse_int(a[3], &N) || !rt_parse_int(a[4], &V) || !rt_parse_i64(a[5], &ign64) ||
-        N <= 0 || V <= 0 || ign64 < INT32_MIN || ign64 > INT32_MAX)
+        N <= 0 || V <= 0 || N > INT32_MAX - 65535 || V > INT32_MAX - 1024 ||
+        ign64 < INT32_MIN || ign64 > INT32_MAX)
         return rt_rl_err(code, err, sz, "ERR_PARSE", "RL_LOGPROB_FWD bad N/V/ignore");
     int64_t nv = (int64_t)N * (int64_t)V;
     if (!lg.present || !tg.present || !lp.present || (lg.dt != DT_BF16 && lg.dt != DT_F32) ||
         tg.dt != DT_I32 || lp.dt != DT_F32 || lg.rem < nv || tg.rem < N || lp.rem < N ||
-        lp.slot == lg.slot || lp.slot == tg.slot)
+        rt_rl_overlap(&lp, N, &lg, nv) || rt_rl_overlap(&lp, N, &tg, N))
         return rt_rl_err(code, err, sz, "ERR_INVALID_ARG", "RL_LOGPROB_FWD dtype/size/aliasing mismatch");
     int ign = (int)ign64, is_bf16 = lg.dt == DT_BF16 ? 1 : 0;
     CUdeviceptr p0 = lg.ptr, p1 = tg.ptr, p2 = lp.ptr;
@@ -11898,13 +11925,15 @@ static int rt_rl_dispatch_wxent(RtState *st, RtRlCtx *cx, char **a, int na, char
     if (!rt_rl_parse_arg(st, a[0], &lg, code, err, sz) || !rt_rl_parse_arg(st, a[1], &tg, code, err, sz) ||
         !rt_rl_parse_arg(st, a[2], &wt, code, err, sz) || !rt_rl_parse_arg(st, a[3], &dl, code, err, sz)) return -1;
     if (!rt_parse_int(a[4], &N) || !rt_parse_int(a[5], &V) || !rt_parse_i64(a[6], &ign64) ||
-        N <= 0 || V <= 0 || ign64 < INT32_MIN || ign64 > INT32_MAX)
+        N <= 0 || V <= 0 || N > INT32_MAX - 65535 || V > INT32_MAX - 1024 ||
+        ign64 < INT32_MIN || ign64 > INT32_MAX)
         return rt_rl_err(code, err, sz, "ERR_PARSE", "RL_WEIGHTED_XENT_BWD bad N/V/ignore");
     int64_t nv = (int64_t)N * (int64_t)V;
     if (!lg.present || !tg.present || !wt.present || !dl.present || (lg.dt != DT_BF16 && lg.dt != DT_F32) ||
         dl.dt != lg.dt || tg.dt != DT_I32 || wt.dt != DT_F32 ||
         lg.rem < nv || dl.rem < nv || tg.rem < N || wt.rem < N ||
-        (dl.slot == lg.slot && dl.ptr != lg.ptr) || dl.slot == tg.slot || dl.slot == wt.slot)
+        (dl.ptr != lg.ptr && rt_rl_overlap(&dl, nv, &lg, nv)) || rt_rl_overlap(&dl, nv, &tg, N) ||
+        rt_rl_overlap(&dl, nv, &wt, N))
         return rt_rl_err(code, err, sz, "ERR_INVALID_ARG", "RL_WEIGHTED_XENT_BWD dtype/size/aliasing mismatch");
     int ign = (int)ign64, is_bf16 = lg.dt == DT_BF16 ? 1 : 0;
     CUdeviceptr p0 = lg.ptr, p1 = tg.ptr, p2 = wt.ptr, p3 = dl.ptr;
@@ -11925,7 +11954,8 @@ static int rt_rl_dispatch_grpo(RtState *st, RtRlCtx *cx, char **a, int na, char 
         !rt_rl_parse_arg(st, a[6], &met, code, err, sz) || !rt_rl_parse_arg(st, a[7], &dl, code, err, sz)) return -1;
     if (!rt_parse_int(a[8], &N) || !rt_parse_int(a[9], &V) || !rt_parse_i64(a[10], &ign64) ||
         !rt_rl_f32(a[11], &ceps) || !rt_rl_f32(a[12], &bkl) || !rt_rl_f32(a[13], &inv_nv) ||
-        N <= 0 || V <= 0 || ceps < 0.0f || bkl < 0.0f || inv_nv < 0.0f || ign64 < INT32_MIN || ign64 > INT32_MAX)
+        N <= 0 || V <= 0 || N > INT32_MAX - 65535 || V > INT32_MAX - 1024 ||
+        ceps < 0.0f || bkl < 0.0f || inv_nv < 0.0f || ign64 < INT32_MIN || ign64 > INT32_MAX)
         return rt_rl_err(code, err, sz, "ERR_PARSE", "RL_GRPO_FWD_BWD bad scalar args");
     int64_t nv = (int64_t)N * (int64_t)V;
     if (!lg.present || !tg.present || !lpr.present || !adv.present || !met.present ||
@@ -11934,11 +11964,14 @@ static int rt_rl_dispatch_grpo(RtState *st, RtRlCtx *cx, char **a, int na, char 
         adv.rem < N || met.rem < 4 || (lpo.present && (lpo.dt != DT_F32 || lpo.rem < N)) ||
         (olp.present && (olp.dt != DT_F32 || olp.rem < N)) ||
         (dl.present && (dl.dt != lg.dt || dl.rem < nv)) ||
-        (dl.present && ((dl.slot == lg.slot && dl.ptr != lg.ptr) || dl.slot == tg.slot ||
-                        dl.slot == lpr.slot || dl.slot == adv.slot || dl.slot == met.slot ||
-                        (lpo.present && dl.slot == lpo.slot) || (olp.present && dl.slot == olp.slot))) ||
-        (olp.present && (olp.slot == lg.slot || olp.slot == tg.slot || olp.slot == met.slot)) ||
-        met.slot == lg.slot || met.slot == tg.slot || met.slot == lpr.slot || met.slot == adv.slot)
+        (dl.present && ((dl.ptr != lg.ptr && rt_rl_overlap(&dl, nv, &lg, nv)) || rt_rl_overlap(&dl, nv, &tg, N) ||
+                        rt_rl_overlap(&dl, nv, &lpr, N) || rt_rl_overlap(&dl, nv, &adv, N) ||
+                        rt_rl_overlap(&dl, nv, &met, 4) || rt_rl_overlap(&dl, nv, &lpo, N) ||
+                        rt_rl_overlap(&dl, nv, &olp, N))) ||
+        rt_rl_overlap(&olp, N, &lg, nv) || rt_rl_overlap(&olp, N, &tg, N) || rt_rl_overlap(&olp, N, &met, 4) ||
+        rt_rl_overlap(&olp, N, &lpr, N) || rt_rl_overlap(&olp, N, &adv, N) || rt_rl_overlap(&olp, N, &lpo, N) ||
+        rt_rl_overlap(&met, 4, &lg, nv) || rt_rl_overlap(&met, 4, &tg, N) || rt_rl_overlap(&met, 4, &lpr, N) ||
+        rt_rl_overlap(&met, 4, &adv, N) || rt_rl_overlap(&met, 4, &lpo, N))
         return rt_rl_err(code, err, sz, "ERR_INVALID_ARG", "RL_GRPO_FWD_BWD dtype/size/aliasing mismatch");
     int ign = (int)ign64, is_bf16 = lg.dt == DT_BF16 ? 1 : 0;
     CUdeviceptr p0 = lg.ptr, p1 = tg.ptr, p2 = lpo.present ? lpo.ptr : 0, p3 = lpr.ptr, p4 = adv.ptr;
@@ -11958,17 +11991,20 @@ static int rt_rl_dispatch_w4dec(RtState *st, RtRlCtx *cx, char **a, int na, char
         !rt_rl_parse_arg(st, a[4], &b, code, err, sz) || !rt_rl_parse_arg(st, a[5], &y, code, err, sz)) return -1;
     if (!rt_parse_int(a[6], &M) || !rt_parse_int(a[7], &N) || !rt_parse_int(a[8], &K) ||
         !rt_parse_int(a[9], &grp) || !rt_parse_int(a[10], &R) || !rt_rl_f32(a[11], &alpha) ||
-        M <= 0 || N <= 0 || K <= 0 || (K & 7) != 0 || (grp != 32 && grp != 64 && grp != 128) || (K % grp) != 0 || R < 0)
+        M <= 0 || N <= 0 || K <= 0 || (K & 7) != 0 || (grp != 32 && grp != 64 && grp != 128) ||
+        (K % grp) != 0 || R < 0 || R > INT32_MAX - 31)
         return rt_rl_err(code, err, sz, "ERR_PARSE", "RL_W4_DECODE_GEMM bad dims/group");
     int64_t ng = (int64_t)N * (int64_t)(K / grp);
     if (!x.present || !pk.present || !sc.present || !y.present || x.dt != DT_BF16 || y.dt != DT_BF16 ||
         (pk.dt != DT_I32 && pk.dt != DT_U32) || sc.dt != DT_F32 || ((uint64_t)x.ptr & 15ULL) != 0ULL ||
         x.rem < (int64_t)M * K || pk.rem < (int64_t)N * (K / 8) || sc.rem < ng || y.rem < (int64_t)M * N ||
-        y.slot == x.slot || y.slot == pk.slot || y.slot == sc.slot)
+        rt_rl_overlap(&y, (int64_t)M * N, &x, (int64_t)M * K) ||
+        rt_rl_overlap(&y, (int64_t)M * N, &pk, (int64_t)N * (K / 8)) || rt_rl_overlap(&y, (int64_t)M * N, &sc, ng))
         return rt_rl_err(code, err, sz, "ERR_INVALID_ARG", "RL_W4_DECODE_GEMM dtype/size/align/aliasing mismatch");
     if (alpha != 0.0f && R > 0) {
         if (!h.present || !b.present || h.dt != DT_F32 || b.dt != DT_BF16 ||
-            h.rem < (int64_t)M * R || b.rem < (int64_t)N * R || y.slot == h.slot || y.slot == b.slot)
+            h.rem < (int64_t)M * R || b.rem < (int64_t)N * R ||
+            rt_rl_overlap(&y, (int64_t)M * N, &h, (int64_t)M * R) || rt_rl_overlap(&y, (int64_t)M * N, &b, (int64_t)N * R))
             return rt_rl_err(code, err, sz, "ERR_INVALID_ARG", "RL_W4_DECODE_GEMM bad h/b adapter slots");
     }
     int gshift = grp == 32 ? 5 : (grp == 64 ? 6 : 7);
@@ -12010,7 +12046,7 @@ static int rt_rl_dispatch_kv_bcast(RtState *st, RtRlCtx *cx, char **a, int na, c
         __builtin_mul_overflow(pgh, (int64_t)mseq, &pghm) ||
         __builtin_mul_overflow(pghm, (int64_t)dh, &dn))
         return rt_rl_err(code, err, sz, "ERR_INVALID_ARG", "RL_KV_BROADCAST element count overflow");
-    if (!src.present || !dst.present || src.slot == dst.slot ||
+    if (!src.present || !dst.present || rt_rl_overlap(&dst, dn, &src, sn) ||
         src.dt != DT_BF16 || dst.dt != DT_BF16 || src.rem < sn || dst.rem < dn)
         return rt_rl_err(code, err, sz, "ERR_INVALID_ARG", "RL_KV_BROADCAST dtype/size/aliasing mismatch");
     bool v8 = ((dh & 7) == 0 && (((uint64_t)src.ptr & 15ULL) == 0ULL) && (((uint64_t)dst.ptr & 15ULL) == 0ULL));
@@ -12037,7 +12073,8 @@ static int rt_rl_dispatch_pack_qkv(RtState *st, RtRlCtx *cx, char **a, int na, c
         return rt_rl_err(code, err, sz, "ERR_INVALID_ARG", "RL_PACK_QKV size overflow");
     if (!q.present || !k.present || !v.present || !qkv.present ||
         q.dt != DT_BF16 || k.dt != DT_BF16 || v.dt != DT_BF16 || qkv.dt != DT_BF16 ||
-        qkv.slot == q.slot || qkv.slot == k.slot || qkv.slot == v.slot ||
+        rt_rl_overlap(&qkv, qkv_need, &q, (int64_t)B * qd) || rt_rl_overlap(&qkv, qkv_need, &k, (int64_t)B * kv) ||
+        rt_rl_overlap(&qkv, qkv_need, &v, (int64_t)B * kv) ||
         q.rem < (int64_t)B * qd || k.rem < (int64_t)B * kv || v.rem < (int64_t)B * kv ||
         qkv.rem < qkv_need)
         return rt_rl_err(code, err, sz, "ERR_INVALID_ARG", "RL_PACK_QKV dtype/size/aliasing mismatch");

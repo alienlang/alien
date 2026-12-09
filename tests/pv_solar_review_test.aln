@@ -80,6 +80,75 @@
       (f64= (f64-vec-ref rear 0) 70.0)
       (close? (f64-vec-ref rear 3) (ok (s/pv-aoi-cos 80.0 125.0 (f64-vec-ref rear 1) (f64-vec-ref rear 2))) 2e-15))))
 
+;; Builds a uniform-parameter no-shunt cell from its light current.
+(def- ns-cell ((il f64) (i0 f64) (rs f64) (a f64)) -> d/Sde
+  (ok (d/pv-sde il i0 rs (f64/ 1.0 0.0) a)))
+
+;; Exercises unequal parallel no-shunt arrays (A441, A385) and a zero-drop dark finite-shunt cell.
+(def- unequal-and-dark? ((l a/PvLimits)) -> bool
+  (let* ((a441 (ok (a/pv-array-mpp
+                     (vec (ok (a/pv-string (vec (ns-cell 8.577 1e-10 0.02 0.05) (ns-cell 1.297 1e-10 0.02 0.05))
+                                (f64-vec-make 2 1.0) l))
+                       (ok (a/pv-string (vec (ns-cell 3.064 1e-12 0.001 0.02585) (ns-cell 3.947 1e-12 0.001 0.02585))
+                             (f64-vec-make 2 1.0) l))
+                       (ok (a/pv-string (vec (ns-cell 0.862 1e-10 0.0 0.02585) (ns-cell 4.068 1e-10 0.0 0.02585)
+                                          (ns-cell 1.343 1e-10 0.0 0.02585) (ns-cell 3.712 1e-10 0.0 0.02585))
+                             (f64-vec-make 4 0.7) l))) l)))
+         (a385 (ok (a/pv-array-mpp
+                     (vec (ok (a/pv-string (vec (ns-cell 8.648 2e-9 0.02 0.03367) (ns-cell 7.633 2e-9 0.02 0.03367)
+                                             (ns-cell 1.899 2e-9 0.02 0.03367) (ns-cell 9.914 2e-9 0.02 0.03367)
+                                             (ns-cell 2.725 2e-9 0.02 0.03367) (ns-cell 7.717 2e-9 0.02 0.03367))
+                                (f64-vec-make 6 1.0) l))
+                       (ok (a/pv-string (vec (ns-cell 5.549 1e-9 0.005 0.03367) (ns-cell 7.704 1e-9 0.005 0.03367)
+                                          (ns-cell 4.467 1e-9 0.005 0.03367) (ns-cell 6.335 1e-9 0.005 0.03367))
+                             (f64-vec-make 4 1.0) l))
+                       (ok (a/pv-string (vec (ns-cell 0.761 1e-10 0.001 0.02585) (ns-cell 8.404 1e-10 0.001 0.02585)
+                                          (ns-cell 8.076 1e-10 0.001 0.02585) (ns-cell 1.464 1e-10 0.001 0.02585)
+                                          (ns-cell 1.059 1e-10 0.001 0.02585))
+                             (f64-vec-make 5 0.3) l))) l)))
+         (bright (ns-cell 6.0 1e-10 0.02 0.02585))
+         (dark (ok (d/pv-sde 0.0 1e-10 0.02 1e12 0.02585)))
+         (sd (ok (a/pv-string (vec bright dark) (f64-vec-make 2 0.0) l)))
+         (md (ok (a/pv-string-mpp sd l))))
+    (and (close? (f64-vec-ref a441 2) 6.981186185208591 1e-9) (finite-lanes? a441 0)
+         (close? (f64-vec-ref a385 2) 18.93962933945345 1e-9) (finite-lanes? a385 0)
+         (fx= (len (cdr md)) 1) (close? (f64-vec-ref (car md) 2) 2.573478083749121 1e-9)
+         (close? (f64-vec-ref (car md) 4) 5.99999998972311 1e-8)
+         (finite-lanes? (car md) 0) (finite-peaks? (cdr md)))))
+
+;; Bypassed no-shunt cells whose knee rounds to IL+I0 still keep a negative active-side slope.
+(def case6 () -> bool
+  (let* ((l (a/pv-default-limits))
+         (c9 (ns-cell 9.0 1e-10 0.005 0.02585)) (c5 (ns-cell 5.0 1e-10 0.005 0.02585))
+         (c4 (ns-cell 4.0 1e-10 0.005 0.02585)) (c2 (ns-cell 2.0 1e-10 0.005 0.02585))
+         (s4 (ok (a/pv-string (vec c5 c5 c5 c4) (f64-vec-make 4 0.7) l)))
+         (s6 (ok (a/pv-string (vec c9 c9 c9 c5 c4 c2) (f64-vec-make 6 0.7) l)))
+         (m4 (ok (a/pv-string-mpp s4 l))) (m6 (ok (a/pv-string-mpp s6 l)))
+         (arr (ok (a/pv-array-mpp (vec s4 s4) l))))
+    (and (fx= (len (cdr m4)) 2) (close? (f64-vec-ref (car m4) 2) 8.801884377190367 1e-9)
+         (fx= (len (cdr m6)) 3) (close? (f64-vec-ref (car m6) 2) 8.795711107149328 1e-9)
+         (close? (f64-vec-ref arr 2) 17.603768754380734 1e-8)
+         (finite-lanes? (car m4) 0) (finite-peaks? (cdr m4))
+         (finite-lanes? (car m6) 0) (finite-peaks? (cdr m6)) (finite-lanes? arr 0)
+         (unequal-and-dark? l))))
+
+;; Grazing Martin-Ruiz IAM: golden cosd values at huge ar, the ar=1e8 seam, and an exact 60-degree correction-term pin.
+(def case7 () -> bool
+  (let* ((a1 (bits->f64 (- (f64->bits 90.0) 1))) (a2 89.9999999999999)
+         (r1 (ok (s/pv-iam-martin-ruiz a1 1e308))) (r1m (ok (s/pv-iam-martin-ruiz a1 1.7976931348623157e308)))
+         (r1ref (ok (s/pv-iam-martin-ruiz a1 1e8)))
+         (r2 (ok (s/pv-iam-martin-ruiz a2 1.7976931348623157e308)))
+         (r2ref (ok (s/pv-iam-martin-ruiz a2 1e8)))
+         (r60 (ok (s/pv-iam-martin-ruiz 60.0 1e308))))
+    (and (f64> r1 0.0) (f64> r1m 0.0)
+         (close? (f64/ r1 2.83276944882399e-16) 1.0 1e-12)
+         (close? (f64/ r1m 2.83276944882399e-16) 1.0 1e-12)
+         (close? (f64/ r1 r1ref) 1.0 1e-7)
+         (close? (f64/ r2 1.837589179357618e-15) 1.0 1e-12)
+         (close? (f64/ r2 r2ref) 1.0 1e-7)
+         (close? r60 0.5 1e-12)
+         (close? (ok (s/pv-iam-martin-ruiz 60.0 2e8)) 0.500000000625 1e-15))))
+
 ;; Runs every review regression and provides a stable parity marker.
 (def main () -> str
   (cond ((not (case1)) (error "PV review: no-shunt string bracket"))
@@ -87,4 +156,6 @@
     ((not (case3)) (error "PV review: zero-strength second diode"))
     ((not (case4)) (error "PV review: stiff diode power"))
     ((not (case5)) (error "PV review: tracker and atan2"))
-    (t "ALL_TESTS_PASSED PV_REVIEW_OK cases=5")))
+    ((not (case6)) (error "PV review: bypassed no-shunt string/array MPP"))
+    ((not (case7)) (error "PV review: Martin-Ruiz large-ar grazing incidence"))
+    (t "ALL_TESTS_PASSED PV_REVIEW_OK cases=7")))

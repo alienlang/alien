@@ -6,8 +6,10 @@
 ;;;   3. Static anti-cheating audit on every .lean file in bench/verify/os/extract/:
 ;;;      zero sorry/sorryAx/admit/axiom/native_decide/bv_decide/unsafe/implemented_by/interpolation/guillemets,
 ;;;      strict Init + local import allowlist, zero em/en dashes, all 12 headline theorems present.
+;;;   0. AlienOSModel.lean and the 3 extract modules are read once into a private 0700 temp snapshot; the drift check,
+;;;      the static audit, the canonical scan and the Lean builds all read only that snapshot.
 ;;;   4. With `lean` (on PATH or $HOME/.elan/bin/lean): builds AlienOSModel.olean + all 3 extract modules with
-;;;      `lean -DwarningAsError=true` in an isolated temp dir, and audits `#print axioms` 1-to-1 on EVERY public
+;;;      `lean -DwarningAsError=true` in an isolated temp dir (independent modules in parallel), and audits `#print axioms` 1-to-1 on EVERY public
 ;;;      theorem confirming ONLY standard Lean axioms (`propext`, `Quot.sound`, `Classical.choice`).
 ;;;   5. Without `lean`: prints `[SKIP] os-extract-lean: lean not found` and exits 0 unless `--require-lean` is passed.
 
@@ -20,9 +22,9 @@
         (vec "S1RefinementProofs" "AlienOSExtract")
         (vec "ConcurrentSmpProofs" "AlienOS.Smp")))
 
-;; Module stems only (for file coverage checks).
+;; Module stems only (for file coverage checks; unified_x64 modules are audited by tests/run_os_unified_extract_test.aln).
 (def- extract-module-stems () -> (list str)
-  (list "ExtractedS1" "S1RefinementProofs" "ConcurrentSmpProofs"))
+  (list "ExtractedS1" "S1RefinementProofs" "ConcurrentSmpProofs" "ExtractedUnified" "UnifiedRefinementProofs"))
 
 ;; Allowed import targets inside bench/verify/os/extract/*.lean (strict Init + local modules).
 (def- allowed-imports () -> (list str)
@@ -423,9 +425,10 @@
 ;; Gate Steps: drift check, static audit, Lean 4 compilation, `#print axioms`
 ;; ---------------------------------------------------------------------------
 
-;; Verify 0-byte drift between `tests/alien_s_os_selftest.aln` and `ExtractedS1.lean`.
-(def- check-extractor-drift ((runner str)) -> bool (!io !fs-ro !exec)
-  (let* ((argv (list runner "--lib-dir" "lib" "tools/os_lean_extract.aln" "--check"))
+;; Verify 0-byte drift between `tests/alien_s_os_selftest.aln` and the `ExtractedS1.lean` snapshot in src-dir.
+(def- check-extractor-drift ((runner str) (src-dir str)) -> bool (!io !fs-ro !exec)
+  (let* ((argv (list runner "--lib-dir" "lib" "tools/os_lean_extract.aln" "--check"
+                     "--out" (sh/path-join src-dir "ExtractedS1.lean")))
          (res (sh/exec-cmd argv ""))
          (rc (at res 0))
          (out (s/trim (at res 1)))
@@ -448,26 +451,26 @@
           (progn (print "[PASS] os_lean_extract --check rejects a one-byte-mutated ExtractedS1.lean (fail-closed)") t)
           (progn (print-err "[FAIL] os_lean_extract --check accepted a mutated ExtractedS1.lean") nil))))))
 
-;; Runs the canonical run_verify.aln scanner on an import-stripped copy of every extract module.
-(def- canonical-scan-all ((runner str) (mods (list (vec any)))) -> bool (!io !fs !exec !try)
+;; Runs the canonical run_verify.aln scanner on an import-stripped copy of every extract module snapshot.
+(def- canonical-scan-all ((runner str) (src-dir str) (mods (list (vec any)))) -> bool (!io !fs !exec !try)
   (sh/with-temp-dir "os-extract-scan"
     (lambda ((tmp str))
-      (canonical-scan-loop runner tmp mods))))
+      (canonical-scan-loop runner src-dir tmp mods))))
 
 ;; Helper of canonical-scan-all.
-(def- canonical-scan-loop ((runner str) (tmp str) (mods (list (vec any)))) -> bool (!io !fs !exec !try)
+(def- canonical-scan-loop ((runner str) (src-dir str) (tmp str) (mods (list (vec any)))) -> bool (!io !fs !exec !try)
   (if (null mods)
     (progn (print "[PASS] canonical run_verify.aln --scan-lean-file on all 3 extract modules") t)
     (let* ((mod (at (car mods) 0))
            (src (cat "bench/verify/os/extract/" mod ".lean"))
-           (lines (s/split-lines (sh/read-file-or src "")))
+           (lines (s/split-lines (sh/read-file-or (sh/path-join src-dir (cat mod ".lean")) "")))
            (body (cat (string-join (drop-import-lines lines nil) "\n") "\n"))
            (f (sh/path-join tmp (cat mod ".scan.lean")))
            (res (if (sh/write-atomic f body 420)
                   (sh/exec-cmd (list runner "bench/verify/run_verify.aln" "--scan-lean-file" f) "")
                   (vec 1 "" "cannot write scan copy"))))
       (if (fx= (at res 0) 0)
-        (canonical-scan-loop runner tmp (cdr mods))
+        (canonical-scan-loop runner src-dir tmp (cdr mods))
         (progn (print-err (cat "[FAIL] canonical scan " src ": " (at res 1) (at res 2))) nil)))))
 
 ;; Source lines without their `import` lines.
@@ -498,10 +501,10 @@
       (progn (print-err "[FAIL] cannot enumerate bench/verify/os/extract/*.lean") nil)
       (all-paths-covered-p lines (extract-module-stems)))))
 
-;; Statically audit one extract Lean file; returns `#(ok qualified-pub-names priv-cnt err-msg)`.
-(def- audit-file-static ((mod str) (ns str)) -> (vec any) (!fs-ro !try)
+;; Statically audit the snapshot of one extract Lean file; returns `#(ok qualified-pub-names priv-cnt err-msg)`.
+(def- audit-file-static ((src-dir str) (mod str) (ns str)) -> (vec any) (!fs-ro !try)
   (let* ((path (cat "bench/verify/os/extract/" mod ".lean"))
-         (raw (sh/read-file-or path "")))
+         (raw (sh/read-file-or (sh/path-join src-dir (cat mod ".lean")) "")))
     (if (equal raw "")
       (vec nil nil 0 (cat "missing or empty " path))
       (let* ((dashes (count-unicode-dash raw 0 0))
@@ -531,39 +534,84 @@
               (t (vec t pubs privs "")))))))))
 
 ;; Statically audit every module in `mods`; returns `#(ok all-qualified-pubs total-privs err-msg)`.
-(def- audit-all-static ((mods (list (vec str))) (pubs (list str)) (privs i64)) -> (vec any) (!io !fs-ro !try)
+(def- audit-all-static ((src-dir str) (mods (list (vec str))) (pubs (list str)) (privs i64)) -> (vec any)
+  (!io !fs-ro !try)
   (if (null mods)
     (vec t pubs privs "")
     (let* ((entry (car mods))
            (m (at entry 0))
            (ns (at entry 1))
-           (r (audit-file-static m ns)))
+           (r (audit-file-static src-dir m ns)))
       (if (not (at r 0))
         (vec nil nil 0 (at r 3))
         (let ((mpubs (at r 1))
               (mpriv (at r 2)))
           (print (cat "[PASS] static-audit bench/verify/os/extract/" m ".lean (" (str (len mpubs))
                       " public, " (str mpriv) " private, 0 forbidden)"))
-          (audit-all-static (cdr mods) (append pubs mpubs) (fx+ privs mpriv)))))))
+          (audit-all-static src-dir (cdr mods) (append pubs mpubs) (fx+ privs mpriv)))))))
 
-;; Compile one Lean source file `src` to `<tmp-dir>/<mod>.olean` with `-DwarningAsError=true`.
-(def- build-lean-file ((lean str) (tmp-dir str) (mod str) (src str)) -> bool (!io !fs-ro !exec)
-  (let* ((olean (sh/path-join tmp-dir (cat mod ".olean")))
-         (argv (list lean "-DwarningAsError=true" "-o" olean src))
-         (res (sh/exec-env (list (cons "LEAN_PATH" tmp-dir)) argv ""))
-         (rc (at res 0))
-         (out (s/trim (at res 1)))
-         (err (s/trim (at res 2))))
-    (if (and (fx= rc 0) (equal out "") (equal err ""))
-      (progn (print (cat "[PASS] lean -DwarningAsError=true " src)) t)
-      (progn (print-err (cat "[FAIL] lean " src " (exit " (str rc) "): " out " " err)) nil))))
+;; Every module this gate compiles as #(module repo-path), in dependency order (AlienOSModel is the prerequisite).
+(def- snapshot-sources () -> (list (vec str))
+  (list (vec "AlienOSModel" "bench/verify/os/AlienOSModel.lean")
+        (vec "ExtractedS1" "bench/verify/os/extract/ExtractedS1.lean")
+        (vec "S1RefinementProofs" "bench/verify/os/extract/S1RefinementProofs.lean")
+        (vec "ConcurrentSmpProofs" "bench/verify/os/extract/ConcurrentSmpProofs.lean")))
 
-;; Build all 3 extract modules in dependency order (after AlienOSModel prerequisite).
-(def- build-all-extract ((lean str) (tmp-dir str)) -> bool (!io !fs-ro !exec)
-  (and (build-lean-file lean tmp-dir "AlienOSModel" "bench/verify/os/AlienOSModel.lean")
-       (build-lean-file lean tmp-dir "ExtractedS1" "bench/verify/os/extract/ExtractedS1.lean")
-       (build-lean-file lean tmp-dir "S1RefinementProofs" "bench/verify/os/extract/S1RefinementProofs.lean")
-       (build-lean-file lean tmp-dir "ConcurrentSmpProofs" "bench/verify/os/extract/ConcurrentSmpProofs.lean")))
+;; Copy every compiled module once into the private src-dir snapshot (0600), so the drift check, static audit, canonical
+;; scan and Lean builds all read the exact same bytes (no file-swap TOCTOU window). Returns "" or an error message.
+(def- snapshot-modules ((src-dir str) (srcs (list (vec str)))) -> str (!fs !try)
+  (if (null srcs)
+    ""
+    (let* ((m (at (car srcs) 0))
+           (path (at (car srcs) 1))
+           (raw (sh/read-file-or path "")))
+      (cond
+        ((equal raw "") (cat "missing or empty " path))
+        ((not (sh/write-atomic (sh/path-join src-dir (cat m ".lean")) raw 384)) (cat "cannot snapshot " path))
+        (t (snapshot-modules src-dir (cdr srcs)))))))
+
+;; Repo path of snapshot module mod, for reports.
+(def- repo-path-of ((mod str) (srcs (list (vec str)))) -> str
+  (cond
+    ((null srcs) mod)
+    ((equal (at (car srcs) 0) mod) (at (car srcs) 1))
+    (t (repo-path-of mod (cdr srcs)))))
+
+;; sh/run-parallel job compiling snapshot module mod to `<olean-dir>/<mod>.olean` with `-DwarningAsError=true`.
+(def- lean-build-job ((lean str) (src-dir str) (olean-dir str) (mod str)) -> any
+  (vec mod (list lean "-DwarningAsError=true" "-R" src-dir "-o" (sh/path-join olean-dir (cat mod ".olean"))
+                 (sh/path-join src-dir (cat mod ".lean")))
+       (list (cons "LEAN_PATH" olean-dir)) nil 1800))
+
+;; Index sh/run-parallel results #(id rc stdout stderr ms) by job id into acc.
+(def- index-results ((rs (list any)) (acc (map str any))) -> (map str any)
+  (if (null rs) acc (index-results (cdr rs) (put acc (at (car rs) 0) (car rs)))))
+
+;; True when every build job in mods exited 0 with no output; prints each verdict (all are checked and reported).
+(def- builds-ok-p ((m (map str any)) (mods (list str))) -> bool !io
+  (if (null mods)
+    t
+    (let* ((mod (car mods))
+           (r (if (has m mod) (get m mod) (vec mod 127 "" "did not run" 0)))
+           (out (s/trim (at r 2)))
+           (err (s/trim (at r 3)))
+           (src (repo-path-of mod (snapshot-sources)))
+           (ok (and (fx= (at r 1) 0) (equal out "") (equal err ""))))
+      (if ok
+        (print (cat "[PASS] lean -DwarningAsError=true " src " (" (str (at r 4)) " ms)"))
+        (print-err (cat "[FAIL] lean " src " (exit " (str (at r 1)) "): " out " " err)))
+      (and (builds-ok-p m (cdr mods)) ok))))
+
+;; Build all snapshot modules in two parallel waves: AlienOSModel with ExtractedS1, then S1RefinementProofs (which
+;; imports both) with the import-free ConcurrentSmpProofs.
+(def- build-all-extract ((lean str) (src-dir str) (olean-dir str)) -> bool (!io !fs-ro !exec !actors !try)
+  (let* ((bj (lambda ((mod str)) -> any (lean-build-job lean src-dir olean-dir mod)))
+         (w1 (list "AlienOSModel" "ExtractedS1"))
+         (w2 (list "S1RefinementProofs" "ConcurrentSmpProofs"))
+         (m1 (index-results (sh/run-parallel 2 (list (bj "AlienOSModel") (bj "ExtractedS1"))) (map))))
+    (and (builds-ok-p m1 w1)
+         (builds-ok-p (index-results (sh/run-parallel 2 (list (bj "S1RefinementProofs") (bj "ConcurrentSmpProofs"))) (map))
+                      w2))))
 
 ;; Run `#print axioms` on every public theorem across the extract modules and verify standard axioms only.
 (def- run-axioms-audit ((lean str) (tmp-dir str) (pubs (list str))) -> bool (!io !fs !exec !try)
@@ -584,29 +632,39 @@
                              " public theorems verified 1-to-1 (standard axioms only, 0 sorryAx)")) t)
           (progn (print-err (cat "[FAIL] #print axioms audit: rc=" (str rc) " " (at chk 2) " err=" err)) nil))))))
 
-;; Execute all Lean 4 kernel checks inside an isolated temporary directory.
-(def- run-lean-checks ((lean str) (pubs (list str))) -> i64 (!io !fs !exec !try)
-  (sh/with-temp-dir "os-extract-lean"
-    (lambda ((tmp-dir str))
-      (if (and (build-all-extract lean tmp-dir)
-               (run-axioms-audit lean tmp-dir pubs))
-        0
-        1))))
+;; Execute all Lean 4 kernel checks on the snapshot, building into the isolated olean-dir.
+(def- run-lean-checks ((lean str) (pubs (list str)) (src-dir str) (olean-dir str)) -> i64 (!io !fs !exec !actors !try)
+  (if (and (build-all-extract lean src-dir olean-dir)
+           (run-axioms-audit lean olean-dir pubs))
+    0
+    1))
 
-;; Entrypoint: runs drift check, scanner self-test, static audit, and Lean 4 + `#print axioms` verification.
-(def xa-cli-main () -> i64 (!io !fs !exec !try)
+;; Entrypoint: snapshots every compiled module into a private temp dir, then runs extract-main on it.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (sh/with-temp-dir "os-extract"
+    (lambda ((tmp str)) -> i64
+      (let ((src-dir (sh/path-join tmp "src"))
+            (olean-dir (sh/path-join tmp "olean")))
+        (if (and (sh/mkdir-p src-dir) (sh/mkdir-p olean-dir))
+          (extract-main src-dir olean-dir)
+          (progn (print-err "[FAIL] os-extract-lean: cannot create snapshot directories") 1))))))
+
+;; Runs drift check, scanner self-test, static audit, and Lean 4 + `#print axioms` verification on the snapshot.
+(def- extract-main ((src-dir str) (olean-dir str)) -> i64 (!io !fs !exec !actors !try)
   (let* ((args (cdr (sys-argv)))
          (require-lean (not (null (member "--require-lean" args))))
-         (runner (sh/abs-path "build/alien-run")))
+         (runner (sh/abs-path "build/alien-run"))
+         (snap-err (snapshot-modules src-dir (snapshot-sources))))
     (cond
       ((not (sh/exec-p runner)) (progn (print-err "[FAIL] build/alien-run not found") 1))
-      ((not (check-extractor-drift runner)) 1)
+      ((not (equal snap-err "")) (progn (print-err (cat "[FAIL] " snap-err)) 1))
+      ((not (check-extractor-drift runner src-dir)) 1)
       ((not (check-drift-rejects-mutation runner)) 1)
       ((not (run-scanner-self-tests)) 1)
       ((not (check-all-lean-covered)) 1)
-      ((not (canonical-scan-all runner (extract-lean-modules))) 1)
+      ((not (canonical-scan-all runner src-dir (extract-lean-modules))) 1)
       (t
-       (let ((st (audit-all-static (extract-lean-modules) nil 0)))
+       (let ((st (audit-all-static src-dir (extract-lean-modules) nil 0)))
          (cond
            ((not (at st 0)) (progn (print-err (cat "[FAIL] " (at st 3))) 1))
            ((not (equal (missing-required-theorem (required-headline-theorems) (at st 1)) ""))
@@ -626,7 +684,7 @@
                    (progn (print-err "[FAIL] os-extract-lean: lean not found (--require-lean)") 1)
                    (progn (print "[SKIP] os-extract-lean: lean not found") 0)))
                 (t
-                 (let ((rc (run-lean-checks lean pubs)))
+                 (let ((rc (run-lean-checks lean pubs src-dir olean-dir)))
                    (if (fx= rc 0)
                      (progn
                        (print (cat "[PASS] os-extract-lean: 3 Lean modules (" (str npub) " public / "

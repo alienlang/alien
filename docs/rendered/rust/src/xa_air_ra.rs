@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 271 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 276 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1906,10 +1906,23 @@ pub fn xa_air_ra_bridge_inst(ins: Val, vmap: Val, vrep_m: Val, target: Val) -> V
         )
     );
     let sys_p = (opstr == "l.sys");
+    let isa_p = (opstr == "l.isa");
+    let isa_kind = if al_truthy(&(isa_p)) {
+        {
+            let ka = xa_air_v_get_attr(xa_air_inst_attrs(ins), "isa");
+            if ((!ka.is_none()) && stringp(tail(ka))) {
+                tail(ka)
+            } else {
+                ""
+            }
+        }
+    } else {
+        ""
+    };
     let clobbers = (if al_truthy(&(ext_call_p)) { append(xa_air_ra_tgt_all_caller(target), xa_air_ra_tgt_root(target)) } else { (if (al_truthy(&(call_p)) ||
         al_truthy(&(arena_exit_p)) ||
         al_truthy(&(safepoint_p)) ||
-        al_truthy(&(arena_enter_p))) { xa_air_ra_tgt_all_caller(target) } else { (if al_truthy(&(in_nurs_p)) { vec!["r10", "flags"] } else { (if (al_truthy(&(x64_p)) && al_truthy(&(sys_p))) { vec!["rax", "rcx", "r11"] } else { (if al_truthy(&(sys_p)) { xa_air_ra_tgt_scratch(target) } else { (if (al_truthy(&(x64_p)) && (al_truthy(&(sdiv_p)) || al_truthy(&(mul_clob_p)))) { vec!["rax", "rdx"] } else { None }) }) }) }) }) });
+        al_truthy(&(arena_enter_p))) { xa_air_ra_tgt_all_caller(target) } else { (if al_truthy(&(in_nurs_p)) { vec!["r10", "flags"] } else { (if (al_truthy(&(x64_p)) && al_truthy(&(isa_p))) { vec!["rax", "rcx", "rdx", "flags"] } else { (if (al_truthy(&(isa_p)) && ((isa_kind == "a64-hvc0") || (isa_kind == "a64-smc0"))) { cons("flags", xa_air_ra_tgt_all_caller(target)) } else { (if (al_truthy(&(isa_p)) && ((isa_kind == "a64-rndr") || (isa_kind == "a64-rndrrs"))) { cons("flags", xa_air_ra_tgt_scratch(target)) } else { (if al_truthy(&(isa_p)) { xa_air_ra_tgt_scratch(target) } else { (if (al_truthy(&(x64_p)) && al_truthy(&(sys_p))) { vec!["rax", "rcx", "r11"] } else { (if al_truthy(&(sys_p)) { xa_air_ra_tgt_scratch(target) } else { (if (al_truthy(&(x64_p)) && (al_truthy(&(sdiv_p)) || al_truthy(&(mul_clob_p)))) { vec!["rax", "rdx"] } else { None }) }) }) }) }) }) }) }) }) });
     let uses = xa_air_ra_bridge_build_uses_raw(raw_args, 0, vmap, vrep_m, opstr, target, call_p, clo_call_p, x64_p, 0, 0, None);
     let tied0_ok = if al_truthy(&(x64_p)) {
         if al_truthy(&(xa_air_ra_bridge_is_x64_2addr_p(opstr))) {
@@ -2358,22 +2371,21 @@ pub fn xa_air_ra_bset_del(bs: Val, b: Val) -> Val {
     }
 }
 
-/// Returns the DFS-path successor of loop header `hd` on the explicit stack (frames top first): the block of the
-/// frame directly above hd's frame, i.e. the successor of hd whose subtree just closed a back edge to hd.
-pub fn xa_air_ra_rpo_path_child(frames: Val, hd: Val) -> Val {
+/// Returns the DFS stack depth (frames at/below `hd`, higher = deeper inner loop) of loop header `hd`, or 0 if absent.
+/// Higher depth identifies an inner loop header so inner-loop bodies stay contiguous in RPO layout.
+// local
+fn xa_air_ra_rpo_hd_depth(frames: Val, hd: Val) -> Val {
     if frames.is_none() {
-        None
+        0
     } else if (head(head(frames)) == hd) {
-        hd
-    } else if (pairp(tail(frames)) && (head(head(tail(frames))) == hd)) {
-        head(head(frames))
+        xa_list_len(frames)
     } else {
-        xa_air_ra_rpo_path_child(tail(frames), hd)
+        xa_air_ra_rpo_hd_depth(tail(frames), hd)
     }
 }
 
-/// Finds loop headers by an explicit-stack DFS from entry: a successor still on the stack closes a back edge, and the
-/// header's successor on the current DFS path is recorded as inside the loop (`heads`: header -> in-loop successors).
+/// Finds loop headers and in-loop path edges by an explicit-stack DFS from entry, recording each edge's innermost
+/// enclosing header depth in `heads` (`parent -> ((child . depth) ...)`).
 pub fn xa_air_ra_rpo_heads_loop(stk: Val, blks: Val, nblks: Val, vis: Val, onstk: Val, heads: Val) -> Val {
     if stk.is_none() {
         heads
@@ -2390,9 +2402,9 @@ pub fn xa_air_ra_rpo_heads_loop(stk: Val, blks: Val, nblks: Val, vis: Val, onstk
             if ((s < 0) || (s >= nblks)) {
                 xa_air_ra_rpo_heads_loop(nstk, blks, nblks, vis, onstk, heads)
             } else if al_truthy(&(xa_air_ra_bset_has(onstk, s))) {
-                let child = xa_air_ra_rpo_path_child(nstk, s);
-                let cur = heads.get(s);
-                xa_air_ra_rpo_heads_loop(nstk, blks, nblks, vis, onstk, map_put(heads, s, (if child.is_none() { cur } else { cons(child, cur) })))
+                let d = xa_air_ra_rpo_hd_depth(nstk, s);
+                let nh = xa_air_ra_rpo_mark_path(nstk, s, d, heads);
+                xa_air_ra_rpo_heads_loop(nstk, blks, nblks, vis, onstk, nh)
             } else if al_truthy(&(xa_air_ra_bset_has(vis, s))) {
                 xa_air_ra_rpo_heads_loop(nstk, blks, nblks, vis, onstk, heads)
             } else {
@@ -2402,40 +2414,48 @@ pub fn xa_air_ra_rpo_heads_loop(stk: Val, blks: Val, nblks: Val, vis: Val, onstk
     }
 }
 
-/// Membership test of a block id in a small id list.
-pub fn xa_air_ra_rpo_mem_p(x: Val, xs: Val) -> Val {
-    if xs.is_none() {
-        None
-    } else if (head(xs) == x) {
-        true
+/// Recorded innermost loop depth for edge `(* -> s)` in alist `al`, or 0 when outside all loops.
+// local
+fn xa_air_ra_rpo_edge_depth(s: Val, al: Val) -> Val {
+    if al.is_none() {
+        0
+    } else if (head(head(al)) == s) {
+        tail(head(al))
     } else {
-        xa_air_ra_rpo_mem_p(x, tail(xs))
+        xa_air_ra_rpo_edge_depth(s, tail(al))
     }
 }
 
-/// Splits a loop header's successors into those outside the loop and the in-loop ones (recorded DFS path children).
-pub fn xa_air_ra_rpo_loop_split(succs: Val, inl: Val, out_acc: Val, in_acc: Val) -> Val {
+/// Splits successors into `(cold-list . hot-list)` preserving original order in each partition.
+// local
+fn xa_air_ra_rpo_part_cold(succs: Val, cold_v: Val, cold_acc: Val, hot_acc: Val) -> Val {
     if succs.is_none() {
-        xa_append_fast(reverse(out_acc), reverse(in_acc))
+        cons(reverse(cold_acc), reverse(hot_acc))
     } else {
         let s = head(succs);
-        if al_truthy(&(xa_air_ra_rpo_mem_p(s, inl))) {
-            xa_air_ra_rpo_loop_split(tail(succs), inl, out_acc, cons(s, in_acc))
+        if ((s >= 0) && (s < cold_v.len()) && al_truthy(&(al_vec_ref(cold_v, s)))) {
+            xa_air_ra_rpo_part_cold(tail(succs), cold_v, cons(s, cold_acc), hot_acc)
         } else {
-            xa_air_ra_rpo_loop_split(tail(succs), inl, cons(s, out_acc), in_acc)
+            xa_air_ra_rpo_part_cold(tail(succs), cold_v, cold_acc, cons(s, hot_acc))
         }
     }
 }
 
-/// DFS successor order of block `bid`: cold successors first, then hot ones; at a loop header the successors leaving
-/// the loop precede those inside it, so reverse postorder lays the loop body out right after its header (intervals of
-/// loop-carried values then cover only the loop, not the code after it).
+/// DFS successor order of block `bid`: cold successors first, then hot ones ordered by ascending innermost loop depth
+/// so reverse postorder keeps inner loop bodies contiguous right after their header and before exit/outer-loop paths.
 pub fn xa_air_ra_rpo_order_succs(bid: Val, blks: Val, cold_v: Val, heads: Val, nblks: Val) -> Val {
-    let ss = xa_air_ra_rpo_split_succs((al_vec_ref(blks, bid))[5], cold_v, None, None);
-    if (pairp(ss) && pairp(tail(ss)) && heads.contains_key(bid)) {
-        xa_air_ra_rpo_loop_split(ss, heads.get(bid), None, None)
+    let part = xa_air_ra_rpo_part_cold((al_vec_ref(blks, bid))[5], cold_v, None, None);
+    let cold = head(part);
+    let hot = tail(part);
+    let hot1 = if (pairp(hot) && pairp(tail(hot)) && heads.contains_key(bid)) {
+        xa_air_ra_rpo_sort_hot(hot, heads.get(bid), None)
     } else {
-        ss
+        hot
+    };
+    if cold.is_none() {
+        hot1
+    } else {
+        xa_append_fast(cold, hot1)
     }
 }
 
@@ -2512,9 +2532,9 @@ fn xa_air_ra_rpo_heads_loop_u(stk: Val, blks: Val, nblks: Val, vis: Vec<i64>, on
             if ((s < 0) || (s >= nblks)) {
                 xa_air_ra_rpo_heads_loop_u(nstk, blks, nblks, vis, onstk, heads)
             } else if (!((al_vec_ref(onstk, (s >> 5)) & al_wrap((1 << ((s & 31) & 63)))) == 0)) {
-                let child = xa_air_ra_rpo_path_child(nstk, s);
-                let cur = heads.get(s);
-                xa_air_ra_rpo_heads_loop_u(nstk, blks, nblks, vis, onstk, map_put(heads, s, (if child.is_none() { cur } else { cons(child, cur) })))
+                let d = xa_air_ra_rpo_hd_depth(nstk, s);
+                let nh = xa_air_ra_rpo_mark_path(nstk, s, d, heads);
+                xa_air_ra_rpo_heads_loop_u(nstk, blks, nblks, vis, onstk, nh)
             } else if (!((al_vec_ref(vis, (s >> 5)) & al_wrap((1 << ((s & 31) & 63)))) == 0)) {
                 xa_air_ra_rpo_heads_loop_u(nstk, blks, nblks, vis, onstk, heads)
             } else {
@@ -3017,14 +3037,23 @@ pub fn xa_air_ra_xc_mark(blocks: Val, i: Val, n: Val, mk: Val, acc: Val) -> Val 
     }
 }
 
-/// `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on x86-64 targets that pin `r12`, or
-/// `air-fn` itself when there are none, they hold more than two calls, or it has a handler, catch or arena region.
+/// True for the targets whose cold-block calls become cold safepoints: x86-64 when `r12` is pinned (the no-heap-regs twin
+/// descriptors unpin it) and AArch64, whose no-heap-regs exclusion is per call (xa-be-a64-mir-cold-call).
+pub fn xa_air_ra_tgt_cold_calls_p(target: Val) -> Val {
+    let nm = xa_air_ra_tgt_name(target);
+    al_or(
+        (if (nm == "x86-64") { xa_air_ra_tgt_is_pinned_p(target, "r12") } else { None }),
+        || (nm == "aarch64")
+    )
+}
+
+/// `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
+/// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+/// handler, catch or arena region.
 pub fn xa_air_ra_xc_mark_exit_calls(air_fn: Val, target: Val) -> Val {
     let blocks = xa_air_fn_blocks(air_fn);
     let n = (if vecp(blocks) { blocks.len() } else { 0 });
-    if ((n < 2) ||
-        (!(xa_air_ra_tgt_name(target) == "x86-64")) ||
-        (!(al_truthy(&(xa_air_ra_tgt_is_pinned_p(target, "r12")))))) {
+    if ((n < 2) || (!al_truthy(&(xa_air_ra_tgt_cold_calls_p(target))))) {
         air_fn
     } else {
         let bi = xa_air_ra_xc_blocks(blocks, 0, n, xa_air_ra_bridge_blk_map_loop(blocks, 0, n, HashMap::new()), None, None, None);
@@ -3998,5 +4027,54 @@ pub fn xa_air_ra_loop_stats_forms(forms: Val, tx: Val, ta: Val, acc: Val) -> Val
 pub fn xa_air_ra_loop_stats(forms: Val) -> Val {
     let fs = (if (pairp(forms) && pairp(head(forms)) && (xa_air_ident_str(head(head(forms))) == "air-module")) { tail(head(forms)) } else { (if pairp(forms) { forms } else { None }) });
     xa_air_ra_loop_stats_forms(fs, xa_air_ra_target_x64(), xa_air_ra_target_a64(), None)
+}
+
+/// Updates `(child . depth)` in alist `al` to keep the maximum enclosing loop depth for `child`.
+// local
+fn xa_air_ra_rpo_alist_max(al: Val, child: Val, depth: Val, acc: Val) -> Val {
+    if al.is_none() {
+        cons(cons(child, depth), acc)
+    } else if (head(head(al)) == child) {
+        let nd = (if (depth > tail(head(al))) { depth } else { tail(head(al)) });
+        xa_rev_prepend(acc, cons(cons(child, nd), tail(al)))
+    } else {
+        xa_air_ra_rpo_alist_max(tail(al), child, depth, cons(head(al), acc))
+    }
+}
+
+/// Marks every `(parent -> child)` DFS-path edge from backedge source down to loop header `hd` with `hd`'s depth.
+// local
+fn xa_air_ra_rpo_mark_path(frames: Val, hd: Val, depth: Val, heads: Val) -> Val {
+    if (frames.is_none() || (depth <= 0) || (head(head(frames)) == hd) || tail(frames).is_none()) {
+        heads
+    } else {
+        let child = head(head(frames));
+        let parent = head(head(tail(frames)));
+        let cur = heads.get(parent);
+        xa_air_ra_rpo_mark_path(tail(frames), hd, depth, map_put(heads, parent, xa_air_ra_rpo_alist_max(cur, child, depth, None)))
+    }
+}
+
+/// Inserts successor `s` (of loop depth `ds`) into `acc` sorted stably by ascending loop depth.
+// local
+fn xa_air_ra_rpo_ins_depth(s: Val, ds: Val, al: Val, xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(cons(s, acc))
+    } else if (ds < xa_air_ra_rpo_edge_depth(head(xs), al)) {
+        xa_rev_prepend(acc, cons(s, xs))
+    } else {
+        xa_air_ra_rpo_ins_depth(s, ds, al, tail(xs), cons(head(xs), acc))
+    }
+}
+
+/// Sorts hot successors stably by ascending innermost loop depth (outer/exit first in DFS -> inner body first in RPO).
+// local
+fn xa_air_ra_rpo_sort_hot(ss: Val, al: Val, acc: Val) -> Val {
+    if ss.is_none() {
+        acc
+    } else {
+        let s = head(ss);
+        xa_air_ra_rpo_sort_hot(tail(ss), al, xa_air_ra_rpo_ins_depth(s, xa_air_ra_rpo_edge_depth(s, al), al, acc, None))
+    }
 }
 

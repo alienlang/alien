@@ -26,6 +26,30 @@ extern "C" {
 #define AM_BC_ENTRY_ABSENT      0xFFFFU
 #define AM_BC_SHA256_BYTES      32U
 
+/* ========================================================================= */
+/* AMDP v1 Delta Bytecode Patch (dev-only, Wave 10 Track B)                  */
+/*                                                                           */
+/* Exact little-endian wire format (matches lib/touch/inc_compile.aln):      */
+/*   [0..3]   magic:u32 = 0x50444D41 ("AMDP")                                */
+/*   [4..5]   version:u16 = 1                                                */
+/*   [6..7]   flags:u16   = 0                                                */
+/*   [8..39]  base_sha256[32]                                                */
+/*   [40..71] target_sha256[32]                                              */
+/*   [72..75] new_const_count:u32                                            */
+/*   [76..79] new_str_count:u32                                              */
+/*   [80..81] patched_fn_count:u16                                           */
+/*   [82..83] reserved:u16 = 0                                               */
+/*   body:                                                                   */
+/*     new_const_count * 12 bytes (AMBC const entries)                       */
+/*     new_str_count records of (len:u32, utf8[len])                         */
+/*     patched_fn_count records of (fn_idx:u16, arity:u16, locals:u16,       */
+/*                                  reserved:u16=0, word_count:u32,          */
+/*                                  words[word_count*4])                     */
+/* ========================================================================= */
+#define AM_AMDP_MAGIC           0x50444D41U
+#define AM_AMDP_VERSION         1U
+#define AM_AMDP_HDR_SIZE        84U
+
 typedef struct {
     uint32_t magic;            /* 0..3:   "AMBC" */
     uint16_t version;          /* 4..5:   1 */

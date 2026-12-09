@@ -1,0 +1,780 @@
+;;; lib/ml/cuda_split_cat_fused.aln -- Fused multi-tensor split_with_sizes and chunk_cat PTX kernels.
+;;;
+;;; 100% pure (--caps none, 0 !dyn). Emits verified Alien-S-GPU kernels for:
+;;;   * fused-split-{2,4,8} and general fused-split-n (1..16 outputs) plus table-driven fused-split-table:
+;;;     reads [B, total_C] once and writes all outputs in a single launch.
+;;;   * fused-cat-{2,4,8} and general fused-cat-n (1..16 inputs) plus table-driven fused-cat-table:
+;;;     reads all inputs and writes contiguous [B, total_C] in a single launch.
+;;; Aligned segments (f32 width % 2 == 0, bf16/f16 width % 4 == 0) use coalesced dual-u64 transactions
+;;; (16 bytes/thread). Arbitrary odd 16-bit widths use output-word-owned u32 stores with race-free
+;;; masked-u32 read-modify-write on the final odd element so adjacent canary sentinels are never clobbered.
+
+(module ml.cuda_split_cat_fused
+  (import ml.gpu_fe :as fe)
+  (import ml.gpu_verify :as gv)
+  (export assert-dt! split-cat-dt-p split-cat-half-p split-cat-u64-aligned-p
+          split-cat-u64-div split-cat-kernel-verified
+          fused-split-u64-ast fused-split-ast fused-split-2-ast fused-split-4-ast fused-split-8-ast
+          fused-split-table-u64-ast fused-split-table-ast
+          fused-cat-u64-ast fused-cat-ast fused-cat-2-ast fused-cat-4-ast fused-cat-8-ast
+          fused-cat-table-u64-ast fused-cat-table-ast
+          split-cat-u64-grid split-cat-elem-grid split-cat-half-grid split-cat-half-words
+          split-cat-build-table-meta split-ref cat-ref)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Dtype validation and alignment predicates
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff dt is one of the supported floating-point dtypes (f32, bf16, f16).
+  (def split-cat-dt-p ((dt any)) -> bool
+    (and (symbolp dt) (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16))))
+
+  ;; Fail-closed dtype guard invoked by every kernel builder.
+  (def assert-dt! ((dt any) (who str)) -> sym
+    (if (split-cat-dt-p dt)
+      dt
+      (error (cat who ": unsupported dtype " (format-sexp dt) " (expected f32, bf16, or f16)"))))
+
+  ;; True iff dt is a 16-bit floating-point dtype (bf16 or f16).
+  (def split-cat-half-p ((dt sym)) -> bool
+    (or (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; Number of elements packed into one u64 word (2 for f32, 4 for bf16/f16).
+  (def split-cat-u64-div ((dt sym)) -> i64
+    (let ((d (assert-dt! dt "split-cat-u64-div")))
+      (if (eq d 'f32) 2 4)))
+
+  ;; True iff every chunk width in dims is positive and divisible by the u64 packing factor.
+  (def- all-div-p ((dims (list i64)) (dv i64)) -> bool
+    (cond
+      ((null dims) t)
+      ((or (fx<= (car dims) 0) (not (fx= (fxmod (car dims) dv) 0))) nil)
+      (t (all-div-p (cdr dims) dv))))
+
+  ;; True iff a non-empty list of chunk widths qualifies for the coalesced dual-u64 fast path.
+  (def split-cat-u64-aligned-p ((dt sym) (dims (list i64))) -> bool
+    (let ((dv (split-cat-u64-div dt)))
+      (and (not (null dims)) (all-div-p dims dv))))
+
+  ;; Parses and verifies a generated kernel AST with ml.gpu_fe and ml.gpu_verify.
+  (def split-cat-kernel-verified ((ast any)) -> (pair sym any)
+    (let ((pr (fe/parse-kernel ast)))
+      (if (eq (car pr) 'err) pr (gv/verify-kernel (cdr pr)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; AST construction helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Interns an indexed symbol like out0, in3, d2, or off5.
+  (def- nm ((pfx str) (i i64)) -> sym
+    (sym (cat pfx (str i))))
+
+  ;; Validates chunk count k in [1, 16].
+  (def- assert-k! ((k i64) (who str)) -> i64
+    (if (and (fx>= k 1) (fx<= k 16))
+      k
+      (error (cat who ": chunk count k must be in 1..16, got " (str k)))))
+
+  ;; Builds k slice parameters named pfx0..pfx(k-1) with element type ety and optional mutability.
+  (def- slice-params ((pfx str) (ety sym) (mut-p bool) (i i64) (k i64)) -> (list any)
+    (if (fx>= i k)
+      nil
+      (cons (list (nm pfx i) (if mut-p (list 'slice ety 'global 'mut) (list 'slice ety 'global)))
+            (slice-params pfx ety mut-p (fx+ i 1) k))))
+
+  ;; Builds k i64 scalar width parameters d0..d(k-1).
+  (def- dim-params ((i i64) (k i64)) -> (list any)
+    (if (fx>= i k)
+      nil
+      (cons (list (nm "d" i) 'i64) (dim-params (fx+ i 1) k))))
+
+  ;; Builds let* bindings for prefix offsets off0 = 0, off_i = off_{i-1} + d_{i-1}.
+  (def- off-binds ((i i64) (k i64)) -> (list any)
+    (cond
+      ((fx>= i k) nil)
+      ((fx= i 0) (cons '(off0 i64 0) (off-binds 1 k)))
+      (t (cons (list (nm "off" i) 'i64 (list '+ (nm "off" (fx- i 1)) (nm "d" (fx- i 1))))
+               (off-binds (fx+ i 1) k)))))
+
+  ;; Loads a single 16-bit element at flat index idx from a u32-viewed slice into the low 16 bits of a u32.
+  (def- load-half16 ((buf sym) (idx any)) -> any
+    `(bit-and (shr (at ,buf (shr ,idx 1)) (cast u32 (shl (bit-and ,idx 1) 4))) (cast u32 65535)))
+
+  ;; Emits a race-free masked-u32 read-modify-write storing low 16 bits lo16 at word idx while preserving high 16 bits.
+  (def- store-half16-tail ((buf sym) (widx any) (lo16 any)) -> any
+    `(let ((old u32 (at ,buf ,widx)))
+       (put! ,buf ,widx (bit-or (bit-and old (shl (cast u32 65535) (cast u32 16))) ,lo16))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Dispatch chains for fixed-K split and cat
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits nested if chain storing val into chunk j's slice at row * d_j + (col - off_j).
+  (def- split-store-chain ((i i64) (k i64) (col sym) (val sym)) -> any
+    (let ((st `(put! ,(nm "out" i) (+ (* row ,(nm "d" i)) (- ,col ,(nm "off" i))) ,val)))
+      (if (fx= i (fx- k 1))
+        st
+        `(if (< ,col ,(nm "off" (fx+ i 1))) ,st ,(split-store-chain (fx+ i 1) k col val)))))
+
+  ;; Emits nested if expression loading from chunk j's slice at row * d_j + (col - off_j).
+  (def- cat-load-chain ((i i64) (k i64) (col sym)) -> any
+    (let ((ld `(at ,(nm "in" i) (+ (* row ,(nm "d" i)) (- ,col ,(nm "off" i))))))
+      (if (fx= i (fx- k 1))
+        ld
+        `(if (< ,col ,(nm "off" (fx+ i 1))) ,ld ,(cat-load-chain (fx+ i 1) k col)))))
+
+  ;; Emits nested if expression loading one 16-bit half for (row, col) from chunk j's u32-viewed slice.
+  (def- cat-load-half-chain ((i i64) (k i64) (row sym) (col sym)) -> any
+    (let ((ld (load-half16 (nm "in" i) `(+ (* ,row ,(nm "d" i)) (- ,col ,(nm "off" i))))))
+      (if (fx= i (fx- k 1))
+        ld
+        `(if (< ,col ,(nm "off" (fx+ i 1))) ,ld ,(cat-load-half-chain (fx+ i 1) k row col)))))
+
+  ;; Selects owning chunk index _ci, local word _rem, column offset _off, width _cd, and chunk numel _cn.
+  (def- split-half-select ((i i64) (k i64)) -> any
+    (let ((di (nm "d" i)))
+      (if (fx= i (fx- k 1))
+        `(progn (set! _ci ,(fx- k 1)) (set! _cd ,di) (set! _cn (* rows ,di)))
+        `(let* ((_ni i64 (* rows ,di))
+                (_nwi i64 (shr (+ _ni 1) 1)))
+           (if (< _rem _nwi)
+             (progn (set! _ci ,i) (set! _cd ,di) (set! _cn _ni))
+             (progn
+               (set! _rem (- _rem _nwi))
+               (set! _off (+ _off ,di))
+               ,(split-half-select (fx+ i 1) k)))))))
+
+  ;; Dispatches a full u32 word store (or masked-u32 tail store when full-p is nil) to chunk _ci.
+  (def- split-half-store-chain ((i i64) (k i64) (full-p bool)) -> any
+    (let* ((oi (nm "out" i))
+           (st (if full-p
+                 `(put! ,oi _rem _word)
+                 (store-half16-tail oi '_rem 'lo16))))
+      (if (fx= i (fx- k 1))
+        st
+        `(if (= _ci ,i) ,st ,(split-half-store-chain (fx+ i 1) k full-p)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fixed-K Fused split_with_sizes kernels (k = 2, 4, 8, or any 1..16)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns the capacity expression (in elements when sh=0, or u64 words when sh>0) of slice sym.
+  (def- buf-cap-expr ((s sym) (sh i64)) -> any
+    (if (fx= sh 0) `(len ,s) `(shr (len ,s) ,sh)))
+
+  ;; Builds flat branch-free statements checking per-chunk bounds (0 <= d_i <= tot, rows * d_i <= cap_i) and accumulating dsum.
+  ;; Unsigned range check (<= (cast u64 d_i) utot) checks both d_i >= 0 and d_i <= tot in one op; with rows, tot <= 2^31-1,
+  ;; rows * d_i < 2^62 and sum(d_i) <= 16 * tot < 2^35 cannot overflow i64, with zero divisions and zero nested CFG blocks.
+  (def- chunk-guard-stmts ((pfx str) (sh i64) (i i64) (k i64)) -> (list any)
+    (if (fx>= i k)
+      nil
+      (let ((di (nm "d" i))
+            (cap (buf-cap-expr (nm pfx i) sh)))
+        (cons `(set! _gbad (bit-or _gbad (if (<= (cast u64 ,di) _utot) 0 1)))
+              (cons `(set! _gbad (bit-or _gbad (if (<= (* rows ,di) ,cap) 0 1)))
+                    (cons `(set! _dsum (+ _dsum ,di))
+                          (chunk-guard-stmts pfx sh (fx+ i 1) k)))))))
+
+  ;; Wraps body in a flat single-branch division-free entry guard for fixed-K split/cat kernels.
+  ;; Evaluates all slice-length checks before binding off_i / coordinates so len params die before body registers go live.
+  (def- wrap-fixed-guard ((main-buf sym) (chunk-pfx str) (tot-sym sym) (sh i64) (k i64) (body any)) -> any
+    `(let ((_gbad i32 0)
+           (_dsum i64 0)
+           (_utot u64 (cast u64 ,tot-sym)))
+       (set! _gbad (bit-or _gbad (if (<= (cast u64 (- rows 1)) (cast u64 2147483646)) 0 1)))
+       (set! _gbad (bit-or _gbad (if (<= (cast u64 (- ,tot-sym 1)) (cast u64 2147483646)) 0 1)))
+       (set! _gbad (bit-or _gbad (if (<= (* rows ,tot-sym) ,(buf-cap-expr main-buf sh)) 0 1)))
+       ,@(chunk-guard-stmts chunk-pfx sh 0 k)
+       (set! _gbad (bit-or _gbad (if (= _dsum ,tot-sym) 0 1)))
+       (if (= _gbad 0)
+         ,body)))
+
+  ;; Coalesced dual-u64 fused split kernel for aligned f32 (d_i % 2 == 0) or bf16/f16 (d_i % 4 == 0).
+  ;; Launches with block=(256,1,1), grid=(ceil(total_w / 512), min(rows, 65535), 1); dims are in u64 words.
+  ;; Guards slice lengths and exact width sums (division-free) so unchecked CUDA-Graph launches never access OOB.
+  (def fused-split-u64-ast ((dt sym) (k i64)) -> any
+    (let* ((d (assert-dt! dt "fused-split-u64-ast"))
+           (kk (assert-k! k "fused-split-u64-ast"))
+           (sh (if (eq d 'f32) 1 2))
+           (kname (sym (cat "alien_fused_split_" (str kk) "_u64_" (str d))))
+           (params (append (list '(src (slice u64 global)))
+                           (slice-params "out" 'u64 t 0 kk)
+                           (list '(rows i64) '(total_w i64))
+                           (dim-params 0 kk))))
+      `(def-kernel ,kname ,params
+         (:block (256 1 1))
+         ,(wrap-fixed-guard 'src "out" 'total_w sh kk
+            `(let* ,(append (off-binds 0 kk)
+                            '((c0 i64 (+ (* (cast i64 (bid-x)) 512) (cast i64 (tid-x))))
+                              (c1 i64 (+ c0 256))
+                              (row i64 (cast i64 (bid-y)))
+                              (rstep i64 (cast i64 (gdim-y)))))
+               (while (< row rows)
+                 (let ((rbase i64 (* row total_w)))
+                   (if (< c0 total_w)
+                     (let ((v0 u64 (at src (+ rbase c0))))
+                       (if (< c1 total_w)
+                         (let ((v1 u64 (at src (+ rbase c1))))
+                           ,(split-store-chain 0 kk 'c0 'v0)
+                           ,(split-store-chain 0 kk 'c1 'v1))
+                         ,(split-store-chain 0 kk 'c0 'v0))))
+                   (set! row (+ row rstep)))))))))
+
+  ;; General f32 fused split kernel supporting arbitrary odd or even chunk widths.
+  (def- fused-split-f32-ast ((k i64)) -> any
+    (let* ((kname (sym (cat "alien_fused_split_" (str k) "_f32")))
+           (params (append (list '(src (slice f32 global)))
+                           (slice-params "out" 'f32 t 0 k)
+                           (list '(rows i64) '(total_c i64))
+                           (dim-params 0 k))))
+      `(def-kernel ,kname ,params
+         (:block (256 1 1))
+         ,(wrap-fixed-guard 'src "out" 'total_c 0 k
+            `(let* ,(append (off-binds 0 k)
+                            '((c0 i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x))))
+                              (row i64 (cast i64 (bid-y)))
+                              (rstep i64 (cast i64 (gdim-y)))))
+               (if (< c0 total_c)
+                 (while (< row rows)
+                   (let ((v0 f32 (at src (+ (* row total_c) c0))))
+                     ,(split-store-chain 0 k 'c0 'v0)
+                     (set! row (+ row rstep))))))))))
+
+  ;; Builds flat branch-free guard statements for 16-bit odd split, also accumulating total output words _tpw.
+  (def- split-half-guard-stmts ((i i64) (k i64)) -> (list any)
+    (if (fx>= i k)
+      nil
+      (let ((di (nm "d" i))
+            (oi (nm "out" i)))
+        (cons `(let ((_ni i64 (* rows ,di)))
+                 (set! _gbad (bit-or _gbad (if (<= (cast u64 ,di) _utot) 0 1)))
+                 (set! _gbad (bit-or _gbad (if (<= _ni (len ,oi)) 0 1)))
+                 (set! _dsum (+ _dsum ,di))
+                 (set! _tpw (+ _tpw (shr (+ _ni 1) 1))))
+              (split-half-guard-stmts (fx+ i 1) k)))))
+
+  ;; General 16-bit (bf16/f16) fused split kernel for arbitrary odd widths; race-free output-word-owned u32.
+  (def- fused-split-half-ast ((dt sym) (k i64)) -> any
+    (let* ((kname (sym (cat "alien_fused_split_" (str k) "_" (str dt))))
+           (params (append (list '(src (slice u32 global)))
+                           (slice-params "out" 'u32 t 0 k)
+                           (list '(rows i64) '(total_c i64))
+                           (dim-params 0 k))))
+      `(def-kernel ,kname ,params
+         (:block (256 1 1))
+         (let ((_gbad i32 0)
+               (_dsum i64 0)
+               (_tpw i64 0)
+               (_utot u64 (cast u64 total_c)))
+           (set! _gbad (bit-or _gbad (if (<= (cast u64 (- rows 1)) (cast u64 2147483646)) 0 1)))
+           (set! _gbad (bit-or _gbad (if (<= (cast u64 (- total_c 1)) (cast u64 2147483646)) 0 1)))
+           (set! _gbad (bit-or _gbad (if (<= (* rows total_c) (len src)) 0 1)))
+           ,@(split-half-guard-stmts 0 k)
+           (set! _gbad (bit-or _gbad (if (= _dsum total_c) 0 1)))
+           (if (= _gbad 0)
+             (let ((w i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x))))
+                   (wstep i64 (* (cast i64 (gdim-x)) 256)))
+               (while (< w _tpw)
+                 (let ((_rem i64 w)
+                       (_off i64 0)
+                       (_ci i32 0)
+                       (_cd i64 1)
+                       (_cn i64 0))
+                   ,(split-half-select 0 k)
+                   (let* ((e0 i64 (shl _rem 1))
+                          (r0 i64 (/ e0 _cd))
+                          (c0 i64 (- e0 (* r0 _cd)))
+                          (lo16 u32 ,(load-half16 'src `(+ (* r0 total_c) (+ _off c0)))))
+                     (if (< (+ e0 1) _cn)
+                       (let* ((c1raw i64 (+ c0 1))
+                              (wrap bool (= c1raw _cd))
+                              (r1 i64 (if wrap (+ r0 1) r0))
+                              (c1 i64 (if wrap 0 c1raw))
+                              (hi16 u32 ,(load-half16 'src `(+ (* r1 total_c) (+ _off c1))))
+                              (_word u32 (bit-or lo16 (shl hi16 (cast u32 16)))))
+                         ,(split-half-store-chain 0 k t))
+                       ,(split-half-store-chain 0 k nil))))
+                 (set! w (+ w wstep)))))))))
+
+  ;; General fused split kernel for any dt (f32, bf16, f16) and k in 1..16 (handles arbitrary odd widths).
+  (def fused-split-ast ((dt sym) (k i64)) -> any
+    (let ((d (assert-dt! dt "fused-split-ast"))
+          (kk (assert-k! k "fused-split-ast")))
+      (if (eq d 'f32) (fused-split-f32-ast kk) (fused-split-half-ast d kk))))
+
+  ;; Convenience builders for 2-, 4-, and 8-way fused split (aligned u64 when aligned-p is true).
+  (def fused-split-2-ast ((dt sym) (aligned-p bool)) -> any
+    (if aligned-p (fused-split-u64-ast dt 2) (fused-split-ast dt 2)))
+
+  ;; 4-way fused split kernel builder (aligned dual-u64 or general arbitrary-width).
+  (def fused-split-4-ast ((dt sym) (aligned-p bool)) -> any
+    (if aligned-p (fused-split-u64-ast dt 4) (fused-split-ast dt 4)))
+
+  ;; 8-way fused split kernel builder (aligned dual-u64 or general arbitrary-width).
+  (def fused-split-8-ast ((dt sym) (aligned-p bool)) -> any
+    (if aligned-p (fused-split-u64-ast dt 8) (fused-split-ast dt 8)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; General table-driven fused-split-k (arbitrary K via device sizes/offsets)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Binary search over sorted prefix offsets src_offs[0..num_k-1] returning the owning chunk index.
+  (def- bsearch-chunk-stmt ((offs-sym sym) (col-sym sym) (out-var sym)) -> any
+    `(let ((lo i64 0) (hi i64 (- num_k 1)))
+       (while (< lo hi)
+         (let ((mid i64 (shr (+ (+ lo hi) 1) 1)))
+           (if (<= (cast i64 (at ,offs-sym mid)) ,col-sym)
+             (set! lo mid)
+             (set! hi (- mid 1)))))
+       (set! ,out-var lo)))
+
+  ;; Table-driven dual-u64 fused split for arbitrary K into a packed output buffer (dims in u64 words).
+  ;; Guards table/slice bounds and validates device table offsets (division-free) before the row loop.
+  (def fused-split-table-u64-ast ((dt sym)) -> any
+    (let* ((d (assert-dt! dt "fused-split-table-u64-ast"))
+           (sh (if (eq d 'f32) 1 2))
+           (kname (sym (cat "alien_fused_split_table_u64_" (str d)))))
+      `(def-kernel ,kname
+         ((src (slice u64 global)) (out_flat (slice u64 global mut))
+          (sizes (slice i32 global)) (src_offs (slice i32 global)) (dst_offs (slice i32 global))
+          (rows i64) (total_w i64) (num_k i64))
+         (:block (256 1 1))
+         (if (and (> num_k 0) (> rows 0) (<= rows 2147483647) (> total_w 0) (<= total_w 2147483647)
+                  (>= (len sizes) num_k) (>= (len src_offs) num_k) (>= (len dst_offs) num_k)
+                  (<= (* rows total_w) ,(buf-cap-expr 'src sh)))
+           (let ((c0 i64 (+ (* (cast i64 (bid-x)) 512) (cast i64 (tid-x))))
+                 (c1 i64 (+ (+ (* (cast i64 (bid-x)) 512) (cast i64 (tid-x))) 256))
+                 (row i64 (cast i64 (bid-y)))
+                 (rstep i64 (cast i64 (gdim-y)))
+                 (flat_w i64 ,(buf-cap-expr 'out_flat sh))
+                 (k0 i64 0)
+                 (k1 i64 0))
+             (if (< c0 total_w) ,(bsearch-chunk-stmt 'src_offs 'c0 'k0))
+             (if (< c1 total_w) ,(bsearch-chunk-stmt 'src_offs 'c1 'k1))
+             (let* ((s0 i64 (if (< c0 total_w) (cast i64 (at sizes k0)) 0))
+                    (o0 i64 (if (< c0 total_w) (cast i64 (at src_offs k0)) 0))
+                    (d0 i64 (if (< c0 total_w) (cast i64 (at dst_offs k0)) 0))
+                    (s1 i64 (if (< c1 total_w) (cast i64 (at sizes k1)) 0))
+                    (o1 i64 (if (< c1 total_w) (cast i64 (at src_offs k1)) 0))
+                    (d1 i64 (if (< c1 total_w) (cast i64 (at dst_offs k1)) 0))
+                    (ok0 bool (and (< c0 total_w) (> s0 0) (>= o0 0) (>= c0 o0) (< (- c0 o0) s0)
+                                   (>= d0 0) (<= (+ d0 (* rows s0)) flat_w)))
+                    (ok1 bool (and (< c1 total_w) (> s1 0) (>= o1 0) (>= c1 o1) (< (- c1 o1) s1)
+                                   (>= d1 0) (<= (+ d1 (* rows s1)) flat_w))))
+               (while (< row rows)
+                 (let ((rbase i64 (* row total_w)))
+                   (if ok0
+                     (let ((v0 u64 (at src (+ rbase c0))))
+                       (if ok1
+                         (let ((v1 u64 (at src (+ rbase c1))))
+                           (put! out_flat (+ (+ d0 (* row s0)) (- c0 o0)) v0)
+                           (put! out_flat (+ (+ d1 (* row s1)) (- c1 o1)) v1))
+                         (put! out_flat (+ (+ d0 (* row s0)) (- c0 o0)) v0)))
+                     (if ok1
+                       (put! out_flat (+ (+ d1 (* row s1)) (- c1 o1)) (at src (+ rbase c1)))))
+                   (set! row (+ row rstep))))))))))
+
+  ;; Table-driven general fused split for arbitrary K (f32 or odd-width bf16/f16 into packed output buffer).
+  ;; For 16-bit dtypes, dst_offs[k] is in elements (must equal sum_{j<k} rows * sizes[j]); final odd element uses masked RMW.
+  ;; Guards table/slice bounds and device-table indices (division-free) so unchecked launches never access OOB.
+  (def fused-split-table-ast ((dt sym)) -> any
+    (let* ((d (assert-dt! dt "fused-split-table-ast"))
+           (kname (sym (cat "alien_fused_split_table_" (str d)))))
+      (if (eq d 'f32)
+        `(def-kernel ,kname
+           ((src (slice f32 global)) (out_flat (slice f32 global mut))
+            (sizes (slice i32 global)) (src_offs (slice i32 global)) (dst_offs (slice i32 global))
+            (rows i64) (total_c i64) (num_k i64))
+           (:block (256 1 1))
+           (if (and (> num_k 0) (> rows 0) (<= rows 2147483647) (> total_c 0) (<= total_c 2147483647)
+                    (>= (len sizes) num_k) (>= (len src_offs) num_k) (>= (len dst_offs) num_k)
+                    (<= (* rows total_c) (len src)))
+             (let ((c0 i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x))))
+                   (row i64 (cast i64 (bid-y)))
+                   (rstep i64 (cast i64 (gdim-y)))
+                   (flat_n i64 (len out_flat))
+                   (k0 i64 0))
+               (if (< c0 total_c)
+                 (progn
+                   ,(bsearch-chunk-stmt 'src_offs 'c0 'k0)
+                   (let ((s0 i64 (cast i64 (at sizes k0)))
+                         (o0 i64 (cast i64 (at src_offs k0)))
+                         (d0 i64 (cast i64 (at dst_offs k0))))
+                     (if (and (> s0 0) (>= o0 0) (>= c0 o0) (< (- c0 o0) s0)
+                              (>= d0 0) (<= (+ d0 (* rows s0)) flat_n))
+                       (while (< row rows)
+                         (put! out_flat (+ (+ d0 (* row s0)) (- c0 o0)) (at src (+ (* row total_c) c0)))
+                         (set! row (+ row rstep))))))))))
+        `(def-kernel ,kname
+           ((src (slice u32 global)) (out_flat (slice u32 global mut))
+            (sizes (slice i32 global)) (src_offs (slice i32 global)) (dst_offs (slice i32 global))
+            (rows i64) (total_c i64) (num_k i64))
+           (:block (256 1 1))
+           (if (and (> num_k 0) (> rows 0) (<= rows 2147483647) (> total_c 0) (<= total_c 2147483647)
+                    (>= (len sizes) num_k) (>= (len src_offs) num_k) (>= (len dst_offs) num_k)
+                    (<= (* rows total_c) (len src)) (<= (* rows total_c) (len out_flat)))
+             (let* ((total_n i64 (* rows total_c))
+                    (total_w i64 (shr (+ total_n 1) 1))
+                    (w i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x))))
+                    (wstep i64 (* (cast i64 (gdim-x)) 256)))
+               (while (< w total_w)
+                 (let ((e0 i64 (shl w 1)) (k0 i64 0))
+                   ,(bsearch-chunk-stmt 'dst_offs 'e0 'k0)
+                   (let* ((s0 i64 (cast i64 (at sizes k0)))
+                          (o0 i64 (cast i64 (at src_offs k0)))
+                          (loc0 i64 (- e0 (cast i64 (at dst_offs k0))))
+                          (lo16 u32 (if (and (> s0 0) (>= loc0 0) (>= o0 0))
+                                      (let* ((r0 i64 (/ loc0 s0))
+                                             (c0 i64 (- loc0 (* r0 s0))))
+                                        (if (and (< r0 rows) (< (+ o0 c0) total_c))
+                                          ,(load-half16 'src `(+ (* r0 total_c) (+ o0 c0)))
+                                          (cast u32 0)))
+                                      (cast u32 0)))
+                          (e1 i64 (+ e0 1)))
+                     (if (< e1 total_n)
+                       (let ((k1 i64 0))
+                         ,(bsearch-chunk-stmt 'dst_offs 'e1 'k1)
+                         (let* ((s1 i64 (cast i64 (at sizes k1)))
+                                (o1 i64 (cast i64 (at src_offs k1)))
+                                (loc1 i64 (- e1 (cast i64 (at dst_offs k1))))
+                                (hi16 u32 (if (and (> s1 0) (>= loc1 0) (>= o1 0))
+                                            (let* ((r1 i64 (/ loc1 s1))
+                                                   (c1 i64 (- loc1 (* r1 s1))))
+                                              (if (and (< r1 rows) (< (+ o1 c1) total_c))
+                                                ,(load-half16 'src `(+ (* r1 total_c) (+ o1 c1)))
+                                                (cast u32 0)))
+                                            (cast u32 0))))
+                           (put! out_flat w (bit-or lo16 (shl hi16 (cast u32 16))))))
+                       ,(store-half16-tail 'out_flat 'w 'lo16))))
+                 (set! w (+ w wstep)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fixed-K Fused chunk_cat kernels (k = 2, 4, 8, or any 1..16)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Coalesced dual-u64 fused chunk_cat kernel for aligned f32 (d_i % 2 == 0) or bf16/f16 (d_i % 4 == 0).
+  ;; Guards slice lengths and exact width sums (division-free) so unchecked CUDA-Graph launches never access OOB.
+  (def fused-cat-u64-ast ((dt sym) (k i64)) -> any
+    (let* ((d (assert-dt! dt "fused-cat-u64-ast"))
+           (kk (assert-k! k "fused-cat-u64-ast"))
+           (sh (if (eq d 'f32) 1 2))
+           (kname (sym (cat "alien_fused_cat_" (str kk) "_u64_" (str d))))
+           (params (append (slice-params "in" 'u64 nil 0 kk)
+                           (list '(out (slice u64 global mut)) '(rows i64) '(total_w i64))
+                           (dim-params 0 kk))))
+      `(def-kernel ,kname ,params
+         (:block (256 1 1))
+         ,(wrap-fixed-guard 'out "in" 'total_w sh kk
+            `(let* ,(append (off-binds 0 kk)
+                            '((c0 i64 (+ (* (cast i64 (bid-x)) 512) (cast i64 (tid-x))))
+                              (c1 i64 (+ c0 256))
+                              (row i64 (cast i64 (bid-y)))
+                              (rstep i64 (cast i64 (gdim-y)))))
+               (while (< row rows)
+                 (let ((rbase i64 (* row total_w)))
+                   (if (< c0 total_w)
+                     (let ((v0 u64 ,(cat-load-chain 0 kk 'c0)))
+                       (if (< c1 total_w)
+                         (let ((v1 u64 ,(cat-load-chain 0 kk 'c1)))
+                           (put! out (+ rbase c0) v0)
+                           (put! out (+ rbase c1) v1))
+                         (put! out (+ rbase c0) v0))))
+                   (set! row (+ row rstep)))))))))
+
+  ;; Emits chunk-dispatched row loop for general f32 chunk_cat without keeping k prefix offsets live.
+  (def- cat-f32-dispatch ((i i64) (k i64)) -> any
+    (let* ((di (nm "d" i))
+           (ini (nm "in" i))
+           (loop `(while (< row rows)
+                    (put! out (+ (* row total_c) c0) (at ,ini (+ (* row ,di) _rem)))
+                    (set! row (+ row rstep)))))
+      (if (fx= i (fx- k 1))
+        loop
+        `(if (< _rem ,di)
+           ,loop
+           (progn
+             (set! _rem (- _rem ,di))
+             ,(cat-f32-dispatch (fx+ i 1) k))))))
+
+  ;; General f32 fused chunk_cat kernel supporting arbitrary odd or even chunk widths.
+  (def- fused-cat-f32-ast ((k i64)) -> any
+    (let* ((kname (sym (cat "alien_fused_cat_" (str k) "_f32")))
+           (params (append (slice-params "in" 'f32 nil 0 k)
+                           (list '(out (slice f32 global mut)) '(rows i64) '(total_c i64))
+                           (dim-params 0 k))))
+      `(def-kernel ,kname ,params
+         (:block (256 1 1))
+         ,(wrap-fixed-guard 'out "in" 'total_c 0 k
+            `(let ((c0 i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x))))
+                   (row i64 (cast i64 (bid-y)))
+                   (rstep i64 (cast i64 (gdim-y))))
+               (if (< c0 total_c)
+                 (let ((_rem i64 c0))
+                   ,(cat-f32-dispatch 0 k))))))))
+
+  ;; General 16-bit (bf16/f16) fused chunk_cat kernel for arbitrary odd widths; race-free output-word-owned u32.
+  (def- fused-cat-half-ast ((dt sym) (k i64)) -> any
+    (let* ((kname (sym (cat "alien_fused_cat_" (str k) "_" (str dt))))
+           (params (append (slice-params "in" 'u32 nil 0 k)
+                           (list '(out (slice u32 global mut)) '(rows i64) '(total_c i64))
+                           (dim-params 0 k))))
+      `(def-kernel ,kname ,params
+         (:block (256 1 1))
+         ,(wrap-fixed-guard 'out "in" 'total_c 0 k
+            `(let* ,(append (off-binds 0 k)
+                            '((total_n i64 (* rows total_c))
+                              (total_w i64 (shr (+ total_n 1) 1))
+                              (w i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x))))
+                              (wstep i64 (* (cast i64 (gdim-x)) 256))))
+               (while (< w total_w)
+                 (let* ((e0 i64 (shl w 1))
+                        (r0 i64 (/ e0 total_c))
+                        (c0 i64 (- e0 (* r0 total_c)))
+                        (lo16 u32 ,(cat-load-half-chain 0 k 'r0 'c0))
+                        (e1 i64 (+ e0 1)))
+                   (if (< e1 total_n)
+                     (let* ((r1 i64 (/ e1 total_c))
+                            (c1 i64 (- e1 (* r1 total_c)))
+                            (hi16 u32 ,(cat-load-half-chain 0 k 'r1 'c1)))
+                       (put! out w (bit-or lo16 (shl hi16 (cast u32 16)))))
+                     ,(store-half16-tail 'out 'w 'lo16)))
+                 (set! w (+ w wstep))))))))
+
+  ;; General fused chunk_cat kernel for any dt (f32, bf16, f16) and k in 1..16 (handles arbitrary odd widths).
+  (def fused-cat-ast ((dt sym) (k i64)) -> any
+    (let ((d (assert-dt! dt "fused-cat-ast"))
+          (kk (assert-k! k "fused-cat-ast")))
+      (if (eq d 'f32) (fused-cat-f32-ast kk) (fused-cat-half-ast d kk))))
+
+  ;; 2-way fused chunk_cat kernel builder (aligned dual-u64 or general arbitrary-width).
+  (def fused-cat-2-ast ((dt sym) (aligned-p bool)) -> any
+    (if aligned-p (fused-cat-u64-ast dt 2) (fused-cat-ast dt 2)))
+
+  ;; 4-way fused chunk_cat kernel builder (aligned dual-u64 or general arbitrary-width).
+  (def fused-cat-4-ast ((dt sym) (aligned-p bool)) -> any
+    (if aligned-p (fused-cat-u64-ast dt 4) (fused-cat-ast dt 4)))
+
+  ;; 8-way fused chunk_cat kernel builder (aligned dual-u64 or general arbitrary-width).
+  (def fused-cat-8-ast ((dt sym) (aligned-p bool)) -> any
+    (if aligned-p (fused-cat-u64-ast dt 8) (fused-cat-ast dt 8)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; General table-driven fused-cat-k (arbitrary K via device sizes/offsets)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Table-driven dual-u64 fused chunk_cat for arbitrary K from a packed input buffer (dims in u64 words).
+  ;; Guards table/slice bounds and validates device table offsets (division-free) before the row loop.
+  (def fused-cat-table-u64-ast ((dt sym)) -> any
+    (let* ((d (assert-dt! dt "fused-cat-table-u64-ast"))
+           (sh (if (eq d 'f32) 1 2))
+           (kname (sym (cat "alien_fused_cat_table_u64_" (str d)))))
+      `(def-kernel ,kname
+         ((in_flat (slice u64 global)) (out (slice u64 global mut))
+          (sizes (slice i32 global)) (src_offs (slice i32 global)) (dst_offs (slice i32 global))
+          (rows i64) (total_w i64) (num_k i64))
+         (:block (256 1 1))
+         (if (and (> num_k 0) (> rows 0) (<= rows 2147483647) (> total_w 0) (<= total_w 2147483647)
+                  (>= (len sizes) num_k) (>= (len src_offs) num_k) (>= (len dst_offs) num_k)
+                  (<= (* rows total_w) ,(buf-cap-expr 'out sh)))
+           (let ((c0 i64 (+ (* (cast i64 (bid-x)) 512) (cast i64 (tid-x))))
+                 (c1 i64 (+ (+ (* (cast i64 (bid-x)) 512) (cast i64 (tid-x))) 256))
+                 (row i64 (cast i64 (bid-y)))
+                 (rstep i64 (cast i64 (gdim-y)))
+                 (flat_w i64 ,(buf-cap-expr 'in_flat sh))
+                 (k0 i64 0)
+                 (k1 i64 0))
+             (if (< c0 total_w) ,(bsearch-chunk-stmt 'dst_offs 'c0 'k0))
+             (if (< c1 total_w) ,(bsearch-chunk-stmt 'dst_offs 'c1 'k1))
+             (let* ((s0 i64 (if (< c0 total_w) (cast i64 (at sizes k0)) 0))
+                    (o0 i64 (if (< c0 total_w) (cast i64 (at src_offs k0)) 0))
+                    (d0 i64 (if (< c0 total_w) (cast i64 (at dst_offs k0)) 0))
+                    (s1 i64 (if (< c1 total_w) (cast i64 (at sizes k1)) 0))
+                    (o1 i64 (if (< c1 total_w) (cast i64 (at src_offs k1)) 0))
+                    (d1 i64 (if (< c1 total_w) (cast i64 (at dst_offs k1)) 0))
+                    (ok0 bool (and (< c0 total_w) (> s0 0) (>= d0 0) (>= c0 d0) (< (- c0 d0) s0)
+                                   (>= o0 0) (<= (+ o0 (* rows s0)) flat_w)))
+                    (ok1 bool (and (< c1 total_w) (> s1 0) (>= d1 0) (>= c1 d1) (< (- c1 d1) s1)
+                                   (>= o1 0) (<= (+ o1 (* rows s1)) flat_w))))
+               (while (< row rows)
+                 (let ((rbase i64 (* row total_w)))
+                   (if ok0
+                     (let ((v0 u64 (at in_flat (+ (+ o0 (* row s0)) (- c0 d0)))))
+                       (if ok1
+                         (let ((v1 u64 (at in_flat (+ (+ o1 (* row s1)) (- c1 d1)))))
+                           (put! out (+ rbase c0) v0)
+                           (put! out (+ rbase c1) v1))
+                         (put! out (+ rbase c0) v0)))
+                     (if ok1
+                       (put! out (+ rbase c1) (at in_flat (+ (+ o1 (* row s1)) (- c1 d1))))))
+                   (set! row (+ row rstep))))))))))
+
+  ;; Table-driven general fused chunk_cat for arbitrary K (f32 or odd-width bf16/f16 from packed input buffer).
+  ;; Guards table/slice bounds and device-table indices (division-free) so unchecked launches never access OOB.
+  (def fused-cat-table-ast ((dt sym)) -> any
+    (let* ((d (assert-dt! dt "fused-cat-table-ast"))
+           (kname (sym (cat "alien_fused_cat_table_" (str d)))))
+      (if (eq d 'f32)
+        `(def-kernel ,kname
+           ((in_flat (slice f32 global)) (out (slice f32 global mut))
+            (sizes (slice i32 global)) (src_offs (slice i32 global)) (dst_offs (slice i32 global))
+            (rows i64) (total_c i64) (num_k i64))
+           (:block (256 1 1))
+           (if (and (> num_k 0) (> rows 0) (<= rows 2147483647) (> total_c 0) (<= total_c 2147483647)
+                    (>= (len sizes) num_k) (>= (len src_offs) num_k) (>= (len dst_offs) num_k)
+                    (<= (* rows total_c) (len out)))
+             (let ((c0 i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x))))
+                   (row i64 (cast i64 (bid-y)))
+                   (rstep i64 (cast i64 (gdim-y)))
+                   (flat_n i64 (len in_flat))
+                   (k0 i64 0))
+               (if (< c0 total_c)
+                 (progn
+                   ,(bsearch-chunk-stmt 'dst_offs 'c0 'k0)
+                   (let ((s0 i64 (cast i64 (at sizes k0)))
+                         (o0 i64 (cast i64 (at src_offs k0)))
+                         (d0 i64 (cast i64 (at dst_offs k0))))
+                     (if (and (> s0 0) (>= d0 0) (>= c0 d0) (< (- c0 d0) s0)
+                              (>= o0 0) (<= (+ o0 (* rows s0)) flat_n))
+                       (while (< row rows)
+                         (put! out (+ (* row total_c) c0) (at in_flat (+ (+ o0 (* row s0)) (- c0 d0))))
+                         (set! row (+ row rstep))))))))))
+        `(def-kernel ,kname
+           ((in_flat (slice u32 global)) (out (slice u32 global mut))
+            (sizes (slice i32 global)) (src_offs (slice i32 global)) (dst_offs (slice i32 global))
+            (rows i64) (total_c i64) (num_k i64))
+           (:block (256 1 1))
+           (if (and (> num_k 0) (> rows 0) (<= rows 2147483647) (> total_c 0) (<= total_c 2147483647)
+                    (>= (len sizes) num_k) (>= (len src_offs) num_k) (>= (len dst_offs) num_k)
+                    (<= (* rows total_c) (len out)) (<= (* rows total_c) (len in_flat)))
+             (let* ((total_n i64 (* rows total_c))
+                    (flat_n i64 (len in_flat))
+                    (total_w i64 (shr (+ total_n 1) 1))
+                    (w i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x))))
+                    (wstep i64 (* (cast i64 (gdim-x)) 256)))
+               (while (< w total_w)
+                 (let* ((e0 i64 (shl w 1))
+                        (r0 i64 (/ e0 total_c))
+                        (c0 i64 (- e0 (* r0 total_c)))
+                        (k0 i64 0))
+                   ,(bsearch-chunk-stmt 'dst_offs 'c0 'k0)
+                   (let* ((s0 i64 (cast i64 (at sizes k0)))
+                          (o0 i64 (cast i64 (at src_offs k0)))
+                          (d0 i64 (cast i64 (at dst_offs k0)))
+                          (lo16 u32 (if (and (> s0 0) (>= o0 0) (>= d0 0) (>= c0 d0) (< (- c0 d0) s0)
+                                             (<= (+ o0 (* rows s0)) flat_n))
+                                      ,(load-half16 'in_flat `(+ (+ o0 (* r0 s0)) (- c0 d0)))
+                                      (cast u32 0)))
+                          (e1 i64 (+ e0 1)))
+                     (if (< e1 total_n)
+                       (let* ((r1 i64 (/ e1 total_c))
+                              (c1 i64 (- e1 (* r1 total_c)))
+                              (k1 i64 0))
+                         ,(bsearch-chunk-stmt 'dst_offs 'c1 'k1)
+                         (let* ((s1 i64 (cast i64 (at sizes k1)))
+                                (o1 i64 (cast i64 (at src_offs k1)))
+                                (d1 i64 (cast i64 (at dst_offs k1)))
+                                (hi16 u32 (if (and (> s1 0) (>= o1 0) (>= d1 0) (>= c1 d1) (< (- c1 d1) s1)
+                                                   (<= (+ o1 (* rows s1)) flat_n))
+                                            ,(load-half16 'in_flat `(+ (+ o1 (* r1 s1)) (- c1 d1)))
+                                            (cast u32 0))))
+                           (put! out w (bit-or lo16 (shl hi16 (cast u32 16))))))
+                       ,(store-half16-tail 'out 'w 'lo16))))
+                 (set! w (+ w wstep)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Launch grid helpers and pure FP64 references
+  ;; ---------------------------------------------------------------------------
+
+  ;; Grid dimensions (gx gy 1) for dual-u64 split/cat over rows x total_w u64 words.
+  (def split-cat-u64-grid ((rows i64) (total-w i64)) -> (list i64)
+    (let ((gx (fx/ (fx+ total-w 511) 512))
+          (gy (if (fx> rows 65535) 65535 rows)))
+      (list (if (fx< gx 1) 1 gx) (if (fx< gy 1) 1 gy) 1)))
+
+  ;; Grid dimensions (gx gy 1) for general f32 split/cat over rows x total_c elements.
+  (def split-cat-elem-grid ((rows i64) (total-c i64)) -> (list i64)
+    (let ((gx (fx/ (fx+ total-c 255) 256))
+          (gy (if (fx> rows 65535) 65535 rows)))
+      (list (if (fx< gx 1) 1 gx) (if (fx< gy 1) 1 gy) 1)))
+
+  ;; Grid dimensions (gx 1 1) for general 16-bit (bf16/f16) split/cat over total u32 words.
+  (def split-cat-half-grid ((words i64)) -> (list i64)
+    (let ((gx (fx/ (fx+ words 255) 256)))
+      (list (if (fx< gx 1) 1 gx) 1 1)))
+
+  ;; Total u32 words across all split output chunks (each chunk rounded up independently).
+  (def split-cat-half-words ((rows i64) (dims (list i64))) -> i64
+    (if (null dims)
+      0
+      (fx+ (fx/ (fx+ (fx* rows (car dims)) 1) 2) (split-cat-half-words rows (cdr dims)))))
+
+  ;; Tail helper validating and accumulating i32 table metadata (sizes, src_offs, dst_offs).
+  (def- table-meta-loop ((dims (list i64)) (rows i64) (dv i64) (s-off i64) (d-off i64)
+                         (sz (list i64)) (so (list i64)) (do (list i64))) -> (list i32-vec)
+    (if (null dims)
+      (list (i32-vec-from-list (reverse sz)) (i32-vec-from-list (reverse so)) (i32-vec-from-list (reverse do)))
+      (let ((d (car dims)))
+        (cond
+          ((or (fx< d 0) (not (fx= (fxmod d dv) 0)))
+           (error (cat "split-cat-build-table-meta: invalid chunk width " (str d) " for divisor " (str dv))))
+          (t (let* ((w (fx/ d dv))
+                    (ns (fx+ s-off w))
+                    (nd (fx+ d-off (fx* rows w))))
+               (if (or (fx> ns 2147483647) (fx> nd 2147483647))
+                 (error "split-cat-build-table-meta: table offset exceeds i32 range")
+                 (table-meta-loop (cdr dims) rows dv ns nd (cons w sz) (cons s-off so) (cons d-off do)))))))))
+
+  ;; Validates chunk widths and builds i32-vec (sizes, src_offs, dst_offs) for table-driven split/cat.
+  (def split-cat-build-table-meta ((dims (list i64)) (rows i64) (dv i64)) -> (list i32-vec)
+    (cond
+      ((null dims) (error "split-cat-build-table-meta: dims must be non-empty"))
+      ((fx< rows 0) (error "split-cat-build-table-meta: rows must be >= 0"))
+      ((fx< dv 1) (error "split-cat-build-table-meta: dv must be >= 1"))
+      (t (table-meta-loop dims rows dv 0 0 nil nil nil))))
+
+  ;; Pure f64 reference for split_with_sizes: copies one chunk [rows, dk] at column offset off.
+  (def- split-one-ref ((src f32-vec) (rows i64) (total-c i64) (off i64) (dk i64) (r i64) (c i64) (dst !f32-vec))
+    -> !f32-vec
+    (cond
+      ((fx>= r rows) dst)
+      ((fx>= c dk) (split-one-ref src rows total-c off dk (fx+ r 1) 0 dst))
+      (t (let (((d1 !f32-vec) (put dst (fx+ (fx* r dk) c) (at src (fx+ (fx* r total-c) (fx+ off c))))))
+           (split-one-ref src rows total-c off dk r (fx+ c 1) d1)))))
+
+  ;; Pure reference splitting src [rows, sum(dims)] into a list of f32-vecs [rows, d_i].
+  (def- split-ref-loop ((src f32-vec) (rows i64) (total-c i64) (off i64) (dims (list i64))) -> (list f32-vec)
+    (if (null dims)
+      nil
+      (let* ((dk (car dims))
+             (out (split-one-ref src rows total-c off dk 0 0 (f32-vec-make (fx* rows dk) 0.0))))
+        (cons out (split-ref-loop src rows total-c (fx+ off dk) (cdr dims))))))
+
+  ;; Sums a list of i64 widths.
+  (def- sum-i64 ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (sum-i64 (cdr xs) (fx+ acc (car xs)))))
+
+  ;; Pure reference for split_with_sizes over src [rows, sum(dims)].
+  (def split-ref ((src f32-vec) (rows i64) (dims (list i64))) -> (list f32-vec)
+    (split-ref-loop src rows (sum-i64 dims 0) 0 dims))
+
+  ;; Copies one input chunk into out [rows, total_c] at column offset off.
+  (def- cat-one-ref ((in-v f32-vec) (rows i64) (total-c i64) (off i64) (dk i64) (r i64) (c i64) (dst !f32-vec))
+    -> !f32-vec
+    (cond
+      ((fx>= r rows) dst)
+      ((fx>= c dk) (cat-one-ref in-v rows total-c off dk (fx+ r 1) 0 dst))
+      (t (let (((d1 !f32-vec) (put dst (fx+ (fx* r total-c) (fx+ off c)) (at in-v (fx+ (fx* r dk) c)))))
+           (cat-one-ref in-v rows total-c off dk r (fx+ c 1) d1)))))
+
+  ;; Tail loop concatenating chunks into dst [rows, total_c].
+  (def- cat-ref-loop ((ins (list f32-vec)) (dims (list i64)) (rows i64) (total-c i64) (off i64) (dst !f32-vec))
+    -> !f32-vec
+    (if (null ins)
+      dst
+      (let (((d1 !f32-vec) (cat-one-ref (car ins) rows total-c off (car dims) 0 0 dst)))
+        (cat-ref-loop (cdr ins) (cdr dims) rows total-c (fx+ off (car dims)) d1))))
+
+  ;; Pure reference for chunk_cat concatenating ins [rows, d_i] into [rows, sum(dims)].
+  (def cat-ref ((ins (list f32-vec)) (rows i64) (dims (list i64))) -> f32-vec
+    (let ((tc (sum-i64 dims 0)))
+      (cat-ref-loop ins dims rows tc 0 (f32-vec-make (fx* rows tc) 0.0)))))

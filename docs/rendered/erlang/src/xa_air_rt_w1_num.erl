@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 49 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 57 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1n_u64_bytes/3, xa_air_rt_w1n_u64s_bytes/2, xa_air_rt_w1n_ryu_bsp_list/0, xa_air_rt_w1n_ryu_binv_list/0, xa_air_rt_w1n_ryu_csp_list/0, xa_air_rt_w1n_ryu_cinv_list/0, xa_air_rt_w1n_p5_list_loop/3, xa_air_rt_w1n_ryu_hot/5, xa_air_rt_w1n_p5div_list/4, xa_air_rt_w1n_f64_pow10_list/0, xa_air_rt_w1n_pow10_u64_list/0, xa_air_rt_w1n_i100_strs_rev/2, xa_air_rt_w1n_data/0, xa_air_rt_w1n_parse_fixnum_fast_routine/0, xa_air_rt_w1n_scan_dec_exp_routine/0, xa_air_rt_w1n_swar8_binds/2, xa_air_rt_w1n_dlen8/1, xa_air_rt_w1n_put_d8/3, xa_air_rt_w1n_run_stmt/3, xa_air_rt_w1n_ryu_format_routine/2, xa_air_rt_w1n_ryu_mul_let/0, xa_air_rt_w1n_ryu_emit_routine/1, xa_air_rt_w1n_f64_binop/4, xa_air_rt_w1n_f64_binops/0, xa_air_rt_w1n_store_d8_stmt/4, xa_air_rt_w1n_store_d4_stmt/3, xa_air_rt_w1n_fmt_u64_d8_routine/0, xa_air_rt_w1n_fmt_u64_long_routine/0, xa_air_rt_w1n_fmt_u64_d16_routine/0, xa_air_rt_w1n_fmt_u64_d20_routine/0, xa_air_rt_w1n_fmt_d16_slow_routine/0, xa_air_rt_w1n_fmt_d20_slow_routine/0, xa_air_rt_w1n_f64v_red_routines/0, xa_air_rt_w1n_f64v_blas_routines/0, xa_air_rt_w1n_f64_ops/0, xa_air_rt_w1n_routines/0]).
 
@@ -3346,21 +3346,697 @@ xa_air_rt_w1n_bits_routines() ->
         ]
     ].
 
+%% Build the integer accumulator helpers for a single round-to-nearest-even FMA.
+% local
+xa_air_rt_w1n_fmx_acc_routines() ->
+    [
+        [
+            routine,
+            "rt_fmx_src_word",
+            [[lo, i64], [hi, i64], [i, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, ['if', ['==', i, 0], lo, ['if', ['==', i, 1], hi, 0]]]
+        ],
+        [
+            routine,
+            "rt_fmx_align",
+            [[dst, ptr], [lo, i64], [hi, i64], [shift, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let*',
+                [[words, i64, [sar, shift, 6]], [bits, i64, ['and', shift, 63]], [i, i64, 0]],
+                [
+                    while,
+                    ['<', i, 3],
+                    [
+                        'let*',
+                        [
+                            [k, i64, ['-', i, words]],
+                            [here, i64, [shl, [call, "rt_fmx_src_word", lo, hi, k], bits]],
+                            [
+                                prev,
+                                i64,
+                                ['if', ['==', bits, 0], 0, [shr, [call, "rt_fmx_src_word", lo, hi, ['-', k, 1]], ['-', 64, bits]]]
+                            ]
+                        ],
+                        [store, i64, dst, [shl, i, 3], ['or', here, prev]],
+                        ['set!', i, ['+', i, 1]]
+                    ]
+                ]
+            ],
+            [
+                'if',
+                ['<', shift, 0],
+                [
+                    'let*',
+                    [
+                        [d, i64, ['-', 0, shift]],
+                        [
+                            lost,
+                            i64,
+                            [
+                                'if',
+                                ['>=', d, 128],
+                                ['or', lo, hi],
+                                [
+                                    'if',
+                                    ['>', d, 64],
+                                    ['or', lo, [shl, hi, ['-', 128, d]]],
+                                    ['if', ['==', d, 64], lo, [shl, lo, ['-', 64, d]]]
+                                ]
+                            ]
+                        ]
+                    ],
+                    ['if', ['!=', lost, 0], [store, i64, dst, 0, ['or', [load, i64, dst, 0], 1]]]
+                ]
+            ],
+            [ret]
+        ],
+        [
+            routine,
+            "rt_fmx_combine",
+            [[x, ptr], [y, ptr], [sub, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[i, i64, 0], [carry, i64, 0]],
+                [
+                    while,
+                    ['<', i, 24],
+                    [
+                        'let*',
+                        [
+                            [a, i64, [load, i64, x, i]],
+                            [b, i64, [load, i64, y, i]],
+                            [mid, i64, ['if', ['==', sub, 0], ['+', a, b], ['-', a, b]]],
+                            [out, i64, ['if', ['==', sub, 0], ['+', mid, carry], ['-', mid, carry]]],
+                            [
+                                wrap,
+                                i64,
+                                [
+                                    'if',
+                                    ['==', sub, 0],
+                                    [select, ['or', ['u<', mid, a], ['u<', out, mid]], 1, 0],
+                                    [select, ['or', ['u<', a, b], ['u<', mid, carry]], 1, 0]
+                                ]
+                            ]
+                        ],
+                        [store, i64, x, i, out],
+                        ['set!', carry, wrap],
+                        ['set!', i, ['+', i, 8]]
+                    ]
+                ]
+            ],
+            [ret]
+        ],
+        [
+            routine,
+            "rt_fmx_round",
+            [[x, ptr], [top_exp, i64], [frac, i64], [bias, i64], [sign, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [lo, i64, [load, i64, x, 0]],
+                    [mid, i64, [load, i64, x, 8]],
+                    [hi, i64, [load, i64, x, 16]],
+                    [
+                        lead,
+                        i64,
+                        [
+                            'if',
+                            ['!=', hi, 0],
+                            ['-', 191, [clz, hi]],
+                            ['if', ['!=', mid, 0], ['-', 127, [clz, mid]], ['-', 63, [clz, lo]]]
+                        ]
+                    ],
+                    [exp, i64, ['+', top_exp, ['-', lead, 190]]],
+                    [emin, i64, ['-', 1, bias]],
+                    [e, i64, ['if', ['<', exp, emin], emin, exp]],
+                    [shift, i64, ['-', ['+', 190, ['-', e, top_exp]], frac]],
+                    [hidden, i64, [shl, 1, frac]]
+                ],
+                ['if', ['>', exp, bias], [ret, ['or', sign, [shl, ['+', ['*', bias, 2], 1], frac]]]],
+                ['if', ['>', shift, 192], [ret, sign]],
+                [
+                    'let*',
+                    [
+                        [gidx, i64, ['-', shift, 1]],
+                        [word, i64, [sar, gidx, 6]],
+                        [k, i64, ['and', gidx, 63]],
+                        [cur, i64, [load, i64, x, [shl, word, 3]]],
+                        [above, i64, ['if', ['<', word, 2], [load, i64, x, [shl, ['+', word, 1], 3]], 0]],
+                        [q, i64, ['if', ['==', k, 63], above, ['or', [shr, cur, ['+', k, 1]], [shl, above, ['-', 63, k]]]]],
+                        [guard, i64, ['and', [shr, cur, k], 1]],
+                        [
+                            sticky,
+                            i64,
+                            [
+                                'or',
+                                ['and', cur, ['-', [shl, 1, k], 1]],
+                                ['if', ['==', word, 2], ['or', lo, mid], ['if', ['==', word, 1], lo, 0]]
+                            ]
+                        ],
+                        [
+                            r,
+                            i64,
+                            ['+', q, ['and', guard, [select, ['or', ['!=', sticky, 0], ['!=', ['and', q, 1], 0]], 1, 0]]]
+                        ]
+                    ],
+                    ['if', ['u>=', r, [shl, hidden, 1]], [progn, ['set!', r, [shr, r, 1]], ['set!', e, ['+', e, 1]]]],
+                    ['if', ['>', e, bias], [ret, ['or', sign, [shl, ['+', ['*', bias, 2], 1], frac]]]],
+                    [
+                        ret,
+                        [
+                            'or',
+                            sign,
+                            ['if', ['u<', r, hidden], r, ['or', [shl, ['+', e, bias], frac], ['and', r, ['-', hidden, 1]]]]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Build the binary32/binary64 core, handling special values before changing a product sign.
+% local
+xa_air_rt_w1n_fmx_core_routines() ->
+    [
+        [
+            routine,
+            "rt_fmx_nan",
+            [[a, i64], [b, i64], [c, i64], [inf, i64], [quiet, i64], [mode, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            ['if', ['==', mode, 2], [ret, ['or', inf, quiet]]],
+            [
+                'let*',
+                [
+                    [sign, i64, ['+', inf, [shl, quiet, 1]]],
+                    [abs, i64, ['-', sign, 1]],
+                    [aa, i64, ['and', a, abs]],
+                    [bb, i64, ['and', b, abs]],
+                    [cc, i64, ['and', c, abs]]
+                ],
+                [
+                    'if',
+                    ['==', mode, 0],
+                    [
+                        progn,
+                        ['if', ['u>', aa, inf], [ret, ['or', a, quiet]]],
+                        ['if', ['u>', bb, inf], [ret, ['or', b, quiet]]],
+                        ['if', ['u>', cc, inf], [ret, ['or', c, quiet]]],
+                        [ret, ['or', sign, ['or', inf, quiet]]]
+                    ]
+                ],
+                ['if', ['and', ['u>', cc, inf], ['==', ['and', c, quiet], 0]], [ret, ['or', c, quiet]]],
+                ['if', ['and', ['u>', aa, inf], ['==', ['and', a, quiet], 0]], [ret, ['or', a, quiet]]],
+                ['if', ['and', ['u>', bb, inf], ['==', ['and', b, quiet], 0]], [ret, ['or', b, quiet]]],
+                [
+                    'if',
+                    ['or', ['and', ['==', aa, inf], ['==', bb, 0]], ['and', ['==', aa, 0], ['==', bb, inf]]],
+                    [ret, ['or', inf, quiet]]
+                ],
+                ['if', ['u>', cc, inf], [ret, c]],
+                ['if', ['u>', aa, inf], [ret, a]],
+                ['if', ['u>', bb, inf], [ret, b]],
+                [ret, ['or', inf, quiet]]
+            ]
+        ],
+        [
+            routine,
+            "rt_fmx_soft_core",
+            [[a, i64], [b, i64], [c, i64], [frac, i64], [neg, i64], [mode, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [bias, i64, ['if', ['==', frac, 52], 1023, 127]],
+                    [expmask, i64, ['+', ['*', bias, 2], 1]],
+                    [one, i64, [shl, 1, frac]],
+                    [fm, i64, ['-', one, 1]],
+                    [inf, i64, [shl, expmask, frac]],
+                    [signbit, i64, ['+', inf, one]],
+                    [aa, i64, ['and', a, ['-', signbit, 1]]],
+                    [bb, i64, ['and', b, ['-', signbit, 1]]],
+                    [cc, i64, ['and', c, ['-', signbit, 1]]],
+                    [ps, i64, ['xor', ['and', ['xor', a, b], signbit], ['if', ['==', neg, 0], 0, signbit]]],
+                    [cs, i64, ['and', c, signbit]]
+                ],
+                [
+                    'if',
+                    ['or', ['u>', aa, inf], ['u>', bb, inf], ['u>', cc, inf]],
+                    [
+                        tailcall,
+                        "rt_fmx_nan",
+                        ['if', ['and', ['==', mode, 1], ['!=', neg, 0]], ['xor', a, signbit], a],
+                        b,
+                        c,
+                        inf,
+                        [shr, one, 1],
+                        mode
+                    ]
+                ],
+                [
+                    'if',
+                    ['or', ['==', aa, inf], ['==', bb, inf]],
+                    [
+                        progn,
+                        [
+                            'if',
+                            ['or', ['==', aa, 0], ['==', bb, 0], ['and', ['==', cc, inf], ['!=', ps, cs]]],
+                            [tailcall, "rt_fmx_nan", a, b, c, inf, [shr, one, 1], mode]
+                        ],
+                        [ret, ['or', ps, inf]]
+                    ]
+                ],
+                ['if', ['==', cc, inf], [ret, c]],
+                ['if', ['or', ['==', aa, 0], ['==', bb, 0]], [ret, ['if', ['==', cc, 0], ['and', ps, cs], c]]],
+                [
+                    'let*',
+                    [
+                        [ae, i64, [shr, aa, frac]],
+                        [be, i64, [shr, bb, frac]],
+                        [ce, i64, [shr, cc, frac]],
+                        [as, i64, ['if', ['==', ae, 0], aa, ['or', one, ['and', aa, fm]]]],
+                        [bs, i64, ['if', ['==', be, 0], bb, ['or', one, ['and', bb, fm]]]],
+                        [cm, i64, ['if', ['==', ce, 0], cc, ['or', one, ['and', cc, fm]]]],
+                        [plo, i64, ['*', as, bs]],
+                        [phi, i64, ['if', ['==', frac, 52], [umulh, as, bs], 0]],
+                        [pbit, i64, ['if', ['==', phi, 0], ['-', 63, [clz, plo]], ['-', 127, [clz, phi]]]],
+                        [cbit, i64, ['if', ['==', cm, 0], 0, ['-', 63, [clz, cm]]]],
+                        [
+                            pe,
+                            i64,
+                            [
+                                '-',
+                                ['+', ['if', ['==', ae, 0], 1, ae], ['if', ['==', be, 0], 1, be]],
+                                ['*', 2, ['+', bias, frac]]
+                            ]
+                        ],
+                        [qe, i64, ['-', ['if', ['==', ce, 0], 1, ce], ['+', bias, frac]]],
+                        [pt, i64, ['+', pe, pbit]],
+                        [ct, i64, ['+', qe, cbit]],
+                        [top_exp, i64, ['if', ['or', ['==', cm, 0], ['>=', pt, ct]], pt, ct]],
+                        [x, ptr, [alloca, 24]],
+                        [y, ptr, [alloca, 24]]
+                    ],
+                    ['call-void', "rt_fmx_align", x, plo, phi, ['+', 190, ['-', pe, top_exp]]],
+                    ['call-void', "rt_fmx_align", y, cm, 0, ['+', 190, ['-', qe, top_exp]]],
+                    [
+                        'let*',
+                        [
+                            [xh, i64, [load, i64, x, 16]],
+                            [yh, i64, [load, i64, y, 16]],
+                            [xm, i64, [load, i64, x, 8]],
+                            [ym, i64, [load, i64, y, 8]],
+                            [xl, i64, [load, i64, x, 0]],
+                            [yl, i64, [load, i64, y, 0]],
+                            [other, i64, [select, ['!=', ps, cs], 1, 0]]
+                        ],
+                        ['if', ['and', ['!=', other, 0], ['==', xh, yh], ['==', xm, ym], ['==', xl, yl]], [ret, 0]],
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['!=', other, 0],
+                                [
+                                    'or',
+                                    ['u<', xh, yh],
+                                    ['and', ['==', xh, yh], ['or', ['u<', xm, ym], ['and', ['==', xm, ym], ['u<', xl, yl]]]]
+                                ]
+                            ],
+                            [
+                                progn,
+                                ['call-void', "rt_fmx_combine", y, x, 1],
+                                [ret, [call, "rt_fmx_round", y, top_exp, frac, bias, cs]]
+                            ]
+                        ],
+                        ['call-void', "rt_fmx_combine", x, y, other],
+                        [ret, [call, "rt_fmx_round", x, top_exp, frac, bias, ps]]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Build an ABI adapter that only bitcasts FP operands before entering the integer core.
+% local
+xa_air_rt_w1n_fmx_scalar(Name, Ty, Frac, Neg, FromBits, ToBits) ->
+    A = [ToBits, a],
+    B = [ToBits, b],
+    C = [ToBits, c],
+    Aa = case (Ty =:= f32) of
+        true -> [zext, i64, A];
+        false -> A
+    end,
+    Bb = case (Ty =:= f32) of
+        true -> [zext, i64, B];
+        false -> B
+    end,
+    Cc = case (Ty =:= f32) of
+        true -> [zext, i64, C];
+        false -> C
+    end,
+    [
+        routine,
+        Name,
+        [[a, Ty], [b, Ty], [c, Ty]],
+        '->',
+        [Ty],
+        [attrs, noguard],
+        [
+            impl,
+            ['x86-64', xa_air_rt_w1n_fmx_ret(Ty, FromBits, Aa, Bb, Cc, Frac, Neg, 0)],
+            [wasm32, xa_air_rt_w1n_fmx_ret(Ty, FromBits, Aa, Bb, Cc, Frac, Neg, 2)],
+            [portable, xa_air_rt_w1n_fmx_ret(Ty, FromBits, Aa, Bb, Cc, Frac, Neg, 1)]
+        ]
+    ].
+
+%% Build the bitcast and call for the target-specific NaN policy of an ABI adapter.
+% local
+xa_air_rt_w1n_fmx_ret(Ty, FromBits, A, B, C, Frac, Neg, Mode) ->
+    Bits = [call, "rt_fmx_soft_core", A, B, C, Frac, Neg, Mode],
+    [
+        ret,
+        [
+            FromBits,
+            case (Ty =:= f32) of
+                true -> [trunc, i32, Bits];
+                false -> Bits
+            end
+        ]
+    ].
+
+%% Build vector fallback adapters over three 16-byte input chunks, replacing the first chunk in place and returning
+%% `buf`, which the x86-64 caller reloads the result through (it keeps no frame address live across the call).
+% local
+xa_air_rt_w1n_fmx_vector(Name, Helper, Ty, Lanes, Width) ->
+    [
+        routine,
+        Name,
+        [[buf, i64]],
+        '->',
+        [i64],
+        [attrs, noguard],
+        [
+            'let',
+            [[i, i64, 0]],
+            [
+                while,
+                ['<', i, Lanes],
+                [
+                    'let',
+                    [[off, i64, ['*', i, Width]]],
+                    [
+                        store,
+                        Ty,
+                        ['i64->ptr', buf],
+                        off,
+                        [
+                            call,
+                            Helper,
+                            [load, Ty, ['i64->ptr', buf], off],
+                            [load, Ty, ['i64->ptr', buf], ['+', off, 16]],
+                            [load, Ty, ['i64->ptr', buf], ['+', off, 32]]
+                        ]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ]
+            ]
+        ],
+        [ret, buf]
+    ].
+
+%% Collect the scalar and vector ABI adapters and the shared integer FMA routines.
+% local
+xa_air_rt_w1n_fmx_routines() ->
+    xa_append_fast(
+        xa_air_rt_w1n_fmx_acc_routines(),
+        xa_append_fast(
+            xa_air_rt_w1n_fmx_core_routines(),
+            [
+                xa_air_rt_w1n_fmx_scalar("rt_fma_soft_f64", f64, 52, 0, 'bits->f64', 'f64->bits'),
+                xa_air_rt_w1n_fmx_scalar("rt_fma_soft_f32", f32, 23, 0, 'bits->f32', 'f32->bits'),
+                xa_air_rt_w1n_fmx_scalar("rt_fmsub_soft_f64", f64, 52, 1, 'bits->f64', 'f64->bits'),
+                xa_air_rt_w1n_fmx_scalar("rt_fmsub_soft_f32", f32, 23, 1, 'bits->f32', 'f32->bits'),
+                xa_air_rt_w1n_fmx_vector("rt_fma_soft_v2f64", "rt_fma_soft_f64", f64, 2, 8),
+                xa_air_rt_w1n_fmx_vector("rt_fma_soft_v4f32", "rt_fma_soft_f32", f32, 4, 4)
+            ]
+        )
+    ).
+
+%% Build scalar bit conversions and in-place vector adapters without FP arithmetic or heap allocation.
+% local
+xa_air_rt_w1n_f16_routines() ->
+    [
+        [
+            routine,
+            "rt_f16_widen_bits",
+            [[bits, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [sign, i64, [shl, ['and', bits, 32768], 16]],
+                    [exp, i64, ['and', [shr, bits, 10], 31]],
+                    [frac, i64, ['and', bits, 1023]]
+                ],
+                [
+                    'if',
+                    ['==', exp, 0],
+                    [
+                        progn,
+                        ['if', ['==', frac, 0], [ret, sign]],
+                        [
+                            'let',
+                            [[shift, i64, ['-', [clz, frac], 53]]],
+                            [
+                                ret,
+                                ['or', sign, ['or', [shl, ['-', 113, shift], 23], [shl, ['and', [shl, frac, shift], 1023], 13]]]
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    'if',
+                    ['==', exp, 31],
+                    [
+                        ret,
+                        ['or', sign, ['or', 2139095040, ['if', ['==', frac, 0], 0, ['or', [shl, frac, 13], 4194304]]]]
+                    ]
+                ],
+                [ret, ['or', sign, ['or', [shl, ['+', exp, 112], 23], [shl, frac, 13]]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_f16_narrow_bits",
+            [[bits, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [sign, i64, ['and', [shr, bits, 16], 32768]],
+                    [exp, i64, ['and', [shr, bits, 23], 255]],
+                    [frac, i64, ['and', bits, 8388607]]
+                ],
+                ['if', ['and', ['==', exp, 255], ['!=', frac, 0]], [ret, 32256]],
+                ['if', ['>=', exp, 143], [ret, ['or', sign, 31744]]],
+                ['if', ['<', exp, 102], [ret, sign]],
+                [
+                    'let*',
+                    [
+                        [he, i64, ['-', exp, 112]],
+                        [shift, i64, ['if', ['>', he, 0], 13, ['-', 14, he]]],
+                        [sig, i64, ['or', frac, 8388608]],
+                        [q, i64, [shr, sig, shift]],
+                        [half, i64, [shl, 1, ['-', shift, 1]]],
+                        ['rem', i64, ['and', sig, ['-', [shl, half, 1], 1]]],
+                        [
+                            inc,
+                            i64,
+                            [select, ['or', ['>', 'rem', half], ['and', ['==', 'rem', half], ['!=', ['and', q, 1], 0]]], 1, 0]
+                        ],
+                        [base, i64, ['if', ['>', he, 0], [shl, ['-', he, 1], 10], 0]]
+                    ],
+                    [ret, ['or', sign, ['+', base, ['+', q, inc]]]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_f16_to_f32",
+            [[bits, i64]],
+            '->',
+            [f32],
+            [attrs, noguard],
+            [ret, ['bits->f32', [trunc, i32, [call, "rt_f16_widen_bits", bits]]]]
+        ],
+        [
+            routine,
+            "rt_f32_to_f16",
+            [[x, f32]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [tailcall, "rt_f16_narrow_bits", [zext, i64, ['f32->bits', x]]]
+        ],
+        [
+            routine,
+            "rt_f16_widen_v",
+            [[buf, i64], [half, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[n, i64, 0]],
+                [
+                    while,
+                    ['<', n, 4],
+                    [
+                        'let*',
+                        [
+                            [i, i64, ['if', ['==', half, 0], ['-', 3, n], n]],
+                            [src, i64, ['+', [shl, half, 3], [shl, i, 1]]],
+                            [h, i64, [zext, i64, [load, i16, ['i64->ptr', buf], src]]],
+                            [f, i64, [call, "rt_f16_widen_bits", h]]
+                        ],
+                        [store, i32, ['i64->ptr', buf], [shl, i, 2], [trunc, i32, f]],
+                        ['set!', n, ['+', n, 1]]
+                    ]
+                ]
+            ],
+            [ret, buf]
+        ],
+        [
+            routine,
+            "rt_f16_narrow_v",
+            [[buf, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[i, i64, 0]],
+                [
+                    while,
+                    ['<', i, 8],
+                    [
+                        'let*',
+                        [
+                            [f, i64, [zext, i64, [load, i32, ['i64->ptr', buf], [shl, i, 2]]]],
+                            [h, i64, [call, "rt_f16_narrow_bits", f]]
+                        ],
+                        [store, i16, ['i64->ptr', buf], [shl, i, 1], [trunc, i16, h]],
+                        ['set!', i, ['+', i, 1]]
+                    ]
+                ]
+            ],
+            [ret, buf]
+        ]
+    ].
+
+%% Provide boxed entry points for callers that cannot inline the raw numeric operations.
+% local
+xa_air_rt_w1n_fpx_builtins() ->
+    [
+        [
+            routine,
+            "rt_b_f64_fma",
+            [[a, val], [b, val], [c, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [x, f64, [call, "rt_f64_unbox", a]],
+                    [y, f64, [call, "rt_f64_unbox", b]],
+                    [z, f64, [call, "rt_f64_unbox", c]]
+                ],
+                [tailcall, "rt_f64_box", [fma, x, y, z]]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_f32_fma",
+            [[a, val], [b, val], [c, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [x, f32, ['f64->f32', [call, "rt_f64_unbox", a]]],
+                    [y, f32, ['f64->f32', [call, "rt_f64_unbox", b]]],
+                    [z, f32, ['f64->f32', [call, "rt_f64_unbox", c]]]
+                ],
+                [tailcall, "rt_f64_box", ['f32->f64', ['f32-fma', x, y, z]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_f16_bits_to_f32",
+            [[h, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[bits, i64, [call, "rt_val_to_i64", h]]],
+                [tailcall, "rt_f64_box", ['f32->f64', [call, "rt_f16_to_f32", bits]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_f32_to_f16_bits",
+            [[x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [[f, f32, ['f64->f32', [call, "rt_f64_unbox", x]]], [h, i64, [call, "rt_f32_to_f16", f]]],
+                [ret, ['fix-word', [shl, h, 3]]]
+            ]
+        ]
+    ].
+
 %% Returns the f64 half of xa-air-rt-w1n-routines: f64 box/unbox and comparisons, the shared power-of-5 table,
 %% the Eisel-Lemire and exact decimal parsers, raw struct field accessors and the IEEE-754 bit casts, in their
 %% canonical runtime order.
 % local
 xa_air_rt_w1n_flt_routines() ->
-    _Th1 = xa_append_fast(xa_air_rt_w1n_flt_part_10(), xa_air_rt_w1n_bits_routines()),
-    _Th2 = xa_append_fast(xa_air_rt_w1n_flt_part_9(), _Th1),
-    _Th3 = xa_append_fast(xa_air_rt_w1n_flt_part_8(), _Th2),
-    _Th4 = xa_append_fast(xa_air_rt_w1n_flt_part_7(), _Th3),
-    _Th5 = xa_append_fast(xa_air_rt_w1n_flt_part_6(), _Th4),
-    _Th6 = xa_append_fast(xa_air_rt_w1n_flt_part_5(), _Th5),
-    _Th7 = xa_append_fast(xa_air_rt_w1n_flt_part_4(), _Th6),
-    _Th8 = xa_append_fast(xa_air_rt_w1n_flt_part_3(), _Th7),
-    _Th9 = xa_append_fast(xa_air_rt_w1n_flt_part_2(), _Th8),
-    xa_append_fast(xa_air_rt_w1n_flt_part_1(), _Th9).
+    _Th1 = xa_append_fast(xa_air_rt_w1n_fmx_routines(), xa_air_rt_w1n_fpx_builtins()),
+    _Th2 = xa_append_fast(xa_air_rt_w1n_f16_routines(), _Th1),
+    _Th3 = xa_append_fast(xa_air_rt_w1n_bits_routines(), _Th2),
+    _Th4 = xa_append_fast(xa_air_rt_w1n_flt_part_10(), _Th3),
+    _Th5 = xa_append_fast(xa_air_rt_w1n_flt_part_9(), _Th4),
+    _Th6 = xa_append_fast(xa_air_rt_w1n_flt_part_8(), _Th5),
+    _Th7 = xa_append_fast(xa_air_rt_w1n_flt_part_7(), _Th6),
+    _Th8 = xa_append_fast(xa_air_rt_w1n_flt_part_6(), _Th7),
+    _Th9 = xa_append_fast(xa_air_rt_w1n_flt_part_5(), _Th8),
+    _Th10 = xa_append_fast(xa_air_rt_w1n_flt_part_4(), _Th9),
+    _Th11 = xa_append_fast(xa_air_rt_w1n_flt_part_3(), _Th10),
+    _Th12 = xa_append_fast(xa_air_rt_w1n_flt_part_2(), _Th11),
+    xa_append_fast(xa_air_rt_w1n_flt_part_1(), _Th12).
 
 %% Raw-f64 reductions of `f64-vec-sum` and `f64-vec-dot` (the boxed rt_b_f64_vec_sum / rt_b_f64_vec_dot box these
 %% results), returned in an f64 register. The entries do the exact kind and length checks, then tail-call the chunk

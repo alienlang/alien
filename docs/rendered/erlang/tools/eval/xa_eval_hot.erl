@@ -157,7 +157,7 @@ xae_xat_prescan_def(F, Smap) ->
                     Low = string:lowercase(al_str(Fname)),
                     Tpset = case (is_list(Hdr) andalso Hdr =/= []) of
                         true -> xae_xat_hdr_tpset_loop(al_cdr(Hdr), #{});
-                        false -> al_map_get_or(Smap, '__all_tparams', #{})
+                        false -> xae_implicit_tpset(Smap)
                     end,
                     After = al_cdr(al_cdr(al_cdr(F))),
                     HasRet = ((is_list(After) andalso After =/= []) andalso
@@ -283,7 +283,7 @@ xae_xat_audit_top_def(F, Smap) ->
             Hinfo = xae_parse_fn_hdr(al_car(Args)),
             Tpset = case al_pairp(al_car(Args)) of
                 true -> al_at(Hinfo, 2);
-                false -> al_map_get_or(Smap, '__all_tparams', #{})
+                false -> xae_implicit_tpset(Smap)
             end,
             Effset = al_at(Hinfo, 4),
             Params = al_car(al_cdr(Args)),
@@ -852,7 +852,7 @@ xae_eval_def_form(Args, Lenv, Genv) ->
             _Wcns = xae_t18b_validate_where_cons(Wcons, al_str(Fname), al_at(Hinfo, 2), al_at(Hinfo, 4), Smap),
             Tpset = case al_pairp(al_car(Args)) of
                 true -> al_at(Hinfo, 2);
-                false -> al_map_get_or(Smap, '__all_tparams', #{})
+                false -> xae_implicit_tpset(Smap)
             end,
             Effset = al_at(Hinfo, 4),
             Pinfo = xae_parse_params_with_reqs(al_car(al_cdr(Args)), "defun", Smap, Tpset, Effset),
@@ -1348,7 +1348,7 @@ xae_eval_catch_return_d(Args, Lenv, Genv, D) ->
 
 %% Declare an extern-c binding whose body reports unsupported foreign execution. Every declaration of one binding must
 %% name the same C symbol and parameter and return types (the compiler's `xa-ffi-validate-externs-loop` rule), recorded
-%% under `__xae_ffi:<name>`.
+%% under `__xae_ffi:<name>`, and may not take a generated newtype helper's name.
 % local
 xae_eval_extern_c(Args, Genv) ->
     case (not ((is_list(Args) andalso Args =/= []) andalso
@@ -1384,6 +1384,7 @@ xae_eval_extern_c(Args, Genv) ->
                 true -> true;
                 false -> xae_raise(("FFI error: duplicate extern-c binding " ++ al_str(Aname) ++ " with a different C symbol or signature"))
             end,
+            _Nth = xae_t21a_chk_extern_name(Aname, xae_genv_structs(Genv)),
             Msg = ("FFI error: cannot execute extern-c function '" ++ al_str(Aname) ++ "' (\"" ++ Csym ++ "\") in alien-eval interpreter (compile with --out-obj)"),
             Clo = xae_make_clo_tr(['_ffi_args'], [[error, Msg]], nil, Genv, al_str(Aname), nil, nil, nil, nil, nil, 0),
             Ng = xae_env_define_global(Aname, Clo, Genv),
@@ -1572,7 +1573,7 @@ xae_eval_special_d(Hd, Args, Lenv, Genv, D) ->
         AlCase_6 when AlCase_6 =:= 'if-some'; AlCase_6 =:= 'when-some' -> xae_t18_eval_some_d(string:lowercase(al_str(Hd)), Args, Lenv, Genv, D);
         AlCase_7 when AlCase_7 =:= 'if-match'; AlCase_7 =:= 'when-match' -> xae_t18_eval_ifmatch_d(string:lowercase(al_str(Hd)), Args, Lenv, Genv, D);
         module -> xae_raise("Module error: module must be at top level");
-        import -> xae_raise("Module error: import must be at top level");
+        import -> xae_raise("Module error: (import ...) is only allowed at top level or inside (module ...)");
         '__xa_vec_lit' -> {values, al_apply(vec, Args), Genv};
         AlCase_8 when AlCase_8 =:= '__xae_b_vec'; AlCase_8 =:= '__xae_b_vecp'; AlCase_8 =:= '__xae_b_vec-len'; AlCase_8 =:= '__xae_b_vec-ref'; AlCase_8 =:= '__xae_b_vec-set'; AlCase_8 =:= '__xae_b_plain-vec-p'; AlCase_8 =:= '__xae_b_raw-f64-struct-p'; AlCase_8 =:= '__xae_b_raw-i64-struct-p'; AlCase_8 =:= '__xae_b_eq'; AlCase_8 =:= '__xae_b_fx='; AlCase_8 =:= '__xae_b_fx>='; AlCase_8 =:= '__xae_b_fx<'; AlCase_8 =:= '__xae_b_fx-'; AlCase_8 =:= '__xae_b_fx+'; AlCase_8 =:= '__xae_b_>='; AlCase_8 =:= '__xae_b_<'; AlCase_8 =:= '__xae_b_numberp' -> xae_eval_internal_builtin_d(Hd, Args, Lenv, Genv, D);
         AlCase_9 when AlCase_9 =:= fxshl; AlCase_9 =:= fxshr -> xae_eval_literal_shift_d(Hd, Args, Lenv, Genv, D);

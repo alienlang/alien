@@ -1192,8 +1192,10 @@ function xaAirLFinishArgsSimple(tag: unknown, data: unknown, vnames: unknown, ks
     const wantMv = nth(1n, data);
     return xaAirLReturn([sym("mv"), vnames], inTail, wantMv, kstk, st);
   } else if (al_eq(tag, sym("prim-h"))) {
-    const r = xaAirLEmit1("v", "val", nth(0n, data), xaAirLMapVars(vnames, null), st);
-    return xaAirLReturn([sym("ok"), head(r)], nth(1n, data), nth(2n, data), kstk, tail(r));
+    const op = nth(0n, data);
+    const r = xaAirLEmit1("v", "val", op, xaAirLMapVars(vnames, null), st);
+    const st1 = (al_equal(op, "h.vec.new") ? xaVlinSvPutVs(head(r), 104n, xaListLen(vnames), tail(r)) : tail(r));
+    return xaAirLReturn([sym("ok"), head(r)], nth(1n, data), nth(2n, data), kstk, st1);
   } else if (al_eq(tag, sym("prim-pair2"))) {
     const r1 = xaAirLEmit1("v", "val", nth(0n, data), [[sym("var"), head(vnames)]], st);
     const r2 = xaAirLEmit1("v", "val", nth(1n, data), [[sym("var"), head(r1)]], tail(r1));
@@ -1455,8 +1457,14 @@ function xaAirLFinishArgsCallRt(data: unknown, vnames: unknown, kstk: unknown, s
     const r = xaAirLEmitFfiScalar(rtName, vnames, st1);
     return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
   } else {
-    const r = xaAirLEmit1Attrs("r", "val", "call.rt", callArgs, attrs, st1);
-    return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
+    const svr = xaVlinSvTryCallRt(rtName, vnames, st1);
+    if ((!(svr === null))) {
+      return xaAirLReturn([sym("ok"), head(svr)], inTail, wantMv, kstk, tail(svr));
+    } else {
+      const r = xaAirLEmit1Attrs("r", "val", "call.rt", callArgs, attrs, st1);
+      const st2 = xaVlinSvNoteRtRes(rtName, vnames, head(r), tail(r));
+      return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, st2);
+    }
   }
 }
 
@@ -1493,7 +1501,7 @@ function xaAirLFinishArgsCallFn(data: unknown, vnames: unknown, kstk: unknown, s
   const calleeRty = ((rcc === null) ? "val" : tail(rcc));
   const rtyOk = al_equal(calleeRty, xaAirLRccCurRty(st0));
   const tg = xaAirLTailRetguardKind(st0);
-  const bm = xaBorUtblBmask(fname, xaAirLNthOrNil(xaAirLStFbip(st0), 5n));
+  const bm = xaBorUtblBmask(xaAirLDualRoot(fname, xaAirLStFnsigs(st0)), xaAirLNthOrNil(xaAirLStFbip(st0), 5n));
   const battrs = ((bm > 0n) ? [["bmask", bm]] : null);
   if ((xaListLen(vnames) > 1030n)) {
     return xaAirLCont([sym("err"), "Too many call arguments (max 1030)"], kstk, st0);
@@ -1562,7 +1570,7 @@ function xaAirLFinishArgsCallFn(data: unknown, vnames: unknown, kstk: unknown, s
   } else if ((retcnt === 1n)) {
     const rg0 = ((pairp(calleeRg) && (tail(calleeRg) === null)) ? head(calleeRg) : null);
     const r = xaAirLEmitCall1Attrs(fname, vargs, rg0, battrs, st0);
-    return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, xaAirLSaccNote(head(r), rg0, tail(r)));
+    return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, xaVlinSvNoteRetguard(head(r), rg0, xaAirLSaccNote(head(r), rg0, tail(r))));
   } else {
     const r = xaAirLEmitMv(
       "r",
@@ -2974,7 +2982,7 @@ export function xaAirLKnownStructMap(kst: unknown, env: unknown, acc: unknown): 
     const it = head(kst);
     const vh = xaSbGetVal(nth(0n, it), env);
     const tag = nth(1n, it);
-    return xaAirLKnownStructMap(tail(kst), env, ((!stringp(vh)) ? acc : (al_eq(tag, sym("st")) ? xaSbPut(xaAirLSaccKey(vh), nth(2n, it), acc) : ((numberp(tag) || al_eq(tag, sym("opt"))) ? xaSbPut(vh, cons(tag, nth(2n, it)), acc) : acc))));
+    return xaAirLKnownStructMap(tail(kst), env, (al_eq(tag, sym("notc")) ? xaSbPut(" ?notc", true, acc) : ((!stringp(vh)) ? acc : (al_eq(tag, sym("st")) ? xaSbPut(xaAirLSaccKey(vh), nth(2n, it), acc) : (al_eq(tag, sym("vs")) ? xaSbPut(xaVlinSvVsKey(vh), nth(2n, it), acc) : ((numberp(tag) || al_eq(tag, sym("opt"))) ? xaSbPut(vh, cons(tag, nth(2n, it)), acc) : acc))))));
   }
 }
 

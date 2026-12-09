@@ -1,11 +1,13 @@
-// [Alien pure view (js) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 168 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
@@ -74,7 +76,10 @@ function xaAirParseType(form) {
   }
 }
 
-/** Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, etc.) with domain validation. */
+/**
+ * Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, the W13-C claims
+ * `len-lin` / `shape`, etc.) with domain validation; the internal `cert` wrapper is rejected.
+ */
 function xaAirParseFact(form) {
   if (symbolp(form)) {
     const s = symbolToString(form);
@@ -128,6 +133,8 @@ function xaAirParseFact(form) {
       } else {
         return xaAirErr(("air-parse: invalid " + (hd + " in fact")));
       }
+    } else if ((al_equal(hd, "len-lin") || al_equal(hd, "shape") || al_equal(hd, "cert"))) {
+      return xaAirWproofParseFact(hd, form);
     } else {
       return xaAirErr("air-parse: invalid fact form");
     }
@@ -492,31 +499,95 @@ function xaAirClauseHeadP(x) {
   if ((pairp(x) && al_truthy(xaAirProperListP(x)))) {
     const hd = xaAirIdentStr(head(x));
     return (
-      al_equal(hd, "facts") ||
-      (
-        al_equal(hd, "src") ||
-        (
-          al_equal(hd, "ord") ||
-          (
-            al_equal(hd, "reuse") ||
-            (al_equal(hd, "cap") || (al_equal(hd, "eff") || al_equal(hd, "attr")))
-          )
+      al_equal(hd, "facts")
+        ? true
+        : (
+          al_equal(hd, "src")
+            ? true
+            : (
+              al_equal(hd, "ord")
+                ? true
+                : (
+                  al_equal(hd, "reuse")
+                    ? true
+                    : (
+                      al_equal(hd, "cap")
+                        ? true
+                        : (al_equal(hd, "eff") ? true : (al_equal(hd, "attr") ? true : xaAirReservedClauseP(hd)))
+                    )
+                )
+            )
         )
-      )
     );
   } else {
     return null;
   }
 }
 
+/** Wave-13 internal trailing clauses: only the compiler creates them in memory, so parsed input must not carry them. */
+/** @returns {boolean} */
+function xaAirReservedClauseP(hd) {
+  return (
+    al_equal(hd, "wproof") ||
+    (
+      al_equal(hd, "wproof-body") ||
+      (
+        al_equal(hd, "wproof-calls") ||
+        (
+          al_equal(hd, "abi") ||
+          (
+            al_equal(hd, "fma3") ||
+            (al_equal(hd, "f16c") || (al_equal(hd, "fpre") || (al_equal(hd, "nz") || al_equal(hd, "u32"))))
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Wave-13 internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`, `raw-mv`,
+ * `raw-f64-v2`, `closed-world`), rejected in parsed input as atoms and as list heads since `xa-air-v-has-tag-p` matches both shapes.
+ */
+/** @returns {boolean} */
+function xaAirReservedFnAttrP(x) {
+  const k = ((pairp(x) && al_truthy(xaAirProperListP(x))) ? xaAirIdentStr(head(x)) : ((symbolp(x) || stringp(x)) ? xaAirIdentStr(x) : null));
+  return (
+    al_equal(k, "h-final") ||
+    (
+      al_equal(k, "wproof-body") ||
+      (
+        al_equal(k, "wproof-calls") ||
+        (
+          al_equal(k, "fpre") ||
+          (
+            al_equal(k, "mod-local") ||
+            (al_equal(k, "raw-mv") || (al_equal(k, "raw-f64-v2") || al_equal(k, "closed-world")))
+          )
+        )
+      )
+    )
+  );
+}
+
 /** Rejects (attr k v) keys that have dedicated first-class clause syntax. */
 function xaAirReservedAttrKeyP(k) {
   return (
-    al_equal(k, "ord") ||
-    (
-      al_equal(k, "reuse") ||
-      (al_equal(k, "cap") || (al_equal(k, "eff") || (al_equal(k, "facts") || al_equal(k, "src"))))
-    )
+    al_equal(k, "ord")
+      ? true
+      : (
+        al_equal(k, "reuse")
+          ? true
+          : (
+            al_equal(k, "cap")
+              ? true
+              : (
+                al_equal(k, "eff")
+                  ? true
+                  : (al_equal(k, "facts") ? true : (al_equal(k, "src") ? true : xaAirReservedClauseP(k)))
+              )
+          )
+      )
   );
 }
 
@@ -551,7 +622,9 @@ function xaAirParseClausesLoop(xs, facts, src, attrs) {
     } else {
       const hd = xaAirIdentStr(head(cl));
       const n = xaListLen(cl);
-      if (al_equal(hd, "facts")) {
+      if (al_truthy(xaAirReservedClauseP(hd))) {
+        return xaAirErr(xaCat3("air-parse: reserved (", hd, " ...) clause"));
+      } else if (al_equal(hd, "facts")) {
         const fr = xaAirParseFactsLoop(tail(cl), null);
         if (al_truthy(xaAirErrP(fr))) {
           return fr;
@@ -1746,7 +1819,9 @@ function xaAirParseFnAttrsLoop(xs, effs, caps, attrs) {
     return xaAirOk([effs, caps, reverse(attrs)]);
   } else {
     const x = head(xs);
-    if ((pairp(x) && al_truthy(xaAirProperListP(x)) && al_equal(xaAirIdentStr(head(x)), "effects"))) {
+    if (al_truthy(xaAirReservedFnAttrP(x))) {
+      return xaAirErr(xaCat3("air-parse: reserved (", xaAirIdentStr((pairp(x) ? head(x) : x)), " ...) clause"));
+    } else if ((pairp(x) && al_truthy(xaAirProperListP(x)) && al_equal(xaAirIdentStr(head(x)), "effects"))) {
       const er = xaAirParseEffsLoop(tail(x), effs);
       if (al_truthy(xaAirErrP(er))) {
         return er;
@@ -2058,6 +2133,8 @@ function xaAirFmtFact(f) {
       return ("(len-is " + (numberToString(nth(1n, f)) + ")"));
     } else if (al_equal(hd, "len-class")) {
       return ("(len-class " + (xaAirSymRepr(nth(1n, f)) + ")"));
+    } else if ((al_equal(hd, "len-lin") || al_equal(hd, "shape") || al_equal(hd, "cert"))) {
+      return xaAirWproofFmtFact(f);
     } else {
       return xaStdFormatSexp(f);
     }
@@ -2244,6 +2321,8 @@ function xaAirFmtAttr(kv) {
       } else {
         return "(reuse t)";
       }
+    } else if (al_equal(k, "wproof")) {
+      return xaAirWproofFmtClause(v);
     } else if (al_equal(k, "cap")) {
       return xaCat3("(cap ", (stringp(v) ? xaAirSymRepr(v) : xaStdFormatSexp(v)), ")");
     } else if (al_equal(k, "eff")) {
@@ -2478,7 +2557,14 @@ function xaAirFmtFnExtraAttrs(xs, acc) {
     return reverse(acc);
   } else {
     const x = head(xs);
-    return xaAirFmtFnExtraAttrs(tail(xs), cons((stringp(x) ? xaAirSymRepr(x) : xaStdFormatSexp(x)), acc));
+    if (al_equal(x, "mod-local")) {
+      return xaAirFmtFnExtraAttrs(tail(xs), acc);
+    } else {
+      return xaAirFmtFnExtraAttrs(tail(xs), cons(
+        (stringp(x) ? xaAirSymRepr(x) : ((pairp(x) && al_equal(head(x), "wproof-body")) ? xaAirWproofFmtBody(x) : xaStdFormatSexp(x))),
+        acc
+      ));
+    }
   }
 }
 
@@ -2562,5 +2648,722 @@ function xaAirPrintMod(mod) {
   const __th_3 = xaAirFmtModFuncs(funcs, __th_2);
   const __th_4 = cons(")", __th_3);
   return xaJoinRev(__th_4);
+}
+
+/**
+ * Claim-fact errors of function `fn` (consed onto `acc`): C-F1 `len-lin` / `shape` only on entry and `body_0` loop
+ * parameters with peers among the same parameters and never on an instruction; C-F2 no `cert` wrapper anywhere and
+ * no claim in AIR-L (a function with no AIR-H operation beyond `h.const` / `h.refine`); C-F3 a `shape` names a
+ * `__struct_` symbol; C-N1 no `nt:` string in an attribute, a fact or an `h.const` type.
+ */
+function xaAirWproofFactErrs(fn, fname, acc) {
+  const blocks = xaAirFnBlocks(fn);
+  const lP = al_bool((!(al_truthy(xaAirWproofHOpsP(blocks, 0n)))));
+  const e0 = xaAirWproofPsErrs(xaAirFnParams(fn), xaAirFnParams(fn), true, lP, fname, acc);
+  const e1 = (
+    al_truthy(xaAirWproofNtP(xaAirFnAttrs(fn), 4096n))
+      ? cons(("[AIR verify] " + (fname + ": nt: string survives (C-N1)")), e0)
+      : e0
+  );
+  return xaAirWproofBlkErrs(blocks, 0n, lP, fname, e1);
+}
+
+/** True when a block of `blocks` from `b` holds an AIR-H operation other than `h.const` / `h.refine`. */
+function xaAirWproofHOpsP(blocks, b) {
+  if ((b >= al_len(blocks))) {
+    return null;
+  } else if (al_truthy(xaAirWproofHInstsP(xaAirBlkInsts(al_vec_ref(blocks, b)), 0n))) {
+    return true;
+  } else {
+    return xaAirWproofHOpsP(blocks, al_wrap((b + 1n)));
+  }
+}
+
+/** Scan of instructions `i..` for xa-air-wproof-h-ops-p. */
+function xaAirWproofHInstsP(insts, i) {
+  if ((i >= al_len(insts))) {
+    return null;
+  } else if (al_truthy((() => {
+    const o = al_str(xaAirInstOp(al_vec_ref(insts, i)));
+    return (
+      al_truthy(stringEqAt(o, 0n, "h."))
+        ? (al_bool((!(al_equal(o, "h.const")))) && al_bool((!(al_equal(o, "h.refine")))))
+        : null
+    );
+  })())) {
+    return true;
+  } else {
+    return xaAirWproofHInstsP(insts, al_wrap((i + 1n)));
+  }
+}
+
+/** Errors of blocks `b..`: their parameters (claims allowed only on block 0 and `body_0` of AIR-H) and instructions. */
+function xaAirWproofBlkErrs(blocks, b, lP, fname, acc) {
+  if ((b >= al_len(blocks))) {
+    return acc;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const ps = xaAirBlkParams(blk);
+    const e1 = xaAirWproofPsErrs(ps, ps, (al_bool((b === 0n)) || al_equal(xaAirBlkName(blk), "body_0")), lP, fname, acc);
+    return xaAirWproofBlkErrs(blocks, al_wrap((b + 1n)), lP, fname, xaAirWproofInstErrs(xaAirBlkInsts(blk), 0n, fname, e1));
+  }
+}
+
+/** Errors of parameters `ps` (peer scope `all`, claims placed legally when `ok-place` and not AIR-L `l-p`). */
+function xaAirWproofPsErrs(ps, all, okPlace, lP, fname, acc) {
+  if ((ps === null)) {
+    return acc;
+  } else {
+    return xaAirWproofPsErrs(tail(ps), all, okPlace, lP, fname, xaAirWproofFsErrs(xaAirVParamFacts(head(ps)), all, okPlace, lP, fname, acc));
+  }
+}
+
+/** Errors of the fact list `fs` of one parameter. */
+function xaAirWproofFsErrs(fs, all, okPlace, lP, fname, acc) {
+  if ((fs === null)) {
+    return acc;
+  } else {
+    const f = head(fs);
+    const h = (pairp(f) ? al_str(head(f)) : "");
+    const e = (al_truthy(xaAirWproofNtP(f, 256n)) ? "nt: string survives (C-N1)" : (al_equal(h, "cert") ? "internal (cert ...) fact (C-F2)" : ((!(al_equal(h, "len-lin") || al_equal(h, "shape"))) ? null : (al_truthy(lP) ? "len-lin / shape claim survives into AIR-L (C-F2)" : ((!al_truthy(okPlace)) ? "len-lin / shape claim off an entry or body_0 parameter (C-F1)" : ((al_equal(h, "shape") && (!(al_truthy(stringEqAt(al_str(nth(1n, f)), 0n, "__struct_"))))) ? "shape names no struct symbol (C-F3)" : ((al_equal(h, "len-lin") && (!(al_truthy(xaAirWproofPeersInP(tail(tail(f)), all))))) ? "len-lin peer is no parameter of the same list (C-F1)" : null)))))));
+    return xaAirWproofFsErrs(tail(fs), all, okPlace, lP, fname, ((e === null) ? acc : cons(("[AIR verify] " + (fname + (": " + e))), acc)));
+  }
+}
+
+/** True when every `(C P)` term of `ts` names a parameter of `ps`. */
+function xaAirWproofPeersInP(ts, ps) {
+  if ((ts === null)) {
+    return true;
+  } else if ((pairp(head(ts)) && al_truthy(xaAirWproofParamNamedP(ps, al_str(nth(1n, head(ts))))))) {
+    return xaAirWproofPeersInP(tail(ts), ps);
+  } else {
+    return null;
+  }
+}
+
+/** True when a parameter of `ps` is named `n`. */
+function xaAirWproofParamNamedP(ps, n) {
+  if ((ps === null)) {
+    return null;
+  } else if (al_equal(xaAirVParamName(head(ps)), n)) {
+    return true;
+  } else {
+    return xaAirWproofParamNamedP(tail(ps), n);
+  }
+}
+
+/** Errors of instructions `i..`: a claim or `cert` in instruction facts (C-F1 / C-F2) and `nt:` strings (C-N1). */
+function xaAirWproofInstErrs(insts, i, fname, acc) {
+  if ((i >= al_len(insts))) {
+    return acc;
+  } else {
+    const x = al_vec_ref(insts, i);
+    const e = (al_truthy(xaAirWproofFactsClaimP(xaAirInstFacts(x))) ? "claim or (cert ...) fact on an instruction (C-F1/C-F2)" : ((al_truthy(xaAirWproofNtP(xaAirInstFacts(x), 256n)) ||
+      al_truthy(xaAirWproofNtP(xaAirInstAttrs(x), 256n)) ||
+      (al_equal(al_str(xaAirInstOp(x)), "h.const") &&
+        al_eq(xaAirVOpTag(head(xaAirInstArgs(x))), sym("imm-type")) &&
+        al_truthy(xaAirWproofNtP(xaAirInstArgs(x), 64n)))) ? "nt: string survives (C-N1)" : null));
+    return xaAirWproofInstErrs(insts, al_wrap((i + 1n)), fname, ((e === null) ? acc : cons(("[AIR verify] " + (fname + (": " + e))), acc)));
+  }
+}
+
+/** True when the tree `x` (at most `k` nodes visited) holds a string or symbol starting with `nt:`. */
+function xaAirWproofNtP(x, k) {
+  return xaAirWproofNtLoop([x], k);
+}
+
+/** Worklist loop of xa-air-wproof-nt-p. */
+function xaAirWproofNtLoop(stk, k) {
+  if (((stk === null) || (k <= 0n))) {
+    return null;
+  } else if (pairp(head(stk))) {
+    return xaAirWproofNtLoop(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), al_wrap((k - 1n)));
+  } else if (((stringp(head(stk)) || (symbolp(head(stk)) && (!(head(stk) === null)))) &&
+    al_truthy(stringEqAt(al_str(head(stk)), 0n, "nt:")))) {
+    return true;
+  } else {
+    return xaAirWproofNtLoop(tail(stk), al_wrap((k - 1n)));
+  }
+}
+
+/**
+ * Defensive peer drop (Section 7.1) at the start of the AIR-L pipeline: every `len-of` fact on a parameter that names
+ * no value of `fn`, and every `len-lin` / `shape` / `cert` claim, is removed; `fn` itself when none is present.
+ */
+function xaAirWproofPeerDrop(fn) {
+  const blocks = xaAirFnBlocks(fn);
+  if ((!(vecp(blocks) &&
+    (al_truthy(xaAirWproofPdPsP(xaAirFnParams(fn), xaAirFnValtbl(fn))) ||
+      al_truthy(xaAirWproofPdBlksP(blocks, 0n, xaAirFnValtbl(fn))))))) {
+    return fn;
+  } else {
+    return xaAirMkFn(
+      xaAirFnName(fn),
+      xaAirWproofPdPs(xaAirFnParams(fn), xaAirFnValtbl(fn), null),
+      xaAirFnRets(fn),
+      xaAirFnEffects(fn),
+      xaAirFnCaps(fn),
+      xaAirListToVec(xaAirWproofPdBlks(blocks, 0n, xaAirFnValtbl(fn), null)),
+      xaAirFnValtbl(fn),
+      xaAirFnValord(fn),
+      xaAirFnBlkidx(fn),
+      xaAirFnAttrs(fn)
+    );
+  }
+}
+
+/** True for a parameter fact the peer drop removes. */
+function xaAirWproofPdFactP(f, vt) {
+  return al_or(
+    xaAirWproofClaimP(f),
+    () => (
+      pairp(f) &&
+      (
+        al_equal(al_str(head(f)), "len-of") &&
+        (pairp(tail(f)) && al_bool((xaAirVValEntry(al_str(nth(1n, f)), vt) === null)))
+      )
+    )
+  );
+}
+
+/** True when a parameter of `ps` carries a fact the peer drop removes. */
+function xaAirWproofPdPsP(ps, vt) {
+  if ((ps === null)) {
+    return null;
+  } else if (al_truthy(xaAirWproofPdFsP(xaAirVParamFacts(head(ps)), vt))) {
+    return true;
+  } else {
+    return xaAirWproofPdPsP(tail(ps), vt);
+  }
+}
+
+/** True when the fact list `fs` holds a fact the peer drop removes. */
+function xaAirWproofPdFsP(fs, vt) {
+  if ((fs === null)) {
+    return null;
+  } else if (al_truthy(xaAirWproofPdFactP(head(fs), vt))) {
+    return true;
+  } else {
+    return xaAirWproofPdFsP(tail(fs), vt);
+  }
+}
+
+/** True when the function or a block of `blocks` (from `b`) carries a fact the peer drop removes. */
+function xaAirWproofPdBlksP(blocks, b, vt) {
+  if ((b >= al_len(blocks))) {
+    return null;
+  } else if (al_truthy(xaAirWproofPdPsP(xaAirBlkParams(al_vec_ref(blocks, b)), vt))) {
+    return true;
+  } else {
+    return xaAirWproofPdBlksP(blocks, al_wrap((b + 1n)), vt);
+  }
+}
+
+/** Parameters `ps` with the dropped facts removed. */
+function xaAirWproofPdPs(ps, vt, acc) {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(ps);
+    const fs = xaAirWproofPdFs(xaAirVParamFacts(p), vt, null);
+    return xaAirWproofPdPs(tail(ps), vt, cons(((fs === null) ? [nth(0n, p), nth(1n, p)] : [nth(0n, p), nth(1n, p), fs]), acc));
+  }
+}
+
+/** Fact list `fs` without the dropped facts. */
+function xaAirWproofPdFs(fs, vt, acc) {
+  if ((fs === null)) {
+    return reverse(acc);
+  } else if (al_truthy(xaAirWproofPdFactP(head(fs), vt))) {
+    return xaAirWproofPdFs(tail(fs), vt, acc);
+  } else {
+    return xaAirWproofPdFs(tail(fs), vt, cons(head(fs), acc));
+  }
+}
+
+/** Blocks `b..` with the dropped parameter facts removed. */
+function xaAirWproofPdBlks(blocks, b, vt, acc) {
+  if ((b >= al_len(blocks))) {
+    return reverse(acc);
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    return xaAirWproofPdBlks(blocks, al_wrap((b + 1n)), vt, cons(
+      (
+        al_truthy(xaAirWproofPdPsP(xaAirBlkParams(blk), vt))
+          ? xaAirMkBlk(
+            xaAirBlkId(blk),
+            xaAirBlkName(blk),
+            xaAirWproofPdPs(xaAirBlkParams(blk), vt, null),
+            xaAirBlkInsts(blk),
+            xaAirBlkTerm(blk),
+            xaAirBlkAttrs(blk)
+          )
+          : blk
+      ),
+      acc
+    ));
+  }
+}
+
+/**
+ * Parse a W13-C claim fact form `(len-lin K (C P) ...)` or `(shape NAME)` (head `hd`) into its validated fact; the
+ * internal `(cert ...)` wrapper is never accepted from input.
+ */
+function xaAirWproofParseFact(hd, form) {
+  if (al_equal(hd, "cert")) {
+    return xaAirErr("air-parse: reserved (cert ...) fact");
+  } else if (al_equal(hd, "shape")) {
+    const f = ["shape", xaAirIdentStr(nth(1n, form))];
+    if (((xaListLen(form) === 2n) && al_truthy(xaAirFactValidP(f)))) {
+      return xaAirOk(f);
+    } else {
+      return xaAirErr("air-parse: invalid shape in fact");
+    }
+  } else {
+    const ts = xaAirWproofParseTerms(tail(tail(form)), null);
+    const f = (al_eq(ts, sym("bad")) ? null : cons("len-lin", cons(nth(1n, form), ts)));
+    if ((pairp(f) && al_truthy(xaAirFactValidP(f)))) {
+      return xaAirOk(f);
+    } else {
+      return xaAirErr("air-parse: invalid len-lin in fact");
+    }
+  }
+}
+
+/** `(C "P")` terms of a parsed `len-lin` form, or 'bad. */
+function xaAirWproofParseTerms(xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(xs)) &&
+    al_truthy(xaAirProperListP(head(xs))) &&
+    (xaListLen(head(xs)) === 2n) &&
+    numberp(nth(0n, head(xs))))) {
+    const p = xaAirValIdentStr(nth(1n, head(xs)));
+    if (stringp(p)) {
+      return xaAirWproofParseTerms(tail(xs), cons([nth(0n, head(xs)), p], acc));
+    } else {
+      return sym("bad");
+    }
+  } else {
+    return sym("bad");
+  }
+}
+
+/** Canonical text of a claim fact (`len-lin`, `shape`) or of the internal `cert` wrapper (dumps only). */
+function xaAirWproofFmtFact(f) {
+  if (al_equal(head(f), "cert")) {
+    return ("(cert " + (xaAirWproofFmtClaim(nth(1n, f)) + ")"));
+  } else {
+    return xaAirWproofFmtClaim(f);
+  }
+}
+
+/** Canonical text of a `len-lin` or `shape` claim. */
+function xaAirWproofFmtClaim(f) {
+  if ((!pairp(f))) {
+    return xaStdFormatSexp(f);
+  } else if (al_equal(head(f), "shape")) {
+    return ("(shape " + (xaAirSymRepr(al_str(nth(1n, f))) + ")"));
+  } else {
+    return ("(len-lin " + (al_str(nth(1n, f)) + (xaAirWproofFmtNamed(tail(tail(f)), null) + ")")));
+  }
+}
+
+/** ` (C P)` texts of named `len-lin` terms. */
+function xaAirWproofFmtNamed(ts, acc) {
+  if ((ts === null)) {
+    return xaJoinRev(acc);
+  } else {
+    return xaAirWproofFmtNamed(tail(ts), cons(
+      (" (" + (al_str(nth(0n, head(ts))) + (" " + (xaAirSymRepr(al_str(nth(1n, head(ts)))) + ")")))),
+      acc
+    ));
+  }
+}
+
+/**
+ * Text `(len-lin K (C J) ...)` of a canonical fact `(K . ((J . C) ...))`, peers named by parameter index, or
+ * `(shape S)` of a `shape` fact.
+ */
+function xaAirWproofFmtCanon(cn) {
+  if (al_truthy(xaAirWproofShapeP(cn))) {
+    return ("(shape " + (xaAirSymRepr(al_str(nth(1n, cn))) + ")"));
+  } else {
+    return ("(len-lin " + (al_str(head(cn)) + (xaAirWproofFmtIdx(tail(cn), null) + ")")));
+  }
+}
+
+/** ` (C J)` texts of canonical terms. */
+function xaAirWproofFmtIdx(ts, acc) {
+  if ((ts === null)) {
+    return xaJoinRev(acc);
+  } else {
+    return xaAirWproofFmtIdx(tail(ts), cons((" (" + (al_str(tail(head(ts))) + (" " + (al_str(head(head(ts))) + ")")))), acc));
+  }
+}
+
+/**
+ * Text of a `wproof` clause `(ID ("ops" V ...) ("wit" (I KIND canon) ...))`: `(attr wproof (ID (ops V ...) (wit (I KIND
+ * FACT) ...)))`, printed for dumps only. The compiler parser rejects the reserved `wproof` attribute key, and the
+ * generic `(attr ...)` shape keeps the dump readable by `alien-ir-verify`, which treats it as an untrusted claim.
+ */
+function xaAirWproofFmtClause(v) {
+  if ((!(pairp(v) && pairp(tail(v)) && pairp(tail(tail(v)))))) {
+    return "(attr wproof ?)";
+  } else {
+    return ("(attr wproof (" + (xaAirSymRepr(al_str(head(v))) + (" (ops" + (xaAirWproofFmtOps(tail(nth(1n, v)), null) + (") (wit" + (xaAirWproofFmtWits(tail(nth(2n, v)), null) + ")))"))))));
+  }
+}
+
+/** ` V` texts of clause operands (`_` for a non-variable operand). */
+function xaAirWproofFmtOps(xs, acc) {
+  if ((xs === null)) {
+    return xaJoinRev(acc);
+  } else {
+    return xaAirWproofFmtOps(tail(xs), cons((" " + (stringp(head(xs)) ? xaAirSymRepr(head(xs)) : "_")), acc));
+  }
+}
+
+/** ` (I KIND FACT)` texts of clause witnesses. */
+function xaAirWproofFmtWits(ws, acc) {
+  if ((ws === null)) {
+    return xaJoinRev(acc);
+  } else {
+    const w = head(ws);
+    return xaAirWproofFmtWits(tail(ws), cons(
+      (
+        (pairp(w) && pairp(tail(w)) && pairp(tail(tail(w))) && pairp(nth(2n, w)))
+          ? (" (" + (al_str(nth(0n, w)) + (" " + (al_str(nth(1n, w)) + (" " + (xaAirWproofFmtCanon(nth(2n, w)) + ")"))))))
+          : " ?"
+      ),
+      acc
+    ));
+  }
+}
+
+/** Text of the internal function attribute `("wproof-body" ("twin" ("entry" (I . canon) ...)))` (or `checked`). */
+function xaAirWproofFmtBody(x) {
+  const b = (pairp(tail(x)) ? nth(1n, x) : null);
+  const k = (pairp(b) ? al_str(head(b)) : "checked");
+  const es = ((pairp(b) && pairp(tail(b))) ? tail(nth(1n, b)) : null);
+  if (al_equal(k, "twin")) {
+    return ("(wproof-body twin (entry" + (xaAirWproofFmtEntry(es, null) + "))"));
+  } else {
+    return ("(wproof-body " + (k + ")"));
+  }
+}
+
+/** ` (I FACT)` texts of a twin's entry facts. */
+function xaAirWproofFmtEntry(es, acc) {
+  if ((es === null)) {
+    return xaJoinRev(acc);
+  } else {
+    return xaAirWproofFmtEntry(tail(es), cons((" (" + (al_str(head(head(es))) + (" " + (xaAirWproofFmtCanon(tail(head(es))) + ")")))), acc));
+  }
+}
+
+/**
+ * AIR-L caller text of the self-test: `len(a) = len(b) + 1` guarded by the value-word `l.eq` H2L emits (compare word
+ * `cmp`, success branch order `ord`), then `pre` instructions and the site `site` in block `ok`.
+ */
+function xaAirWproofStSrc(cmp, ord, pre, site) {
+  return ("(air-module st (attrs target-independent)\n  (func c ((a val) (b val) (d val)) -> (val)\n    (block entry ((a val) (b val) (d val))\n" + ("      (= (r0 val) (call.rt (sym rt_b_len) a))\n      (= (r1 val) (call.rt (sym rt_b_len) b))\n" + ("      (= (v2 val) (h.const (i 1)))\n      (= (s val) (call.rt (sym rt_add2) r1 v2))\n" + ("      (= (x0 i64) (l.val.bits r0))\n      (= (x1 i64) (l.val.bits " + (cmp + ("))\n      (= (c0 b1) (l.eq x0 x1))\n      (br c0 " + (ord + ("))\n    (block ok ()\n" + (pre + (site + "\n    (block bad ()\n      (trap (sym type)))))\n"))))))))));
+}
+
+/** First function of parsed AIR text `src`, or nil. */
+function xaAirWproofStFn(src) {
+  const pr = xaAirParseStr(src);
+  if ((head(pr) === null)) {
+    return null;
+  } else {
+    return head(xaAirModFuncs(tail(pr)));
+  }
+}
+
+/** `fn` with the `wproof` clause `wits` attached to every worker call (instructions and terminators). */
+function xaAirWproofStAttach(fn, wits) {
+  const blocks = xaAirFnBlocks(fn);
+  const sm = xaAirWproofStSites(blocks, 0n, wits, new Map());
+  return xaAirWproofRetargetFn(fn, sm);
+}
+
+/** Retarget map naming each worker call of blocks `b..` with itself as the target and the claimed `wits`. */
+function xaAirWproofStSites(blocks, b, wits, acc) {
+  if ((b >= al_len(blocks))) {
+    return acc;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const term = xaAirBlkTerm(blk);
+    const a1 = (
+      ((!(term === null)) &&
+        al_truthy(xaAirWproofStCallP(al_str(xaAirTermOp(term)), xaAirTermArgs(term))))
+        ? mapPut(acc, xaAirWproofSiteKey(b, -1n), [xaAirVCalleeName(xaAirTermArgs(term)), wits])
+        : acc
+    );
+    return xaAirWproofStSites(blocks, al_wrap((b + 1n)), wits, xaAirWproofStIsites(xaAirBlkInsts(blk), 0n, b, wits, a1));
+  }
+}
+
+/** Instruction part of xa-air-wproof-st-sites. */
+function xaAirWproofStIsites(insts, i, b, wits, acc) {
+  if ((i >= al_len(insts))) {
+    return acc;
+  } else {
+    const x = al_vec_ref(insts, i);
+    return xaAirWproofStIsites(insts, al_wrap((i + 1n)), b, wits, (
+      al_truthy(xaAirWproofStCallP(al_str(xaAirInstOp(x)), xaAirInstArgs(x)))
+        ? mapPut(acc, xaAirWproofSiteKey(b, i), [xaAirVCalleeName(xaAirInstArgs(x)), wits])
+        : acc
+    ));
+  }
+}
+
+/** True for a self-test call whose callee has a worker prefix (fixtures only; production uses worker sets). */
+function xaAirWproofStCallP(op, args) {
+  return (
+    (al_equal(op, "call") || al_equal(op, "tailcall"))
+      ? (pairp(args) ? xaAirWproofWorkerSymP(xaAirVCalleeName(args)) : null)
+      : null
+  );
+}
+
+/** `fn` with every `wproof` clause dropped (its `wproof-calls` attribute kept): a pass that lost the clauses. */
+function xaAirWproofStStrip(fn) {
+  const blocks = xaAirFnBlocks(fn);
+  return xaAirMkFn(
+    xaAirFnName(fn),
+    xaAirFnParams(fn),
+    xaAirFnRets(fn),
+    xaAirFnEffects(fn),
+    xaAirFnCaps(fn),
+    xaAirListToVec(xaAirWproofStStripBlks(blocks, 0n, null)),
+    xaAirFnValtbl(fn),
+    xaAirFnValord(fn),
+    xaAirFnBlkidx(fn),
+    xaAirFnAttrs(fn)
+  );
+}
+
+/** Blocks `b..` with clause-free terminators. */
+function xaAirWproofStStripBlks(blocks, b, acc) {
+  if ((b >= al_len(blocks))) {
+    return reverse(acc);
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const term = xaAirBlkTerm(blk);
+    return xaAirWproofStStripBlks(blocks, al_wrap((b + 1n)), cons(
+      xaAirMkBlk(
+        xaAirBlkId(blk),
+        xaAirBlkName(blk),
+        xaAirBlkParams(blk),
+        xaAirBlkInsts(blk),
+        (
+          (term === null)
+            ? term
+            : xaAirMkTerm(
+              xaAirTermOp(term),
+              xaAirTermArgs(term),
+              xaAirTermSrc(term),
+              xaAirWproofDropClause(xaAirTermAttrs(term), null)
+            )
+        ),
+        xaAirBlkAttrs(blk)
+      ),
+      acc
+    ));
+  }
+}
+
+/** `fn` carrying the twin attribute with entry facts `efs` (in memory; no parser accepts it). */
+function xaAirWproofStTwin(fn, efs) {
+  return xaAirMkFn(
+    xaAirFnName(fn),
+    xaAirFnParams(fn),
+    xaAirFnRets(fn),
+    xaAirFnEffects(fn),
+    xaAirFnCaps(fn),
+    xaAirFnBlocks(fn),
+    xaAirFnValtbl(fn),
+    xaAirFnValord(fn),
+    xaAirFnBlkidx(fn),
+    cons(["wproof-body", ["twin", cons("entry", efs)]], xaAirFnAttrs(fn))
+  );
+}
+
+/** Callee of the terminator call of `fn`'s block named `bname`, else of its first call instruction, else nil. */
+function xaAirWproofStCallee(fn, bname) {
+  const b = (xaAirFnBlkidx(fn).get(bname) ?? null);
+  const blk = ((b === null) ? null : al_vec_ref(xaAirFnBlocks(fn), b));
+  if ((blk === null)) {
+    return null;
+  } else {
+    return xaAirWproofStFirstCall(cons(
+      [xaAirTermOp(xaAirBlkTerm(blk)), xaAirTermArgs(xaAirBlkTerm(blk)), null],
+      reverse(xaAirWproofTriplesInsts(xaAirBlkInsts(blk), 0n, null))
+    ));
+  }
+}
+
+/** Callee of the first call triple of `ts`. */
+function xaAirWproofStFirstCall(ts) {
+  if ((ts === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const o = al_str(head(head(ts)));
+    return (al_equal(o, "call") || al_equal(o, "tailcall"));
+  })())) {
+    return xaAirVCalleeName(nth(1n, head(ts)));
+  } else {
+    return xaAirWproofStFirstCall(tail(ts));
+  }
+}
+
+/**
+ * True when AIR-L function `fn` (with `wits` attached unless `bare`) keeps its site in block `ok` on the worker when
+ * `keep`, or demotes it to `partner` otherwise, and the strict backstop agrees (no error exactly when kept).
+ */
+function xaAirWproofStCaseP(fn, wits, bare, keep, partner) {
+  if ((fn === null)) {
+    return null;
+  } else {
+    const f1 = (al_truthy(bare) ? fn : xaAirWproofStAttach(fn, wits));
+    const l = xaAirWproofLCheck(f1);
+    const errs = xaAirWproofVerifyMod([f1, xaAirWproofStCalleeTwin()], null);
+    const cn = xaAirWproofStCallee(l, "ok");
+    if (al_truthy(keep)) {
+      return (al_truthy(xaAirWproofWorkerSymP(cn)) ? al_bool((errs === null)) : null);
+    } else {
+      return (
+        al_equal(cn, partner) &&
+        (pairp(errs) && al_bool((xaAirWproofClauseOf(xaAirWproofStSiteAttrs(l)) === null)))
+      );
+    }
+  }
+}
+
+/** The self-test callee twin `__air_u_f` (entry fact `len(a) = 1 + len(b)`), so the backstop knows it is a worker. */
+function xaAirWproofStCalleeTwin() {
+  return xaAirWproofStTwin(xaAirWproofStFn("(air-module st (attrs target-independent)\n  (func __air_u_f ((a val) (b val) (d val)) -> (val)\n    (block entry ((a val) (b val) (d val))\n      (ret a))))\n"), [cons(0n, cons(1n, [cons(1n, 1n)]))]);
+}
+
+/** Attributes of the site in block `ok` of `fn` (terminator first, else the first call instruction). */
+function xaAirWproofStSiteAttrs(fn) {
+  const b = (xaAirFnBlkidx(fn).get("ok") ?? null);
+  const term = ((b === null) ? null : xaAirBlkTerm(al_vec_ref(xaAirFnBlocks(fn), b)));
+  if ((term === null)) {
+    return null;
+  } else {
+    return xaAirTermAttrs(term);
+  }
+}
+
+/**
+ * Pillar C arithmetic bound pins: `x + (2^28 - 2)` and `(-200000000) + 3 * 100000000 + x` normalize, while a literal
+ * `2^28` and an accumulator `c0 + sc*k = 2^28 - 1` do not.
+ */
+function xaAirWproofStBoundsP() {
+  const fn = xaAirWproofStFn(("(air-module st (attrs target-independent)\n  (func h ((x val)) -> (val)\n    (block entry ((x val))\n" + ("      (= (n val) (call.rt (sym rt_b_len) x))\n      (= (k1 val) (h.const (i 268435454)))\n" + ("      (= (e1 val) (h.add n k1))\n      (= (m val) (h.const (i -200000000)))\n      (= (k3 val) (h.const (i 3)))\n" + ("      (= (h8 val) (h.const (i 100000000)))\n      (= (p val) (h.mul k3 h8))\n      (= (q val) (h.add m p))\n" + ("      (= (e2 val) (h.add q n))\n      (= (big val) (h.const (i 268435456)))\n      (= (e3 val) (h.add n big))\n" + ("      (= (one val) (h.const (i 1)))\n      (= (w val) (h.add e1 one))\n" + "      (ret n))))\n")))))));
+  if ((fn === null)) {
+    return null;
+  } else {
+    const fi = xaAirWproofHInfo(fn);
+    return (
+      pairp(xaAirWproofHEval(fi, [sym("var"), "e1"])) &&
+      (
+        pairp(xaAirWproofHEval(fi, [sym("var"), "e2"])) &&
+        (
+          al_bool((xaAirWproofHEval(fi, [sym("var"), "e3"]) === null)) &&
+          (
+            al_bool((xaAirWproofHEval(fi, [sym("var"), "w"]) === null)) &&
+            al_equal(xaAirWproofLinCanon(
+              cons(1n, [cons("q", 2n), cons("p", 1n)]),
+              xaSbPut("q", 1n, xaSbPut("p", 0n, new Map()))
+            ), cons(1n, [cons(0n, 1n), cons(1n, 2n)]))
+          )
+        )
+      )
+    );
+  }
+}
+
+/**
+ * Self-test entry: certify the parsed AIR-H module `src`, then lower its first relied-upon base body after an extra
+ * function attribute changed its text; the gate must stop with `wproof: <fn> changed after certification`.
+ */
+function xaAirWproofStChanged(src) {
+  const pr = xaAirParseStr(src);
+  const fns = ((head(pr) === null) ? null : xaAirModFuncs(tail(pr)));
+  const dk = ((fns === null) ? new Map() : xaAirH2lBuildDataKinds(xaAirModData(tail(pr)), new Map()));
+  const wcr = xaAirWproofCertifyFns(fns, dk);
+  const tbl = xaAirWproofTbl(tail(wcr));
+  const fn = xaAirWproofStRelied(head(wcr), tbl);
+  if ((fn === null)) {
+    return "no certified body";
+  } else {
+    const m = xaAirMkFn(
+      xaAirFnName(fn),
+      xaAirFnParams(fn),
+      xaAirFnRets(fn),
+      xaAirFnEffects(fn),
+      xaAirFnCaps(fn),
+      xaAirFnBlocks(fn),
+      xaAirFnValtbl(fn),
+      xaAirFnValord(fn),
+      xaAirFnBlkidx(fn),
+      cons("no-loop-vec", xaAirFnAttrs(fn))
+    );
+    return xaAirPrintFn(xaAirH2lFnWithData(m, tail(wcr)));
+  }
+}
+
+/** First function of `fns` whose table entry pins its text (a base or twin something relies on), else nil. */
+function xaAirWproofStRelied(fns, tbl) {
+  if (((fns === null) || (tbl === null))) {
+    return null;
+  } else if (al_truthy((() => {
+    const e = xaSbGetVal(xaAirFnName(head(fns)), tbl);
+    return (al_bool((!(e === null))) && stringp(al_vec_ref(e, 1n)));
+  })())) {
+    return head(fns);
+  } else {
+    return xaAirWproofStRelied(tail(fns), tbl);
+  }
+}
+
+/**
+ * Self-test entry over AIR-L text `src` (driven by tests/compiler/w13c_wproof_airl_test.aln): the first function,
+ * marked a twin with entry facts `efs` when given, gets the `wproof` clause `wits` on every worker call; then
+ * xa-air-wproof-l-check runs, and the backstop verifies the clause beside the second function marked a twin with
+ * entry facts `cefs`. Returns `(callee-of-block-ok backstop-error-count)`, or `("parse-error" -1)`.
+ */
+function xaAirWproofStL(src, wits, efs, cefs) {
+  const pr = xaAirParseStr(src);
+  const fs = ((head(pr) === null) ? null : xaAirModFuncs(tail(pr)));
+  if ((fs === null)) {
+    return ["parse-error", -1n];
+  } else {
+    const f0 = ((efs === null) ? head(fs) : xaAirWproofStTwin(head(fs), efs));
+    const f1 = xaAirWproofStAttach(f0, wits);
+    const l = xaAirWproofLCheck(f1);
+    const tw = (pairp(tail(fs)) ? [xaAirWproofStTwin(nth(1n, fs), cefs)] : null);
+    return [xaAirWproofStCallee(l, "ok"), xaListLen(xaAirWproofVerifyMod(cons(f1, tw), null))];
+  }
+}
+
+/**
+ * Peer-drop pin (Section 7.1): a block parameter `len-of` fact naming a value the function lacks is removed by
+ * xa-air-wproof-peer-drop while one naming a live value stays, and a function without such facts comes back `eq`.
+ */
+function xaAirWproofStPeerDropP() {
+  const fn = xaAirWproofStFn(("(air-module st (attrs target-independent)\n  (func h ((a val)) -> (val)\n    (block entry ((a val))\n" + "      (jump k a a))\n    (block k ((x val ((len-of zz))) (y val ((len-of a))))\n      (ret x))))\n"));
+  const d = ((fn === null) ? null : xaAirWproofPeerDrop(fn));
+  const ps = ((d === null) ? null : xaAirBlkParams(al_vec_ref(xaAirFnBlocks(d), 1n)));
+  return (
+    pairp(ps) &&
+    (
+      al_bool((xaAirVParamFacts(nth(0n, ps)) === null)) &&
+      (al_equal(xaAirVParamFacts(nth(1n, ps)), [["len-of", "a"]]) && al_eq(xaAirWproofPeerDrop(d), d))
+    )
+  );
 }
 

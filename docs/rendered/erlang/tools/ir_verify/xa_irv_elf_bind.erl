@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 22 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 26 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xav_elf_bind_bytes/2, xav_elf_encode/5, xav_elf_bind_form/4, xav_elf_bind_files/4]).
+-export([xav_elf_image_layout/1, xav_elf_bind_bytes/2, xav_elf_jmap/3, xav_elf_encode/5, xav_elf_bind_form/4, xav_elf_bind_files/4]).
 
 %% Read a small unsigned ELF field after its enclosing header has been bounds checked.
 % local
@@ -27,22 +27,88 @@ xav_elf_small64(S, Off) ->
         false -> -1
     end.
 
-%% Check a canonical fully file-backed PT_LOAD. Its end is bounded by the actual file length.
+%% Check a canonical PT_LOAD at program header `ph` whose file part `filesz` is bounded by the actual file length and
+%% whose memory image `memsz` (BSS included) is at least as large.
 % local
-% -spec xav_elf_load_p(string(), integer(), integer(), integer(), integer()) -> boolean().
-xav_elf_load_p(S, Ph, Flags, Off, Size) ->
+% -spec xav_elf_load2_p(string(), integer(), integer(), integer(), integer(), integer()) -> boolean().
+xav_elf_load2_p(S, Ph, Flags, Off, Filesz, Memsz) ->
     Addr = al_wrap((4194304 + Off)),
-    ((Size >= 0) andalso
+    ((Off >= 0) andalso
+        (Filesz >= 0) andalso
+        (Memsz >= Filesz) andalso
         (Off =< al_len(S)) andalso
-        (Size =< al_wrap((al_len(S) - Off))) andalso
+        (Filesz =< al_wrap((al_len(S) - Off))) andalso
         (xav_elf_le(S, Ph, 4, 0, 0) =:= 1) andalso
         (xav_elf_le(S, al_wrap((Ph + 4)), 4, 0, 0) =:= Flags) andalso
         (xav_elf_small64(S, al_wrap((Ph + 8))) =:= Off) andalso
         (xav_elf_small64(S, al_wrap((Ph + 16))) =:= Addr) andalso
         (xav_elf_small64(S, al_wrap((Ph + 24))) =:= Addr) andalso
-        (xav_elf_small64(S, al_wrap((Ph + 32))) =:= Size) andalso
-        (xav_elf_small64(S, al_wrap((Ph + 40))) =:= Size) andalso
+        (xav_elf_small64(S, al_wrap((Ph + 32))) =:= Filesz) andalso
+        (xav_elf_small64(S, al_wrap((Ph + 40))) =:= Memsz) andalso
         (xav_elf_small64(S, al_wrap((Ph + 48))) =:= 4096)).
+
+%% Check a canonical fully file-backed PT_LOAD. Its end is bounded by the actual file length.
+% local
+% -spec xav_elf_load_p(string(), integer(), integer(), integer(), integer()) -> boolean().
+xav_elf_load_p(S, Ph, Flags, Off, Size) ->
+    xav_elf_load2_p(S, Ph, Flags, Off, Size, Size).
+
+%% True for the ELF identity of the packed and linked x86-64 writers (magic, class, data, version, ET_EXEC, x86-64,
+%% `e_phoff = 64`, header sizes, two program headers, no section headers); `e_entry` is checked by the callers.
+% local
+% -spec xav_elf_ident_p(string()) -> boolean().
+xav_elf_ident_p(S) ->
+    ((xav_elf_le(S, 0, 4, 0, 0) =:= 1179403647) andalso
+        (xav_elf_le(S, 4, 4, 0, 0) =:= 65794) andalso
+        (xav_elf_le(S, 16, 4, 0, 0) =:= 4063234) andalso
+        (xav_elf_le(S, 20, 4, 0, 0) =:= 1) andalso
+        (xav_elf_small64(S, 32) =:= 64) andalso
+        (xav_elf_small64(S, 40) =:= 0) andalso
+        (xav_elf_le(S, 48, 4, 0, 0) =:= 0) andalso
+        (xav_elf_le(S, 52, 2, 0, 0) =:= 64) andalso
+        (xav_elf_le(S, 54, 2, 0, 0) =:= 56) andalso
+        (xav_elf_le(S, 56, 2, 0, 0) =:= 2) andalso
+        (xav_elf_le(S, 58, 4, 0, 0) =:= 0) andalso
+        (xav_elf_le(S, 62, 2, 0, 0) =:= 0)).
+
+%% Layout `#(text-end data-off data-filesz data-memsz entry)` of a production-linked x86-64 executable (Section 8.2 of
+%% the W13 design: RX load from offset 0, RW load at the next page with BSS, `e_entry` inside the code interval and
+%% zero padding between the loads), or a zero tuple for any other layout. Used by the W13-D `--image` binding.
+% -spec xav_elf_image_layout(string()) -> list().
+xav_elf_image_layout(S) ->
+    case (not ((al_len(S) >= 192) andalso (al_len(S) =< 16777216) andalso al_truthy(xav_elf_ident_p(S)))) of
+        true -> al_vec([0, 0, 0, 0, 0]);
+        false ->
+            TextEnd = xav_elf_small64(S, 96),
+            DataOff = (al_wrap((TextEnd + 4095)) band -4096),
+            DataFilesz = al_wrap((al_len(S) - DataOff)),
+            DataMemsz = xav_elf_small64(S, 160),
+            Entry = xav_elf_small64(S, 24),
+            case ((TextEnd > 192) andalso
+                (DataFilesz >= 0) andalso
+                (Entry >= al_wrap((4194304 + 192))) andalso
+                (Entry < al_wrap((4194304 + TextEnd))) andalso
+                al_truthy(xav_elf_load2_p(S, 64, 5, 0, TextEnd, TextEnd)) andalso
+                al_truthy(xav_elf_load2_p(S, 120, 6, DataOff, DataFilesz, DataMemsz)) andalso
+                al_truthy(xav_elf_zero_p(S, 8, 16)) andalso
+                al_truthy(xav_elf_zero_p(S, 176, 192)) andalso
+                al_truthy(xav_elf_zero_p(S, TextEnd, DataOff))) of
+                true -> al_vec([TextEnd, DataOff, DataFilesz, DataMemsz, Entry]);
+                false -> al_vec([0, 0, 0, 0, 0])
+            end
+    end.
+
+%% True when bytes `[i, end)` of `s` are all zero (the writer's padding between the two loads).
+% local
+% -spec xav_elf_zero_p(string(), integer(), integer()) -> boolean().
+xav_elf_zero_p(S, I, End) ->
+    case (I >= End) of
+        true -> true;
+        false -> case (al_at(S, I) =:= 0) of
+            true -> xav_elf_zero_p(S, al_wrap((I + 1)), End);
+            false -> nil
+        end
+    end.
 
 %% Find text end and table-data start by parsing PT_LOAD. A zero pair denotes an unsupported layout.
 % local
@@ -248,7 +314,6 @@ xav_elf_dead_err(B, Nb, Bmap, Imap, Seen, Fname) ->
     end.
 
 %% Resolve a function's jump-table manifest to target blocks exactly as the dispatch verifier does.
-% local
 % -spec xav_elf_jmap(any(), xai_str_int_map(), string()) -> xai_jtbl_map().
 xav_elf_jmap(Jtbls, L2b, Fname) ->
     {values, Ok, _Err, Jm, _Cl} = xav_amir_build_jtbl_map(Jtbls, L2b, Fname, #{}, #{}),
@@ -338,33 +403,55 @@ xav_elf_encode(Comp, Td, Code, Data, Out) ->
 %% Verify and re-encode the exact same parsed MIR, rejecting AIR-only dumps or unresolved external symbols.
 % !caps: (!fs !exec)
 % -spec xav_elf_bind_form(string(), any(), string(), string()) -> string().
-xav_elf_bind_form(Elf, Form, Comp, Td) ->
-    case (al_car(xav_elf_packed_layout(Elf)) =:= 0) of
-        true -> "unsupported ELF layout (expected closed packed x86-64 ELF)";
-        false -> case (not ((is_list(Form) andalso Form =/= []) andalso
-            (xav_list_len(Form) =:= 5) andalso
-            (xav_air_id(al_car(Form)) =:= "xa-air-mir-dump") andalso
-            al_pairp(al_nth(4, Form)))) of
-            true -> "ELF binding requires a nonempty x86-64 MIR dump";
-            false -> {values, Ok, Msg, _Af, _Mf, _Mi} = xav_verify_air_form_rt(Form, xav_make_rt_tables_opts(true)),
-            Dead = case al_truthy(Ok) of
-                true -> xav_elf_dead_code_err(al_nth(4, Form));
-                false -> ""
-            end,
-            case (not al_truthy(Ok)) of
-                true -> Msg;
-                false -> case (not (Dead =:= "")) of
-                    true -> Dead;
-                    false -> {values, Planned, Code, Data} = xav_elf_plan(al_nth(4, Form), [[0, "_start"]], nil),
-                    case (not al_truthy(Planned)) of
-                        true -> "MIR is not in the closed packed ELF profile";
-                        false ->
-                            Out = xav_path_join(Td, "elf-bind-expected"),
-                            {values, Encoded, Why} = xav_elf_encode(Comp, Td, Code, Data, Out),
-                            case al_truthy(Encoded) of
-                                true -> xav_elf_bind_bytes(Elf, read_file(Out));
-                                false -> Why
+xav_elf_bind_form(Elf, Form0, Comp, Td) ->
+    Ri = case (is_list(Form0) andalso Form0 =/= []) of
+        true -> xav_mir_dump_root_info(al_car(Form0));
+        false -> nil
+    end,
+    Form = case (is_list(Form0) andalso Form0 =/= []) of
+        true ->
+            [
+                'xa-air-mir-dump',
+                al_nth(1, Form0),
+                al_nth(2, Form0),
+                al_nth(3, Form0),
+                xav_mir_dump_strip_ev_fns(al_nth(4, Form0))
+            ];
+        false -> Form0
+    end,
+    case ((is_list(Ri) andalso Ri =/= []) andalso (xav_list_len(Form0) =:= 6)) of
+        true -> "rt-air-v1 requires linked-image verification, not packed ELF binding";
+        false -> case (al_car(xav_elf_packed_layout(Elf)) =:= 0) of
+            true -> "unsupported ELF layout (expected closed packed x86-64 ELF)";
+            false -> case (not ((is_list(Form0) andalso Form0 =/= []) andalso
+                (is_list(Ri) andalso Ri =/= []) andalso
+                al_truthy(xav_mir_dump_len_ok_p(Ri, Form0)) andalso
+                (al_nth(0, Ri) =:= "x64") andalso
+                al_pairp(al_nth(4, Form0)))) of
+                true -> "ELF binding requires a nonempty x86-64 MIR dump";
+                false -> case (not al_null(xav_mir_dump_ev_err(al_nth(1, Ri), al_nth(4, Form0)))) of
+                    true -> al_str(xav_mir_dump_ev_err(al_nth(1, Ri), al_nth(4, Form0)));
+                    false -> {values, Ok, Msg, _Af, _Mf, _Mi} = xav_verify_air_form_rt(Form, xav_make_rt_tables_opts(true)),
+                    Dead = case al_truthy(Ok) of
+                        true -> xav_elf_dead_code_err(al_nth(4, Form));
+                        false -> ""
+                    end,
+                    case (not al_truthy(Ok)) of
+                        true -> Msg;
+                        false -> case (not (Dead =:= "")) of
+                            true -> Dead;
+                            false -> {values, Planned, Code, Data} = xav_elf_plan(al_nth(4, Form), [[0, "_start"]], nil),
+                            case (not al_truthy(Planned)) of
+                                true -> "MIR is not in the closed packed ELF profile";
+                                false ->
+                                    Out = xav_path_join(Td, "elf-bind-expected"),
+                                    {values, Encoded, Why} = xav_elf_encode(Comp, Td, Code, Data, Out),
+                                    case al_truthy(Encoded) of
+                                        true -> xav_elf_bind_bytes(Elf, read_file(Out));
+                                        false -> Why
+                                    end
                             end
+                        end
                     end
                 end
             end

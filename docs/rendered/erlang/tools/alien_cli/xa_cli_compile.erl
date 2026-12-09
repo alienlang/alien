@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 139 fns, 0 structs | 62 effectful]
+% [Alien pure view (erlang) | 155 fns, 0 structs | 66 effectful]
 % effects: sys-exec=14
 -module(alien_mod).
--export([xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_air_dbg_args/2, xac_debug_info_err/1, xac_debug_bad_map/1, xac_debug_info_mode_err/1, xac_debug_maps/2, xac_abs_paths/3, xac_debug_import_paths/3, xac_debug_pair_paths/4, xac_str_insert/2, xac_str_lt_p/3, xac_debug_rt_names/3, xac_debug_rt_sources/3, xac_lisp_str_list/2, xac_debug_parts/2, xac_lisp_pair_list/2, xac_debug_spec/2, xac_debug_obj_flags/2, xac_debug_map_strs/2, xac_debug_push_each/3, xac_acr_opts_entry_p/1, xac_acr_opts_args/1, xac_run_elf_compile/3, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_link_soname/1, xac_soname_err/1, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3]).
+-export([xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_air_dbg_args/2, xac_debug_info_err/1, xac_debug_bad_map/1, xac_debug_info_mode_err/1, xac_debug_maps/2, xac_abs_paths/3, xac_debug_import_paths/3, xac_debug_pair_paths/4, xac_str_insert/2, xac_str_lt_p/3, xac_debug_rt_names/3, xac_debug_rt_sources/3, xac_lisp_str_list/2, xac_debug_parts/2, xac_lisp_pair_list/2, xac_debug_spec/2, xac_debug_obj_flags/2, xac_debug_map_strs/2, xac_debug_push_each/3, xac_acr_opts_entry_p/1, xac_acr_opts_args/1, xac_run_elf_compile/3, xac_patch_elf_gc_size/2, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_link_soname/1, xac_soname_err/1, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3, xac_push_wasm_flags/2]).
 
 %% Build the compiler CLI input flags for either --aln-manifest or --aln-file-arg.
 % -spec xac_input_flags(xac_opts()) -> xac_strlist().
@@ -214,7 +214,30 @@ xac_build_xao(Opts, Compiler, SelfDir, BinPath, T0, EmitOk) ->
                                         true -> xac_push_opt_kv(R1, "--target", "aarch64-linux");
                                         false -> R1
                                     end,
-                                    Cmd = lists:reverse(R2),
+                                    R3 = xac_push_opt_flag(R2, "--verify-ir", maps:get("verify-ir", Opts, nil)),
+                                    R4 = xac_push_opt_flag(R3, "--strict-types", maps:get("strict-types", Opts, nil)),
+                                    R5 = xac_push_opt_flag(R4, "--no-typecheck", maps:get("no-typecheck", Opts, nil)),
+                                    R6 = xac_push_opt_flag(R5, "-O2", maps:get("o2", Opts, nil)),
+                                    R7 = case al_truthy(maps:get("acr-coop", Opts, nil)) of
+                                        true -> al_cons("--acr-coop", R6);
+                                        false -> case al_truthy(maps:get("acr", Opts, nil)) of
+                                            true -> al_cons("--acr", R6);
+                                            false -> R6
+                                        end
+                                    end,
+                                    Fpc = maps:get("fp-contract", Opts, nil),
+                                    R8 = case (Fpc =:= nil orelse Fpc =:= []) of
+                                        true -> R7;
+                                        false -> al_cons(("--fp-contract=" ++ Fpc), R7)
+                                    end,
+                                    LseF = case al_truthy(xac_a64_target_p(Opts)) of
+                                        true -> xac_a64_lse_flag(Opts);
+                                        false -> nil
+                                    end,
+                                    Cmd = lists:reverse(case (LseF =:= nil orelse LseF =:= []) of
+                                    true -> R8;
+                                    false -> al_cons(LseF, R8)
+                                end),
                                     Ex = sys_exec(Cmd, ""),
                                     Rc = al_nth(0, Ex),
                                     Out = al_nth(1, Ex),
@@ -223,7 +246,11 @@ xac_build_xao(Opts, Compiler, SelfDir, BinPath, T0, EmitOk) ->
                                     case ((not (Rc =:= 0)) andalso
                                         al_truthy(maps:get("xao-nan-fallback", Opts, nil)) andalso
                                         (ManOpt =:= nil orelse ManOpt =:= []) andalso
-                                        (string_find((Out ++ Err), "Cannot serialize f64 NaN as Alien source", 0) >= 0)) of
+                                        al_truthy(begin
+                                            Comb = (Out ++ Err),
+                                            ((string_find(Comb, "Cannot serialize f64 NaN as Alien source", 0) >= 0) orelse
+                                                (string_find(Comb, "defined in a separately compiled unit", 0) >= 0))
+                                        end)) of
                                         true -> -2;
                                         false -> case (not (Rc =:= 0)) of
                                             true -> xac_emit_build_fail(Opts, Out, Err, Rc, "xao linker failed", T0);
@@ -240,11 +267,20 @@ xac_build_xao(Opts, Compiler, SelfDir, BinPath, T0, EmitOk) ->
                                                         xac_forward_io(Out, Err),
                                                         xac_err(("xao linker produced no output: " ++ BinPath))
                                                 end;
-                                                false -> case al_truthy(EmitOk) of
-                                                    true -> xac_emit_build_ok(Opts, BinPath, "xao", Err, T0);
-                                                    false -> nil
+                                                false -> GcszS = maps:get("gc-size", Opts, nil),
+                                                Pr = case al_truthy(xac_pos_uint_str(GcszS)) of
+                                                    true -> xac_patch_elf_gc_size(BinPath, GcszS);
+                                                    false -> al_cons(true, "")
                                                 end,
-                                                0
+                                                case al_null(al_car(Pr)) of
+                                                    true -> xac_err_opts(Opts, "compile", al_cdr(Pr), 1, T0);
+                                                    false ->
+                                                        case al_truthy(EmitOk) of
+                                                            true -> xac_emit_build_ok(Opts, BinPath, "xao", Err, T0);
+                                                            false -> nil
+                                                        end,
+                                                        0
+                                                end
                                             end
                                         end
                                     end
@@ -609,8 +645,21 @@ end ++ case (Spec =:= nil orelse Spec =:= []) of
     false -> Spec
 end ++ ")").
 
-%% Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
-%% the `*-full-prof` entry with the flag argument list.
+%% Add the ISA and optional DWARF spec to the arguments of the verified-only ELF entry.
+% local
+% -spec xac_air_verified_args(xac_opts(), boolean()) -> string().
+xac_air_verified_args(Opts, IsA64) ->
+    Full = xac_air_full_prof_args(Opts),
+    (al_sub(Full, 0, al_wrap((al_len(Full) - 1))) ++ case al_truthy(IsA64) of
+    true -> " t ";
+    false -> " nil "
+end ++ case maps:get("debug-spec", Opts, nil) of
+    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+    _ ->
+        "nil"
+end ++ ")").
+
+%% Dispatch ELF compilation to the native backend, requiring a verified-only entry for --verify-ir.
 % !caps: !exec
 % -spec xac_run_elf_compile(xac_opts(), string(), string()) -> list(any()).
 xac_run_elf_compile(Opts, Compiler, BinPath) ->
@@ -637,11 +686,7 @@ xac_run_elf_compile(Opts, Compiler, BinPath) ->
                     end
             end,
             InFlags = xac_input_flags(Opts),
-            GcszS = maps:get("gc-size", Opts, nil),
-            Tail0 = case al_truthy(xac_pos_uint_str(GcszS)) of
-                true -> ["--out-elf", BinPath, "--gc-size", GcszS];
-                false -> ["--out-elf", BinPath]
-            end,
+            Tail0 = ["--out-elf", BinPath],
             Tail1 = case al_truthy(maps:get("no-typecheck", Opts, nil)) of
                 true -> (Tail0 ++ ["--no-typecheck"]);
                 false -> case al_truthy(maps:get("strict-types", Opts, nil)) of
@@ -653,8 +698,24 @@ xac_run_elf_compile(Opts, Compiler, BinPath) ->
                 true -> xac_a64_lse_flag(Opts);
                 false -> nil
             end,
-            Tail = case (not (LseF =:= nil orelse LseF =:= [])) of
-                true -> (Tail1 ++ ["--", LseF]);
+            VerifyIr = maps:get("verify-ir", Opts, nil),
+            Fpc = maps:get("fp-contract", Opts, nil),
+            Extra = append(
+                case al_truthy(VerifyIr) of
+                    true -> ["--verify-ir"];
+                    false -> nil
+                end,
+                case al_truthy(LseF) of
+                    true -> [LseF];
+                    false -> nil
+                end,
+                case (Fpc =:= nil orelse Fpc =:= []) of
+                    true -> nil;
+                    false -> [("--fp-contract=" ++ Fpc)]
+                end
+            ),
+            Tail = case al_truthy(Extra) of
+                true -> (Tail1 ++ al_cons("--", Extra));
                 false -> Tail1
             end,
             Cmd = case (al_truthy(maps:get("acr", Opts, nil)) andalso al_null(maps:get("acr-fastpath", Opts, nil))) of
@@ -697,64 +758,357 @@ xac_run_elf_compile(Opts, Compiler, BinPath) ->
                         );
                     false -> append([Compiler, "--call", Entry], InFlags, Tail)
                 end;
-                false -> case al_truthy(maps:get("debug-spec", Opts, nil)) of
+                false -> case al_truthy(VerifyIr) of
                     true -> append(
-                        [
-                            Compiler,
-                            "--call",
-                            case al_truthy(IsA64) of
-                                true -> "xa-compile-air-a64-elf-dbg";
-                                false -> "xa-compile-air-m4b-elf-dbg"
-                            end
-                        ],
+                        [Compiler, "--call", "xa-compile-air-elf-verified"],
                         InFlags,
-                        ["--args", xac_air_dbg_args(Opts, maps:get("debug-spec", Opts, nil))],
+                        ["--args", xac_air_verified_args(Opts, IsA64)],
                         Tail
                     );
-                    false -> case al_truthy(UseFull) of
+                    false -> case al_truthy(maps:get("debug-spec", Opts, nil)) of
                         true -> append(
                             [
                                 Compiler,
                                 "--call",
                                 case al_truthy(IsA64) of
-                                    true -> "xa-compile-air-a64-to-elf-full-prof";
-                                    false -> "xa-compile-air-m4b-elf-full-prof"
+                                    true -> "xa-compile-air-a64-elf-dbg";
+                                    false -> "xa-compile-air-m4b-elf-dbg"
                                 end
                             ],
                             InFlags,
-                            ["--args", xac_air_full_prof_args(Opts)],
+                            ["--args", xac_air_dbg_args(Opts, maps:get("debug-spec", Opts, nil))],
                             Tail
                         );
-                        false -> case al_truthy(maps:get("o2", Opts, nil)) of
+                        false -> case al_truthy(UseFull) of
                             true -> append(
                                 [
                                     Compiler,
                                     "--call",
                                     case al_truthy(IsA64) of
-                                        true -> "xa-compile-air-a64-to-elf-o2";
-                                        false -> "xa-compile-air-m4b-elf-o2"
+                                        true -> "xa-compile-air-a64-to-elf-full-prof";
+                                        false -> "xa-compile-air-m4b-elf-full-prof"
                                     end
                                 ],
                                 InFlags,
+                                ["--args", xac_air_full_prof_args(Opts)],
                                 Tail
                             );
-                            false -> append(
-                                [
-                                    Compiler,
-                                    "--call",
-                                    case al_truthy(IsA64) of
-                                        true -> "xa-compile-air-a64-to-elf-packed";
-                                        false -> "xa-compile-air-m4b-elf-packed"
-                                    end
-                                ],
-                                InFlags,
-                                Tail
-                            )
+                            false -> case al_truthy(maps:get("o2", Opts, nil)) of
+                                true -> append(
+                                    [
+                                        Compiler,
+                                        "--call",
+                                        case al_truthy(IsA64) of
+                                            true -> "xa-compile-air-a64-to-elf-o2";
+                                            false -> "xa-compile-air-m4b-elf-o2"
+                                        end
+                                    ],
+                                    InFlags,
+                                    Tail
+                                );
+                                false -> append(
+                                    [
+                                        Compiler,
+                                        "--call",
+                                        case al_truthy(IsA64) of
+                                            true -> "xa-compile-air-a64-to-elf-packed";
+                                            false -> "xa-compile-air-m4b-elf-packed"
+                                        end
+                                    ],
+                                    InFlags,
+                                    Tail
+                                )
+                            end
                         end
                     end
                 end
             end,
             sys_exec(Cmd, "")
+    end.
+
+%% Read a little-endian unsigned 16-bit integer from byte string `s` at `off`.
+% local
+% -spec xac_elf_u16(string(), integer()) -> integer().
+xac_elf_u16(S, Off) ->
+    (al_at(S, Off) bor al_wrap((al_at(S, al_wrap((Off + 1))) bsl 8))).
+
+%% Read a little-endian unsigned 32-bit integer from byte string `s` at `off`.
+% local
+% -spec xac_elf_u32(string(), integer()) -> integer().
+xac_elf_u32(S, Off) ->
+    ((al_at(S, Off) bor al_wrap((al_at(S, al_wrap((Off + 1))) bsl 8))) bor (al_wrap((al_at(S, al_wrap((Off + 2))) bsl 16)) bor al_wrap((al_at(S, al_wrap((Off + 3))) bsl 24)))).
+
+%% Read a little-endian 64-bit integer from byte string `s` at `off` (valid for file offsets, sizes, and user vaddrs).
+% local
+% -spec xac_elf_u64_lo(string(), integer()) -> integer().
+xac_elf_u64_lo(S, Off) ->
+    (xac_elf_u32(S, Off) + (xac_elf_u32(S, al_wrap((Off + 4))) * 4294967296)).
+
+%% Return true when `rem` consecutive bytes of `s` starting at `off` are all zero.
+% local
+% -spec xac_elf_zeros_p(string(), integer(), integer()) -> boolean().
+xac_elf_zeros_p(S, Off, Rem) ->
+    case (Rem =< 0) of
+        true -> true;
+        false -> case (not (al_at(S, Off) =:= 0)) of
+            true -> nil;
+            false -> xac_elf_zeros_p(S, al_wrap((Off + 1)), al_wrap((Rem - 1)))
+        end
+    end.
+
+%% Match the 416-byte runtime global scalar layout around `rt_semi_size` (`33554432`) in RW PT_LOAD: 80 zero bytes, the
+%% slot, zero `rt_multicore_active`/`rt_weak_swept`/`rt_node_id`, `rt_next_local_id` = 2, then 296 zero bytes (the
+%% split-`.bss` scalars of a direct link, or the inline `rt_actor_buckets` zeros of an XAO link).
+% local
+% -spec xac_elf_semi_match_p(string(), integer()) -> boolean().
+xac_elf_semi_match_p(Seg, Pos) ->
+    case (Pos >= 80) of
+        true ->
+            case (al_wrap((Pos + 336)) =< al_len(Seg)) of
+                true ->
+                    case (xac_elf_u32(Seg, Pos) =:= 33554432) of
+                        true ->
+                            case (xac_elf_u32(Seg, al_wrap((Pos + 4))) =:= 0) of
+                                true ->
+                                    case (xac_elf_u32(Seg, al_wrap((Pos + 32))) =:= 2) of
+                                        true ->
+                                            case (xac_elf_u32(Seg, al_wrap((Pos + 36))) =:= 0) of
+                                                true ->
+                                                    case al_truthy(xac_elf_zeros_p(Seg, al_wrap((Pos - 80)), 80)) of
+                                                        true ->
+                                                            case al_truthy(xac_elf_zeros_p(Seg, al_wrap((Pos + 8)), 24)) of
+                                                                true ->
+                                                                    xac_elf_zeros_p(Seg, al_wrap((Pos + 40)), 296);
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Scan 8-byte aligned offsets in RW PT_LOAD for a unique `rt_semi_size` structural match; returns offset or -1.
+% local
+% -spec xac_elf_find_semi_loop(string(), integer(), integer(), integer()) -> integer().
+xac_elf_find_semi_loop(Seg, Pos, Lim, Found) ->
+    case (Pos > Lim) of
+        true -> Found;
+        false -> case al_truthy(xac_elf_semi_match_p(Seg, Pos)) of
+            true -> case (Found >= 0) of
+                true -> -1;
+                false -> xac_elf_find_semi_loop(Seg, al_wrap((Pos + 8)), Lim, Pos)
+            end;
+            false -> xac_elf_find_semi_loop(Seg, al_wrap((Pos + 8)), Lim, Found)
+        end
+    end.
+
+%% Locate `rt_semi_size` in RW PT_LOAD bytes `seg` (fast path at the canonical direct-link offset, else unique scan).
+% local
+% -spec xac_elf_find_semi(string(), boolean()) -> integer().
+xac_elf_find_semi(Seg, IsA64) ->
+    Fast = case al_truthy(IsA64) of
+        true -> 1040;
+        false -> 456
+    end,
+    case al_truthy(xac_elf_semi_match_p(Seg, Fast)) of
+        true -> Fast;
+        false -> xac_elf_find_semi_loop(Seg, 80, al_wrap((al_len(Seg) - 336)), -1)
+    end.
+
+%% Read the RW PT_LOAD bytes to search: the first page when the canonical slot matches there, else the whole
+%% file-backed segment (XAO links place about 68 KiB of unit data ahead of the x86-64 runtime globals), up to 256 MiB.
+% local
+% !caps: !fs
+% -spec xac_elf_semi_seg(integer(), integer(), integer(), boolean()) -> string().
+xac_elf_semi_seg(Fd, RwOff, RwSz, IsA64) ->
+    Head = fd_pread(
+        Fd,
+        case (RwSz > 4096) of
+            true -> 4096;
+            false -> RwSz
+        end,
+        RwOff
+    ),
+    case ((RwSz =< 4096) orelse
+        al_truthy(xac_elf_semi_match_p(
+            Head,
+            case al_truthy(IsA64) of
+                true -> 1040;
+                false -> 456
+            end
+        ))) of
+        true -> Head;
+        false ->
+            fd_pread(
+                Fd,
+                case (RwSz > 268435456) of
+                    true -> 268435456;
+                    false -> RwSz
+                end,
+                RwOff
+            )
+    end.
+
+%% Locate AArch64 `_start`'s default `movz x21, #64, lsl #16` (0xd2a00815) followed by x23=0, x22=1, cmp x22, x19.
+% local
+% -spec xac_elf_find_a64_movz(string(), integer()) -> integer().
+xac_elf_find_a64_movz(Chunk, Pos) ->
+    case (al_wrap((Pos + 16)) > al_len(Chunk)) of
+        true -> -1;
+        false -> case ((xac_elf_u32(Chunk, Pos) =:= 3533703189) andalso
+            (xac_elf_u32(Chunk, al_wrap((Pos + 4))) =:= 3531603991) andalso
+            (xac_elf_u32(Chunk, al_wrap((Pos + 8))) =:= 3531604022) andalso
+            (xac_elf_u32(Chunk, al_wrap((Pos + 12))) =:= 3943891679)) of
+            true -> Pos;
+            false -> xac_elf_find_a64_movz(Chunk, al_wrap((Pos + 4)))
+        end
+    end.
+
+%% Scan ELF64 program headers to find the RX PT_LOAD `(p_offset . p_vaddr)` and RW PT_LOAD `(p_offset . p_filesz)`.
+% local
+% -spec xac_elf_scan_phdrs(string(), integer(), integer(), integer(), any(), any()) -> {any(), any()}.
+xac_elf_scan_phdrs(Ph, Idx, Phnum, Phent, Rx, Rw) ->
+    case (Idx >= Phnum) of
+        true -> al_cons(Rx, Rw);
+        false ->
+            Off = al_wrap((Idx * Phent)),
+            Ptype = xac_elf_u32(Ph, Off),
+            Pflags = xac_elf_u32(Ph, al_wrap((Off + 4))),
+            Poff = xac_elf_u64_lo(Ph, al_wrap((Off + 8))),
+            Pvaddr = xac_elf_u64_lo(Ph, al_wrap((Off + 16))),
+            Pfsz = xac_elf_u64_lo(Ph, al_wrap((Off + 32))),
+            Rx1 = case ((Rx =:= nil orelse Rx =:= []) andalso (Ptype =:= 1) andalso (not ((Pflags band 1) =:= 0))) of
+                true -> al_cons(Poff, Pvaddr);
+                false -> Rx
+            end,
+            Rw1 = case ((Rw =:= nil orelse Rw =:= []) andalso (Ptype =:= 1) andalso (not ((Pflags band 2) =:= 0))) of
+                true -> al_cons(Poff, Pfsz);
+                false -> Rw
+            end,
+            xac_elf_scan_phdrs(Ph, al_wrap((Idx + 1)), Phnum, Phent, Rx1, Rw1)
+    end.
+
+%% Clamp and align compile-time `--gc-size` into `[65536, 1073741824]` (4 KiB on x86-64, 64 KiB on AArch64).
+% local
+% -spec xac_clamp_elf_gc_size(string(), boolean()) -> integer().
+xac_clamp_elf_gc_size(Raw, IsA64) ->
+    V0 = xac_parse_uint(Raw),
+    V1 = case (V0 =:= nil orelse V0 =:= []) of
+        true -> 65536;
+        false -> case (V0 < 65536) of
+            true -> 65536;
+            false -> case (V0 > 1073741824) of
+                true -> 1073741824;
+                false -> V0
+            end
+        end
+    end,
+    V2 = case al_truthy(IsA64) of
+        true -> (al_wrap((V1 + 65535)) band -65536);
+        false -> (al_wrap((V1 + 4095)) band -4096)
+    end,
+    case (V2 > 1073741824) of
+        true -> 1073741824;
+        false -> V2
+    end.
+
+%% Patch an open ELF64 executable fd in place with compile-time `--gc-size` (x86-64 `rt_semi_size`, AArch64 `rt_semi_size` + `_start` x21).
+% local
+% !caps: !fs
+% -spec xac_patch_elf_gc_size_fd(integer(), string()) -> xac_result(string()).
+xac_patch_elf_gc_size_fd(Fd, GcszS) ->
+    Hdr = fd_pread(Fd, 64, 0),
+    case ((al_len(Hdr) < 64) orelse
+        (not (al_at(Hdr, 0) =:= 127)) orelse
+        (not (al_at(Hdr, 1) =:= 69)) orelse
+        (not (al_at(Hdr, 2) =:= 76)) orelse
+        (not (al_at(Hdr, 3) =:= 70)) orelse
+        (not (al_at(Hdr, 4) =:= 2))) of
+        true -> al_cons(nil, "cannot apply --gc-size: output is not an ELF64 executable");
+        false ->
+            Mach = xac_elf_u16(Hdr, 18),
+            IsA64 = (Mach =:= 183),
+            EEntry = xac_elf_u64_lo(Hdr, 24),
+            Phoff = xac_elf_u64_lo(Hdr, 32),
+            Phent = xac_elf_u16(Hdr, 54),
+            Phnum = xac_elf_u16(Hdr, 56),
+            case (((not (Mach =:= 62)) andalso (not al_truthy(IsA64))) orelse
+                (Phent < 56) orelse
+                (Phnum =< 0) orelse
+                (Phnum > 64)) of
+                true -> al_cons(nil, "cannot apply --gc-size: unsupported ELF64 header layout");
+                false ->
+                    Ph = fd_pread(Fd, al_wrap((Phent * Phnum)), Phoff),
+                    Segs = case (al_len(Ph) < al_wrap((Phent * Phnum))) of
+                        true -> [nil];
+                        false -> xac_elf_scan_phdrs(Ph, 0, Phnum, Phent, nil, nil)
+                    end,
+                    Rx = al_car(Segs),
+                    Rw = al_cdr(Segs),
+                    case ((Rx =:= nil orelse Rx =:= []) orelse (Rw =:= nil orelse Rw =:= [])) of
+                        true -> al_cons(nil, "cannot apply --gc-size: missing ELF64 PT_LOAD segments");
+                        false ->
+                            RwOff = al_car(Rw),
+                            RwSz = al_cdr(Rw),
+                            SemiRel = xac_elf_find_semi(xac_elf_semi_seg(Fd, RwOff, RwSz, IsA64), IsA64),
+                            case (SemiRel < 0) of
+                                true -> al_cons(nil, "cannot apply --gc-size: rt_semi_size slot not found in ELF64 image");
+                                false ->
+                                    Sz = xac_clamp_elf_gc_size(GcszS, IsA64),
+                                    SzBytes = bytes_concat([bytes_u32((Sz band 4294967295)), bytes_u32(0)]),
+                                    W1 = fd_pwrite(Fd, SzBytes, al_wrap((RwOff + SemiRel))),
+                                    case (not (W1 =:= 8)) of
+                                        true -> al_cons(nil, "cannot apply --gc-size: failed writing rt_semi_size");
+                                        false -> case (not al_truthy(IsA64)) of
+                                            true -> al_cons(true, "");
+                                            false -> EntryOff = al_wrap((al_car(Rx) + al_wrap((EEntry - al_cdr(Rx))))),
+                                            Chunk = fd_pread(Fd, 256, EntryOff),
+                                            Mrel = case (xac_elf_find_a64_movz(Chunk, 56) =:= 56) of
+                                                true -> 56;
+                                                false -> xac_elf_find_a64_movz(Chunk, 0)
+                                            end,
+                                            case (Mrel < 0) of
+                                                true -> al_cons(nil, "cannot apply --gc-size: AArch64 _start nursery immediate not found");
+                                                false ->
+                                                    K = (Sz bsr 16),
+                                                    Insn = (3533701141 bor al_wrap(((K band 65535) bsl 5))),
+                                                    W2 = fd_pwrite(Fd, bytes_u32(Insn), al_wrap((EntryOff + Mrel))),
+                                                    case (W2 =:= 4) of
+                                                        true -> al_cons(true, "");
+                                                        false -> al_cons(nil, "cannot apply --gc-size: failed writing AArch64 _start nursery immediate")
+                                                    end
+                                            end
+                                        end
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% Propagate compile-time `--gc-size` into a staged ELF64 executable without altering file permissions.
+%% Uses portable `fd-open` flags 66 = O_RDWR (2) | O_NOFOLLOW (64) (`O_CREAT` is bit 4 in `rt_w1f_flags`).
+% !caps: (!fs !try)
+% -spec xac_patch_elf_gc_size(string(), string()) -> xac_result(string()).
+xac_patch_elf_gc_size(BinPath, GcszS) ->
+    Fd = fd_open(BinPath, 66, 0),
+    case (Fd < 0) of
+        true -> al_cons(nil, ("cannot open staged ELF for --gc-size propagation: " ++ BinPath));
+        false ->
+            Tr = al_try(fun() -> xac_patch_elf_gc_size_fd(Fd, GcszS) end),
+            _Cl = fd_close(Fd),
+            case (al_at(Tr, 0) =:= ok) of
+                true -> al_at(Tr, 1);
+                false -> al_cons(nil, ("failed applying --gc-size to ELF64 output: " ++ al_str(al_at(Tr, 1))))
+            end
     end.
 
 %% Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size.
@@ -787,7 +1141,16 @@ xac_build_elf_as(Opts, Compiler, BinPath, Bname, T0, EmitOk) ->
                             xac_forward_io(Out, Err),
                             xac_err("compiler produced no output")
                     end;
-                false -> xac_finish_build_sized(Opts, BinPath, Bname, Err, T0, EmitOk, al_nth(0, St))
+                false ->
+                    GcszS = maps:get("gc-size", Opts, nil),
+                    Pr = case al_truthy(xac_pos_uint_str(GcszS)) of
+                        true -> xac_patch_elf_gc_size(BinPath, GcszS);
+                        false -> al_cons(true, "")
+                    end,
+                    case al_null(al_car(Pr)) of
+                        true -> xac_err_opts(Opts, "compile", al_cdr(Pr), 1, T0);
+                        false -> xac_finish_build_sized(Opts, BinPath, Bname, Err, T0, EmitOk, al_nth(0, St))
+                    end
             end
     end.
 
@@ -808,6 +1171,8 @@ xac_fast_eligible_p(Opts) ->
         al_null(maps:get("emit-air-l", Opts, nil)) andalso
         al_null(maps:get("xao-cache", Opts, nil)) andalso
         al_null(maps:get("gc-size", Opts, nil)) andalso
+        al_null(maps:get("verify-ir", Opts, nil)) andalso
+        (not (maps:get("fp-contract", Opts, nil) =:= "fast")) andalso
         al_null(maps:get("profile", Opts, nil)) andalso
         al_null(maps:get("debug-info", Opts, nil))).
 
@@ -1094,18 +1459,24 @@ xac_apple_acr_obj_argv(Opts, Compiler, ObjPath) ->
     R2a = xac_push_opt_kv(R2, "--gc-size", maps:get("gc-size", Opts, nil)),
     R2b = xac_push_opt_kv(R2a, "--emit-header", maps:get("emit-header", Opts, nil)),
     R2c = xac_push_opt_kv(R2b, "--emit-modulemap", maps:get("emit-modulemap", Opts, nil)),
+    R2s = xac_push_opt_flag(R2c, "--strict-c-abi", maps:get("strict-c-abi", Opts, nil)),
     LseF = case al_truthy(xac_any_a64_target_p(Opts)) of
         true -> xac_a64_lse_flag(Opts);
         false -> nil
     end,
     R2d = case (not (LseF =:= nil orelse LseF =:= [])) of
-        true -> al_cons(LseF, R2c);
-        false -> R2c
+        true -> al_cons(LseF, R2s);
+        false -> R2s
+    end,
+    Fpc = maps:get("fp-contract", Opts, nil),
+    R2e = case (Fpc =:= nil orelse Fpc =:= []) of
+        true -> R2d;
+        false -> al_cons(("--fp-contract=" ++ Fpc), R2d)
     end,
     R3 = al_cons(case al_truthy(maps:get("o2", Opts, nil)) of
     true -> "-O2";
     false -> "-O1"
-end, R2d),
+end, R2e),
     R4 = xac_push_opt_kv(R3, "--file", maps:get("file", Opts, nil)),
     lists:reverse(R4).
 
@@ -1153,16 +1524,32 @@ end, R5a),
     true -> "--no-shake";
     false -> "--shake"
 end, R8),
-    R10 = xac_push_opt_flag(R9, "--check-contracts", maps:get("check-contracts", Opts, nil)),
+    R10 = xac_push_opt_flag(
+        xac_push_opt_flag(
+            xac_push_opt_flag(R9, "--strict-c-abi", maps:get("strict-c-abi", Opts, nil)),
+            "--check-contracts",
+            maps:get("check-contracts", Opts, nil)
+        ),
+        "--verify-ir",
+        maps:get("verify-ir", Opts, nil)
+    ),
     LseF = xac_a64_lse_flag(Opts),
-    R10a = case (not (LseF =:= nil orelse LseF =:= [])) of
-        true -> al_cons(LseF, R10);
-        false -> R10
+    R10a = xac_push_wasm_flags(
+        Opts,
+        case (not (LseF =:= nil orelse LseF =:= [])) of
+            true -> al_cons(LseF, R10);
+            false -> R10
+        end
+    ),
+    Fpc = maps:get("fp-contract", Opts, nil),
+    R10b = case (Fpc =:= nil orelse Fpc =:= []) of
+        true -> R10a;
+        false -> al_cons(("--fp-contract=" ++ Fpc), R10a)
     end,
     Man = maps:get("manifest", Opts, nil),
     R11 = case (not (Man =:= nil orelse Man =:= [])) of
-        true -> xac_push_opt_kv(R10a, "--aln-manifest", Man);
-        false -> xac_push_opt_kv(R10a, "--file", maps:get("file", Opts, nil))
+        true -> xac_push_opt_kv(R10b, "--aln-manifest", Man);
+        false -> xac_push_opt_kv(R10b, "--file", maps:get("file", Opts, nil))
     end,
     lists:reverse(xac_debug_obj_flags(maps:get("debug-parts", Opts, nil), R11)).
 
@@ -1810,14 +2197,14 @@ xac_do_compile_with(Opts, Compiler, SelfDir, T0) ->
                             end
                         end
                     end,
-                    Res = case (al_truthy(maps:get("acr", Opts, nil)) andalso al_null(maps:get("acr-fastpath", Opts, nil))) of
-                        true -> Bname = case al_truthy(xac_a64_target_p(Opts)) of
-                            true -> "acr-a64";
-                            false -> "acr"
-                        end,
-                        al_cons(xac_build_elf_as(Opts, Compiler, Staged, Bname, T0, EmitOk), Bname);
-                        false -> case al_truthy(maps:get("xao-cache", Opts, nil)) of
-                            true -> al_cons(xac_build_xao(Opts, Compiler, SelfDir, Staged, T0, EmitOk), "xao");
+                    Res = case al_truthy(maps:get("xao-cache", Opts, nil)) of
+                        true -> al_cons(xac_build_xao(Opts, Compiler, SelfDir, Staged, T0, EmitOk), "xao");
+                        false -> case (al_truthy(maps:get("acr", Opts, nil)) andalso al_null(maps:get("acr-fastpath", Opts, nil))) of
+                            true -> Bname = case al_truthy(xac_a64_target_p(Opts)) of
+                                true -> "acr-a64";
+                                false -> "acr"
+                            end,
+                            al_cons(xac_build_elf_as(Opts, Compiler, Staged, Bname, T0, EmitOk), Bname);
                             false -> case al_truthy(xac_a64_target_p(Opts)) of
                                 true -> al_cons(xac_build_elf_as(Opts, Compiler, Staged, "aarch64", T0, EmitOk), "aarch64");
                                 false -> case (al_truthy(xac_fast_eligible_p(Opts)) andalso
@@ -1833,7 +2220,8 @@ xac_do_compile_with(Opts, Compiler, SelfDir, T0) ->
                     case (Brc =:= -2) of
                         true ->
                             Xfiles = maps:get("xao-files", Opts, nil),
-                            FbFile = case (is_list(Xfiles) andalso Xfiles =/= []) of
+                            MultiX = ((is_list(Xfiles) andalso Xfiles =/= []) andalso al_pairp(al_cdr(Xfiles))),
+                            FbFile = case ((is_list(Xfiles) andalso Xfiles =/= []) andalso (not al_truthy(MultiX))) of
                                 true -> al_car(Xfiles);
                                 false -> maps:get("file", Opts, nil)
                             end,
@@ -1846,7 +2234,10 @@ xac_do_compile_with(Opts, Compiler, SelfDir, T0) ->
                                     false -> nil
                                 end
                             end,
-                            xac_do_compile_with(FbOpts, Compiler, SelfDir, T0);
+                            case al_truthy(MultiX) of
+                                true -> xac_do_compile_file(FbOpts, FbFile, Compiler, SelfDir, T0);
+                                false -> xac_do_compile_with(FbOpts, Compiler, SelfDir, T0)
+                            end;
                         false ->
                             RunPath = case Destination of
                                 AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
@@ -2460,26 +2851,48 @@ xac_acr_source_actor_free_p(Path) ->
             )
     end.
 
+%% Extract canonical manifest-safe file paths from resolved `(path . src)` pairs, returning nil if any path has CR/LF.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_xao_pair_paths_loop(list(xac_strpair()), xac_strlist()) -> any().
+xac_xao_pair_paths_loop(Pairs, Acc) ->
+    case (Pairs =:= nil orelse Pairs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Raw = al_car(al_car(Pairs)),
+            P = case xac_realpath(Raw) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Raw end,
+            case ((string_find(P, "\n", 0) >= 0) orelse (string_find(P, "\r", 0) >= 0)) of
+                true -> nil;
+                false -> xac_xao_pair_paths_loop(al_cdr(Pairs), al_cons(P, Acc))
+            end
+    end.
+
 %% Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 % local
 % !caps: (!io !fs !net !exec !try)
 % -spec xac_do_compile_file_ex(xac_opts(), string(), string(), string(), integer(), boolean()) -> integer().
 xac_do_compile_file_ex(Opts, FileP, Compiler, SelfDir, T0, LibOk) ->
+    WantXao = ((not al_null(maps:get("xao-cache", Opts, nil))) orelse
+        (not al_null(maps:get("auto-xao", Opts, nil)))),
     AcrFp = case al_truthy(maps:get("acr", Opts, nil)) of
         true ->
-            case al_null(maps:get("acr-coop", Opts, nil)) of
+            case (not al_truthy(WantXao)) of
                 true ->
-                    case al_null(maps:get("acr-rt-qos", Opts, nil)) of
+                    case al_null(maps:get("acr-coop", Opts, nil)) of
                         true ->
-                            case al_null(maps:get("acr-workers", Opts, nil)) of
+                            case al_null(maps:get("acr-rt-qos", Opts, nil)) of
                                 true ->
-                                    case al_null(maps:get("no-actor-fastpath", Opts, nil)) of
+                                    case al_null(maps:get("acr-workers", Opts, nil)) of
                                         true ->
-                                            case (not al_truthy(xac_a64_target_p(Opts))) of
+                                            case al_null(maps:get("no-actor-fastpath", Opts, nil)) of
                                                 true ->
-                                                    case (not al_truthy(xac_apple_target_p(Opts))) of
+                                                    case (not al_truthy(xac_a64_target_p(Opts))) of
                                                         true ->
-                                                            xac_acr_source_actor_free_p(FileP);
+                                                            case (not al_truthy(xac_apple_target_p(Opts))) of
+                                                                true ->
+                                                                    xac_acr_source_actor_free_p(FileP);
+                                                                false -> nil
+                                                            end;
                                                         false -> nil
                                                     end;
                                                 false -> nil
@@ -2520,23 +2933,39 @@ xac_do_compile_file_ex(Opts, FileP, Compiler, SelfDir, T0, LibOk) ->
                     case (al_car(Dres) =:= err) of
                         true -> xac_err_opts(EffOpts, "compile", al_cdr(Dres), 1, T0);
                         false -> case (al_car(Dres) =:= direct) of
-                            true -> xac_do_compile_with(
-                                al_put(al_put(EffOpts, "xao-files", [FileP]), "xao-nan-fallback", true),
+                            true -> AbsF = case xac_realpath(FileP) of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    FileP
+                            end,
+                            xac_do_compile_with(
+                                al_put(al_put(EffOpts, "xao-files", [AbsF]), "xao-nan-fallback", true),
                                 Compiler,
                                 SelfDir,
                                 T0
                             );
-                            false -> Bsrc = xac_concat_pair_contents_loop(al_cdr(Dres), nil),
-                            xac_let_ok_with(
-                                e(xac_err_opts(EffOpts, "compile", e, 1, T0)),
-                                (cached(xac_ensure_bundle_cached(XaoDir, Bsrc)))(),
-                                xac_do_compile_with(
-                                    al_put(al_put(al_put(EffOpts, "orig-file", xac_orig_label(EffOpts, "file")), "xao-files", [cached]), "xao-nan-fallback", true),
-                                    Compiler,
-                                    SelfDir,
-                                    T0
-                                )
-                            )
+                            false -> Xpaths = xac_xao_pair_paths_loop(al_cdr(Dres), nil),
+                            case (not (Xpaths =:= nil orelse Xpaths =:= [])) of
+                                true ->
+                                    xac_do_compile_with(
+                                        al_put(al_put(al_put(EffOpts, "orig-file", xac_orig_label(EffOpts, "file")), "xao-files", Xpaths), "xao-nan-fallback", true),
+                                        Compiler,
+                                        SelfDir,
+                                        T0
+                                    );
+                                false ->
+                                    Bsrc = xac_concat_pair_contents_loop(al_cdr(Dres), nil),
+                                    xac_let_ok_with(
+                                        e(xac_err_opts(EffOpts, "compile", e, 1, T0)),
+                                        (cached(xac_ensure_bundle_cached(XaoDir, Bsrc)))(),
+                                        xac_do_compile_with(
+                                            al_put(al_put(al_put(EffOpts, "orig-file", xac_orig_label(EffOpts, "file")), "xao-files", [cached]), "xao-nan-fallback", true),
+                                            Compiler,
+                                            SelfDir,
+                                            T0
+                                        )
+                                    )
+                            end
                         end
                     end
             end;
@@ -3054,21 +3483,29 @@ xac_validate_obj_outputs(Opts, Compiler) ->
     end,
     case (not (E6 =:= nil orelse E6 =:= [])) of
         true -> E6;
-        false -> case (not al_null(xac_soname_err(Opts))) of
-            true -> xac_soname_err(Opts);
-            false -> case ((not (Hdr =:= nil orelse Hdr =:= [])) andalso
-                (not (Primary =:= nil orelse Primary =:= [])) andalso
-                ((Hdr =:= Primary) orelse al_truthy(xac_output_alias_p(Hdr, Primary)))) of
-                true -> "--emit-header path aliases the primary build output";
-                false -> case ((not (Mm =:= nil orelse Mm =:= [])) andalso
-                    (not (Primary =:= nil orelse Primary =:= [])) andalso
-                    ((Mm =:= Primary) orelse al_truthy(xac_output_alias_p(Mm, Primary)))) of
-                    true -> "--emit-modulemap path aliases the primary build output";
-                    false -> case ((not (Mm =:= nil orelse Mm =:= [])) andalso
-                        (not (Hdr =:= nil orelse Hdr =:= [])) andalso
-                        ((Mm =:= Hdr) orelse al_truthy(xac_output_alias_p(Mm, Hdr)))) of
-                        true -> "--emit-modulemap path aliases the --emit-header path";
-                        false -> nil
+        false -> case (al_truthy(xac_wasm_flags_p(Opts)) andalso
+            (not (al_truthy(xac_wasm_target_p(Opts)) andalso (not (OutObj =:= nil orelse OutObj =:= []))))) of
+            true -> "--wasm-* flags require --target wasm32-unknown-unknown or wasm32-wasi with --out-obj <path.wasm>";
+            false -> case (al_truthy(maps:get("wasm-import-memory", Opts, nil)) andalso
+                (not (maps:get("target", Opts, nil) =:= "wasm32-unknown-unknown"))) of
+                true -> "--wasm-import-memory requires --target wasm32-web (wasm32-unknown-unknown)";
+                false -> case (not al_null(xac_soname_err(Opts))) of
+                    true -> xac_soname_err(Opts);
+                    false -> case ((not (Hdr =:= nil orelse Hdr =:= [])) andalso
+                        (not (Primary =:= nil orelse Primary =:= [])) andalso
+                        ((Hdr =:= Primary) orelse al_truthy(xac_output_alias_p(Hdr, Primary)))) of
+                        true -> "--emit-header path aliases the primary build output";
+                        false -> case ((not (Mm =:= nil orelse Mm =:= [])) andalso
+                            (not (Primary =:= nil orelse Primary =:= [])) andalso
+                            ((Mm =:= Primary) orelse al_truthy(xac_output_alias_p(Mm, Primary)))) of
+                            true -> "--emit-modulemap path aliases the primary build output";
+                            false -> case ((not (Mm =:= nil orelse Mm =:= [])) andalso
+                                (not (Hdr =:= nil orelse Hdr =:= [])) andalso
+                                ((Mm =:= Hdr) orelse al_truthy(xac_output_alias_p(Mm, Hdr)))) of
+                                true -> "--emit-modulemap path aliases the --emit-header path";
+                                false -> nil
+                            end
+                        end
                     end
                 end
             end
@@ -3633,6 +4070,20 @@ xac_skip_str_bytes(S, Idx, N) ->
                 end
             end
     end.
+
+%% Forward the opt-in wasm32 flags onto a reversed compiler argv; the preset goes first so an explicit
+%% --wasm-min-pages after it still overrides its page floor.
+% -spec xac_push_wasm_flags(xac_opts(), xac_strlist()) -> xac_strlist().
+xac_push_wasm_flags(Opts, Rev) ->
+    R0 = xac_push_opt_flag(Rev, "--wasm-embedded", maps:get("wasm-embedded", Opts, nil)),
+    R1 = xac_push_opt_flag(R0, "--wasm-no-eh", maps:get("wasm-no-eh", Opts, nil)),
+    R2 = xac_push_opt_flag(R1, "--wasm-no-simd", maps:get("wasm-no-simd", Opts, nil)),
+    R3 = xac_push_opt_flag(R2, "--wasm-no-tail-call", maps:get("wasm-no-tail-call", Opts, nil)),
+    R4 = xac_push_opt_flag(R3, "--wasm-compact", maps:get("wasm-compact", Opts, nil)),
+    R5 = xac_push_opt_flag(R4, "--wasm-strip", maps:get("wasm-strip", Opts, nil)),
+    R6 = xac_push_opt_flag(R5, "--wasm-import-memory", maps:get("wasm-import-memory", Opts, nil)),
+    R7 = xac_push_opt_kv(R6, "--wasm-min-pages", maps:get("wasm-min-pages", Opts, nil)),
+    xac_push_opt_kv(R7, "--wasm-max-pages", maps:get("wasm-max-pages", Opts, nil)).
 
 %% Alien semantics helpers
 

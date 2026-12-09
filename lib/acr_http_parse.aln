@@ -47,7 +47,9 @@
           http-head-framing-ok-p
           http-parse-headers
           http-read-exact-body
-          http-read-chunked)
+          http-read-chunked
+          DlSrc DlFd DlTls DlRes make-dlres dlres-tag dlres-data dlres-rest dlres-src dl-left-ms
+          read-header-range-dl read-exact-loop-dl read-line-crlf-dl read-chunked-loop-dl read-chunked-trailers-dl read-until-eof-dl)
   (import acr_net :as net)
   (import acr_tls :as tls)
   (import acr_http_tls_buf)
@@ -202,25 +204,25 @@
           ((fx= b 59) (no-ctl-loop s (fx+ i 1) n))
           (t nil)))))
 
-  ;; Parses leading ASCII hex digits of a chunk-size line, returning -1 on invalid framing or a size
-  ;; above 2^60-1 so a lenient front end and this parser can never disagree on chunk boundaries.
-  (def- parse-hex-loop ((s str) (i i64) (n i64) (acc i64) (digits i64)) -> i64
+  ;; Parses leading ASCII hex digits of a chunk-size line, returning (values size ext-bytes) or (values -1 0) on error.
+  ;; Rejects sizes above 2^60-1 so a lenient front end and this parser can never disagree on chunk boundaries.
+  (def- parse-hex-loop ((s str) (i i64) (n i64) (acc i64) (digits i64)) -> (values i64 i64)
     (if (fx>= i n)
-      (if (fx> digits 0) acc -1)
+      (if (fx> digits 0) (values acc 0) (values -1 0))
       (let ((v (hex-digit-val (char-code-at s i))))
         (cond
           ((fx>= v 0)
            (if (fx> acc 72057594037927935)
-             -1
+             (values -1 0)
              (parse-hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) v) (fx+ digits 1))))
-          ((and (fx> digits 0) (chunk-ext-ok-p s i n nil)) acc)
-          (t -1)))))
+          ((and (fx> digits 0) (chunk-ext-ok-p s i n nil)) (values acc (fx- n i)))
+          (t (values -1 0))))))
 
-  ;; Parses an HTTP/1.1 chunk-size line strictly (1*HEXDIG with an optional ';ext'), returning -1 on error.
-  (def- parse-hex-int ((s str)) -> i64
+  ;; Parses an HTTP/1.1 chunk-size line strictly (1*HEXDIG with an optional ';ext'), returning (values size ext-bytes).
+  (def- parse-hex-int-ext ((s str)) -> (values i64 i64)
     (let ((n (len s)))
       (if (fx= n 0)
-        -1
+        (values -1 0)
         (parse-hex-loop s 0 n 0 0))))
 
   ;; Encodes a single 0..15 nibble into its lowercase ASCII hex byte string.
@@ -294,7 +296,8 @@
       (431 "HTTP/1.1 431 Request Header Fields Too Large\r\n")
       (500 "HTTP/1.1 500 Internal Server Error\r\n")
       (503 "HTTP/1.1 503 Service Unavailable\r\n")
-      (else (cat "HTTP/1.1 " (str code) " " (status-reason code) "\r\n"))))
+      (else (let ((c (if (and (fx>= code 100) (fx<= code 999)) code 200)))
+              (cat "HTTP/1.1 " (str c) " " (status-reason c) "\r\n")))))
 
   ;; ---------------------------------------------------------------------------
   ;; HTTP/1.1 Header & Framing Parser
@@ -790,40 +793,47 @@
               ((not (trailer-line-ok-p line)) (vec 'err "invalid trailer line" ""))
               (t (consume-trailers fd rest timeout-ms (fx- max-lines 1)))))))))
 
-  ;; Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf),
-  ;; #('body-too-large detail ""), or #('err detail ""). Checks 61-bit sum wrap before max-body - total.
-  (def- read-chunked-loop ((fd i64) (buf str) (max-body i64) (timeout-ms i64) (total i64) (parts (list str))) -> RdRes !io
+  ;; Packed initial chunked amplification budget: (65536 chunks << 20) | 65536 cumulative extension bytes.
+  (def- CHUNK-BUDGET-INIT () -> i64 68719542272)
+
+  ;; Reads HTTP/1.1 chunked body with packed chunk-count (<= 65536) and cumulative extension-byte (<= 64 KiB) bounds.
+  (def- read-chunked-bounded ((fd i64) (buf str) (max-body i64) (timeout-ms i64) (total i64)
+                              (budget i64) (parts (list str))) -> RdRes !io
     (let ((lr (read-line-crlf fd buf 1024 timeout-ms 0)))
       (if (not (eq (at lr 0) 'ok))
         lr
-        (let* ((sz-line (at lr 1))
-               (buf1 (at lr 2))
-               (sz (parse-hex-int sz-line)))
-          (cond
-            ((fx< sz 0) (vec 'err "invalid chunk size" ""))
-            ((fx= sz 0)
-             (let ((tr (consume-trailers fd buf1 timeout-ms 64)))
-               (if (not (eq (at tr 0) 'ok))
-                 tr
-                 (vec 'ok (bytes-concat (reverse parts)) (at tr 2)))))
-            ((fx> sz (fx- 1152921504606846975 total))
-             (vec 'err "chunk size overflow" ""))
-            ((fx> sz (fx- max-body total))
-             (vec 'body-too-large "chunked body too large" ""))
-            (t
-             (let ((br (read-exact-body fd buf1 sz timeout-ms)))
-               (if (not (eq (at br 0) 'ok))
-                 br
-                 (let* ((chunk-data (at br 1))
-                        (buf2 (at br 2))
-                        (cr (read-exact-body fd buf2 2 timeout-ms)))
-                   (cond
-                     ((not (eq (at cr 0) 'ok)) cr)
-                     ((not (equal (at cr 1) "\r\n"))
-                      (vec 'err "missing chunk CRLF" ""))
-                     (t
-                      (read-chunked-loop fd (at cr 2) max-body timeout-ms
-                        (fx+ total sz) (cons chunk-data parts)))))))))))))
+        (let ((buf1 (at lr 2))
+              (chunks-left (fxshr budget 20))
+              (ext-left (fxand budget 1048575)))
+          (bind ((sz i64) (elen i64)) (parse-hex-int-ext (at lr 1))
+            (cond
+              ((fx< sz 0) (vec 'err "invalid chunk size" ""))
+              ((fx> elen ext-left) (vec 'err "chunk extensions too large" ""))
+              ((fx= sz 0)
+               (let ((tr (consume-trailers fd buf1 timeout-ms 64)))
+                 (if (not (eq (at tr 0) 'ok))
+                   tr
+                   (vec 'ok (bytes-concat (reverse parts)) (at tr 2)))))
+              ((fx<= chunks-left 0) (vec 'err "too many chunks" ""))
+              ((fx> sz (fx- 1152921504606846973 total))
+               (vec 'err "chunk size overflow" ""))
+              ((fx> sz (fx- max-body total))
+               (vec 'body-too-large "chunked body too large" ""))
+              (t
+               (let ((br (read-exact-body fd buf1 (fx+ sz 2) timeout-ms)))
+                 (if (not (eq (at br 0) 'ok))
+                   br
+                   (let ((chunk-wire (at br 1)))
+                     (if (not (string-eq-at chunk-wire sz "\r\n"))
+                       (vec 'err "missing chunk CRLF" "")
+                       (read-chunked-bounded fd (at br 2) max-body timeout-ms
+                         (fx+ total sz) (fx- (fx- budget 1048576) elen)
+                         (cons (sub chunk-wire 0 sz) parts)))))))))))))
+
+  ;; Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf),
+  ;; #('body-too-large detail ""), or #('err detail ""). Checks 61-bit sum wrap before max-body - total.
+  (def- read-chunked-loop ((fd i64) (buf str) (max-body i64) (timeout-ms i64) (total i64) (parts (list str))) -> RdRes !io
+    (read-chunked-bounded fd buf max-body timeout-ms total (CHUNK-BUDGET-INIT) parts))
 
   ;; Reads all remaining bytes from fd until clean EOF, allowing up to max-body bytes inclusively.
   (def read-until-eof-loop ((fd i64) (max-body i64) (timeout-ms i64) (total i64) (chunks (list str))) -> RdRes !io
@@ -932,39 +942,48 @@
            ((not (trailer-line-ok-p line)) (TlsBufErr c1 "invalid trailer line"))
            (t (tls-consume-trailers c1 rest timeout-ms (fx- max-lines 1))))))))
 
-  ;; Reads HTTP/1.1 chunked transfer-encoded body chunks over TLS 1.3.
-  ;; Checks 61-bit sum wrap before max-body - total and distinguishes body-too-large (413) from parse errors.
-  (def tls-read-chunked-loop ((conn tls/TLSConnection) (buf str) (max-body i64)
-                               (timeout-ms i64) (total i64) (parts (list str))) -> TlsBufRes !io
+  ;; Reads HTTP/1.1 chunked body over TLS 1.3 with packed chunk-count and cumulative extension-byte bounds.
+  (def- tls-read-chunked-bounded ((conn tls/TLSConnection) (buf str) (max-body i64) (timeout-ms i64) (total i64)
+                                  (budget i64) (parts (list str))) -> TlsBufRes !io
     (match (tls-read-line-crlf conn buf 1024 timeout-ms 0)
       ((TlsBufErr c1 msg) (TlsBufErr c1 msg))
       ((TlsBufTooLarge c1 msg) (TlsBufTooLarge c1 msg))
       ((TlsBufOk c1 sz-line buf1)
-       (let ((sz (parse-hex-int sz-line)))
-         (cond
-           ((fx< sz 0) (TlsBufErr c1 "invalid chunk size"))
-           ((fx= sz 0)
-            (match (tls-consume-trailers c1 buf1 timeout-ms 64)
-              ((TlsBufErr c2 msg) (TlsBufErr c2 msg))
-              ((TlsBufTooLarge c2 msg) (TlsBufTooLarge c2 msg))
-              ((TlsBufOk c2 _ rest) (TlsBufOk c2 (bytes-concat (reverse parts)) rest))))
-           ((fx> sz (fx- 1152921504606846975 total))
-            (TlsBufErr c1 "chunk size overflow"))
-           ((fx> sz (fx- max-body total))
-            (TlsBufTooLarge c1 "chunked body too large"))
-           (t
-            (match (tls-read-exact-body c1 buf1 sz timeout-ms)
-              ((TlsBufErr c2 msg) (TlsBufErr c2 msg))
-              ((TlsBufTooLarge c2 msg) (TlsBufTooLarge c2 msg))
-              ((TlsBufOk c2 chunk-data buf2)
-               (match (tls-read-exact-body c2 buf2 2 timeout-ms)
-                 ((TlsBufErr c3 msg) (TlsBufErr c3 msg))
-                 ((TlsBufTooLarge c3 msg) (TlsBufTooLarge c3 msg))
-                 ((TlsBufOk c3 crlf buf3)
-                  (if (not (equal crlf "\r\n"))
-                    (TlsBufErr c3 "missing chunk CRLF")
-                    (tls-read-chunked-loop c3 buf3 max-body timeout-ms
-                      (fx+ total sz) (cons chunk-data parts)))))))))))))
+       (let ((chunks-left (fxshr budget 20))
+             (ext-left (fxand budget 1048575)))
+         (bind ((sz i64) (elen i64)) (parse-hex-int-ext sz-line)
+           (cond
+             ((fx< sz 0) (TlsBufErr c1 "invalid chunk size"))
+             ((fx> elen ext-left) (TlsBufErr c1 "chunk extensions too large"))
+             ((fx= sz 0)
+              (match (tls-consume-trailers c1 buf1 timeout-ms 64)
+                ((TlsBufErr c2 msg) (TlsBufErr c2 msg))
+                ((TlsBufTooLarge c2 msg) (TlsBufTooLarge c2 msg))
+                ((TlsBufOk c2 _ rest) (TlsBufOk c2 (bytes-concat (reverse parts)) rest))))
+             ((fx<= chunks-left 0) (TlsBufErr c1 "too many chunks"))
+             ((fx> sz (fx- 1152921504606846973 total))
+              (TlsBufErr c1 "chunk size overflow"))
+             ((fx> sz (fx- max-body total))
+              (TlsBufTooLarge c1 "chunked body too large"))
+             (t
+              (match (tls-read-exact-body c1 buf1 sz timeout-ms)
+                ((TlsBufErr c2 msg) (TlsBufErr c2 msg))
+                ((TlsBufTooLarge c2 msg) (TlsBufTooLarge c2 msg))
+                ((TlsBufOk c2 chunk-data buf2)
+                 (match (tls-read-exact-body c2 buf2 2 timeout-ms)
+                   ((TlsBufErr c3 msg) (TlsBufErr c3 msg))
+                   ((TlsBufTooLarge c3 msg) (TlsBufTooLarge c3 msg))
+                   ((TlsBufOk c3 crlf buf3)
+                    (if (not (equal crlf "\r\n"))
+                      (TlsBufErr c3 "missing chunk CRLF")
+                      (tls-read-chunked-bounded c3 buf3 max-body timeout-ms
+                        (fx+ total sz) (fx- (fx- budget 1048576) elen) (cons chunk-data parts))))))))))))))
+
+  ;; Reads HTTP/1.1 chunked transfer-encoded body chunks over TLS 1.3.
+  ;; Checks 61-bit sum wrap before max-body - total and distinguishes body-too-large (413) from parse errors.
+  (def tls-read-chunked-loop ((conn tls/TLSConnection) (buf str) (max-body i64)
+                               (timeout-ms i64) (total i64) (parts (list str))) -> TlsBufRes !io
+    (tls-read-chunked-bounded conn buf max-body timeout-ms total (CHUNK-BUDGET-INIT) parts))
 
   ;; Reads all remaining TLS application data until authenticated close_notify EOF, allowing up to max-body bytes inclusively.
   (def tls-read-until-eof-loop ((conn tls/TLSConnection) (max-body i64) (timeout-ms i64)
@@ -981,6 +1000,143 @@
              (if (fx> (len d1) (fx- max-body total))
                (TlsBufTooLarge c1 "body too large")
                (tls-read-until-eof-loop c1 max-body timeout-ms (fx+ total (len d1)) (cons d1 chunks)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Deadline-Aware Typed Readers (-dl) over plain sockets and TLS 1.3 (one absolute deadline per exchange)
+  ;; ---------------------------------------------------------------------------
+
+  ;; A byte source of the -dl readers: a plain TCP fd, or a TLS 1.3 connection threaded through every read.
+  (data DlSrc (DlFd (fd i64)) (DlTls (conn tls/TLSConnection)))
+
+  ;; -dl reader result: tag 'ok, 'timeout, 'too-large, 'eof / 'err (nothing read), 'eof-partial / 'err-partial, or
+  ;; 'bad (malformed framing); the bytes read (or a detail), the bytes buffered past them, and the latest source.
+  (struct DlRes (tag sym) (data str) (rest str) (src DlSrc))
+
+  ;; Milliseconds left before the monotonic deadline dl-ns (0 once it passed).
+  (def dl-left-ms ((dl-ns i64)) -> i64 !io
+    (let ((rem (fx- dl-ns (net/acr-monotonic-ns)))) (if (fx<= rem 0) 0 (fx/ (fx+ rem 999999) 1000000))))
+
+  ;; Plain socket reads may resume after a one-second slice, but early failures are terminal.
+  (def- dl-read-fd ((s DlSrc) (fd i64) (want i64) (dl i64)) -> (tuple sym DlSrc str) !io
+    (let* ((left (dl-left-ms dl)) (w (if (fx> left 1000) 1000 left)) (slack (if (fx< w 40) (fx/ (fx+ w 1) 2) 20))
+           (t0 (net/acr-monotonic-ns)) (r (if (fx<= left 0) nil (net/acr-tcp-read-opt fd want w))))
+      (cond
+        ((not (null r)) (vec 'ok s r))
+        ((fx<= left 0) (vec 'timeout s ""))
+        ((fx< (fx- (net/acr-monotonic-ns) t0) (fx* (fx- w slack) 1000000)) (vec 'err s ""))
+        ((fx<= (dl-left-ms dl) 0) (vec 'timeout s ""))
+        (t (dl-read-fd s fd want dl)))))
+
+  ;; A TLS read claims its state and closes on failure, so it gets the full remaining deadline exactly once.
+  (def- dl-read ((s DlSrc) (want i64) (dl i64)) -> (tuple sym DlSrc str) !io
+    (match s
+      ((DlFd fd) (dl-read-fd s fd want dl))
+      ((DlTls c) (let ((r (tls-read-chunk-dl c dl))) (vec (at r 0) (DlTls (at r 1)) (at r 2))))))
+
+  ;; DlRes for a failed dl-read: 'timeout, or err-tag for any other failure.
+  (def- dl-fail ((rd (tuple sym DlSrc str)) (err-tag sym)) -> DlRes
+    (make-dlres (if (eq (at rd 0) 'timeout) 'timeout err-tag) "read failed" "" (at rd 1)))
+
+  ;; Joined reversed pieces.
+  (def- dl-join ((parts (list str))) -> str (if (null (cdr parts)) (if (null parts) "" (car parts)) (bytes-concat (reverse parts))))
+
+  ;; Bytes from buf then s until delim, the cap checked as bytes arrive: 'ok with the bytes before delim and the rest,
+  ;; 'too-large once cap bytes hold no delimiter or it starts beyond cap (no byte after it is ever parsed).
+  (def read-header-range-dl ((s DlSrc) (buf str) (delim str) (cap i64) (dl i64)) -> DlRes !io
+    (let ((k (string-find buf delim 0)))
+      (cond
+        ((fx> k cap) (make-dlres 'too-large "head too large" "" s))
+        ((fx>= k 0) (make-dlres 'ok (sub buf 0 k) (sub buf (fx+ k (len delim)) (len buf)) s))
+        ((fx>= (len buf) (fx+ cap (len delim))) (make-dlres 'too-large "head too large" "" s))
+        (t (delim-dl-loop s (if (equal buf "") nil (list buf)) (len buf) (tls-tail buf (fx- (len delim) 1)) delim cap dl)))))
+
+  ;; Gather loop of read-header-range-dl: searches only each new read and the tail before it.
+  (def- delim-dl-loop ((s DlSrc) (parts (list str)) (total i64) (tail str) (delim str) (cap i64) (dl i64)) -> DlRes !io
+    (let ((rd (dl-read s 4096 dl)))
+      (cond
+        ((not (eq (at rd 0) 'ok)) (dl-fail rd (if (fx= total 0) 'err 'err-partial)))
+        ((fx= (len (at rd 2)) 0) (make-dlres (if (fx= total 0) 'eof 'eof-partial) "eof" "" (at rd 1)))
+        (t
+         (let* ((d (at rd 2)) (probe (cat tail d)) (k (string-find probe delim 0)) (n (fx+ total (len d))))
+           (cond
+             ((fx>= k 0) (read-header-range-dl (at rd 1) (dl-join (cons d parts)) delim cap dl))
+             ((fx>= n (fx+ cap (len delim))) (make-dlres 'too-large "head too large" "" (at rd 1)))
+             (t (delim-dl-loop (at rd 1) (cons d parts) n (tls-tail probe (fx- (len delim) 1)) delim cap dl))))))))
+
+  ;; Exactly want bytes from buf then s before dl: 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
+  (def read-exact-loop-dl ((s DlSrc) (buf str) (want i64) (dl i64)) -> DlRes !io
+    (if (fx>= (len buf) want)
+      (make-dlres 'ok (sub buf 0 want) (sub buf want (len buf)) s)
+      (exact-dl-loop s (list buf) (len buf) want dl)))
+
+  ;; Read loop of read-exact-loop-dl over reversed pieces (no quadratic copying).
+  (def- exact-dl-loop ((s DlSrc) (parts (list str)) (got i64) (want i64) (dl i64)) -> DlRes !io
+    (if (fx>= got want)
+      (read-exact-loop-dl s (dl-join parts) want dl)
+      (let ((rd (dl-read s (if (fx< (fx- want got) 16384) (fx- want got) 16384) dl)))
+        (cond
+          ((not (eq (at rd 0) 'ok)) (dl-fail rd 'err-partial))
+          ((fx= (len (at rd 2)) 0) (make-dlres 'eof-partial "eof in body" "" (at rd 1)))
+          (t (exact-dl-loop (at rd 1) (cons (at rd 2) parts) (fx+ got (len (at rd 2))) want dl))))))
+
+  ;; One CRLF-terminated line of at most max-line bytes before dl.
+  (def read-line-crlf-dl ((s DlSrc) (buf str) (max-line i64) (dl i64)) -> DlRes !io
+    (let ((r (read-header-range-dl s buf "\r\n" max-line dl)))
+      (if (eq (dlres-tag r) 'too-large) (make-dlres 'bad "line too long" "" (dlres-src r)) r)))
+
+  ;; Chunked trailer lines until the empty line (each checked by trailer-line-ok-p, at most n lines).
+  (def- trailers-dl ((s DlSrc) (buf str) (dl i64) (n i64)) -> DlRes !io
+    (let ((lr (read-line-crlf-dl s buf 8192 dl)))
+      (cond
+        ((not (eq (dlres-tag lr) 'ok)) lr)
+        ((fx= (len (dlres-data lr)) 0) (make-dlres 'ok "" (dlres-rest lr) (dlres-src lr)))
+        ((or (fx<= n 0) (not (trailer-line-ok-p (dlres-data lr)))) (make-dlres 'bad "invalid trailer line" "" (dlres-src lr)))
+        (t (trailers-dl (dlres-src lr) (dlres-rest lr) dl (fx- n 1))))))
+
+  ;; Discard up to 64 well-formed HTTP/1.1 trailers, requiring a final empty line before reporting success.
+  (def read-chunked-trailers-dl ((s DlSrc) (buf str) (dl i64)) -> DlRes !io
+    (trailers-dl s buf dl 64))
+
+  ;; Deadline-bounded chunked body loop with packed chunk-count and cumulative extension-byte bounds.
+  (def- read-chunked-dl-bounded ((s DlSrc) (buf str) (max-body i64) (dl i64) (total i64)
+                                 (budget i64) (parts (list str))) -> DlRes !io
+    (let ((lr (read-line-crlf-dl s buf 1024 dl)))
+      (if (not (eq (dlres-tag lr) 'ok)) lr
+        (let ((s1 (dlres-src lr))
+              (chunks-left (fxshr budget 20))
+              (ext-left (fxand budget 1048575)))
+          (bind ((sz i64) (elen i64)) (parse-hex-int-ext (dlres-data lr))
+            (cond
+              ((fx< sz 0) (make-dlres 'bad "invalid chunk size" "" s1))
+              ((fx> elen ext-left) (make-dlres 'bad "chunk extensions too large" "" s1))
+              ((fx= sz 0)
+               (let ((tr (read-chunked-trailers-dl s1 (dlres-rest lr) dl)))
+                 (if (eq (dlres-tag tr) 'ok) (make-dlres 'ok (dl-join parts) (dlres-rest tr) (dlres-src tr)) tr)))
+              ((fx<= chunks-left 0) (make-dlres 'bad "too many chunks" "" s1))
+              ((fx> sz (fx- 1152921504606846973 total))
+               (make-dlres 'bad "chunk size overflow" "" s1))
+              ((fx> sz (fx- max-body total)) (make-dlres 'too-large "chunked body too large" "" s1))
+              (t
+               (let ((br (read-exact-loop-dl s1 (dlres-rest lr) (fx+ sz 2) dl)))
+                 (cond
+                   ((not (eq (dlres-tag br) 'ok)) br)
+                   ((not (string-eq-at (dlres-data br) sz "\r\n")) (make-dlres 'bad "missing chunk CRLF" "" (dlres-src br)))
+                   (t (read-chunked-dl-bounded (dlres-src br) (dlres-rest br) max-body dl (fx+ total sz)
+                        (fx- (fx- budget 1048576) elen) (cons (sub (dlres-data br) 0 sz) parts))))))))))))
+
+  ;; Chunked body of at most max-body bytes before dl ('too-large past max-body, 'bad on malformed framing).
+  (def read-chunked-loop-dl ((s DlSrc) (buf str) (max-body i64) (dl i64) (total i64) (parts (list str))) -> DlRes !io
+    (read-chunked-dl-bounded s buf max-body dl total (CHUNK-BUDGET-INIT) parts))
+
+  ;; Body delimited by connection close: every byte until EOF, at most max-body bytes, before dl.
+  (def read-until-eof-dl ((s DlSrc) (parts (list str)) (total i64) (max-body i64) (dl i64)) -> DlRes !io
+    (if (fx> total max-body)
+      (make-dlres 'too-large "body too large" "" s)
+      (let ((rd (dl-read s 16384 dl)))
+        (cond
+          ((not (eq (at rd 0) 'ok)) (dl-fail rd 'err-partial))
+          ((fx= (len (at rd 2)) 0) (make-dlres 'ok (dl-join parts) "" (at rd 1)))
+          (t (read-until-eof-dl (at rd 1) (cons (at rd 2) parts) (fx+ total (len (at rd 2))) max-body dl))))))
 
   ;; Strip CR/LF/NUL bytes from header names/values to prevent HTTP response splitting / CRLF injection.
   (def- strip-crlf-loop ((s str) (i i64) (n i64) (acc (list str))) -> str

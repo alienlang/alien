@@ -1,7 +1,7 @@
 # Progressive Universal AlienMVC: Verified Privacy, AlienDW (Warehouse), and Alien-ML Integration
 
 - **Status**: Approved v4.2 (Unanimous 3/3 APPROVE)
-- **Target Repo**: `yariv/alien` (strictly additive: `lib/privacy/`, `lib/mvc/{privacy,warehouse,ml}.aln`, `bench/verify/privacy/`, `tests/privacy/`, `examples/alienpic/mvc/`, `docs/`)
+- **Target Repo**: `alienlang/alien` (strictly additive: `lib/privacy/`, `lib/mvc/{privacy,warehouse,ml}.aln`, `bench/verify/privacy/`, `tests/privacy/`, `examples/alienpic/mvc/`, `docs/`)
 - **Non-Disruption Guarantee**: Zero edits to `src/`, zero edits to `lib/crypto*`, zero edits to `lib/db/*`, `lib/dw/*`, `lib/ml/*`, `lib/web/*`, and zero edits to existing `lib/mvc/{core,schema,router,view,model,app,controller}.aln`.
 - **Prerequisites (Already Landed on `origin/main`)**:
   - Universal AlienMVC (`docs/ALIEN-MVC-UNIVERSAL-DESIGN.md`, `lib/mvc/{universal,sync,sync_broker,display,desktop,os}.aln`, `bench/verify/mvc/AlienMvcSafety.lean`)
@@ -34,13 +34,31 @@ Alien compiles **UI + MVC + OLTP (`db`) + Warehouse (`dw`) + ML (`ml`)** inside 
 
 Both the library dependency graph and `docs/ALIEN-APP-BUILDER-GUIDE.md` follow the exact same five-level ladder:
 
-| Level | Developer Goal | Opt-In Modules Added | Excluded Stack Weight | Guarantees Unlocked |
-| :--- | :--- | :--- | :--- | :--- |
-| **L0: Hello App** | Prototype a single-target app in 60 seconds | `mvc.{core,router,view}` (or `touch.ui`) | No DB, Privacy, Sync, DW, or ML serving/training | Typed routes, XSS-safe HTML or `AM_PROFILE_UI_V1` UI |
-| **L1: Universal Durable App** | Ship one AlienDB schema across Web, AlienTouch, Desktop & AlienOS + sync | `mvc.{schema,universal,sync,display,desktop,os}`, `db.store` | No Privacy, DW, or ML serving/training | Serializable MVCC, `Changeset` allowlists, `mvc-delta-v1` sync, Lean M1-M8 proofs |
-| **L2: Verified Privacy** | Protect owner-only/role/purpose fields + durable erasure fence | `privacy.{policy,erasure}`, `mvc.privacy` | No DW engine, no ML serving/training; pure policy/projection works on `wasm32-web` | Authoritative owner-derived projection, sink leak checks, durable erasure journal, **free Lean 4 extracted proofs** |
-| **L3: Live Warehouse (WH)** | Real-time AQL analytics dashboards with zero ETL scripts | `mvc.warehouse`, `dw.{db_bridge,db_cdc_actor,aql,sql_render}` | No ML serving/training runtime (`dw.schema` shares only lightweight numeric codecs) | Privacy-projected shadow `DbSnap` + CDC to `ALNDWC1`, AQL-only vectorized rollups, pre-filtered owner-scoped AQL, SQL export rendering |
-| **L4: ML Ranking & AI Assist** | Feed ranking, vector search & policy-checked AI streaming | `mvc.ml`, `dw.ml_bridge`, `ml.{recsys_serve,infer_openai}` | GPU optional (`dw.gpu_ml_bridge` opt-in) | Shared numeric feature transform across WH/MVC, consent/erasure-filtered RecSys/ANN ranking, field-filtered LLM SSE streaming |
+- **L0: Hello App:**
+  - **Developer Goal:** Prototype a single-target app in 60 seconds
+  - **Opt-In Modules Added:** `mvc.{core,router,view}` (or `touch.ui`)
+  - **Excluded Stack Weight:** No DB, Privacy, Sync, DW, or ML serving/training
+  - **Guarantees Unlocked:** Typed routes, XSS-safe HTML or `AM_PROFILE_UI_V1` UI
+- **L1: Universal Durable App:**
+  - **Developer Goal:** Ship one AlienDB schema across Web, AlienTouch, Desktop & AlienOS + sync
+  - **Opt-In Modules Added:** `mvc.{schema,universal,sync,display,desktop,os}`, `db.store`
+  - **Excluded Stack Weight:** No Privacy, DW, or ML serving/training
+  - **Guarantees Unlocked:** Serializable MVCC, `Changeset` allowlists, `mvc-delta-v1` sync, Lean M1-M8 proofs
+- **L2: Verified Privacy:**
+  - **Developer Goal:** Protect owner-only/role/purpose fields + durable erasure fence
+  - **Opt-In Modules Added:** `privacy.{policy,erasure}`, `mvc.privacy`
+  - **Excluded Stack Weight:** No DW engine, no ML serving/training; pure policy/projection works on `wasm32-web`
+  - **Guarantees Unlocked:** Authoritative owner-derived projection, sink leak checks, durable erasure journal, **free Lean 4 extracted proofs**
+- **L3: Live Warehouse (WH):**
+  - **Developer Goal:** Real-time AQL analytics dashboards with zero ETL scripts
+  - **Opt-In Modules Added:** `mvc.warehouse`, `dw.{db_bridge,db_cdc_actor,aql,sql_render}`
+  - **Excluded Stack Weight:** No ML serving/training runtime (`dw.schema` shares only lightweight numeric codecs)
+  - **Guarantees Unlocked:** Privacy-projected shadow `DbSnap` + CDC to `ALNDWC1`, AQL-only vectorized rollups, pre-filtered owner-scoped AQL, SQL export rendering
+- **L4: ML Ranking & AI Assist:**
+  - **Developer Goal:** Feed ranking, vector search & policy-checked AI streaming
+  - **Opt-In Modules Added:** `mvc.ml`, `dw.ml_bridge`, `ml.{recsys_serve,infer_openai}`
+  - **Excluded Stack Weight:** GPU optional (`dw.gpu_ml_bridge` opt-in)
+  - **Guarantees Unlocked:** Shared numeric feature transform across WH/MVC, consent/erasure-filtered RecSys/ANN ranking, field-filtered LLM SSE streaming
 
 ### Strict Acyclic Dependency DAG
 
@@ -74,35 +92,59 @@ Every runtime check and every Lean 4 extracted theorem runs on the **exact same 
 
 #### Constants & Unconditional Entry Range Guards
 
-| Constant | Value | Purpose |
-| :--- | :--- | :--- |
-| `PRIVACY-MAX-ID` | `4503599627370495` (`2^52 - 1`) | Unified authenticated ID ceiling (aligned with `mvc.universal`, fits inside signed fix61) |
-| `PRIVACY-MAX-PURP-MASK` | `63` (`0b111111`) | Strict upper bound on `allowed-purposes` and `consent-mask` (`0 <= mask <= 63`) |
-| `PRIVACY-MAX-ROLE-MASK` | `1073741823` (`2^30 - 1`) | Strict upper bound on `viewer-roles` and `req-roles` (`0 <= roles <= 2^30 - 1`, never negative) |
+- **`PRIVACY-MAX-ID`:**
+  - **Value:** `4503599627370495` (`2^52 - 1`)
+  - **Purpose:** Unified authenticated ID ceiling (aligned with `mvc.universal`, fits inside signed fix61)
+- **`PRIVACY-MAX-PURP-MASK`:**
+  - **Value:** `63` (`0b111111`)
+  - **Purpose:** Strict upper bound on `allowed-purposes` and `consent-mask` (`0 <= mask <= 63`)
+- **`PRIVACY-MAX-ROLE-MASK`:**
+  - **Value:** `1073741823` (`2^30 - 1`)
+  - **Purpose:** Strict upper bound on `viewer-roles` and `req-roles` (`0 <= roles <= 2^30 - 1`, never negative)
 
 **Unconditional Entry Validation**: `privacy-field-allowed-core`, `privacy-public-sink-allowed-core`, and `privacy-shared-export-allowed-core` validate **every** mask/flag argument unconditionally at function entry (`0 <= allowed-purposes <= 63`, `0 <= subject-consent-mask <= 63`, `0 <= viewer-roles <= 2^30 - 1`, `0 <= req-roles <= 2^30 - 1`, `req-consent ∈ {0, 1}`, and `req-purpose ∈ {1, 2, 4, 8, 16, 32}`). Thus negative sentinels such as `-1` or malformed masks fail closed across **every** visibility mode, including `VIS-PUBLIC` and `req-consent = 0`.
 
 #### Closed Visibility Lattice (`vis` code)
 
-| Constant | Code | Decision Rule (`privacy-vis-code-ok`) |
-| :--- | :--- | :--- |
-| `VIS-PUBLIC` | `0` | Always `true` (after entry mask/purpose/consent checks pass) |
-| `VIS-AUTH` | `1` | `(privacy-valid-id-p viewer-id)` (`1 <= viewer-id <= 2^52 - 1`) |
-| `VIS-OWNER` | `2` | **Strictly owner-only** (no role/admin override): `(and (privacy-valid-id-p viewer-id) (privacy-valid-id-p owner-id) (fx= viewer-id owner-id))` |
-| `VIS-OWNER-OR-ROLE` | `3` | `(and (privacy-valid-id-p viewer-id) (privacy-valid-role-mask-p viewer-roles) (privacy-valid-role-mask-p req-roles) (or (and (privacy-valid-id-p owner-id) (fx= viewer-id owner-id)) (and (fx> req-roles 0) (fx= (fxand viewer-roles req-roles) req-roles))))` |
-| `VIS-ROLE` | `4` | `(and (privacy-valid-id-p viewer-id) (privacy-valid-role-mask-p viewer-roles) (privacy-valid-role-mask-p req-roles) (fx> req-roles 0) (fx= (fxand viewer-roles req-roles) req-roles))` |
-| `VIS-DENY` (or any code `< 0` or `>= 5`) | `5` | Unconditionally `false` (fail closed) |
+- **`VIS-PUBLIC`:**
+  - **Code:** `0`
+  - **Decision Rule (`privacy-vis-code-ok`):** Always `true` (after entry mask/purpose/consent checks pass)
+- **`VIS-AUTH`:**
+  - **Code:** `1`
+  - **Decision Rule (`privacy-vis-code-ok`):** `(privacy-valid-id-p viewer-id)` (`1 <= viewer-id <= 2^52 - 1`)
+- **`VIS-OWNER`:**
+  - **Code:** `2`
+  - **Decision Rule (`privacy-vis-code-ok`):** **Strictly owner-only** (no role/admin override): `(and (privacy-valid-id-p viewer-id) (privacy-valid-id-p owner-id) (fx= viewer-id owner-id))`
+- **`VIS-OWNER-OR-ROLE`:**
+  - **Code:** `3`
+  - **Decision Rule (`privacy-vis-code-ok`):** `(and (privacy-valid-id-p viewer-id) (privacy-valid-role-mask-p viewer-roles) (privacy-valid-role-mask-p req-roles) (or (and (privacy-valid-id-p owner-id) (fx= viewer-id owner-id)) (and (fx> req-roles 0) (fx= (fxand viewer-roles req-roles) req-roles))))`
+- **`VIS-ROLE`:**
+  - **Code:** `4`
+  - **Decision Rule (`privacy-vis-code-ok`):** `(and (privacy-valid-id-p viewer-id) (privacy-valid-role-mask-p viewer-roles) (privacy-valid-role-mask-p req-roles) (fx> req-roles 0) (fx= (fxand viewer-roles req-roles) req-roles))`
+- **`VIS-DENY` (or any code `< 0` or `>= 5`):**
+  - **Code:** `5`
+  - **Decision Rule (`privacy-vis-code-ok`):** Unconditionally `false` (fail closed)
 
 #### Closed Purpose Bitmask (`req-purpose` bit)
 
-| Constant | Bit | Sink Binding (Fixed by Sink, Never Caller-Supplied) |
-| :--- | :--- | :--- |
-| `PURP-CORE` | `1` | Interactive UI, API responses, authenticated owner Sync (exempt from opt-in consent so core operation never deadlocks) |
-| `PURP-ANALYTICS` | `2` | AlienDW zero-ETL CDC projection & AQL analytics (consent-checkable) |
-| `PURP-ML-RANKING` | `4` | Online RecSys scoring & filtered ANN vector retrieval (consent-checkable) |
-| `PURP-ML-TRAINING` | `8` | Offline AlienDW-to-Alien-ML batch feature matrix export (consent-checkable) |
-| `PURP-AI-ASSIST` | `16` | Policy-checked record-field LLM prompt projection (consent-checkable) |
-| `PURP-SECURITY` | `32` | Security audit & erasure verification (exempt from opt-in consent so erasure/audit never deadlocks) |
+- **`PURP-CORE`:**
+  - **Bit:** `1`
+  - **Sink Binding (Fixed by Sink, Never Caller-Supplied):** Interactive UI, API responses, authenticated owner Sync (exempt from opt-in consent so core operation never deadlocks)
+- **`PURP-ANALYTICS`:**
+  - **Bit:** `2`
+  - **Sink Binding (Fixed by Sink, Never Caller-Supplied):** AlienDW zero-ETL CDC projection & AQL analytics (consent-checkable)
+- **`PURP-ML-RANKING`:**
+  - **Bit:** `4`
+  - **Sink Binding (Fixed by Sink, Never Caller-Supplied):** Online RecSys scoring & filtered ANN vector retrieval (consent-checkable)
+- **`PURP-ML-TRAINING`:**
+  - **Bit:** `8`
+  - **Sink Binding (Fixed by Sink, Never Caller-Supplied):** Offline AlienDW-to-Alien-ML batch feature matrix export (consent-checkable)
+- **`PURP-AI-ASSIST`:**
+  - **Bit:** `16`
+  - **Sink Binding (Fixed by Sink, Never Caller-Supplied):** Policy-checked record-field LLM prompt projection (consent-checkable)
+- **`PURP-SECURITY`:**
+  - **Bit:** `32`
+  - **Sink Binding (Fixed by Sink, Never Caller-Supplied):** Security audit & erasure verification (exempt from opt-in consent so erasure/audit never deadlocks)
 
 #### All 11 Extracted Kernel Roots (`alien-lean --roots ...`)
 
@@ -330,30 +372,56 @@ Server config `MvcWhConfig` holds the trusted `admin-analytics-role` bitmask (ne
 
 `examples/alienpic/mvc/` showcases Levels 1 through 4 cleanly in layered, opt-in files across **Web, AlienTouch, Desktop, and AlienOS** without breaking existing L1 entrypoints:
 
-| File | Level | Contents |
-| :--- | :--- | :--- |
-| `alienpic_schema.aln` + `alienpic_store.aln` | **L1** | Shared AlienDB schema & store across all 4 platforms (extends `Photo` with `private_notes` and adds table `15` `UserAccount` with `email`, `consent_mask`, `consent_epoch`; `author_id` excluded from update allowlists) |
-| `alienpic_privacy.aln` | **L2** | Pure literal `PhotoPolicy` + `UserPolicy` (`private_notes` & `email` marked `VIS-OWNER`, `PURP-CORE` only); owner-only projection; negative leak checks; durable `ap-begin-erasure!` journal (dispatched to registered Sync/WH/ML hooks by caller); generates `bench/verify/privacy/AlienPicPrivacyCert.lean` |
-| `alienpic_analytics.aln` | **L3** | Privacy-projected shadow `DbSnap` -> AlienDW `HtapView` + durable `dw.db_cdc_actor` (with `.mvc_dw_projection.sha256` check) + materialized pre-filtered owner-scoped AQL Creator Analytics + parameterized SQL export rendering (`sql_render`) + registered WH cleanup hook |
-| `alienpic_ml.aln` | **L4** | Shared feature spec (WH `DwMlTensor` + live serving), consent/erasure-filtered RecSys/ANN "For You" ranker (`dw-ann-exact-simd-topk` + `recsys_serve`), policy-checked streaming auto-caption prompt (`infer_openai`), and registered ML eviction hook |
-| `{web,touch,desktop,alienos}_app.aln` + `test_universal_alienpic.aln` | **L1-L4** | Exercises owner-only redaction, live AQL analytics summary, ML ranked feed, consent withdrawal + re-grant, and durable crash-resumable RTBF erasure across all 4 platforms |
+- **`alienpic_schema.aln` + `alienpic_store.aln`:**
+  - **Level:** **L1**
+  - **Contents:** Shared AlienDB schema & store across all 4 platforms (extends `Photo` with `private_notes` and adds table `15` `UserAccount` with `email`, `consent_mask`, `consent_epoch`; `author_id` excluded from update allowlists)
+- **`alienpic_privacy.aln`:**
+  - **Level:** **L2**
+  - **Contents:** Pure literal `PhotoPolicy` + `UserPolicy` (`private_notes` & `email` marked `VIS-OWNER`, `PURP-CORE` only); owner-only projection; negative leak checks; durable `ap-begin-erasure!` journal (dispatched to registered Sync/WH/ML hooks by caller); generates `bench/verify/privacy/AlienPicPrivacyCert.lean`
+- **`alienpic_analytics.aln`:**
+  - **Level:** **L3**
+  - **Contents:** Privacy-projected shadow `DbSnap` -> AlienDW `HtapView` + durable `dw.db_cdc_actor` (with `.mvc_dw_projection.sha256` check) + materialized pre-filtered owner-scoped AQL Creator Analytics + parameterized SQL export rendering (`sql_render`) + registered WH cleanup hook
+- **`alienpic_ml.aln`:**
+  - **Level:** **L4**
+  - **Contents:** Shared feature spec (WH `DwMlTensor` + live serving), consent/erasure-filtered RecSys/ANN "For You" ranker (`dw-ann-exact-simd-topk` + `recsys_serve`), policy-checked streaming auto-caption prompt (`infer_openai`), and registered ML eviction hook
+- **`{web,touch,desktop,alienos}_app.aln` + `test_universal_alienpic.aln`:**
+  - **Level:** **L1-L4**
+  - **Contents:** Exercises owner-only redaction, live AQL analytics summary, ML ranked feed, consent withdrawal + re-grant, and durable crash-resumable RTBF erasure across all 4 platforms
 
 ---
 
 ## 7. Honest Threat Model & Explicit Non-Goals
 
-| Threat / Failure Mode | Defense | Verified By |
-| :--- | :--- | :--- |
-| Guest or other user reads `'owner-only` field (`email`, `private_notes`) | Extracted `privacy-vis-code-ok` enforces `viewer == owner` and `1 <= viewer <= 2^52-1`; `owner-id` derived authoritatively from DB row | Lean 4 extracted `P1`, `P2`, `P3`, `P9` + `AlienPicPrivacyCert.lean` |
-| Negative mask sentinel (`-1`) bypasses role, purpose, or consent check | Unconditional entry range checks inside extracted kernel before `fxand` | Lean 4 extracted `P5`, `P6`, `P7`, `P8` |
-| Admin role bypasses `'owner-only` | `VIS-OWNER (2)` ignores `viewer-roles`; admin override requires explicit `VIS-OWNER-OR-ROLE (3)` | Lean 4 extracted `P3` |
-| Private field or foreign row leaks on Sync channel | `mvc-privacy-guard-sync-delta` binds policy by `delta.model`, enforces independent owner-channel audience gate, parses via `parse-unique`, filters, and re-serializes | Lean 4 `P4` + adversarial Sync JSON tests |
-| Private field lands in AlienDW `ALNDWC1` stripes | `mvc-dw-project-snap` builds a privacy-projected shadow `DbSnap` + `.mvc_dw_projection.sha256` manifest check before `dw-htap-durable-start` | Lean 4 `P4`, `P5` + durable HTAP test |
-| Creator A reads Creator B's owner-scoped analytics | `mvc-dw-filter-table-rows` materializes owner-exclusive `DwTable` before AQL binding + AST check rejects `PlanJoin` | WH adversarial test |
-| Private or non-consented row enters ML training matrix or ranking | `mvc-ml-export-dw-matrix` requires `owner-field`, resolves ordinals by name, and pre-filters by live `PURP-ML-TRAINING` consent + `_privacy_erased_subjects` | Lean 4 `P4`, `P5`, `P6` + ML negative tests |
-| Process crash mid-erasure strands AlienDW or ML data | Durable `_privacy_erased_subjects` deny fence + `_privacy_cleanup_journal` written atomically via `disk-db-exec-txn-checked`; live fence blocks reads until registered sinks ack | Lean 4 model `P10` + restart-resume erasure test |
-| Delayed or consecutive consent-revokes race with re-grant | Live `(fxand current_consent_mask revoked_purpose_bit) == 0` checked per purpose bit serialized with re-grant puts; skipped stale intents still ack | Consecutive-revoke & revoke/re-grant tests |
-| Extracted Lean file or per-app cert drifts from Alien code | CI regenerates both `PrivacyPolicyExtracted.lean` and `AlienPicPrivacyCert.lean` and checks byte-for-byte identity | `tests/privacy/` + `make verify-mvc` |
+- **Guest or other user reads `'owner-only` field (`email`, `private_notes`):**
+  - **Defense:** Extracted `privacy-vis-code-ok` enforces `viewer == owner` and `1 <= viewer <= 2^52-1`; `owner-id` derived authoritatively from DB row
+  - **Verified By:** Lean 4 extracted `P1`, `P2`, `P3`, `P9` + `AlienPicPrivacyCert.lean`
+- **Negative mask sentinel (`-1`) bypasses role, purpose, or consent check:**
+  - **Defense:** Unconditional entry range checks inside extracted kernel before `fxand`
+  - **Verified By:** Lean 4 extracted `P5`, `P6`, `P7`, `P8`
+- **Admin role bypasses `'owner-only`:**
+  - **Defense:** `VIS-OWNER (2)` ignores `viewer-roles`; admin override requires explicit `VIS-OWNER-OR-ROLE (3)`
+  - **Verified By:** Lean 4 extracted `P3`
+- **Private field or foreign row leaks on Sync channel:**
+  - **Defense:** `mvc-privacy-guard-sync-delta` binds policy by `delta.model`, enforces independent owner-channel audience gate, parses via `parse-unique`, filters, and re-serializes
+  - **Verified By:** Lean 4 `P4` + adversarial Sync JSON tests
+- **Private field lands in AlienDW `ALNDWC1` stripes:**
+  - **Defense:** `mvc-dw-project-snap` builds a privacy-projected shadow `DbSnap` + `.mvc_dw_projection.sha256` manifest check before `dw-htap-durable-start`
+  - **Verified By:** Lean 4 `P4`, `P5` + durable HTAP test
+- **Creator A reads Creator B's owner-scoped analytics:**
+  - **Defense:** `mvc-dw-filter-table-rows` materializes owner-exclusive `DwTable` before AQL binding + AST check rejects `PlanJoin`
+  - **Verified By:** WH adversarial test
+- **Private or non-consented row enters ML training matrix or ranking:**
+  - **Defense:** `mvc-ml-export-dw-matrix` requires `owner-field`, resolves ordinals by name, and pre-filters by live `PURP-ML-TRAINING` consent + `_privacy_erased_subjects`
+  - **Verified By:** Lean 4 `P4`, `P5`, `P6` + ML negative tests
+- **Process crash mid-erasure strands AlienDW or ML data:**
+  - **Defense:** Durable `_privacy_erased_subjects` deny fence + `_privacy_cleanup_journal` written atomically via `disk-db-exec-txn-checked`; live fence blocks reads until registered sinks ack
+  - **Verified By:** Lean 4 model `P10` + restart-resume erasure test
+- **Delayed or consecutive consent-revokes race with re-grant:**
+  - **Defense:** Live `(fxand current_consent_mask revoked_purpose_bit) == 0` checked per purpose bit serialized with re-grant puts; skipped stale intents still ack
+  - **Verified By:** Consecutive-revoke & revoke/re-grant tests
+- **Extracted Lean file or per-app cert drifts from Alien code:**
+  - **Defense:** CI regenerates both `PrivacyPolicyExtracted.lean` and `AlienPicPrivacyCert.lean` and checks byte-for-byte identity
+  - **Verified By:** `tests/privacy/` + `make verify-mvc`
 
 **Explicit Non-Goals (Honest Scope Boundary)**:
 - **No differential privacy or statistical re-identification defense** on public aggregate counts/sums.

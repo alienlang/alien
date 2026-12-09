@@ -485,7 +485,19 @@
     (t
      (xa-pk-bytes-loop (fxshr val 8) (fx- cnt 1) (cons (bytes-byte (fxand val 255)) acc)))))
 
-;; Convert mixed string, negative zero-run, and packed-word assembler chunks into a flat raw byte string.
+;; Unpack an XAO/template `#(pvec rvec)` chunk into raw byte chunks in reverse order.
+(def- xa-pvec-chunk-bytes-loop (pvec plen rvec rlen pi ri acc)
+  (if (fx>= pi plen)
+    acc
+    (let* ((has-rel (and (fx< ri rlen) (fx= pi (i64-vec-ref rvec ri))))
+           (v (if has-rel (i64-vec-ref rvec (fx+ ri 1)) (i64-vec-ref pvec pi)))
+           (nri (if has-rel (fx+ ri 2) ri))
+           (acc1 (if (< v 0)
+                   (xa-zero-bytes-loop (- 0 v) acc)
+                   (xa-pk-bytes-loop v (fxshr v 56) acc))))
+      (xa-pvec-chunk-bytes-loop pvec plen rvec rlen (fx+ pi 1) nri acc1))))
+
+;; Convert mixed string, XAO patch vector, negative zero-run, and packed-word assembler chunks into a flat raw byte string.
 (def xa-chunks-to-bytes-loop (xs acc)
   (if (null xs)
     (if (null acc) "" (bytes-concat (reverse acc)))
@@ -493,6 +505,10 @@
       (cond
         ((stringp ch)
          (xa-chunks-to-bytes-loop (cdr xs) (cons ch acc)))
+        ((vecp ch)
+         (let ((pvec (at ch 0)) (rvec (at ch 1)))
+           (xa-chunks-to-bytes-loop (cdr xs)
+             (xa-pvec-chunk-bytes-loop pvec (i64-vec-len pvec) rvec (i64-vec-len rvec) 0 0 acc))))
         ((< ch 0)
          (xa-chunks-to-bytes-loop (cdr xs) (xa-zero-bytes-loop (- 0 ch) acc)))
         (t
@@ -1665,7 +1681,7 @@
      (let* ((_ok1 (xa-xao-chk-extalist (car extforms)))
             (raw-items (car (cdr extforms)))
             (_ok2 (xa-xao-chk-ifitems raw-items))
-            (items (xa-nte-items raw-items))
+            (items (xa-xao-abi-entry-stale-rebuild (xa-nte-items raw-items)))
             (_t18 (xa-tref-chk-items-t18 items nil nil)))
        (cons (car extforms) items)))
     (t (error "Malformed XAO extforms: unexpected trailing forms"))))
@@ -1748,7 +1764,8 @@
            (raw (cdr ent))
            (ar (if (pairp raw) (car raw) raw))
            (rest (if (pairp raw) (cdr raw) 0))
-           (cmask0 (if (pairp rest) (cdr rest) 0))
+           (crest (if (pairp rest) (cdr rest) 0))
+           (cmask0 (if (pairp crest) (car crest) crest))
            (cmask (if (numberp cmask0) cmask0 0))
            (nm (xa-xao-ext-name sym)))
       (if (not (null (xa-sb-get nm local-set)))
@@ -1803,9 +1820,10 @@
          (strict-tc (if (equal objid "std_") nil (xa-cli-strict-types-p)))
          (mod0a (xa-cmod-new))
          (mod0b (if (or no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
-         (mod0 (xa-cmod-upd mod0b :objpfx objid))
+         (mod0 (xa-be-a64-cmod-with-lse (xa-xao-cmod-fp-contract (xa-cmod-upd mod0b :objpfx objid)) (xa-be-a64-cli-lse-p)))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (mod1a (xa-xif-scan-unit mforms objid (xa-tgx-ext-items ifitems) ifm privmap mod0e))
+         (_ffi (xa-ffi-validate-mod mod1a))
          (gen-refs (xa-xao-gen-std-refs (xa-cmod-xcmfuns mod1a)))
          (mod1 (xa-rstl-lower-cmod (xa-xao-seed-gen-refs gen-refs mod1a)))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 nil)))
@@ -1829,18 +1847,20 @@
          (fn-lbl-map0 (xa-xao-a64-overlay-map (map-keys fn-lbl-map-loc) fn-lbl-map-loc fn-lbl-map-ext))
          (data-map (xa-be-a64-build-data-map-loop mod-data (map)))
          (lmod (xa-air-opt-compile-hmod nil hmod))
+         (verify-ir (xa-cli-verify-ir-p))
+         (_verify (if verify-ir (xa-air-m4b-require-verified (xa-air-verify-mod-ext-opts lmod nil ext-sigs)) t))
          (lfuncs (xa-air-mod-funcs lmod))
          (fn-lbl-map (xa-air-reg-lifted-lams-pfx-loop lfuncs fn-lbl-map0 objid 0))
          (lam-dacc (xa-air-emit-lam-clos-loop lfuncs fn-lbl-map top-fn (xa-cmod-xcmfuns mod1ty) (xa-cmod-xcmdata mod1ty)))
          (cmod0b (xa-be-a64-cmod-set-data mod1ty lam-dacc))
          (f-sp (xa-air-split-top-fn lfuncs top-fn (xa-cmod-xcmfuns cmod0b) nil nil))
-         (u-res (xa-be-a64-compile-mod-loop-opts (car f-sp) fn-lbl-map data-map cmod0b nil nil nil))
+         (u-res (xa-be-a64-compile-mod-loop-opts (car f-sp) fn-lbl-map data-map cmod0b nil verify-ir nil))
          (u-pl (if (xa-air-err-p u-res) (error (cdr u-res)) (cdr u-res)))
          (u-irs (nth 0 u-pl))
          (cmod0c1 (xa-be-a64-cmod-reset-code (nth 1 u-pl)))
          (t-res (if (null (cdr f-sp))
                   (xa-air-ok (list nil cmod0c1))
-                  (xa-be-a64-compile-mod-loop-opts (cdr f-sp) fn-lbl-map data-map cmod0c1 nil nil nil)))
+                  (xa-be-a64-compile-mod-loop-opts (cdr f-sp) fn-lbl-map data-map cmod0c1 nil verify-ir nil)))
          (t-pl (if (xa-air-err-p t-res) (error (cdr t-res)) (cdr t-res)))
          (t-irs (nth 0 t-pl))
          (cmod0c (xa-be-a64-cmod-reset-code (nth 1 t-pl)))
@@ -1879,9 +1899,10 @@
          (ca (xa-be-a64-x86data-to-a64-loop (reverse c5) nil))
          (cres (if xao7-p (xa-be-a64-enc-data-xao-bin ca) (xa-be-a64-enc-data-xao ca)))
          (expnames (xa-export-names-for mod5)))
-    (if xao7-p
-      (xa-xao7-format objid initlbl nil tres gres mres cres expnames mod5 t user-text-end)
-      (xa-xao-format-a64 objid initlbl tres gres mres cres expnames mod5 user-text-end))))
+    (xa-xao-abi-desc-emit mod5 lmod xao7-p
+      (if xao7-p
+        (xa-xao7-format objid initlbl nil tres gres mres cres expnames mod5 t user-text-end)
+        (xa-xao-format-a64 objid initlbl tres gres mres cres expnames mod5 user-text-end)))))
 
 ;; Compile one AArch64 module into `XAO1` text format.
 (def xa-compile-xao-a64-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
@@ -1892,11 +1913,11 @@
   (xa-compile-xao-a64-core-fmt forms0 objid extalist forcehooks ifitems t nil))
 
 ;; Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO7`.
-(def xa-compile-rt-xao-a64-fmt (xao7-p)
+(def xa-compile-rt-xao-a64-fmt (xao7-p) (!io !try)
   (let* ((rt-pr (xa-air-rt-full-mod-and-lbl-map "aarch64"))
          (rt-mod (car rt-pr))
          (rt-fn-lbl-map (cdr rt-pr))
-         (cmod0 (xa-cmod-upd (xa-cmod-new) :objpfx "_rt_"))
+         (cmod0 (xa-be-a64-cmod-with-lse (xa-cmod-upd (xa-cmod-new) :objpfx "_rt_") (xa-be-a64-cli-lse-p)))
          (rt-res (xa-be-a64-compile-mod-par-opts rt-mod rt-fn-lbl-map cmod0 nil t nil nil))
          (rt-pl (if (xa-air-err-p rt-res) (error (cdr rt-res)) (cdr rt-res)))
          (rt-irs (nth 0 rt-pl))
@@ -1926,11 +1947,11 @@
       (xa-xao-format-a64 "_runtime" "NONE" tres gres mres cres nil (xa-cmod-new) 0))))
 
 ;; Compile the AArch64 runtime into `XAO1` text format.
-(def xa-compile-rt-xao-a64 ()
+(def xa-compile-rt-xao-a64 () (!io !try)
   (xa-compile-rt-xao-a64-fmt nil))
 
 ;; Compile the AArch64 runtime into `XAO7` binary format.
-(def xa-compile-rt-xao7-a64 ()
+(def xa-compile-rt-xao7-a64 () (!io !try)
   (xa-compile-rt-xao-a64-fmt t))
 
 ;; Compile the embedded standard library for AArch64 into a `std_` `XAO1` object.
@@ -1950,3 +1971,60 @@
 (def xa-compile-xao7-a64 (forms objid extforms) (!jit !io !try)
   (let ((u (xa-xao-unpack-extforms extforms)))
     (xa-compile-xao7-a64-core forms objid (car u) nil (cdr u))))
+
+;;; ============================================================================
+;;; Wave 13 hooks: `--fp-contract` mode and the ABI-descriptor / stale-record XAO hooks
+;;; ============================================================================
+
+;; `--fp-contract=fast|off` value after the compiler's `--` delimiter, "fast" or "off", or nil when absent (also in
+;; Stage-0, where sys-argv is unavailable).
+(def xa-cli-fp-contract () (!io !try)
+  (let ((r (xa-try (lambda () (sys-argv)))))
+    (if (and (eq (at r 0) 'ok) (pairp (at r 1)))
+      (xa-cli-fp-contract-loop (xa-obj-cli-after-dd (cdr (at r 1))) nil)
+      nil)))
+
+;; Last `--fp-contract=` value among the delimited driver flags `av`, or `v`.
+(def xa-cli-fp-contract-loop (av v)
+  (cond
+    ((null av) v)
+    ((equal (car av) "--fp-contract=fast") (xa-cli-fp-contract-loop (cdr av) "fast"))
+    ((equal (car av) "--fp-contract=off") (xa-cli-fp-contract-loop (cdr av) "off"))
+    (t (xa-cli-fp-contract-loop (cdr av) v))))
+
+;; Cache-key and cmod record component of the float-contraction mode: "" for the default (off), so every existing key
+;; and object stays byte-identical, else `fp-contract=fast` (alien-link adds the same text as its `+fp-contract=fast`
+;; build-mode suffix, which keys the XAO cache).
+(def xa-xao-fp-contract-key (mode)
+  (if (equal mode "fast") "fp-contract=fast" ""))
+
+;; Apply explicit float-contraction mode (`"fast"` or `"off"`, nil falls back to `xa-cli-fp-contract`) to `cmod`.
+(def xa-xao-cmod-fp-contract-mode (cmod mode) (!io !try)
+  (let* ((eff (if (stringp mode) mode (xa-cli-fp-contract)))
+         (k (xa-xao-fp-contract-key eff)))
+    (if (equal k "") cmod (xa-cmod-set-cflags cmod (xa-xao-cflags-put11 (xa-cmod-cflags cmod) 0 k nil)))))
+
+;; XAO unit module `cmod` carrying the `--fp-contract` key as slot 11 of its compiler flags (read back by
+;; xa-cmod-fp-contract-key); the default (off) returns `cmod` itself, so every object stays byte-identical.
+(def xa-xao-cmod-fp-contract (cmod) (!io !try)
+  (xa-xao-cmod-fp-contract-mode cmod nil))
+
+;; Compiler flags `cf` padded with nil to 11 slots, then `k` as slot 11 (any later slots are dropped).
+(def xa-xao-cflags-put11 (cf i k acc)
+  (if (fx= i 11)
+    (reverse (cons k acc))
+    (xa-xao-cflags-put11 (if (pairp cf) (cdr cf) nil) (fx+ i 1) k (cons (if (pairp cf) (car cf) nil) acc))))
+
+;; Float-contraction key a module was compiled under: `fp-contract=fast`, or "" for the default (off).
+(def xa-cmod-fp-contract-key (cmod)
+  (let ((k (xa-nth-safe 11 (xa-cmod-cflags cmod)))) (if (stringp k) k "")))
+
+;; Formatted XAO object `obj` (XAO1 text or XAO7 bytes per `xao7-p`) extended with the `(abi-desc ...)` records of the
+;; finalized guard-eliding workers of `lmod`, through B's xa-air-dual-abi-desc; returns `obj` itself while none exist.
+(def xa-xao-abi-desc-emit (cmod lmod xao7-p obj)
+  (xa-air-dual-abi-desc cmod lmod xao7-p obj))
+
+;; Interface items an XAO unit compiles against, after C's stale-record check (src/xa_comp_mod_iface.aln) drops every
+;; XIF1 `abi-entry` record that went stale, so the importer is rebuilt once with the record disabled; the stub keeps all.
+(def xa-xao-abi-entry-stale-rebuild (items)
+  (xa-xif-abi-entry-stale-items items))

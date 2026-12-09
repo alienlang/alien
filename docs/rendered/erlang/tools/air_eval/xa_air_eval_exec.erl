@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 54 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 60 fns, 0 structs | 5 effectful]
 -module(alien_mod).
 -export([xaire_call_rt/3, xaire_all_strs_p/1, xaire_deref_list/3, xaire_resolve_idx/3, xaire_eval_h_num_op/4, xaire_eval_h_fx_op/3, xaire_eval_h_cmp/5, xaire_eval_l_int2/4, xaire_host_tag5_subtag/1, xaire_host_load_shortcut/5, xaire_host_loadx_shortcut/6, xaire_eval_l_ovf/3, xaire_eval_l_cmp/3, xaire_eval_l_float/3, xaire_simd_lane_to_f64/2, xaire_simd_f64_to_lane/2, xaire_simd_lane_add/3, xaire_simd_lane_sub/3, xaire_simd_lane_mul/3, xaire_simd_lane_fma/4, xaire_simd_lane_cmpeq/3, xaire_simd_lane_cmpgt/3, xaire_simd_lane_minmax/4, xaire_simd_map2/5, xaire_simd_fdiv_sqrt_loop/4, xaire_simd_bit_loop/5, xaire_simd_widen_loop/5, xaire_simd_drop/2, xaire_simd_take/3, xaire_simd_map3/5, xaire_simd_bcast_loop/3, xaire_simd_load_loop/7, xaire_simd_store_loop/6, xaire_simd_movemask_loop/4, xaire_simd_vec_matches_mty_p/2, xaire_simd_reduce_op_ok_p/2, xaire_simd_reduce_loop/4, xaire_cpu_has_p/1, xaire_extract_mty_and_rest/2, xaire_cas_eq_p/3, xaire_eval_l_mem/2, xaire_alloc_fill_loop/5, xaire_eval_simd/2]).
 
@@ -7,6 +7,55 @@
 % @macro
 xaire_with_rt_ctx(Body) ->
     (['let'] ++ [[[astk, ['xaire-st-astk', st]], [dgen, ['xaire-st-dgen', st]], [agen, ['xaire-st-agen', st]], [mem, ['xaire-st-mem', st]]]] ++ Body).
+
+%% Box the result of a pure float builtin using AIR's independent integer reference implementations.
+% local
+% !caps: !try
+% -spec xaire_call_rt_fpx(string(), xaae_any_list(), xaae_state()) -> any().
+xaire_call_rt_fpx(Rname, Vals, St) ->
+    xaire_with_rt_ctx(
+        [case Rname of
+            "rt_b_f16_bits_to_f32" -> xaire_req_arity(
+                1,
+                Rname,
+                Vals,
+                xaire_ok_star_(
+                    (h(xaire_deref_mem(al_car(Vals), dgen, mem)))(),
+                    case (not al_truthy(integerp(h))) of
+                        true -> xaire_trap("type", "f16-bits->f32 expects an integer");
+                        false -> case ((h < -9223372036854775808) orelse (h > 9223372036854775807)) of
+                            true -> xaire_trap("overflow", "f16-bits->f32 expects an integer in i64 range");
+                            false -> {values, true, [xaire_wrap_arena(xaire_bits32_to_f64(xaire_f16_widen_bits(xaire_uwrap(h, 16))), astk)]}
+                        end
+                    end
+                )
+            );
+            "rt_b_f32_to_f16_bits" -> xaire_req_arity(
+                1,
+                Rname,
+                Vals,
+                xaire_ok_star_(
+                    (a(xaire_rt_unbox_f64(al_car(Vals), dgen, mem)))(),
+                    {values, true, [xaire_f16_narrow_bits(xaire_f64_to_bits32(a))]}
+                )
+            );
+            _ -> xaire_req_arity(
+                3,
+                Rname,
+                Vals,
+                xaire_ok_star_(
+                    (a(xaire_rt_unbox_f64(al_car(Vals), dgen, mem)))(b(xaire_rt_unbox_f64(al_nth(1, Vals), dgen, mem)), c(xaire_rt_unbox_f64(al_nth(2, Vals), dgen, mem))),
+                    begin
+                        F = case (Rname =:= "rt_b_f32_fma") of
+                            true -> xaire_f32_fma(xaire_round_f32(a), xaire_round_f32(b), xaire_round_f32(c));
+                            false -> xaire_f64_fma(a, b, c)
+                        end,
+                        {values, true, [xaire_wrap_arena(F, astk)]}
+                    end
+                )
+            )
+        end]
+    ).
 
 %% Runtime routine fallback for call.rt / tailcall.rt: list accessors, text, futures, f64 boxing and
 %% f64 arithmetic here, then the `xaire-call-rt-num-str` -> `-conv` -> `-map` groups for other names.
@@ -185,6 +234,7 @@ xaire_call_rt(Rname, Vals, St) ->
                     end
                 )
             );
+            AlCase_13 when AlCase_13 =:= "rt_b_f64_fma"; AlCase_13 =:= "rt_b_f32_fma"; AlCase_13 =:= "rt_b_f16_bits_to_f32"; AlCase_13 =:= "rt_b_f32_to_f16_bits" -> xaire_call_rt_fpx(Rname, Vals, St);
             "rt_b_f64_sqrt" -> xaire_req_arity(
                 1,
                 "rt_b_f64_sqrt",
@@ -194,7 +244,7 @@ xaire_call_rt(Rname, Vals, St) ->
                     {values, true, [xaire_wrap_arena(f64sqrt(fa), astk)]}
                 )
             );
-            AlCase_13 when AlCase_13 =:= "rt_b_f64_lt"; AlCase_13 =:= "rt_b_f64_gt"; AlCase_13 =:= "rt_b_f64_eq" -> xaire_req_arity(
+            AlCase_14 when AlCase_14 =:= "rt_b_f64_lt"; AlCase_14 =:= "rt_b_f64_gt"; AlCase_14 =:= "rt_b_f64_eq" -> xaire_req_arity(
                 2,
                 Rname,
                 Vals,
@@ -1580,6 +1630,24 @@ xaire_eval_l_float(Op, Args, D0ty) ->
                 end
             )
         );
+        "l.f16.widen" -> xaire_req_min_arity(
+            1,
+            Op,
+            Args,
+            xaire_ok_star_(
+                (h(xaire_req_int(al_car(Args), Op)))(),
+                {values, true, xaire_mk_f64(xaire_bits32_to_f64(xaire_f16_widen_bits(xaire_uwrap(h, 16))))}
+            )
+        );
+        "l.f16.narrow" -> xaire_req_min_arity(
+            1,
+            Op,
+            Args,
+            xaire_ok_star_(
+                (f(xaire_req_f64(al_car(Args), Op)))(),
+                {values, true, xaire_mk_i64(xaire_f16_narrow_bits(xaire_f64_to_bits32(f)))}
+            )
+        );
         "l.cvt.i64.f64" -> xaire_req_min_arity(
             1,
             "l.cvt.i64.f64",
@@ -2059,12 +2127,14 @@ xaire_simd_reduce_loop(Rop, Ety, Elems, Acc) ->
             xaire_simd_reduce_loop(Rop, Ety, al_cdr(Elems), Nxt)
     end.
 
-%% Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, sse2, sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
+%% Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, the vectorizer's `avx2-fma` select, sse2,
+%% sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
 % -spec xaire_cpu_has_p(string()) -> boolean().
 xaire_cpu_has_p(Feat) ->
     F = string:lowercase(Feat),
     ((F =:= "avx2") orelse
         (F =:= "fma") orelse
+        (F =:= "avx2-fma") orelse
         (F =:= "sse2") orelse
         (F =:= "sse4.2") orelse
         (F =:= "lzcnt") orelse
@@ -2605,8 +2675,104 @@ xaire_alloc_fill_loop(Mem, Base, Off, Limit, V) ->
 xaire_with_simd_ctx(Body) ->
     (['let*'] ++ [[[op, [nth, 2, inst]], [args, [nth, 3, inst]], [dsts, [nth, 1, inst]], [facts, [nth, 4, inst]], [d0ty, ['if', [pairp, dsts], [nth, 1, [car, dsts]], nil]], [fn, ['xaire-st-fn', st]], [blk, ['xaire-st-blk', st]], [pc, ['xaire-st-pc', st]], [env, ['xaire-st-env', st]], [vt, [nth, 6, fn]], [dgen, ['xaire-st-dgen', st]], [agen, ['xaire-st-agen', st]], [mem, ['xaire-st-mem', st]], [mdata, ['xaire-st-data', st]]]] ++ Body).
 
-%% Executes AIR-L SIMD `v.load`, `v.store`, `v.broadcast`, `v.add`/`v.mul`/`v.cmpeq`/`v.or`, `v.fma` and
-%% `v.movemask`, delegating `v.reduce`, `v.widen`, `v.extract` and `v.zeroupper` to `xaire-eval-simd-lanes`.
+%% Sum a group of signed products exactly so the caller can wrap once at the specified output width.
+% local
+xaire_sdot_sum(Xs, Ys, Count, Acc) ->
+    case (Count =:= 0) of
+        true -> Acc;
+        false -> xaire_sdot_sum(al_cdr(Xs), al_cdr(Ys), al_wrap((Count - 1)), (Acc + (al_car(Xs) * al_car(Ys))))
+    end.
+
+%% Walk the disjoint groups and accumulate modulo 2^32 in each output lane.
+% local
+xaire_sdot_lanes(Cs, Xs, Ys, Count, Out) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> lists:reverse(Out);
+        false ->
+            xaire_sdot_lanes(
+                al_cdr(Cs),
+                xaire_simd_drop(Xs, Count),
+                xaire_simd_drop(Ys, Count),
+                Count,
+                al_cons(xaire_int_wrap(xaire_sdot_sum(Xs, Ys, Count, al_car(Cs)), 32), Out)
+            )
+    end.
+
+%% Check operand lane kinds and widths before interpreting the signed-dot groups.
+% local
+xaire_sdot(Cs, Xs, Ys) ->
+    Ety = al_nth(1, Xs),
+    Count = case (Ety =:= "i8") of
+        true -> 4;
+        false -> case (Ety =:= "i16") of
+            true -> 2;
+            false -> 0
+        end
+    end,
+    case ((Count > 0) andalso
+        al_truthy(xaire_tag_head_p(Cs, 'xaire-vec')) andalso
+        al_truthy(xaire_tag_head_p(Xs, 'xaire-vec')) andalso
+        al_truthy(xaire_tag_head_p(Ys, 'xaire-vec')) andalso
+        (al_nth(1, Cs) =:= "i32") andalso
+        (al_nth(1, Ys) =:= Ety) andalso
+        (xaire_list_len(al_nth(2, Cs)) =:= 4) andalso
+        (xaire_list_len(al_nth(2, Xs)) =:= al_wrap((Count * 4))) andalso
+        (xaire_list_len(al_nth(2, Ys)) =:= al_wrap((Count * 4)))) of
+        true -> {values, true, xaire_mk_vec("i32", xaire_sdot_lanes(al_nth(2, Cs), al_nth(2, Xs), al_nth(2, Ys), Count, nil))};
+        false -> xaire_trap("type", "v.sdot expects i32x4 and matching i8x16 or i16x8 operands")
+    end.
+
+%% Convert raw lane bits directly so host float conversion cannot alter a NaN payload.
+% local
+% -spec xaire_f16_lanes(boolean(), list(), integer(), list()) -> list().
+xaire_f16_lanes(Widen, Xs, N, Out) ->
+    case (N =:= 0) of
+        true -> lists:reverse(Out);
+        false ->
+            Bits = case al_truthy(Widen) of
+                true -> xaire_f16_widen_bits(al_car(Xs));
+                false -> xaire_int_wrap(xaire_f16_narrow_bits(al_car(Xs)), 16)
+            end,
+            xaire_f16_lanes(Widen, al_cdr(Xs), al_wrap((N - 1)), al_cons(Bits, Out))
+    end.
+
+%% Interpret both vector conversion shapes and reject invalid half selectors or lane types.
+% local
+% -spec xaire_eval_v_f16(string(), xaae_any_list(), any(), any(), any()) -> any().
+xaire_eval_v_f16(Op, Args, Env, Mdata, Vt) ->
+    xaire_req_min_arity(
+        2,
+        Op,
+        Args,
+        xaire_ok_star_(
+            (xs(xaire_eval_ops(Args, Env, Mdata, Vt)))(),
+            begin
+                Lo = al_nth(0, xs),
+                Hi = al_nth(1, xs),
+                case (Op =:= "v.f16.widen") of
+                    true -> xaire_ok_star_(
+                        (half(xaire_req_int(Hi, Op)))(),
+                        case (al_truthy(xaire_tag_head_p(Lo, 'xaire-vec')) andalso
+                            al_truthy(xaire_simd_vec_matches_mty_p(Lo, [vec, "i16", 8])) andalso
+                            ((half == 0) orelse (half == 1))) of
+                            true -> {values, true, xaire_mk_vec("f32", xaire_f16_lanes(true, xaire_simd_drop(al_nth(2, Lo), (half * 4)), 4, nil))};
+                            false -> xaire_trap("type", "v.f16.widen expects i16x8 and a half selector (0 or 1)")
+                        end
+                    );
+                    false -> case (al_truthy(xaire_tag_head_p(Lo, 'xaire-vec')) andalso
+                        al_truthy(xaire_tag_head_p(Hi, 'xaire-vec')) andalso
+                        al_truthy(xaire_simd_vec_matches_mty_p(Lo, [vec, "f32", 4])) andalso
+                        al_truthy(xaire_simd_vec_matches_mty_p(Hi, [vec, "f32", 4]))) of
+                        true -> {values, true, xaire_mk_vec("i16", xaire_f16_lanes(nil, (al_nth(2, Lo) ++ al_nth(2, Hi)), 8, nil))};
+                        false -> xaire_trap("type", "v.f16.narrow expects two f32x4 vectors")
+                    end
+                end
+            end
+        )
+    ).
+
+%% Executes AIR-L SIMD memory, elementwise, fused and dot operations, delegating lane operations to
+%% `xaire-eval-simd-lanes`.
 % -spec xaire_eval_simd(xaae_any_list(), xaae_state()) -> any().
 xaire_eval_simd(Inst, St) ->
     xaire_with_simd_ctx(
@@ -2721,6 +2887,10 @@ xaire_eval_simd(Inst, St) ->
                         end
                     )
             end;
+            "v.sdot" -> xaire_ok_star_(
+                (vs(xaire_eval_ops(args, env, mdata, vt)))(v(xaire_sdot(al_nth(0, vs), al_nth(1, vs), al_nth(2, vs)))),
+                xaire_finish1(St, dsts, v, facts)
+            );
             "v.fma" -> case (xaire_list_len(args) < 3) of
                 true -> xaire_trap("arity", "v.fma expects 3 vectors");
                 false ->
@@ -2790,7 +2960,8 @@ xaire_eval_simd(Inst, St) ->
 xaire_eval_simd_lanes(Inst, St) ->
     xaire_with_simd_ctx(
         [case op of
-            AlCase_1 when AlCase_1 =:= "v.div"; AlCase_1 =:= "v.sqrt" -> N = case (op =:= "v.div") of
+            AlCase_1 when AlCase_1 =:= "v.f16.widen"; AlCase_1 =:= "v.f16.narrow" -> xaire_ok_star_((v(xaire_eval_v_f16(op, args, env, mdata, vt)))(), xaire_finish1(St, dsts, v, facts));
+            AlCase_2 when AlCase_2 =:= "v.div"; AlCase_2 =:= "v.sqrt" -> N = case (op =:= "v.div") of
                 true -> 2;
                 false -> 1
             end,

@@ -181,8 +181,8 @@
                        "      (= (code i64) (l.select ok1 c2 (i 1)))\n"
                        "      (ret code))))\n"))
          (_w1 (write-file mod-file (ac-fmsub-air-mod nil)))
-         (_w2 (write-file x64-fma-in (cat (ac-fmsub-air-mod t) drv "((\"label\" \"rt_has_avx2_fma\") (\"quad-data\" 1))\n")))
-         (_w3 (write-file x64-sse-in (cat sse-mod drv "((\"label\" \"rt_has_avx2_fma\") (\"quad-data\" 0))\n")))
+         (_w2 (write-file x64-fma-in (cat (ac-fmsub-air-mod t) drv "((\"label\" \"rt_has_avx2_fma\") (\"quad-data\" 1))\nt\n")))
+         (_w3 (write-file x64-sse-in (cat sse-mod drv "((\"label\" \"rt_has_avx2_fma\") (\"quad-data\" 0))\nt\n")))
          (r1 (sys-exec (list "build/alien-compiler" "--call" "xa-be-x64-emit-air-raw-elf"
                              "--aln-file-arg" x64-fma-in "--out-elf" x64-fma-elf) ""))
          (r2 (sys-exec (list "build/alien-compiler" "--call" "xa-be-x64-emit-air-raw-elf"
@@ -424,6 +424,52 @@
                (equal (s/trim (nth 1 ol)) want))
           (cat "x64=" (s/trim (nth 1 ox)) " llsc=" (s/trim (nth 1 oa)) " lse=" (s/trim (nth 1 ol))))))))
 
+;; Verify H2 (--a64-lse / --no-a64-lse under --xao-cache produce distinct binaries and separate cache entries)
+;; and M3-Neon (ALIEN_A64_LSE env allowed on non-compile modes; explicit --a64-lse rejected on non-AArch64 targets).
+(def- ac-test-xao-lse-and-cli ((st any) (qemu str) (tmp str)) -> any (!io !fs !exec)
+  (let* ((src (cat tmp "/xao_lse.aln"))
+         (_w (write-file src "(def main () -> i64 !io (progn (print \"xao-lse-ok\") 0))\n(main)\n"))
+         (cdir (cat tmp "/xao_cache"))
+         (b-on1 (cat tmp "/xao_on1.elf")) (b-off1 (cat tmp "/xao_off1.elf"))
+         (b-on2 (cat tmp "/xao_on2.elf")) (b-off2 (cat tmp "/xao_off2.elf"))
+         (r1 (sys-exec (list "build/alien" "--target" "aarch64-linux" "--a64-lse" "--xao-cache" cdir "--file" src "--bin" b-on1) ""))
+         (r2 (sys-exec (list "build/alien" "--target" "aarch64-linux" "--no-a64-lse" "--xao-cache" cdir "--file" src "--bin" b-off1) ""))
+         (r3 (sys-exec (list "build/alien" "--target" "aarch64-linux" "--a64-lse" "--xao-cache" cdir "--file" src "--bin" b-on2) ""))
+         (r4 (sys-exec (list "build/alien" "--target" "aarch64-linux" "--no-a64-lse" "--xao-cache" cdir "--file" src "--bin" b-off2) ""))
+         (s0 (ac-check st "H2: build --target aarch64-linux --a64-lse vs --no-a64-lse under --xao-cache"
+               (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0) (fx= (nth 0 r3) 0) (fx= (nth 0 r4) 0))
+               (cat (nth 2 r1) " " (nth 2 r2) " " (nth 2 r3) " " (nth 2 r4))))
+         (bon1 (if (fx= (nth 0 r1) 0) (read-file b-on1) ""))
+         (boff1 (if (fx= (nth 0 r2) 0) (read-file b-off1) ""))
+         (bon2 (if (fx= (nth 0 r3) 0) (read-file b-on2) ""))
+         (boff2 (if (fx= (nth 0 r4) 0) (read-file b-off2) ""))
+         (rt-cnt (s/trim (nth 1 (ac-sh (cat "ls -1 \"" cdir "\"/_runtime_*.xao2 2>/dev/null | wc -l")))))
+         (s1 (ac-check s0 "H2: --xao-cache --a64-lse != --no-a64-lse, warm hits bit-identical, 2 separate _runtime cache entries"
+               (and (not (equal bon1 boff1)) (equal bon1 bon2) (equal boff1 boff2) (equal rt-cnt "2"))
+               (cat "eq=" (str (equal bon1 boff1)) " rt-cnt=" rt-cnt)))
+         (s2 (if (fx= (len qemu) 0)
+               (ac-record s1 "SKIP" "H2 --xao-cache aarch64-linux run: qemu-aarch64 not found")
+               (let ((q1 (sys-exec (list qemu b-on1) "")) (q2 (sys-exec (list qemu b-off1) "")))
+                 (ac-check s1 "H2: --xao-cache LSE and LL/SC binaries both execute cleanly under QEMU"
+                   (and (fx= (nth 0 q1) 0) (fx= (nth 0 q2) 0)
+                        (equal (s/trim (nth 1 q1)) "xao-lse-ok") (equal (s/trim (nth 1 q2)) "xao-lse-ok"))
+                   (cat (nth 1 q1) " / " (nth 1 q2))))))
+         (e1 (ac-sh (cat "ALIEN_A64_LSE=1 build/alien --emit-air --file \"" src "\" >/dev/null")))
+         (e2 (ac-sh (cat "ALIEN_A64_LSE=1 build/alien --fmt-check --file \"" src "\" >/dev/null")))
+         (pure-src (cat tmp "/pure_m3.aln"))
+         (_wp (write-file pure-src "(def main () -> i64 (+ 40 2))\n"))
+         (e3 (ac-sh (cat "ALIEN_A64_LSE=1 build/alien --verify-native --file \"" pure-src "\" >/dev/null")))
+         (e4 (ac-sh (cat "ALIEN_A64_LSE=1 build/alien --target x86-64-linux --file \"" pure-src "\" --bin \"" tmp "/x64_env.elf\"")))
+         (s3 (ac-check s2 "M3: ALIEN_A64_LSE=1 allowed on --emit-air, --fmt-check, --verify-native, and x86-64-linux"
+               (and (fx= (nth 0 e1) 0) (fx= (nth 0 e2) 0) (fx= (nth 0 e3) 0) (fx= (nth 0 e4) 0))
+               (cat (nth 2 e1) " " (nth 2 e2) " " (nth 2 e3) " " (nth 2 e4))))
+         (bad1 (sys-exec (list "build/alien" "--target" "x86-64-linux" "--a64-lse" "--file" pure-src "--bin" (cat tmp "/b1.elf")) ""))
+         (bad2 (sys-exec (list "build/alien" "--target" "x86-64-windows" "--no-a64-lse" "--file" pure-src "--out-obj" (cat tmp "/b2.obj")) ""))
+         (bad3 (sys-exec (list "build/alien" "--target" "wasm32-web" "--a64-lse" "--file" pure-src "--out-obj" (cat tmp "/b3.wasm")) "")))
+    (ac-check s3 "M3: explicit --a64-lse / --no-a64-lse rejected on x86-64-linux, x86-64-windows, and wasm32-web"
+      (and (not (fx= (nth 0 bad1) 0)) (not (fx= (nth 0 bad2) 0)) (not (fx= (nth 0 bad3) 0)))
+      (cat (str (nth 0 bad1)) "/" (str (nth 0 bad2)) "/" (str (nth 0 bad3))))))
+
 ;; Main test runner entrypoint for MT6-C2 AArch64 LSE + peephole codegen tests.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (print "=== MT6-C2: AArch64 LSE Atomics & Peephole Codegen Test Suite ===")
@@ -437,7 +483,8 @@
          (st3 (ac-test-lse-gating st2b od tmp))
          (st4 (ac-test-peephole-diff st3 od qemu tmp))
          (st5 (ac-test-mt-contention st4 qemu tmp))
+         (st6 (ac-test-xao-lse-and-cli st5 qemu tmp))
          (_rm (ac-sh (cat "rm -rf \"" tmp "\"")))
-         (p (nth 0 st5)) (f (nth 1 st5)) (k (nth 2 st5)))
+         (p (nth 0 st6)) (f (nth 1 st6)) (k (nth 2 st6)))
     (print (cat "=== SUMMARY: PASS=" (str p) " FAIL=" (str f) " SKIP=" (str k) " ==="))
     (if (fx> f 0) 1 0)))

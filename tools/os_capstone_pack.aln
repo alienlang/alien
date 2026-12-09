@@ -1,0 +1,1374 @@
+#!/usr/bin/env alien-run
+;;; tools/os_capstone_pack.aln -- AlienOS Capstone Wave 1+2 Policy Certificate Validator, Signer & Disk Packer
+;;;
+;;; Consumes unmodified peer AlienOS decision kernels and wire codecs to validate all six CAPSTONE-KVM-V1
+;;; policy certificates (AOSP1, AOSBS1, AOSN1, AOSD1, AOSH1, AOSI1), run SIG-HYBRID-1 (Ed25519 + ML-DSA-65)
+;;; offline signing and verification, emit capstone_policy_tables.h, pack 8 MiB Wave-1 and Wave-2
+;;; capstone_disk.img images (Regions 0..3 including seeded AlienFS CoW volume) with NEG-1/2/3 variants,
+;;; and verify Region 3 mounts.
+
+(import result :as res)
+(import str :as s)
+(import os_sys :as sys)
+(import os_boot_access :as ba)
+(import os_boot_codec :as bc)
+(import os_boot_sig :as bs)
+(import os_boot_ctl :as bctl)
+(import os_boot_blob :as bblob)
+(import os_boot_policy :as bpol)
+(import os_access :as acc)
+(import os_access_profiles :as aprof)
+(import os_access_cert :as acert)
+(import os_dev_profiles :as dprof)
+(import os_dev_cert :as dcert)
+(import os_ui_profiles :as uprof)
+(import os_ui_cert :as ucert)
+(import os_net_profiles :as nprof)
+(import os_net_cert :as ncert)
+(import os_fs_wire :as fwire)
+(import os_fs_log :as flog)
+(import os_fs_store :as fstore)
+(import os_fs_core :as fcore)
+(import crypto :as crypto)
+(import crypto_mldsa :as mldsa)
+
+;; ---------------------------------------------------------------------------
+;; 1. Profile Constants & Binary Helpers
+;; ---------------------------------------------------------------------------
+
+;; Trust epoch pinned by CAPSTONE-KVM-V1.
+(def- cap-trust-epoch () -> i64 1)
+;; Device class 0x43415031 ("CAP1") pinned by CAPSTONE-KVM-V1.
+(def- cap-device-class () -> i64 1128353841)
+;; Release tier 6 (T3-HW).
+(def- cap-tier () -> i64 6)
+;; Release signature threshold.
+(def- cap-thr-release () -> i64 1)
+;; Exact 8 MiB disk size (16,384 x 512 B sectors).
+(def- cap-disk-bytes () -> i64 8388608)
+;; Region 1 Slot A byte offset (sector 16).
+(def- cap-slot-a-off () -> i64 8192)
+;; Region 1 Slot A byte capacity (2 MiB).
+(def- cap-slot-a-len () -> i64 2097152)
+;; Region 3 AlienFS byte offset (sector 8208).
+(def- cap-fs-off () -> i64 4202496)
+;; Region 3 AlienFS byte capacity (sectors 8208..16383 = 8,176 sectors = 1,022 x 4 KiB blocks).
+(def- cap-fs-len () -> i64 4186112)
+
+;; Canonical 28-code error registry from docs/ALIEN-OS-API.md.
+(def- cap-error-codes () -> (list str)
+  '("ERR_ARG" "ERR_PATH" "ERR_RIGHTS" "ERR_REVOKED" "ERR_STALE" "ERR_PRINCIPAL" "ERR_STATE" "ERR_MOVED"
+    "ERR_PERM" "ERR_ENOENT" "ERR_EXIST" "ERR_CAS" "ERR_QUOTA" "ERR_RO" "ERR_ONESHOT" "ERR_DST" "ERR_SIZE"
+    "ERR_LIMIT" "ERR_NOSYS" "ERR_KIND" "ERR_CORRUPT" "ERR_SIG" "ERR_ROLLBACK" "ERR_DEV_FAULT" "ERR_DEV_TIMEOUT"
+    "ERR_NET_RESET" "ERR_NET_TIMEOUT" "ERR_NET_PROTO"))
+
+;; Build a string of n copies of byte b.
+(def- repeat-byte ((b i64) (n i64)) -> str
+  (if (fx<= n 0) "" (s/repeat (bc/bpk-u8 b) n)))
+
+;; Pad raw bytes with trailing zero bytes up to exact target length.
+(def- pad-zero-to ((raw str) (target i64)) -> (res/Result str str)
+  (let ((n (len raw)))
+    (cond
+      ((fx> n target) (res/Err (cat "payload " (str n) " exceeds target " (str target))))
+      ((fx= n target) (res/Ok raw))
+      (t (res/Ok (cat raw (repeat-byte 0 (fx- target n))))))))
+
+;; Flip the lowest bit of the byte at index idx in raw.
+(def- flip-bit ((raw str) (idx i64)) -> str
+  (let* ((b (byte raw idx))
+         (nb (fxxor b 1)))
+    (cat (sub raw 0 idx) (bc/bpk-u8 nb) (sub raw (fx+ idx 1) (len raw)))))
+
+;; Replace bytes [off, off + len(patch)) in raw with patch.
+(def- splice-bytes ((raw str) (off i64) (patch str)) -> str
+  (cat (sub raw 0 off) patch (sub raw (fx+ off (len patch)) (len raw))))
+
+;; Ed25519 group order L as 32 little-endian bytes.
+(def- ed25519-l-bytes () -> str
+  (cat (bc/bpk-u8 237) (bc/bpk-u8 211) (bc/bpk-u8 245) (bc/bpk-u8 92)
+       (bc/bpk-u8 26) (bc/bpk-u8 99) (bc/bpk-u8 18) (bc/bpk-u8 88)
+       (bc/bpk-u8 214) (bc/bpk-u8 156) (bc/bpk-u8 247) (bc/bpk-u8 162)
+       (bc/bpk-u8 222) (bc/bpk-u8 249) (bc/bpk-u8 222) (bc/bpk-u8 20)
+       (repeat-byte 0 15) (bc/bpk-u8 16)))
+
+;; Add two 32-byte little-endian unsigned integers (mod 2^256).
+(def- le-add-32-loop ((a str) (b str) (i i64) (carry i64) (acc str)) -> str
+  (if (fx>= i 32) acc
+    (let ((sum (fx+ (fx+ (byte a i) (byte b i)) carry)))
+      (le-add-32-loop a b (fx+ i 1) (fxshr sum 8) (cat acc (bc/bpk-u8 (fxand sum 255)))))))
+
+;; Convert little-endian bytes to an arbitrary-precision integer.
+(def- bytes-le-to-int ((b str) (i i64) (n i64) (pow any) (acc any)) -> any
+  (if (fx>= i n) acc
+    (bytes-le-to-int b (fx+ i 1) n (* pow 256) (+ acc (* (byte b i) pow)))))
+
+;; Convert an arbitrary-precision non-negative integer to 32 little-endian bytes.
+(def- int-to-bytes-le-32 ((v any) (i i64) (acc str)) -> str
+  (if (fx>= i 32) acc
+    (int-to-bytes-le-32 (/ v 256) (fx+ i 1) (cat acc (bc/bpk-u8 (mod v 256))))))
+
+;; Forge a small-order Ed25519 signature (R = identity, S = h * a mod L) that satisfies [S]B == R + [h]A.
+(def- forge-small-order-ed-sig ((a HybridAnchor) (stmt str)) -> str
+  (let* ((h-seed (crypto/sha512 (hybridanchor-ed-seed a)))
+         (b0 (fxand (byte h-seed 0) 248))
+         (b31 (fxor (fxand (byte h-seed 31) 127) 64))
+         (clamped (cat (bc/bpk-u8 b0) (sub h-seed 1 31) (bc/bpk-u8 b31)))
+         (r-id (cat (bc/bpk-u8 1) (repeat-byte 0 31)))
+         (h-ram (crypto/sha512 (cat r-id (hybridanchor-ed-pk a) stmt)))
+         (l-int (bytes-le-to-int (ed25519-l-bytes) 0 32 1 0))
+         (a-int (bytes-le-to-int clamped 0 32 1 0))
+         (h-int (mod (bytes-le-to-int h-ram 0 64 1 0) l-int))
+         (s-int (mod (* h-int a-int) l-int)))
+    (cat r-id (int-to-bytes-le-32 s-int 0 ""))))
+
+;; Format a raw byte string as a C hex array initializer body.
+(def- c-hex-bytes ((raw str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte raw i))
+           (hi (fxand (fxshr b 4) 15))
+           (lo (fxand b 15))
+           (ch-hi (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
+           (ch-lo (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo)))
+           (sep (cond ((fx= i 0) "  ") ((fx= (fxmod i 12) 0) ",\n  ") (t ", ")))
+           ((sb1 !strbuf) (strbuf-push-str! sb (cat sep "0x")))
+           ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb1 ch-hi) ch-lo)))
+      (c-hex-bytes raw (fx+ i 1) n sb2))))
+
+;; Emit one C static const uint8_t array declaration.
+(def- c-u8-array ((name str) (raw str)) -> str
+  (cat "static const uint8_t " name "[" (str (len raw)) "] = {\n"
+       (c-hex-bytes raw 0 (len raw) (strbuf-new (fx* (len raw) 7))) "\n};\n\n"))
+
+;; Verify all 28 error codes against lib/os_sys.aln.
+(def- check-error-codes-loop ((cs (list str))) -> (res/Result bool str)
+  (cond
+    ((null cs) (res/Ok t))
+    ((not (sys/os-err-known-p (car cs))) (res/Err (cat "unknown error code: " (car cs))))
+    (t (check-error-codes-loop (cdr cs)))))
+
+;; Check that the error table has exact cardinality 28 and every code is recognized by os_sys.
+(def- verify-error-table () -> (res/Result bool str)
+  (let ((cs (cap-error-codes)))
+    (if (not (fx= (len cs) 28))
+      (res/Err (cat "expected 28 error codes, got " (str (len cs))))
+      (check-error-codes-loop cs))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Certified Policy Builders & Unmodified Peer Validators
+;; ---------------------------------------------------------------------------
+
+;; Authoritative principal trust map (dom_id -> untrusted) matching Section 2.2.
+(def- cap-domain-untrusted ((include-ai bool) (include-probe bool)) -> (map i64 bool)
+  (let* ((m0 (map 1 nil 2 nil 3 nil 6 nil 14 nil 40 t 46 t))
+         (m1 (if include-ai (put m0 13 t) m0)))
+    (if include-probe (put m1 9 nil) m1)))
+
+;; SpacePolicy table for Space 1 (system), Space 2 (user_photos), Space 3 (alienpic_logs).
+(def- cap-aosp1-spaces () -> (list aprof/SpacePolicy)
+  (list
+    (aprof/make-spacepolicy 1 "system" 1 0 nil nil 16777216 0 16 8192)
+    (aprof/make-spacepolicy 2 "user_photos" 3 1 nil nil 67108864 16777216 120 14336)
+    (aprof/make-spacepolicy 3 "alienpic_logs" 6 1 nil nil 4194304 0 64 8192)))
+
+;; AppGrantSpec table matching Section 2.2 (files=3, alien-pic=6, zero FS grants for drivers).
+(def- cap-aosp1-grants () -> (list aprof/AppGrantSpec)
+  (list
+    (aprof/make-appgrantspec "files" 3 nil 1 1 33 4095 3 0 0 0 "")
+    (aprof/make-appgrantspec "files" 3 nil 0 2 63 4095 31 3 2 0 "")
+    (aprof/make-appgrantspec "files" 3 nil 0 3 63 4095 31 3 1 0 "")
+    (aprof/make-appgrantspec "alien-pic" 6 nil 0 2 4 32 31 0 1 0 "")
+    (aprof/make-appgrantspec "alien-pic" 6 nil 0 3 47 2 31 2 1 0 "")))
+
+;; Boot-sealed manifest spec for Space 1 (etc/os-release).
+(def- cap-aosbs1-specs () -> (list aprof/BootSealedSpec)
+  (list
+    (aprof/make-bootsealedspec 1 "etc/os-release" 256 0 "AlienOS Capstone V2\n")))
+
+;; Deterministic 16-byte Region 3 media ID pinned by Deviation D1.
+(def- cap-region3-media-id () -> str
+  (sub (sha256 "CAPSTONE-KVM-V1-REGION3-MEDIA") 0 16))
+
+;; Build CAPSTONE-KVM-V1 HalProfile with configurable platform constants (for positive/negative AOSH1 gate).
+(def- cap-aosh1-profile ((consts (list dprof/PlatConstSpec))) -> dprof/HalProfile
+  (let ((mid (cap-region3-media-id)))
+    (dprof/make-halprofile
+      (list
+        (dprof/make-devgrantspec 1 1 nil 3 14 4 "" 3489660928 4096 7 0 0 0 0 36978688 37244928 12)
+        (dprof/make-devgrantspec 40 1 t 0 1 4 "" 3489665024 4096 3 0 0 4096 0 0 0 14)
+        (dprof/make-devgrantspec 40 2 t 2 1 4 "" 3489665024 4096 8 0 0 0 1 0 0 30)
+        (dprof/make-devgrantspec 40 3 t 3 1 4 "" 3489665024 4096 7 0 0 0 0 33554432 36978688 14)
+        (dprof/make-devgrantspec 46 1 t 0 14 4 "" 3489660928 4096 3 0 0 4096 0 0 0 14)
+        (dprof/make-devgrantspec 46 2 t 2 14 4 "" 3489660928 4096 8 0 0 0 1 0 0 30))
+      nil
+      nil
+      nil
+      (list
+        (dprof/make-wdtclientspec 2 1000 1000 t 2)
+        (dprof/make-wdtclientspec 40 500 500 nil 1)
+        (dprof/make-wdtclientspec 46 500 500 nil 1))
+      (list
+        (dprof/make-storepartspec 1 40 1 1 mid (cap-fs-off) (cap-fs-len) 4096 4096 4096 3 1 0 0 0 0))
+      consts
+      nil)))
+
+;; Validate positive AOSH1 (constant 16 = 1) and assert negative fixtures (omitted and 0) are rejected.
+(def- validate-aosh1-gate ((trust (map i64 bool))) -> (res/Result str str)
+  (let* ((p-ok (cap-aosh1-profile (list (dprof/make-platconstspec 16 1))))
+         (p-omit (cap-aosh1-profile nil))
+         (p-zero (cap-aosh1-profile (list (dprof/make-platconstspec 16 0))))
+         (v-ok (dprof/os-dev-prof-validate p-ok trust t))
+         (v-omit (dprof/os-dev-prof-validate p-omit trust t))
+         (v-zero (dprof/os-dev-prof-validate p-zero trust t))
+         (w-ok (dcert/os-dev-cert-aosh1-bytes p-ok trust t)))
+    (cond
+      ((res/err-p v-ok) (res/Err (cat "AOSH1 positive validation failed: " (res/err-err v-ok))))
+      ((res/ok-p v-omit) (res/Err "AOSH1 negative fixture (const 16 omitted) unexpectedly passed"))
+      ((res/ok-p v-zero) (res/Err "AOSH1 negative fixture (const 16 = 0) unexpectedly passed"))
+      ((res/err-p w-ok) (res/Err (cat "AOSH1 bytes encoding failed: " (res/err-err w-ok))))
+      (t (res/Ok (sha256 (res/ok-val w-ok)))))))
+
+;; Build AOSN1 NetPolicy (PROFILE-T3-HW + BACKEND-NATIVE); optionally include untrusted alien-ai (13).
+(def- cap-aosn1-policy ((aosp1-digest str) (include-ai bool)) -> nprof/NetPolicy
+  (let ((doms (if include-ai
+                (list (nprof/make-netdomainspec 6 nil t) (nprof/make-netdomainspec 13 t t))
+                (list (nprof/make-netdomainspec 6 nil t)))))
+    (nprof/make-netpolicy
+      (nprof/PROFILE-T3-HW)
+      (nprof/BACKEND-NATIVE)
+      2
+      aosp1-digest
+      (nprof/os-net-zero-digest32)
+      doms
+      (list (nprof/make-netinterfacespec 1 1 (nprof/os-net-ipv4-bytes 10 42 0 2) 24
+                                         (nprof/os-net-ipv4-bytes 0 0 0 0) 1500))
+      nil
+      nil
+      (list (nprof/make-nethostmapentry "peer.capstone.lan"
+              (list (nprof/make-netaddr 4 (nprof/os-net-ipv4-bytes 10 42 0 1)))))
+      (list (nprof/make-netgrantspec 6 1 0 1 16 2 32 0 0 0 0 0 0 4242 4242 1 0 1400 48 1 23 0 ""
+                                     "peer.capstone.lan")))))
+
+;; Build canonical 5-row AOSD1 UiDomRow table matching Section 2.2.
+(def- cap-aosd1-rows () -> (list uprof/UiDomRow)
+  (let ((fb 4096000))
+    (list
+      (uprof/make-uidomrow 3 "alien-files" "AlienFiles" 3 0 1 0 0 1 4 0 0 8 fb 0
+                           (sha256 "AOSD1-CAP-ICON-files") (sha256 "AOSD1-CAP-MOD-files"))
+      (uprof/make-uidomrow 6 "alien-pic" "AlienPic" 3 0 1 0 1 0 0 0 0 8 fb 0
+                           (sha256 "AOSD1-CAP-ICON-alien-pic") (sha256 "AOSD1-CAP-MOD-alien-pic"))
+      (uprof/make-uidomrow 14 "display" "AlienOS Display" 0 0 0 0 0 0 0 0 0 0 0 0 "" "")
+      (uprof/make-uidomrow 16 "media" "AlienOS Media" 2 0 0 0 0 6 0 0 0 2 fb 0 "" "")
+      (uprof/make-uidomrow 17 "ui-decode" "UI Decoder" 4 1 0 0 0 0 0 0 0 0 0 0 ""
+                           (sha256 "AOSD1-CAP-MOD-ui-decode")))))
+
+;; Validate AOSD1 via unmodified os-ui-aosd1-bytes and os-ui-cert-cross-ok-p, returning its SHA-256 digest.
+(def- validate-aosd1 ((spaces (list aprof/SpacePolicy)) (grants (list aprof/AppGrantSpec))) -> (res/Result str str)
+  (let* ((params (uprof/os-ui-prof-demo-params))
+         (rows (cap-aosd1-rows))
+         (ceils (uprof/os-ui-prof-demo-ceils))
+         (plat (uprof/make-uiplatform 1 60 1 1073741824))
+         (wb (uprof/os-ui-aosd1-bytes params rows ceils plat)))
+    (cond
+      ((res/err-p wb) (res/Err (cat "AOSD1 validation failed: " (res/err-err wb))))
+      ((not (ucert/os-ui-cert-cross-ok-p rows spaces grants))
+       (res/Err "AOSD1 cross-check against AOSP1 failed"))
+      (t (res/Ok (sha256 (res/ok-val wb)))))))
+
+;; Construct one ServiceSpec row with Capstone default lifecycle budgets.
+(def- mk-svc ((dom-id i64) (name str) (app-id str) (crit i64) (sinks i64) (reqs (list i64))) -> bc/ServiceSpec
+  (bc/make-servicespec dom-id name 1 app-id 1 crit 0 1 8 60000 100 1000 2000 500 sinks 256 32 reqs))
+
+;; Build InitPolicy for one of: "full" (Wave 3), "neg" (Wave 3 + alien-ai), "w1", "w1_mc", or "w2".
+(def- cap-aosi1-policy ((kind str)) -> bc/InitPolicy
+  (let ((svcs (cond
+                ((equal kind "w1")
+                 (list (mk-svc 3 "files" "org.alienos.files" 1 31 '(40))
+                       (mk-svc 40 "blk_drv" "org.alienos.blk-drv" 1 15 nil)))
+                ((equal kind "w1_mc")
+                 (list (mk-svc 3 "files" "org.alienos.files" 1 31 '(40))
+                       (mk-svc 9 "probe_caller" "org.alienos.probe-caller" 0 31 '(40))
+                       (mk-svc 40 "blk_drv" "org.alienos.blk-drv" 1 15 nil)))
+                ((equal kind "w2")
+                 (list (mk-svc 3 "files" "org.alienos.files" 1 31 '(40))
+                       (mk-svc 6 "alien-pic" "org.alienos.alien-pic" 0 31 '(3 14))
+                       (mk-svc 14 "display" "org.alienos.display" 1 31 '(3))
+                       (mk-svc 40 "blk_drv" "org.alienos.blk-drv" 1 15 nil)))
+                ((equal kind "neg")
+                 (list (mk-svc 3 "files" "org.alienos.files" 1 31 '(40))
+                       (mk-svc 6 "alien-pic" "org.alienos.alien-pic" 0 31 '(3 14))
+                       (mk-svc 13 "alien-ai" "org.alienos.alien-ai" 0 31 nil)
+                       (mk-svc 14 "display" "org.alienos.display" 1 31 '(3))
+                       (mk-svc 40 "blk_drv" "org.alienos.blk-drv" 1 15 nil)
+                       (mk-svc 46 "nic_drv" "org.alienos.nic-drv" 0 15 nil)))
+                (t
+                 (list (mk-svc 3 "files" "org.alienos.files" 1 31 '(40))
+                       (mk-svc 6 "alien-pic" "org.alienos.alien-pic" 0 31 '(3 14))
+                       (mk-svc 14 "display" "org.alienos.display" 1 31 '(3))
+                       (mk-svc 40 "blk_drv" "org.alienos.blk-drv" 1 15 nil)
+                       (mk-svc 46 "nic_drv" "org.alienos.nic-drv" 0 15 nil))))))
+    (bc/make-initpolicy svcs 500 0 4194304 0 nil nil nil nil)))
+
+;; Extract app_id list from an InitPolicy for PolicyEnv validation.
+(def- policy-app-ids ((svcs (list bc/ServiceSpec))) -> (list str)
+  (if (null svcs) nil (cons (bc/servicespec-app-id (car svcs)) (policy-app-ids (cdr svcs)))))
+
+;; Validate an InitPolicy via unmodified bpk-policy-validate and return its SHA-256 digest.
+(def- validate-aosi1 ((p bc/InitPolicy)) -> (res/Result str str)
+  (let* ((env (bpol/make-policyenv (policy-app-ids (bc/initpolicy-services p)) t 60000 1000))
+         (vr (bpol/bpk-policy-validate p env)))
+    (if (res/err-p vr)
+      (res/Err (cat "AOSI1 validation failed: " (res/err-err vr)))
+      (let* ((wire (bc/bpk-aosi1-encode p))
+             (dr (bpol/bpk-policy-load wire env)))
+        (if (res/err-p dr)
+          (res/Err (cat "AOSI1 round-trip decode failed: " (res/err-err dr)))
+          (res/Ok (sha256 wire)))))))
+
+;; Bundle of all validated CAPSTONE-KVM-V1 policy digests.
+(struct CapDigests
+  (aosp1 str) (aosbs1 str) (aosn1 str) (aosn1-neg str) (aosd1 str) (aosh1 str)
+  (aosi1-full str) (aosi1-w1 str) (aosi1-mc str) (aosi1-w2 str) (aosi1-neg str))
+
+;; Validate all six certified policies (plus negative AOSH1, AOSN1-neg, AOSI1-neg) and return their 32-byte digests.
+(def- validate-all-policies () -> (res/Result CapDigests str)
+  (let* ((spaces (cap-aosp1-spaces))
+         (grants (cap-aosp1-grants))
+         (sealed (cap-aosbs1-specs))
+         (trust (cap-domain-untrusted nil nil))
+         (trust-ai (cap-domain-untrusted t nil))
+         (r-aosp1 (acert/os-cert-aosp1-bytes spaces grants))
+         (r-aosbs1 (acert/os-cert-aosbs1-bytes spaces sealed 4096 4096)))
+    (cond
+      ((res/err-p r-aosp1) (res/Err (cat "AOSP1 failed: " (res/err-err r-aosp1))))
+      ((res/err-p r-aosbs1) (res/Err (cat "AOSBS1 failed: " (res/err-err r-aosbs1))))
+      (t
+       (let* ((d-aosp1 (sha256 (res/ok-val r-aosp1)))
+              (d-aosbs1 (sha256 (res/ok-val r-aosbs1)))
+              (p-net (cap-aosn1-policy d-aosp1 nil))
+              (p-net-neg (cap-aosn1-policy d-aosp1 t))
+              (v-net1 (nprof/os-net-policy-validate-with-aosp1 p-net d-aosp1 trust))
+              (v-net2 (nprof/os-net-policy-validate-with-aosp1 p-net-neg d-aosp1 trust-ai))
+              (r-net (ncert/os-net-cert-policy-digest-raw p-net))
+              (r-net-neg (ncert/os-net-cert-policy-digest-raw p-net-neg))
+              (r-aosd1 (validate-aosd1 spaces grants))
+              (r-aosh1 (validate-aosh1-gate trust))
+              (r-i-full (validate-aosi1 (cap-aosi1-policy "full")))
+              (r-i-w1 (validate-aosi1 (cap-aosi1-policy "w1")))
+              (r-i-mc (validate-aosi1 (cap-aosi1-policy "w1_mc")))
+              (r-i-w2 (validate-aosi1 (cap-aosi1-policy "w2")))
+              (r-i-neg (validate-aosi1 (cap-aosi1-policy "neg"))))
+         (cond
+           ((res/err-p v-net1) (res/Err (cat "AOSN1 aosp1-join failed: " (res/err-err v-net1))))
+           ((res/err-p v-net2) (res/Err (cat "AOSN1-neg aosp1-join failed: " (res/err-err v-net2))))
+           ((res/err-p r-net) (res/Err (cat "AOSN1 digest failed: " (res/err-err r-net))))
+           ((res/err-p r-net-neg) (res/Err (cat "AOSN1-neg digest failed: " (res/err-err r-net-neg))))
+           ((res/err-p r-aosd1) (res/Err (res/err-err r-aosd1)))
+           ((res/err-p r-aosh1) (res/Err (res/err-err r-aosh1)))
+           ((res/err-p r-i-full) (res/Err (res/err-err r-i-full)))
+           ((res/err-p r-i-w1) (res/Err (res/err-err r-i-w1)))
+           ((res/err-p r-i-mc) (res/Err (res/err-err r-i-mc)))
+           ((res/err-p r-i-w2) (res/Err (res/err-err r-i-w2)))
+           ((res/err-p r-i-neg) (res/Err (res/err-err r-i-neg)))
+           (t (res/Ok (make-capdigests d-aosp1 d-aosbs1 (res/ok-val r-net) (res/ok-val r-net-neg)
+                                       (res/ok-val r-aosd1) (res/ok-val r-aosh1)
+                                       (res/ok-val r-i-full) (res/ok-val r-i-w1)
+                                       (res/ok-val r-i-mc) (res/ok-val r-i-w2)
+                                       (res/ok-val r-i-neg))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Deterministic SIG-HYBRID-1 Keys, Signing & Offline Verification
+;; ---------------------------------------------------------------------------
+
+;; One deterministic hybrid test-anchor keypair (Ed25519 + ML-DSA-65).
+(struct HybridAnchor
+  (role i64) (ed-seed str) (ed-pk str) (ml-xi str) (ml-pk str) (key-id str))
+
+;; Complete Capstone test anchor bundle (release + platform keys and encoded AOST1).
+(struct CapAnchors
+  (rel HybridAnchor) (plat HybridAnchor) (aost1-wire str) (sig-keys (list bs/SigKey)))
+
+;; Deterministically derive one hybrid Ed25519 + ML-DSA-65 test keypair from a domain-separated label.
+(def- derive-hybrid-anchor ((role i64) (label str)) -> (res/Result HybridAnchor str)
+  (let* ((ed-seed (sha256 (cat "CAPSTONE-KVM-V1-ED25519-" label)))
+         (ml-xi (sha256 (cat "CAPSTONE-KVM-V1-MLDSA65-" label)))
+         (r-ed (crypto/ed25519-public-key ed-seed))
+         (r-ml (mldsa/mldsa-keygen 65 ml-xi)))
+    (cond
+      ((res/err-p r-ed) (res/Err (cat "ed25519 keygen failed: " (res/err-err r-ed))))
+      ((res/err-p r-ml) (res/Err (cat "mldsa65 keygen failed: " (res/err-err r-ml))))
+      (t (let* ((ed-pk (res/ok-val r-ed))
+                (ml-pk (mldsa/keypair-pk (res/ok-val r-ml)))
+                (kid (bc/bpk-key-id ed-pk ml-pk)))
+           (res/Ok (make-hybridanchor role ed-seed ed-pk ml-xi ml-pk kid)))))))
+
+;; Build and validate AOST1 with release (role 2) and platform (role 1) test anchors sorted by key_id.
+(def- build-cap-anchors ((aosbs1-digest str)) -> (res/Result CapAnchors str)
+  (let* ((r-rel (derive-hybrid-anchor (bs/BPK-ROLE-RELEASE) "RELEASE"))
+         (r-plat (derive-hybrid-anchor (bs/BPK-ROLE-PLATFORM) "PLATFORM")))
+    (cond
+      ((res/err-p r-rel) (res/Err (res/err-err r-rel)))
+      ((res/err-p r-plat) (res/Err (res/err-err r-plat)))
+      (t
+       (let* ((rel (res/ok-val r-rel))
+              (plat (res/ok-val r-plat))
+              (t-rel (bc/make-trustkey (hybridanchor-key-id rel) (hybridanchor-role rel)
+                                       (hybridanchor-ed-pk rel) (hybridanchor-ml-pk rel)))
+              (t-plat (bc/make-trustkey (hybridanchor-key-id plat) (hybridanchor-role plat)
+                                        (hybridanchor-ed-pk plat) (hybridanchor-ml-pk plat)))
+              (ks (if (bc/bpk-bytes-lt-p (hybridanchor-key-id rel) (hybridanchor-key-id plat))
+                    (list t-rel t-plat) (list t-plat t-rel)))
+              (aset (bc/make-trustanchorset 1 (cap-trust-epoch) (cap-device-class) 1 (cap-thr-release)
+                                            0 0 aosbs1-digest ks))
+              (wire (bc/bpk-aost1-encode aset))
+              (dec (bc/bpk-aost1-decode wire)))
+         (if (res/err-p dec)
+           (res/Err (cat "AOST1 decode failed: " (res/err-err dec)))
+           (let ((prep (bs/bpk-sig-prepare (res/ok-val dec))))
+             (if (res/err-p prep)
+               (res/Err (cat "AOST1 sig-prepare failed: " (res/err-err prep)))
+               (res/Ok (make-capanchors rel plat wire (res/ok-val prep)))))))))))
+
+;; Sign a 40-byte statement with both Ed25519 and deterministic ML-DSA-65 (ctx "AOSTS1").
+(def- sign-hybrid-entry ((a HybridAnchor) (stmt str)) -> (res/Result bc/SigEntry str)
+  (let* ((r-ed (crypto/ed25519-sign (hybridanchor-ed-seed a) stmt))
+         (r-ml (mldsa/mldsa-sign-deterministic 65 (hybridanchor-ml-xi a) stmt (bs/bpk-sig-ctx))))
+    (cond
+      ((res/err-p r-ed) (res/Err (cat "ed25519 sign failed: " (res/err-err r-ed))))
+      ((res/err-p r-ml) (res/Err (cat "mldsa65 sign failed: " (res/err-err r-ml))))
+      (t (res/Ok (bc/make-sigentry (hybridanchor-key-id a) (res/ok-val r-ed) (res/ok-val r-ml)))))))
+
+;; Sort two SigEntry values strictly ascending by key_id.
+(def- sort-two-sigs ((a bc/SigEntry) (b bc/SigEntry)) -> (list bc/SigEntry)
+  (if (bc/bpk-bytes-lt-p (bc/sigentry-key-id a) (bc/sigentry-key-id b))
+    (list a b) (list b a)))
+
+;; Verify offline SIG-HYBRID-1 signing and NEG-1(e) ML-DSA-65 1-bit flip rejection.
+(def- test-hybrid-sig-offline ((anc CapAnchors) (doc str)) -> (res/Result bool str)
+  (let* ((stmt (bc/bpk-stmt (bs/BPK-KIND-RELEASE) (sha256 doc)))
+         (r-e (sign-hybrid-entry (capanchors-rel anc) stmt)))
+    (if (res/err-p r-e)
+      (res/Err (res/err-err r-e))
+      (let* ((sb (bc/bpk-sigblock-encode (list (res/ok-val r-e))))
+             (ok-cnt (bs/bpk-sig-count-doc (capanchors-sig-keys anc) (bs/BPK-KIND-RELEASE) doc sb))
+             (bad-sb (flip-bit sb 100))
+             (bad-cnt (bs/bpk-sig-count-doc (capanchors-sig-keys anc) (bs/BPK-KIND-RELEASE) doc bad-sb)))
+        (cond
+          ((res/err-p ok-cnt) (res/Err (cat "offline hybrid verify failed: " (res/err-err ok-cnt))))
+          ((not (fx= (res/ok-val ok-cnt) 1)) (res/Err "offline hybrid verify returned count != 1"))
+          ((res/ok-p bad-cnt) (res/Err "NEG-1(e) ML-DSA-65 1-bit flip unexpectedly verified"))
+          ((not (equal (sys/os-err-code (res/err-err bad-cnt)) "ERR_SIG"))
+           (res/Err (cat "NEG-1(e) expected ERR_SIG, got " (res/err-err bad-cnt))))
+          (t (res/Ok t)))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Region-3 AlienFS Volume Builder & Mount Verifier
+;; ---------------------------------------------------------------------------
+
+;; Generate a deterministic 24x18 P6 PPM image (1,309 B <= 1,384 B) for sunset.ppm.
+(def- build-sunset-ppm-rows ((y i64) (x i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= y 18) (strbuf-to-str sb))
+    ((fx>= x 24) (build-sunset-ppm-rows (fx+ y 1) 0 sb))
+    (t (let* ((r (fx- 255 (fx* y 6)))
+              (g (fx+ 90 (fx* x 5)))
+              (b (fx+ 40 (fx* y 8)))
+              ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb r) g) b)))
+         (build-sunset-ppm-rows y (fx+ x 1) sb1)))))
+
+;; Build valid P6 PPM fixture bytes for Space 2 user_photos/sunset.ppm.
+(def- cap-sunset-ppm () -> str
+  (let ((hdr "P6\n24 18\n255\n"))
+    (build-sunset-ppm-rows 0 0 (strbuf-push-str! (strbuf-new 1320) hdr))))
+
+;; Find the first CapRecord slot_id owned by dom-id on space-id in a minted cap list.
+(def- find-cap-slot ((caps (list acc/CapRecord)) (dom-id i64) (space-id i64)) -> i64
+  (cond
+    ((null caps) -1)
+    ((and (fx= (acc/caprecord-owner-dom (car caps)) dom-id)
+          (fx= (acc/caprecord-space-id (car caps)) space-id))
+     (acc/caprecord-slot-id (car caps)))
+    (t (find-cap-slot (cdr caps) dom-id space-id))))
+
+;; Register the canonical Capstone domains into a freshly formatted FsStore.
+(def- register-fs-domains ((st fstore/FsStore)) -> fstore/FsStore
+  (let* ((s1 (fstore/os-fs-register-domain st 1 "kernel" nil))
+         (s2 (fstore/os-fs-register-domain s1 2 "init" nil))
+         (s3 (fstore/os-fs-register-domain s2 3 "files" nil))
+         (s4 (fstore/os-fs-register-domain s3 6 "alien-pic" nil)))
+    (fstore/os-fs-register-domain s4 14 "display" nil)))
+
+;; Build the initial domain map for os-fs-mount verification.
+(def- cap-mount-domains () -> (map i64 acc/DomainState)
+  (map 1 (acc/make-domainstate 1 "kernel" 1 nil 0 0 63 0)
+       2 (acc/make-domainstate 2 "init" 1 nil 0 0 63 0)
+       3 (acc/make-domainstate 3 "files" 1 nil 0 0 63 0)
+       6 (acc/make-domainstate 6 "alien-pic" 1 nil 0 0 63 0)
+       14 (acc/make-domainstate 14 "display" 1 nil 0 0 63 0)))
+
+;; Format and seed a 4 MiB Region-3 AlienFS volume with Space 1 (etc/os-release), Space 2 (sunset.ppm,
+;; plus secret.ppm with conf_cls=2, allowed_sinks=15 when seed-cls2 is true), and Space 3 (empty).
+(def- build-region3-fs ((seed-cls2 bool)) -> (res/Result str str)
+  (let* ((be (flog/os-fs-make-ram-backend 4096 512 (cap-fs-len)))
+         (media (flog/os-fs-make-sim-media (cap-fs-len)))
+         (uuid (sub (sha256 "CAPSTONE-KVM-V1-FS-UUID") 0 16))
+         (r-fmt (fstore/os-fs-format be media (fwire/FS-TIER-T1) uuid "capstone-pack-boot-1")))
+    (if (res/err-p r-fmt)
+      (res/Err (cat "os-fs-format failed: " (res/err-err r-fmt)))
+      (let* ((st0 (register-fs-domains (res/ok-val r-fmt)))
+             (prov (fstore/os-fs-provision-boot st0 (cap-aosp1-spaces) (cap-aosp1-grants)
+                                                (cap-aosbs1-specs) 4096)))
+        (if (not (fstore/os-fs-outcome-ok-p prov))
+          (res/Err (cat "os-fs-provision-boot failed: " (fwire/fsoutcome-err prov)))
+          (let* ((st1 (fwire/fsoutcome-store prov))
+                 (caps (fwire/fsoutcome-val prov))
+                 (slot (find-cap-slot caps 3 2)))
+            (if (fx< slot 0)
+              (res/Err "missing files Space 2 capability after provision-boot")
+              (let ((cr (fcore/os-fs-create st1 slot 3 1000 2 32 1 31 0 "sunset.ppm"
+                                            nil (map) (cap-sunset-ppm))))
+                (if (not (fstore/os-fs-outcome-ok-p cr))
+                  (res/Err (cat "os-fs-create sunset.ppm failed: " (fwire/fsoutcome-err cr)))
+                  (let ((cr2 (if seed-cls2
+                               (fcore/os-fs-create (fwire/fsoutcome-store cr) slot 3 1001 2 32 2 15 0
+                                                   "secret.ppm" nil (map) (cap-sunset-ppm))
+                               cr)))
+                    (if (not (fstore/os-fs-outcome-ok-p cr2))
+                      (res/Err (cat "os-fs-create secret.ppm failed: " (fwire/fsoutcome-err cr2)))
+                      (let ((raw (fwire/simmedia-bytes (fstore/fsstore-media (fwire/fsoutcome-store cr2)))))
+                        (if (fx= (len raw) (cap-fs-len))
+                          (res/Ok raw)
+                          (res/Err (cat "Region 3 length mismatch: " (str (len raw)))))))))))))))))
+
+;; Format one ObjectMeta summary line for --verify-fs-region output.
+(def- format-obj-line ((sid i64) (m fwire/ObjectMeta)) -> str
+  (cat "  space=" (str sid) " obj_id=" (str (fwire/objectmeta-obj-id m))
+       " label=" (fwire/objectmeta-label m) " size=" (str (fwire/objectmeta-size m))
+       " cls=" (str (fwire/objectmeta-conf-cls m)) " sinks=" (str (fwire/objectmeta-allowed-sinks m))
+       " cid=" (acert/os-cert-bytes-to-hex (fwire/objectmeta-cid m))))
+
+;; Collect summary lines for all objects in one SpaceState sorted by obj_id.
+(def- collect-space-lines ((sid i64) (oids (list i64)) (ents (map i64 fwire/ObjectMeta)) (acc (list str)))
+    -> (list str)
+  (if (null oids)
+    (reverse acc)
+    (collect-space-lines sid (cdr oids) ents (cons (format-obj-line sid (get ents (car oids))) acc))))
+
+;; Mount a Region-3 byte image via unmodified os-fs-mount and return object summary lines.
+(def- verify-region3-bytes ((region3 str)) -> (res/Result (list str) str)
+  (if (not (fx= (len region3) (cap-fs-len)))
+    (res/Err (cat "Region 3 expected " (str (cap-fs-len)) " bytes, got " (str (len region3))))
+    (let* ((be (flog/os-fs-make-ram-backend 4096 512 (cap-fs-len)))
+           (media (fwire/make-simmedia region3 (map) nil nil (map) nil "" -1 0 0 0 0 nil 1 ""))
+           (r-mnt (fstore/os-fs-mount be media (fwire/FS-TIER-T1) nil 0 "capstone-verify-boot"
+                                      (cap-mount-domains) (cap-aosp1-spaces) (cap-aosp1-grants)
+                                      (cap-aosbs1-specs) 4096)))
+      (if (res/err-p r-mnt)
+        (res/Err (cat "os-fs-mount failed: " (res/err-err r-mnt)))
+        (let* ((st (res/ok-val r-mnt))
+               (sps (fstore/fsstore-spaces st)))
+          (cond
+            ((or (not (has sps 1)) (not (has sps 2)) (not (has sps 3)))
+             (res/Err "mounted AlienFS volume missing Space 1, 2, or 3"))
+            ((fstore/os-fs-store-quarantined-p st)
+             (res/Err "mounted AlienFS volume is quarantined"))
+            (t
+             (let* ((sp1 (get sps 1)) (sp2 (get sps 2)) (sp3 (get sps 3))
+                    (l1 (collect-space-lines 1 (fwire/os-fs-sort-i64 (map-keys (fwire/spacestate-entries sp1)))
+                                             (fwire/spacestate-entries sp1) nil))
+                    (l2 (collect-space-lines 2 (fwire/os-fs-sort-i64 (map-keys (fwire/spacestate-entries sp2)))
+                                             (fwire/spacestate-entries sp2) nil))
+                    (l3 (collect-space-lines 3 (fwire/os-fs-sort-i64 (map-keys (fwire/spacestate-entries sp3)))
+                                             (fwire/spacestate-entries sp3) nil)))
+               (res/Ok (append l1 (append l2 l3)))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. SysBundle, AOSU1, AOSSLOT1, AOSC & Variant Packing
+;; ---------------------------------------------------------------------------
+
+;; Build a canonical AppManifest and SysBundle wire bytes for one certified Ring-3 ELF64 domain.
+(def- build-sysbundle ((app-id str) (disp str) (elf str) (sinks-cap i64) (ipcs (list bc/IpcRequest))
+                       (pub-kid str) (pol bc/InitPolicy)) -> (res/Result (pair str str) str)
+  (let* ((cid (bblob/bpk-blob-cid elf 4096))
+         (ent (bc/make-appentry 2 cid (len elf) "_start"))
+         (m (bc/make-appmanifest app-id 1 0 0 1 1 4096 64 1 pub-kid 1 1 0 sinks-cap 1
+                                 (list ent) nil nil nil ipcs nil nil disp))
+         (jr (bpol/bpk-policy-join pol m)))
+    (if (res/err-p jr)
+      (res/Err (cat "bpk-policy-join failed for " app-id ": " (res/err-err jr)))
+      (let* ((aosa1 (bc/bpk-aosa1-encode m))
+             (dr (bc/bpk-aosa1-decode aosa1)))
+        (if (res/err-p dr)
+          (res/Err (cat "AOSA1 decode failed for " app-id ": " (res/err-err dr)))
+          (res/Ok (cons (sha256 aosa1) (bc/bpk-sysbundle-encode aosa1 (list elf)))))))))
+
+;; Build a minimal valid ELF64 stub for self-test round-trips.
+(def- dummy-elf64 () -> str
+  (let ((hdr (cat (bc/bpk-u8 127) "ELF" (bc/bpk-u8 2) (bc/bpk-u8 1) (bc/bpk-u8 1) (repeat-byte 0 9)
+                  (bc/bpk-u16 2) (bc/bpk-u16 62) (bc/bpk-u32 1) (bc/bpk-u64 1073741824)
+                  (bc/bpk-u64 64) (bc/bpk-u64 0) (bc/bpk-u32 0) (bc/bpk-u16 64) (bc/bpk-u16 56)
+                  (bc/bpk-u16 0) (bc/bpk-u16 64) (bc/bpk-u16 0) (bc/bpk-u16 0))))
+    (cat hdr (repeat-byte 144 64))))
+
+;; Build SigBlock bytes according to variant (handles normal, mixed_role, and NEG-1 signature/framing variants).
+(def- build-variant-sigblock ((anc CapAnchors) (aosu1-wire str) (variant str)) -> (res/Result str str)
+  (let* ((stmt (bc/bpk-stmt (bs/BPK-KIND-RELEASE) (sha256 aosu1-wire)))
+         (r-rel (sign-hybrid-entry (capanchors-rel anc) stmt))
+         (r-plat (sign-hybrid-entry (capanchors-plat anc) stmt)))
+    (cond
+      ((res/err-p r-rel) (res/Err (res/err-err r-rel)))
+      ((res/err-p r-plat) (res/Err (res/err-err r-plat)))
+      (t
+       (let* ((er (res/ok-val r-rel))
+              (ep (res/ok-val r-plat))
+              (sb-norm (bc/bpk-sigblock-encode (list er))))
+         (cond
+           ((equal variant "mixed_role") (res/Ok (bc/bpk-sigblock-encode (sort-two-sigs er ep))))
+           ((equal variant "bad_sig_flip") (res/Ok (flip-bit sb-norm 33)))
+           ((equal variant "bad_sig_noncanon_s")
+            (let ((s-plus-l (le-add-32-loop (sub (bc/sigentry-ed-sig er) 32 64) (ed25519-l-bytes) 0 0 "")))
+              (res/Ok (splice-bytes sb-norm 65 s-plus-l))))
+           ((equal variant "bad_sig_small_order")
+            (res/Ok (splice-bytes sb-norm 33 (forge-small-order-ed-sig (capanchors-rel anc) stmt))))
+           ((equal variant "bad_sig_below_thr") (res/Ok (bc/bpk-sigblock-encode (list ep))))
+           ((equal variant "bad_frame_cnt0") (res/Ok (bc/bpk-u8 0)))
+           ((equal variant "bad_frame_cnt17") (res/Ok (splice-bytes sb-norm 0 (bc/bpk-u8 17))))
+           ((equal variant "bad_frame_len") (res/Ok (cat sb-norm (bc/bpk-u8 0))))
+           ((equal variant "bad_frame_unsorted")
+            (let ((s2 (sort-two-sigs er ep)))
+              (res/Ok (bc/bpk-sigblock-encode (list (car (cdr s2)) (car s2))))))
+           (t (res/Ok sb-norm))))))))
+
+;; Encode and verify one 4 KiB AOSC mirror block.
+(def- encode-aosc-mirror ((rec bctl/BootControl)) -> (res/Result str str)
+  (if (not (bctl/bpk-aosc-valid-p rec))
+    (res/Err "AOSC record failed bpk-aosc-valid-p")
+    (let* ((w (bctl/bpk-aosc-encode rec))
+           (dec (bctl/bpk-aosc-decode w)))
+      (if (res/err-p dec)
+        (res/Err (cat "AOSC decode failed: " (res/err-err dec)))
+        (res/Ok (cat w (repeat-byte 255 (fx- 4096 (len w)))))))))
+
+;; Build the Region 0 (8 KiB dual-mirror AOSC) bytes for Slot A (or bad_aosc_newer_bad variant).
+(def- build-region0-aosc ((rel-digest str) (svn i64) (variant str)) -> (res/Result str str)
+  (if (equal variant "bad_aosc_newer_bad")
+    (let* ((m0 (encode-aosc-mirror
+                 (bctl/make-bootcontrol 0 4 4 0 (bctl/BPK-ST-GOOD) 3 (bctl/BPK-ST-EMPTY) 0
+                                        rel-digest (bc/bpk-zero32) svn 0 1 0)))
+           (m1 (encode-aosc-mirror
+                 (bctl/make-bootcontrol 0 5 5 0 (bctl/BPK-ST-BAD) 0 (bctl/BPK-ST-EMPTY) 0
+                                        rel-digest (bc/bpk-zero32) svn 0 1 0))))
+      (cond
+        ((res/err-p m0) m0)
+        ((res/err-p m1) m1)
+        (t (res/Ok (cat (res/ok-val m0) (res/ok-val m1))))))
+    (let ((m (encode-aosc-mirror
+               (bctl/make-bootcontrol 0 1 1 0 (bctl/BPK-ST-GOOD) 3 (bctl/BPK-ST-EMPTY) 0
+                                      rel-digest (bc/bpk-zero32) svn 0 1 0))))
+      (if (res/err-p m) m (res/Ok (cat (res/ok-val m) (res/ok-val m)))))))
+
+;; Assemble bundles (sorted ascending by app_id) and payload region for Wave-1 normal or multi_caller.
+(def- build-w1-bundles ((blk-elf str) (files-elf str) (probe-elf str) (multi bool) (pub-kid str)
+                        (pol bc/InitPolicy) (start-off i64))
+    -> (res/Result (pair (list bc/SysBundleRef) str) str)
+  (let* ((r-blk (build-sysbundle "org.alienos.blk-drv" "blk_drv" blk-elf 15 nil pub-kid pol))
+         (r-files (build-sysbundle "org.alienos.files" "files" files-elf 31
+                                   (list (bc/make-ipcrequest "blk_drv" 1)) pub-kid pol))
+         (r-probe (if multi
+                    (build-sysbundle "org.alienos.probe-caller" "probe_caller" probe-elf 31
+                                     (list (bc/make-ipcrequest "blk_drv" 1)) pub-kid pol)
+                    (res/Ok (cons "" "")))))
+    (cond
+      ((res/err-p r-blk) (res/Err (res/err-err r-blk)))
+      ((res/err-p r-files) (res/Err (res/err-err r-files)))
+      ((res/err-p r-probe) (res/Err (res/err-err r-probe)))
+      (t
+       (let* ((b-blk (cdr (res/ok-val r-blk))) (h-blk (car (res/ok-val r-blk)))
+              (b-files (cdr (res/ok-val r-files))) (h-files (car (res/ok-val r-files)))
+              (off-blk start-off)
+              (off-files (fx+ off-blk (len b-blk)))
+              (ref-blk (bc/make-sysbundleref "org.alienos.blk-drv" h-blk off-blk (len b-blk)))
+              (ref-files (bc/make-sysbundleref "org.alienos.files" h-files off-files (len b-files))))
+         (if (not multi)
+           (res/Ok (cons (list ref-blk ref-files) (cat b-blk b-files)))
+           (let* ((b-pr (cdr (res/ok-val r-probe))) (h-pr (car (res/ok-val r-probe)))
+                  (off-pr (fx+ off-files (len b-files)))
+                  (ref-pr (bc/make-sysbundleref "org.alienos.probe-caller" h-pr off-pr (len b-pr))))
+             (res/Ok (cons (list ref-blk ref-files ref-pr) (cat b-blk b-files b-pr))))))))))
+
+;; Assemble bundles (sorted ascending by app_id) and payload region for Wave-2 (4 services).
+(def- build-w2-bundles ((blk-elf str) (files-elf str) (disp-elf str) (pic-elf str) (pub-kid str)
+                        (pol bc/InitPolicy) (start-off i64))
+    -> (res/Result (pair (list bc/SysBundleRef) str) str)
+  (let* ((r-pic (build-sysbundle "org.alienos.alien-pic" "alien-pic" pic-elf 31
+                                 (list (bc/make-ipcrequest "display" 1) (bc/make-ipcrequest "files" 1))
+                                 pub-kid pol))
+         (r-blk (build-sysbundle "org.alienos.blk-drv" "blk_drv" blk-elf 15 nil pub-kid pol))
+         (r-disp (build-sysbundle "org.alienos.display" "display" disp-elf 31
+                                  (list (bc/make-ipcrequest "files" 1)) pub-kid pol))
+         (r-files (build-sysbundle "org.alienos.files" "files" files-elf 31
+                                   (list (bc/make-ipcrequest "blk_drv" 1)) pub-kid pol)))
+    (cond
+      ((res/err-p r-pic) (res/Err (res/err-err r-pic)))
+      ((res/err-p r-blk) (res/Err (res/err-err r-blk)))
+      ((res/err-p r-disp) (res/Err (res/err-err r-disp)))
+      ((res/err-p r-files) (res/Err (res/err-err r-files)))
+      (t
+       (let* ((b-pic (cdr (res/ok-val r-pic))) (h-pic (car (res/ok-val r-pic)))
+              (b-blk (cdr (res/ok-val r-blk))) (h-blk (car (res/ok-val r-blk)))
+              (b-disp (cdr (res/ok-val r-disp))) (h-disp (car (res/ok-val r-disp)))
+              (b-files (cdr (res/ok-val r-files))) (h-files (car (res/ok-val r-files)))
+              (off-pic start-off)
+              (off-blk (fx+ off-pic (len b-pic)))
+              (off-disp (fx+ off-blk (len b-blk)))
+              (off-files (fx+ off-disp (len b-disp)))
+              (ref-pic (bc/make-sysbundleref "org.alienos.alien-pic" h-pic off-pic (len b-pic)))
+              (ref-blk (bc/make-sysbundleref "org.alienos.blk-drv" h-blk off-blk (len b-blk)))
+              (ref-disp (bc/make-sysbundleref "org.alienos.display" h-disp off-disp (len b-disp)))
+              (ref-files (bc/make-sysbundleref "org.alienos.files" h-files off-files (len b-files))))
+         (res/Ok (cons (list ref-pic ref-blk ref-disp ref-files) (cat b-pic b-blk b-disp b-files))))))))
+
+;; Assemble bundles (sorted ascending by app_id) for Wave-3 (5 services) or negative-probe (6 services with alien-ai).
+(def- build-w3-bundles ((blk-elf str) (files-elf str) (disp-elf str) (pic-elf str) (nic-elf str)
+                        (ai-elf str) (pub-kid str) (pol bc/InitPolicy) (start-off i64))
+    -> (res/Result (pair (list bc/SysBundleRef) str) str)
+  (let* ((has-ai (not (equal ai-elf "")))
+         (r-ai (if has-ai
+                 (build-sysbundle "org.alienos.alien-ai" "alien-ai" ai-elf 31 nil pub-kid pol)
+                 (res/Ok (cons "" ""))))
+         (r-nic (build-sysbundle "org.alienos.nic-drv" "nic_drv" nic-elf 15 nil pub-kid pol)))
+    (cond
+      ((res/err-p r-ai) (res/Err (res/err-err r-ai)))
+      ((res/err-p r-nic) (res/Err (res/err-err r-nic)))
+      (t
+       (let* ((b-ai (cdr (res/ok-val r-ai))) (h-ai (car (res/ok-val r-ai)))
+              (b-nic (cdr (res/ok-val r-nic))) (h-nic (car (res/ok-val r-nic)))
+              (off-w2 (if has-ai (fx+ start-off (len b-ai)) start-off))
+              (r-w2 (build-w2-bundles blk-elf files-elf disp-elf pic-elf pub-kid pol off-w2)))
+         (if (res/err-p r-w2)
+           (res/Err (res/err-err r-w2))
+           (let* ((refs-w2 (car (res/ok-val r-w2)))
+                  (raw-w2 (cdr (res/ok-val r-w2)))
+                  (off-nic (fx+ off-w2 (len raw-w2)))
+                  (ref-nic (bc/make-sysbundleref "org.alienos.nic-drv" h-nic off-nic (len b-nic)))
+                  (refs1 (append refs-w2 (list ref-nic)))
+                  (raw1 (cat raw-w2 b-nic)))
+             (if (not has-ai)
+               (res/Ok (cons refs1 raw1))
+               (let ((ref-ai (bc/make-sysbundleref "org.alienos.alien-ai" h-ai start-off (len b-ai))))
+                 (res/Ok (cons (cons ref-ai refs1) (cat b-ai raw1))))))))))))
+
+;; Find a SysBundleRef by app_id in refs, returning its offset + len - 1 byte index, or -1 if absent.
+(def- find-bundle-last-byte ((refs (list bc/SysBundleRef)) (app-id str)) -> i64
+  (cond
+    ((null refs) -1)
+    ((equal (bc/sysbundleref-app-id (car refs)) app-id)
+     (fx+ (bc/sysbundleref-offset (car refs)) (fx- (bc/sysbundleref-len (car refs)) 1)))
+    (t (find-bundle-last-byte (cdr refs) app-id))))
+
+;; Build ReleaseManifest applying any AOSU1-level variant mutations before signing.
+(def- build-variant-aosu1 ((d CapDigests) (k-elf str) (i-elf str) (refs (list bc/SysBundleRef))
+                           (aosi1-kind str) (svn i64) (variant str)) -> bc/ReleaseManifest
+  (let* ((tier (if (equal variant "bad_tier") 5 (cap-tier)))
+         (dcls (if (equal variant "bad_dev_class") (fx+ (cap-device-class) 1) (cap-device-class)))
+         (ep (if (equal variant "bad_trust_epoch") 2 (cap-trust-epoch)))
+         (k-cid0 (sha256 k-elf))
+         (k-cid (if (equal variant "bad_kernel_cid") (flip-bit k-cid0 0) k-cid0))
+         (i-cid0 (bblob/bpk-blob-cid i-elf 4096))
+         (i-cid (if (equal variant "bad_init_cid") (flip-bit i-cid0 0) i-cid0))
+         (i-sz (if (equal variant "bad_overflow") (cap-slot-a-len) (len i-elf)))
+         (d-aosp1 (if (equal variant "bad_policy_digest") (flip-bit (capdigests-aosp1 d) 0) (capdigests-aosp1 d)))
+         (d-aosi1 (cond
+                    ((equal aosi1-kind "neg") (capdigests-aosi1-neg d))
+                    ((equal aosi1-kind "full") (capdigests-aosi1-full d))
+                    ((equal aosi1-kind "w2") (capdigests-aosi1-w2 d))
+                    ((equal aosi1-kind "w1_mc") (capdigests-aosi1-mc d))
+                    (t (capdigests-aosi1-w1 d))))
+         (d-aosn1 (if (equal aosi1-kind "neg") (capdigests-aosn1-neg d) (capdigests-aosn1 d)))
+         (tpkg (if (equal variant "bad_nonrot") (sha256 "CAPSTONE-BAD-NONROT") (bc/bpk-zero32)))
+         (nrec (if (equal variant "bad_nonrot") (sha256 "CAPSTONE-BAD-NEXTREC") (bc/bpk-zero32)))
+         (label (cond
+                  ((equal aosi1-kind "neg") "capstone-neg")
+                  ((equal aosi1-kind "full") "capstone-w3")
+                  ((equal aosi1-kind "w2") "capstone-w2")
+                  (t "capstone-w1"))))
+    (bc/make-releasemanifest 1 tier ep dcls 1 svn 1 1 4096 3 60000 1 k-cid (len k-elf) i-cid i-sz
+                             d-aosp1 (capdigests-aosbs1 d) d-aosn1 d-aosi1
+                             (capdigests-aosd1 d) (capdigests-aosh1 d) tpkg nrec refs label)))
+
+;; Closed list of supported --variant values for NEG-1 / NEG-2 / NEG-3 / NEG-6C disk packing.
+(def- valid-variant-p ((v str)) -> bool
+  (not (null (member v
+                     '("normal" "multi_caller" "mixed_role" "neg6c_cls2" "bad_aosc_newer_bad"
+                       "bad_sig_flip" "bad_sig_noncanon_s" "bad_sig_small_order"
+                       "bad_sig_below_thr" "bad_frame_cnt0" "bad_frame_cnt17"
+                       "bad_frame_len" "bad_frame_unsorted" "bad_unsigned_oob" "bad_tier"
+                       "bad_dev_class" "bad_trust_epoch" "bad_nonrot" "bad_overflow"
+                       "bad_kernel_cid" "bad_init_cid" "bad_policy_digest" "bad_bundle_merkle"
+                       "bad_bundle_alienpic" "bad_elf_entry")))))
+
+;; Positive variants whose packed Slot A must round-trip through bpk-slot-split, bpk-aosu1-decode, and bpk-sig-count-doc.
+(def- positive-variant-p ((v str)) -> bool
+  (or (equal v "normal") (equal v "multi_caller") (equal v "mixed_role") (equal v "neg6c_cls2")))
+
+;; Verify a packed positive Slot A round-trips through AOSSLOT1 split, AOSU1 decode, and SIG-HYBRID-1 verify.
+(def- verify-packed-positive-slot ((anc CapAnchors) (slot-bytes str)) -> (res/Result bool str)
+  (let ((r-sf (bc/bpk-slot-split slot-bytes (cap-slot-a-len))))
+    (if (res/err-p r-sf)
+      (res/Err (cat "positive slot bpk-slot-split failed: " (res/err-err r-sf)))
+      (let* ((sf (res/ok-val r-sf))
+             (r-u1 (bc/bpk-aosu1-decode (bc/slotframe-aosu1-wire sf) t))
+             (r-sc (bs/bpk-sig-count-doc (capanchors-sig-keys anc) (bs/BPK-KIND-RELEASE)
+                                         (bc/slotframe-aosu1-wire sf) (bc/slotframe-sigblock sf))))
+        (cond
+          ((res/err-p r-u1) (res/Err (cat "positive slot bpk-aosu1-decode failed: " (res/err-err r-u1))))
+          ((res/err-p r-sc) (res/Err (cat "positive slot bpk-sig-count-doc failed: " (res/err-err r-sc))))
+          ((fx< (res/ok-val r-sc) (cap-thr-release))
+           (res/Err (cat "positive slot sig count below threshold: " (str (res/ok-val r-sc)))))
+          (t (res/Ok t)))))))
+
+;; Pack an exact 8 MiB capstone_disk.img for Wave-1, Wave-2, Wave-3, or negative-probe ELF payloads, SVN, and variant.
+(def- pack-capstone-disk ((d CapDigests) (anc CapAnchors) (k-elf str) (i-elf str) (blk-elf str)
+                          (files-elf str) (probe-elf str) (disp-elf str) (pic-elf str)
+                          (nic-elf str) (ai-elf str) (svn i64) (variant str)) -> (res/Result str str)
+  (let* ((w2 (and (not (equal disp-elf "")) (not (equal pic-elf ""))))
+         (has-nic (not (equal nic-elf "")))
+         (has-ai (not (equal ai-elf "")))
+         (multi (equal variant "multi_caller"))
+         (aosi1-kind (cond (has-ai "neg") (has-nic "full") (w2 "w2") (multi "w1_mc") (t "w1"))))
+    (cond
+      ((not (valid-variant-p variant)) (res/Err (cat "unknown --variant: " variant)))
+      ((and has-nic (not w2)) (res/Err "--nic requires --display and --alienpic"))
+      ((and has-ai (not has-nic)) (res/Err "--alienai requires --nic, --display, and --alienpic"))
+      ((and (equal variant "bad_bundle_alienpic") (not w2))
+       (res/Err "bad_bundle_alienpic requires Wave-2 --display and --alienpic"))
+      ((and w2 (or multi (not (equal probe-elf ""))))
+       (res/Err "--probe / multi_caller cannot be combined with Wave-2/Wave-3 ELFs"))
+      ((and (equal variant "bad_elf_entry") (fx< (len files-elf) 32))
+       (res/Err "bad_elf_entry requires files ELF >= 32 bytes"))
+      (t
+       (let* ((pol (cap-aosi1-policy aosi1-kind))
+              (files-eff (if (equal variant "bad_elf_entry")
+                           (splice-bytes files-elf 24 (bc/bpk-u64 4096))
+                           files-elf))
+              (start-off (fx+ (len k-elf) (len i-elf)))
+              (r-b (cond
+                     (has-nic
+                      (build-w3-bundles blk-elf files-eff disp-elf pic-elf nic-elf ai-elf
+                                        (hybridanchor-key-id (capanchors-rel anc)) pol start-off))
+                     (w2
+                      (build-w2-bundles blk-elf files-eff disp-elf pic-elf
+                                        (hybridanchor-key-id (capanchors-rel anc)) pol start-off))
+                     (t
+                      (build-w1-bundles blk-elf files-eff probe-elf multi
+                                        (hybridanchor-key-id (capanchors-rel anc)) pol start-off)))))
+         (if (res/err-p r-b)
+           (res/Err (res/err-err r-b))
+           (let* ((refs (car (res/ok-val r-b)))
+                  (bundles-raw (cdr (res/ok-val r-b)))
+                  (m (build-variant-aosu1 d k-elf i-elf refs aosi1-kind svn variant))
+                  (aosu1-wire (bc/bpk-aosu1-encode m))
+                  (r-sb (build-variant-sigblock anc aosu1-wire variant))
+                  (r-r0 (build-region0-aosc (sha256 aosu1-wire) svn variant))
+                  (r-r3 (build-region3-fs (equal variant "neg6c_cls2"))))
+             (cond
+               ((res/err-p r-sb) (res/Err (res/err-err r-sb)))
+               ((res/err-p r-r0) (res/Err (res/err-err r-r0)))
+               ((res/err-p r-r3) (res/Err (res/err-err r-r3)))
+               (t
+                (let* ((region0 (cat k-elf i-elf bundles-raw))
+                       (flip-idx (cond
+                                   ((equal variant "bad_bundle_merkle")
+                                    (find-bundle-last-byte refs "org.alienos.files"))
+                                   ((equal variant "bad_bundle_alienpic")
+                                    (find-bundle-last-byte refs "org.alienos.alien-pic"))
+                                   (t -1)))
+                       (region (if (fx>= flip-idx 0) (flip-bit region0 flip-idx) region0))
+                       (slot0 (bc/bpk-slot-encode aosu1-wire (res/ok-val r-sb) "" region))
+                       (slot1 (if (equal variant "bad_unsigned_oob")
+                                (splice-bytes slot0 8 (bc/bpk-u32 (cap-slot-a-len)))
+                                slot0))
+                       (r-slota (pad-zero-to slot1 (cap-slot-a-len))))
+                  (if (res/err-p r-slota)
+                    (res/Err (cat "Slot A overflow: " (res/err-err r-slota)))
+                    (let ((r-v (if (positive-variant-p variant)
+                                 (verify-packed-positive-slot anc (res/ok-val r-slota))
+                                 (res/Ok t))))
+                      (if (res/err-p r-v)
+                        (res/Err (res/err-err r-v))
+                        (let ((img (cat (res/ok-val r-r0) (res/ok-val r-slota)
+                                        (repeat-byte 0 (cap-slot-a-len)) (res/ok-val r-r3))))
+                          (if (fx= (len img) (cap-disk-bytes))
+                            (res/Ok img)
+                            (res/Err (cat "disk image length mismatch: " (str (len img)))))))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 6. C Header Emitter (--emit-policy-header)
+;; ---------------------------------------------------------------------------
+
+;; Role kind for a Capstone service domain: 1 = TCB_SERVICE, 2 = APP, 3 = HW_DRIVER.
+(def- svc-role-kind ((dom-id i64)) -> i64
+  (cond
+    ((or (fx= dom-id 40) (fx= dom-id 46)) 3)
+    ((or (fx= dom-id 3) (fx= dom-id 14)) 1)
+    (t 2)))
+
+;; True when `dom-id` holds the compositor role (`holder == 0`) in validated AOSD1 UiDomRow table.
+(def- aosd1-compositor-p ((rows (list uprof/UiDomRow)) (dom-id i64)) -> bool
+  (cond
+    ((null rows) nil)
+    ((and (fx= (uprof/uidomrow-dom-id (car rows)) dom-id)
+          (fx= (uprof/uidomrow-holder (car rows)) 0))
+     t)
+    (t (aosd1-compositor-p (cdr rows) dom-id))))
+
+;; Kernel capability bitmask expression derived from AOSH1 (blk/nic) and AOSD1 (compositor GPU/INP).
+(def- svc-cap-mask-expr ((dom-id i64)) -> str
+  (cond
+    ((fx= dom-id 40) "(1u << 2) | (1u << 4) | (1u << 6)")
+    ((fx= dom-id 46) "(1u << 3) | (1u << 5)")
+    ((aosd1-compositor-p (cap-aosd1-rows) dom-id) "(1u << 0) | (1u << 11) | (1u << 12)")
+    (t "(1u << 0)")))
+
+;; Format up to 4 dependency domain IDs as a C initializer `{ d0u, d1u, d2u, d3u }`.
+(def- format-deps-c ((reqs (list i64))) -> str
+  (let* ((d0 (if (null reqs) 0 (car reqs)))
+         (r1 (if (null reqs) nil (cdr reqs)))
+         (d1 (if (null r1) 0 (car r1)))
+         (r2 (if (null r1) nil (cdr r1)))
+         (d2 (if (null r2) 0 (car r2)))
+         (r3 (if (null r2) nil (cdr r2)))
+         (d3 (if (null r3) 0 (car r3))))
+    (cat "{ " (str d0) "u, " (str d1) "u, " (str d2) "u, " (str d3) "u }")))
+
+;; Find a ServiceSpec by dom_id in a list of services.
+(def- find-svc-by-id ((svcs (list bc/ServiceSpec)) (dom-id i64)) -> (res/Result bc/ServiceSpec str)
+  (cond
+    ((null svcs) (res/Err (cat "missing ServiceSpec for dom_id " (str dom-id))))
+    ((fx= (bc/servicespec-dom-id (car svcs)) dom-id) (res/Ok (car svcs)))
+    (t (find-svc-by-id (cdr svcs) dom-id))))
+
+;; Canonical ordered list of all Capstone ServiceSpec rows (neg = full + alien-ai, plus probe_caller from w1_mc).
+(def- cap-all-svc-specs () -> (list bc/ServiceSpec)
+  (let* ((neg-svcs (bc/initpolicy-services (cap-aosi1-policy "neg")))
+         (mc-svcs (bc/initpolicy-services (cap-aosi1-policy "w1_mc")))
+         (r-probe (find-svc-by-id mc-svcs 9))
+         (all (if (res/ok-p r-probe) (append neg-svcs (list (res/ok-val r-probe))) neg-svcs)))
+    (collect-ordered-svcs '(40 46 3 14 6 13 9) all nil)))
+
+;; Collect services in exact topological boot order from all-svcs.
+(def- collect-ordered-svcs ((ids (list i64)) (all (list bc/ServiceSpec)) (acc (list bc/ServiceSpec)))
+    -> (list bc/ServiceSpec)
+  (if (null ids)
+    (reverse acc)
+    (let ((r (find-svc-by-id all (car ids))))
+      (if (res/ok-p r)
+        (collect-ordered-svcs (cdr ids) all (cons (res/ok-val r) acc))
+        (collect-ordered-svcs (cdr ids) all acc)))))
+
+;; Render CAP_SVC_TABLE rows directly from ServiceSpec structs and cap-domain-untrusted.
+(def- render-svc-table-rows ((svcs (list bc/ServiceSpec)) (trust (map i64 bool)) (acc str)) -> str
+  (if (null svcs) acc
+    (let* ((sv (car svcs))
+           (did (bc/servicespec-dom-id sv))
+           (reqs (bc/servicespec-requires sv))
+           (untr (if (get-or trust did nil) 1 0))
+           (row (cat "  { " (str did) "u, " (str (svc-role-kind did)) "u, " (str untr) "u, "
+                     (str (bc/servicespec-crit sv)) "u, " (str (len reqs)) "u, "
+                     (svc-cap-mask-expr did) ", " (format-deps-c reqs) ", \""
+                     (bc/servicespec-app-id sv) "\" },\n")))
+      (render-svc-table-rows (cdr svcs) trust (cat acc row)))))
+
+;; Render CAP_DOMAIN_UNTRUSTED entries directly from cap-domain-untrusted sorted by dom_id.
+(def- render-trust-rows ((ids (list i64)) (trust (map i64 bool)) (acc str)) -> str
+  (if (null ids) acc
+    (let* ((did (car ids))
+           (untr (if (get trust did) 1 0))
+           (tok (cat "{ " (str did) "u, " (str untr) "u }"))
+           (next (if (equal acc "") tok (cat acc ", " tok))))
+      (render-trust-rows (cdr ids) trust next))))
+
+;; True when `dom-id` is listed in a NetPolicy's NetDomainSpec rows.
+(def- net-dom-present-p ((doms (list nprof/NetDomainSpec)) (dom-id i64)) -> bool
+  (cond
+    ((null doms) nil)
+    ((fx= (nprof/netdomainspec-dom-id (car doms)) dom-id) t)
+    (t (net-dom-present-p (cdr doms) dom-id))))
+
+;; Count NetGrantSpec rows in `gs` belonging to `dom-id`.
+(def- net-grant-count ((gs (list nprof/NetGrantSpec)) (dom-id i64) (acc i64)) -> i64
+  (cond
+    ((null gs) acc)
+    ((fx= (nprof/netgrantspec-dom-id (car gs)) dom-id) (net-grant-count (cdr gs) dom-id (fx+ acc 1)))
+    (t (net-grant-count (cdr gs) dom-id acc))))
+
+;; True when `dom-id` holds a VirtIO-Net driver grant (dev_class=14, non-DMA) in the AOSH1 HalProfile.
+(def- hal-nic-drv-p ((gs (list dprof/DevGrantSpec)) (dom-id i64)) -> bool
+  (cond
+    ((null gs) nil)
+    ((and (fx= (dprof/devgrantspec-dom-id (car gs)) dom-id)
+          (fx= (dprof/devgrantspec-dev-class (car gs)) 14)
+          (not (fx= (dprof/devgrantspec-cap-kind (car gs)) 3)))
+     t)
+    (t (hal-nic-drv-p (cdr gs) dom-id))))
+
+;; Render C5 policy-join summary rows directly from validated AOSN1, AOSH1, and AOSD1 specs.
+(def- render-c5-summary-rows ((ids (list i64)) (p-net nprof/NetPolicy) (p-net-neg nprof/NetPolicy)
+                              (p-hal dprof/HalProfile) (ui-rows (list uprof/UiDomRow)) (acc str)) -> str
+  (if (null ids)
+    acc
+    (let* ((did (car ids))
+           (is-comp (aosd1-compositor-p ui-rows did))
+           (has-gpu (if is-comp 1 0))
+           (has-inp (if is-comp 1 0))
+           (is-nic (hal-nic-drv-p (dprof/halprofile-grants p-hal) did))
+           (nb-pri (if (or is-nic (net-dom-present-p (nprof/netpolicy-domains p-net) did)) 1 0))
+           (nb-neg (if (or is-nic (net-dom-present-p (nprof/netpolicy-domains p-net-neg) did)) 1 0))
+           (ng-cnt (net-grant-count (nprof/netpolicy-grants p-net-neg) did 0))
+           (row (cat "  { " (str did) "u, " (str has-gpu) "u, " (str has-inp) "u, "
+                     (str nb-pri) "u, " (str nb-neg) "u, " (str ng-cnt) "u },\n")))
+      (render-c5-summary-rows (cdr ids) p-net p-net-neg p-hal ui-rows (cat acc row)))))
+
+;; Render capstone_policy_tables.h with pinned keys, digests, peer MAC, and AOSI1 descriptor table.
+(def- render-policy-header ((d CapDigests) (anc CapAnchors)) -> str
+  (let* ((rel (capanchors-rel anc))
+         (plat (capanchors-plat anc))
+         (trust (cap-domain-untrusted t t))
+         (trust-ids (fwire/os-fs-sort-i64 (map-keys trust)))
+         (svcs (cap-all-svc-specs))
+         (p-net (cap-aosn1-policy (capdigests-aosp1 d) nil))
+         (p-net-neg (cap-aosn1-policy (capdigests-aosp1 d) t))
+         (p-hal (cap-aosh1-profile (list (dprof/make-platconstspec 16 1))))
+         (ui-rows (cap-aosd1-rows)))
+    (cat
+      "/* Auto-generated by tools/os_capstone_pack.aln -- DO NOT EDIT BY HAND. */\n"
+      "/* TEST ANCHOR: NOT FOR PRODUCTION */\n"
+      "#ifndef CAPSTONE_POLICY_TABLES_H\n"
+      "#define CAPSTONE_POLICY_TABLES_H\n\n"
+      "#include <stdint.h>\n\n"
+      "#define CAP_TEST_ANCHOR 1\n"
+      "#define CAP_TRUST_EPOCH " (str (cap-trust-epoch)) "u\n"
+      "#define CAP_DEVICE_CLASS 0x43415031u\n"
+      "#define CAP_TIER " (str (cap-tier)) "u\n"
+      "#define CAP_THR_RELEASE " (str (cap-thr-release)) "u\n\n"
+      (c-u8-array "CAP_AOST1_ED_PK" (hybridanchor-ed-pk rel))
+      (c-u8-array "CAP_AOST1_KEY_ID" (hybridanchor-key-id rel))
+      (c-u8-array "CAP_AOST1_WRONG_ED_PK" (hybridanchor-ed-pk plat))
+      (c-u8-array "CAP_AOST1_WRONG_KEY_ID" (hybridanchor-key-id plat))
+      (c-u8-array "CAP_AOST1_SHA256" (sha256 (capanchors-aost1-wire anc)))
+      (c-u8-array "CAP_DIGEST_AOSP1" (capdigests-aosp1 d))
+      (c-u8-array "CAP_DIGEST_AOSBS1" (capdigests-aosbs1 d))
+      (c-u8-array "CAP_DIGEST_AOSN1" (capdigests-aosn1 d))
+      (c-u8-array "CAP_DIGEST_AOSN1_NEG" (capdigests-aosn1-neg d))
+      (c-u8-array "CAP_DIGEST_AOSI1" (capdigests-aosi1-full d))
+      (c-u8-array "CAP_DIGEST_AOSI1_W1" (capdigests-aosi1-w1 d))
+      (c-u8-array "CAP_DIGEST_AOSI1_MC" (capdigests-aosi1-mc d))
+      (c-u8-array "CAP_DIGEST_AOSI1_W2" (capdigests-aosi1-w2 d))
+      (c-u8-array "CAP_DIGEST_AOSI1_NEG" (capdigests-aosi1-neg d))
+      (c-u8-array "CAP_DIGEST_AOSD1" (capdigests-aosd1 d))
+      (c-u8-array "CAP_DIGEST_AOSH1" (capdigests-aosh1 d))
+      "static const uint8_t CAP_PEER_MAC[6] = { 0x02, 0x41, 0x4f, 0x53, 0x00, 0x01 };\n\n"
+      "/* Role kinds: 1 = TCB_SERVICE, 2 = APP, 3 = HW_DRIVER */\n"
+      "struct cap_svc_desc {\n"
+      "  uint32_t dom_id;\n"
+      "  uint8_t role_kind;\n"
+      "  uint8_t untrusted;\n"
+      "  uint8_t crit;\n"
+      "  uint8_t dep_count;\n"
+      "  uint32_t cap_mask;\n"
+      "  uint32_t deps[4];\n"
+      "  const char *app_id;\n"
+      "};\n\n"
+      "static const struct cap_svc_desc CAP_SVC_TABLE[] = {\n"
+      (render-svc-table-rows svcs trust "")
+      "};\n"
+      "#define CAP_SVC_TABLE_LEN " (str (len svcs)) "u\n\n"
+      "struct cap_dom_trust {\n"
+      "  uint32_t dom_id;\n"
+      "  uint8_t untrusted;\n"
+      "};\n\n"
+      "static const struct cap_dom_trust CAP_DOMAIN_UNTRUSTED[] = {\n  "
+      (render-trust-rows trust-ids trust "")
+      "\n};\n"
+      "#define CAP_DOMAIN_UNTRUSTED_LEN " (str (len trust-ids)) "u\n\n"
+      "struct cap_c5_policy_row {\n"
+      "  uint32_t dom_id;\n"
+      "  uint8_t has_gpu;\n"
+      "  uint8_t has_inp;\n"
+      "  uint8_t has_netbroker_primary;\n"
+      "  uint8_t has_netbroker_neg;\n"
+      "  uint8_t net_grant_count;\n"
+      "};\n\n"
+      "static const struct cap_c5_policy_row CAP_POLICY_C5_SUMMARY[] = {\n"
+      (render-c5-summary-rows '(3 6 14 40 46 13) p-net p-net-neg p-hal ui-rows "")
+      "};\n"
+      "#define CAP_POLICY_C5_SUMMARY_LEN 6u\n\n"
+      "#endif\n")))
+
+;; Verify generated policy header agrees with cap-aosi1-policy and cap-domain-untrusted.
+(def- verify-policy-header ((hdr str)) -> (res/Result bool str)
+  (let* ((svcs (cap-all-svc-specs))
+         (trust (cap-domain-untrusted t t))
+         (trust-ids (fwire/os-fs-sort-i64 (map-keys trust))))
+    (cond
+      ((fx< (string-find hdr "TEST ANCHOR: NOT FOR PRODUCTION" 0) 0)
+       (res/Err "policy header missing TEST ANCHOR warning"))
+      ((fx< (string-find hdr "#define CAP_TEST_ANCHOR 1" 0) 0)
+       (res/Err "policy header missing CAP_TEST_ANCHOR"))
+      ((fx< (string-find hdr "CAP_DIGEST_AOSI1_W2" 0) 0)
+       (res/Err "policy header missing CAP_DIGEST_AOSI1_W2"))
+      ((fx< (string-find hdr "CAP_DIGEST_AOSI1_NEG" 0) 0)
+       (res/Err "policy header missing CAP_DIGEST_AOSI1_NEG"))
+      ((fx< (string-find hdr (cat "#define CAP_SVC_TABLE_LEN " (str (len svcs)) "u") 0) 0)
+       (res/Err "policy header CAP_SVC_TABLE_LEN mismatch"))
+      ((fx< (string-find hdr (cat "#define CAP_DOMAIN_UNTRUSTED_LEN " (str (len trust-ids)) "u") 0) 0)
+       (res/Err "policy header CAP_DOMAIN_UNTRUSTED_LEN mismatch"))
+      ((fx< (string-find hdr (render-svc-table-rows svcs trust "") 0) 0)
+       (res/Err "policy header CAP_SVC_TABLE rows mismatch"))
+      ((fx< (string-find hdr (render-trust-rows trust-ids trust "") 0) 0)
+       (res/Err "policy header CAP_DOMAIN_UNTRUSTED rows mismatch"))
+      (t (res/Ok t)))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Self-Test Runner & CLI Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Verify Wave-3 5-service, negative-probe 6-service, and NEG-6C cls=2 disk packing round-trips.
+(def- test-w3-pack-roundtrips ((d CapDigests) (anc CapAnchors) (elf str)) -> (res/Result bool str)
+  (let* ((r-w3 (pack-capstone-disk d anc elf elf elf elf "" elf elf elf "" 2 "normal"))
+         (r-neg (pack-capstone-disk d anc elf elf elf elf "" elf elf elf elf 2 "normal"))
+         (r-cls2 (pack-capstone-disk d anc elf elf elf elf "" elf elf elf "" 2 "neg6c_cls2")))
+    (cond
+      ((res/err-p r-w3) (res/Err (cat "self-test Wave-3 5-svc pack failed: " (res/err-err r-w3))))
+      ((res/err-p r-neg) (res/Err (cat "self-test Wave-3 neg-probe 6-svc pack failed: " (res/err-err r-neg))))
+      ((res/err-p r-cls2) (res/Err (cat "self-test neg6c_cls2 pack failed: " (res/err-err r-cls2))))
+      (t
+       (let* ((img-c2 (res/ok-val r-cls2))
+              (r-fs2 (verify-region3-bytes (sub img-c2 (cap-fs-off) (cap-disk-bytes)))))
+         (if (res/err-p r-fs2)
+           (res/Err (cat "self-test neg6c_cls2 Region-3 FS failed: " (res/err-err r-fs2)))
+           (let ((joined (string-join (res/ok-val r-fs2) "\n")))
+             (if (and (fx>= (string-find joined "label=sunset.ppm" 0) 0)
+                      (fx>= (string-find joined "label=secret.ppm" 0) 0)
+                      (fx>= (string-find joined "cls=2 sinks=15" 0) 0))
+               (res/Ok t)
+               (res/Err "self-test neg6c_cls2 missing sunset.ppm or secret.ppm (cls=2 sinks=15)")))))))))
+
+;; Run all packer self-tests (policies, AOSH1 pos+neg, SIG-HYBRID-1 + NEG-1(e), Wave 1-3 disk round-trips, Region-3 FS).
+(def- run-self-test () -> (res/Result bool str)
+  (let ((r-err (verify-error-table)))
+    (if (res/err-p r-err)
+      r-err
+      (let ((r-pol (validate-all-policies)))
+        (if (res/err-p r-pol)
+          (res/Err (res/err-err r-pol))
+          (let* ((d (res/ok-val r-pol))
+                 (r-anc (build-cap-anchors (capdigests-aosbs1 d))))
+            (if (res/err-p r-anc)
+              (res/Err (res/err-err r-anc))
+              (let* ((anc (res/ok-val r-anc))
+                     (elf (dummy-elf64))
+                     (r-disk (pack-capstone-disk d anc elf elf elf elf elf "" "" "" "" 2 "normal")))
+                (if (res/err-p r-disk)
+                  (res/Err (res/err-err r-disk))
+                  (let* ((img (res/ok-val r-disk))
+                         (r-aosc (bctl/bpk-aosc-decode (sub img 0 128)))
+                         (slot-slice (sub img (cap-slot-a-off) (fx+ (cap-slot-a-off) (cap-slot-a-len))))
+                         (r-sf (bc/bpk-slot-split slot-slice (cap-slot-a-len)))
+                         (r-fs (verify-region3-bytes (sub img (cap-fs-off) (cap-disk-bytes)))))
+                    (cond
+                      ((res/err-p r-aosc) (res/Err (cat "self-test AOSC decode failed: " (res/err-err r-aosc))))
+                      ((res/err-p r-sf) (res/Err (cat "self-test AOSSLOT1 split failed: " (res/err-err r-sf))))
+                      ((res/err-p r-fs) (res/Err (cat "self-test Region-3 FS verify failed: " (res/err-err r-fs))))
+                      (t
+                       (let* ((sf (res/ok-val r-sf))
+                              (r-u1 (bc/bpk-aosu1-decode (bc/slotframe-aosu1-wire sf) t))
+                              (r-hyb (test-hybrid-sig-offline anc (bc/slotframe-aosu1-wire sf)))
+                              (r-hdr (render-policy-header d anc))
+                              (r-vhdr (verify-policy-header r-hdr))
+                              (r-bad-aosc (pack-capstone-disk d anc elf elf elf elf elf "" "" "" "" 2 "bad_aosc_newer_bad"))
+                              (r-bad-s (pack-capstone-disk d anc elf elf elf elf elf "" "" "" "" 2 "bad_sig_noncanon_s"))
+                              (r-bad-so (pack-capstone-disk d anc elf elf elf elf elf "" "" "" "" 2 "bad_sig_small_order"))
+                              (r-bad-elf (pack-capstone-disk d anc elf elf elf "short" elf "" "" "" "" 2 "bad_elf_entry"))
+                              (r-w2 (pack-capstone-disk d anc elf elf elf elf "" elf elf "" "" 2 "normal"))
+                              (r-w2-bad (pack-capstone-disk d anc elf elf elf elf "" elf elf "" "" 2 "bad_bundle_alienpic"))
+                              (r-w1-badpic (pack-capstone-disk d anc elf elf elf elf "" "" "" "" "" 2 "bad_bundle_alienpic"))
+                              (r-w3 (test-w3-pack-roundtrips d anc elf)))
+                         (cond
+                           ((res/err-p r-u1) (res/Err (cat "self-test AOSU1 decode failed: " (res/err-err r-u1))))
+                           ((res/err-p r-hyb) (res/Err (res/err-err r-hyb)))
+                           ((res/err-p r-vhdr) (res/Err (res/err-err r-vhdr)))
+                           ((res/err-p r-bad-aosc) (res/Err (cat "self-test bad_aosc_newer_bad failed: " (res/err-err r-bad-aosc))))
+                           ((res/err-p r-bad-s) (res/Err (cat "self-test bad_sig_noncanon_s failed: " (res/err-err r-bad-s))))
+                           ((res/err-p r-bad-so) (res/Err (cat "self-test bad_sig_small_order failed: " (res/err-err r-bad-so))))
+                           ((res/ok-p r-bad-elf) (res/Err "self-test bad_elf_entry unexpectedly accepted < 32B ELF"))
+                           ((res/err-p r-w2) (res/Err (cat "self-test Wave-2 pack failed: " (res/err-err r-w2))))
+                           ((res/err-p r-w2-bad) (res/Err (cat "self-test bad_bundle_alienpic failed: " (res/err-err r-w2-bad))))
+                           ((res/ok-p r-w1-badpic) (res/Err "self-test bad_bundle_alienpic accepted without Wave-2 ELFs"))
+                           ((res/err-p r-w3) r-w3)
+                           (t (res/Ok t))))))))))))))))
+
+;; Check that s is a non-empty ASCII decimal integer string.
+(def- digits-only-p ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx= n 0) nil)
+    ((fx>= i n) t)
+    ((or (fx< (byte s i) 48) (fx> (byte s i) 57)) nil)
+    (t (digits-only-p s (fx+ i 1) n))))
+
+;; Parse and validate --svn as a strict integer in 1..4294967295.
+(def- parse-strict-svn ((s str)) -> (res/Result i64 str)
+  (if (or (not (digits-only-p s 0 (len s))) (fx> (len s) 10))
+    (res/Err (cat "invalid --svn (expected integer 1..4294967295): " s))
+    (let ((v (string-to-number s)))
+      (if (or (fx< v 1) (fx> v 4294967295))
+        (res/Err (cat "--svn out of range 1..4294967295: " s))
+        (res/Ok v)))))
+
+;; Verify all paths in xs exist on disk before reading.
+(def- check-files-exist ((xs (list str))) -> (res/Result bool str) !fs-ro
+  (cond
+    ((null xs) (res/Ok t))
+    ((null (sys-stat (car xs))) (res/Err (cat "input file not found: " (car xs))))
+    (t (check-files-exist (cdr xs)))))
+
+;; Return value following flag in argv, or default if absent.
+(def- flag-val ((args (list str)) (flag str) (dflt str)) -> str
+  (cond
+    ((null args) dflt)
+    ((and (equal (car args) flag) (not (null (cdr args)))) (car (cdr args)))
+    (t (flag-val (cdr args) flag dflt))))
+
+;; Print every line in xs to stdout.
+(def- print-lines ((xs (list str))) -> bool (!io)
+  (if (null xs) t (progn (print (car xs)) (print-lines (cdr xs)))))
+
+;; Handle --emit-policy-header OUT.h.
+(def- cmd-emit-header ((out-path str)) -> i64 (!io !fs)
+  (let ((r-pol (validate-all-policies)))
+    (if (res/err-p r-pol)
+      (progn (print-err (cat "[FAIL] " (res/err-err r-pol))) 1)
+      (let* ((d (res/ok-val r-pol))
+             (r-anc (build-cap-anchors (capdigests-aosbs1 d))))
+        (if (res/err-p r-anc)
+          (progn (print-err (cat "[FAIL] " (res/err-err r-anc))) 1)
+          (progn
+            (write-file out-path (render-policy-header d (res/ok-val r-anc)))
+            (print (cat "[PASS] emitted " out-path))
+            0))))))
+
+;; Handle --pack-disk OUT.img ...
+(def- cmd-pack-disk ((args (list str))) -> i64 (!io !fs !fs-ro)
+  (let* ((out-path (flag-val args "--pack-disk" ""))
+         (k-path (flag-val args "--kernel" ""))
+         (i-path (flag-val args "--init" ""))
+         (b-path (flag-val args "--blk" ""))
+         (f-path (flag-val args "--files" ""))
+         (p-path (flag-val args "--probe" ""))
+         (d-path (flag-val args "--display" ""))
+         (ap-path (flag-val args "--alienpic" ""))
+         (n-path (flag-val args "--nic" ""))
+         (ai-path (flag-val args "--alienai" ""))
+         (has-d (not (equal d-path "")))
+         (has-ap (not (equal ap-path "")))
+         (has-p (not (equal p-path "")))
+         (has-n (not (equal n-path "")))
+         (has-ai (not (equal ai-path "")))
+         (svn-s (flag-val args "--svn" "2"))
+         (r-svn (parse-strict-svn svn-s))
+         (variant (flag-val args "--variant" "normal"))
+         (in0 (list k-path i-path b-path f-path))
+         (in1 (if has-p (append in0 (list p-path)) in0))
+         (in2 (if (and has-d has-ap) (append in1 (list d-path ap-path)) in1))
+         (in3 (if has-n (append in2 (list n-path)) in2))
+         (in-files (if has-ai (append in3 (list ai-path)) in3)))
+    (cond
+      ((or (equal out-path "") (equal k-path "") (equal i-path "") (equal b-path "") (equal f-path ""))
+       (progn (print-err "[FAIL] --pack-disk requires OUT.img --kernel --init --blk --files") 1))
+      ((not (eq has-d has-ap))
+       (progn (print-err "[FAIL] --display and --alienpic must be passed together") 1))
+      ((and has-n (not (and has-d has-ap)))
+       (progn (print-err "[FAIL] --nic requires --display and --alienpic") 1))
+      ((and has-ai (not has-n))
+       (progn (print-err "[FAIL] --alienai requires --nic, --display, and --alienpic") 1))
+      ((and has-p (or has-d has-ap has-n has-ai))
+       (progn (print-err "[FAIL] --probe cannot be combined with --display/--alienpic/--nic/--alienai") 1))
+      ((and (equal variant "multi_caller") (not has-p))
+       (progn (print-err "[FAIL] --variant multi_caller requires --probe PROBE.elf") 1))
+      ((res/err-p r-svn)
+       (progn (print-err (cat "[FAIL] " (res/err-err r-svn))) 1))
+      ((res/err-p (check-files-exist in-files))
+       (progn (print-err (cat "[FAIL] " (res/err-err (check-files-exist in-files)))) 1))
+      (t
+       (let ((r-pol (validate-all-policies))
+             (svn (res/ok-val r-svn)))
+         (if (res/err-p r-pol)
+           (progn (print-err (cat "[FAIL] " (res/err-err r-pol))) 1)
+           (let* ((d (res/ok-val r-pol))
+                  (r-anc (build-cap-anchors (capdigests-aosbs1 d))))
+             (if (res/err-p r-anc)
+               (progn (print-err (cat "[FAIL] " (res/err-err r-anc))) 1)
+               (let* ((k-elf (read-file k-path))
+                      (i-elf (read-file i-path))
+                      (b-elf (read-file b-path))
+                      (f-elf (read-file f-path))
+                      (p-elf (if has-p (read-file p-path) ""))
+                      (d-elf (if has-d (read-file d-path) ""))
+                      (ap-elf (if has-ap (read-file ap-path) ""))
+                      (n-elf (if has-n (read-file n-path) ""))
+                      (ai-elf (if has-ai (read-file ai-path) "")))
+                 (cond
+                   ((and has-d (fx= (len d-elf) 0))
+                    (progn (print-err "[FAIL] --display ELF file is empty (0 bytes)") 1))
+                   ((and has-ap (fx= (len ap-elf) 0))
+                    (progn (print-err "[FAIL] --alienpic ELF file is empty (0 bytes)") 1))
+                   ((and has-n (fx= (len n-elf) 0))
+                    (progn (print-err "[FAIL] --nic ELF file is empty (0 bytes)") 1))
+                   ((and has-ai (fx= (len ai-elf) 0))
+                    (progn (print-err "[FAIL] --alienai ELF file is empty (0 bytes)") 1))
+                   (t
+                    (let ((r-img (pack-capstone-disk d (res/ok-val r-anc) k-elf i-elf b-elf f-elf
+                                                     p-elf d-elf ap-elf n-elf ai-elf svn variant)))
+                      (if (res/err-p r-img)
+                        (progn (print-err (cat "[FAIL] " (res/err-err r-img))) 1)
+                        (progn
+                          (write-file out-path (res/ok-val r-img))
+                          (print (cat "[PASS] packed " out-path " (" (str (len (res/ok-val r-img)))
+                                      " B, variant=" variant ", svn=" (str svn) ")"))
+                          0))))))))))))))
+
+;; Handle --verify-fs-region DISK.img.
+(def- cmd-verify-fs ((disk-path str)) -> i64 (!io !fs-ro)
+  (if (or (equal disk-path "") (null (sys-stat disk-path)))
+    (progn (print-err (cat "[FAIL] disk image not found: " disk-path)) 1)
+    (let ((img (read-file disk-path)))
+      (if (fx< (len img) (cap-disk-bytes))
+        (progn (print-err (cat "[FAIL] disk image truncated: " (str (len img)) " bytes")) 1)
+        (let ((r (verify-region3-bytes (sub img (cap-fs-off) (cap-disk-bytes)))))
+          (if (res/err-p r)
+            (progn (print-err (cat "[FAIL] " (res/err-err r))) 1)
+            (progn
+              (print "[PASS] Region 3 AlienFS volume verified:")
+              (print-lines (res/ok-val r))
+              0)))))))
+
+;; CLI entrypoint supporting --self-test, --emit-policy-header, --pack-disk, and --verify-fs-region.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((not (null (member "--self-test" args)))
+       (let ((r (run-self-test)))
+         (if (res/ok-p r)
+           (progn (print "[PASS] os_capstone_pack self-test") 0)
+           (progn (print-err (cat "[FAIL] os_capstone_pack self-test: " (res/err-err r))) 1))))
+      ((not (null (member "--emit-policy-header" args)))
+       (cmd-emit-header (flag-val args "--emit-policy-header" "")))
+      ((not (null (member "--pack-disk" args)))
+       (cmd-pack-disk args))
+      ((not (null (member "--verify-fs-region" args)))
+       (cmd-verify-fs (flag-val args "--verify-fs-region" "")))
+      (t
+       (progn
+         (print-err "Usage: os_capstone_pack.aln [--self-test | --emit-policy-header OUT.h | --pack-disk OUT.img ... | --verify-fs-region DISK.img]")
+         1)))))

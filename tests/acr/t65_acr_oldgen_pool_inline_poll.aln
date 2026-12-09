@@ -2,11 +2,16 @@
 ;;; End-to-end ACR regression for Wave 10A:
 ;;;   1. Byte-capped power-of-2 old-gen slab pool (64K / 128K / 256K / 512K) churn & actor reap recycling
 ;;;   2. Large old-gen direct allocations (rt_w2s_alloc_old_large) inside recycled slabs (zero-init + remset GC)
-;;;   3. Oversized (> 512 KiB) old-gen direct mmap/munmap fallback
+;;;   3. Oversized (> 2 MiB) old-gen direct mmap/munmap fallback
 ;;;   4. MREMAP_DONTUNMAP / MREMAP_FIXED split-VMA safety (linear !i64-vec send never corrupts pooled slabs)
 ;;;   5. Idle pool trim and post-trim re-warm
 ;;;   6. Inline 2-instruction preemption fast path fairness (tight CPU loops yield fairly at W=1 and W=4)
 ;;;   7. Cold-reclaimed TC restore + re-park detach and linear-send split-VMA detach/re-attach (M2 regression)
+;;;   8. Pooled 1M / 2M buckets: long-lived actors whose 256 KiB to 1 MiB live sets need 768 KiB to 2 MiB to-spaces
+;;;      recycle the same untrimmed slabs across many major GCs with intact data, zero-filled reuse, no fresh mapping
+;;;      in steady state (minor faults) and bounded resident growth
+;;;   9. Deferred idle trim wake under 1 MiB < ALIEN_ACR_OLD_POOL_CAP < 4 MiB (3 MiB cap trims pooled 1 MiB slabs to
+;;;      the 1 MiB floor during a single unbounded 600 ms idle wait with no intermediate wake)
 
 ;; Fail immediately with a phase-specific diagnostic message.
 (def- fail ((msg str)) -> i64
@@ -124,9 +129,9 @@
   (spawn-large-old-loop (self) 24 0)
   (collect-sum 24 0))
 
-;; Phase 3: verify oversized (> 512 KiB) old-gen heaps bypass the pool cleanly via direct mmap/munmap.
+;; Phase 3: verify oversized (> 2 MiB) old-gen heaps bypass the pool cleanly via direct mmap/munmap.
 (def- phase3-oversized () -> i64 !actors
-  (let ((s (run-slab-wave 8 300 170 4096)))
+  (let ((s (run-slab-wave 8 300 640 4096)))
     (if (fx> s 0) s (fail "phase3 oversized sum <= 0"))))
 
 ;; Fill a unique !i64-vec with deterministic values i * 3 + seed.
@@ -182,10 +187,10 @@
          (s2 (run-slab-wave 16 600 24 4096)))
     (fx+ s1 s2)))
 
-;; Phase 5: churn > 6 MiB of 512K slabs, pause for idle trim, then re-warm and verify integrity.
+;; Phase 5: churn > 6 MiB of 512K slabs, pause past the 250 ms idle-trim hysteresis, then re-warm and verify integrity.
 (def- phase5-idle-trim () -> i64 !actors
   (let ((s1 (run-slab-wave 16 700 96 4096)))
-    (recv-match ((:after 60) 0))
+    (recv-match ((:after 320) 0))
     (let ((s2 (run-slab-wave 16 700 96 4096)))
       (if (fx= s1 s2) s1 (fail "phase5 post-trim mismatch")))))
 
@@ -516,13 +521,262 @@
       (fail (cat "phase7 cold-detach rc=" (str (nth 0 r3)) " out=" (nth 1 r3) " err=" (nth 2 r3))))
     19))
 
-;; Run all seven Wave 10A phases (or a Phase 7 child mode) and print the canonical PASS line.
+;; ---------------------------------------------------------------------------
+;; Phase 8: pooled 1 MiB / 2 MiB buckets
+;; ---------------------------------------------------------------------------
+
+;; One Phase 8 round: build a fresh count x 4 KiB live set, churn, and return its checksum. Kept out of the round
+;; loop's frame so the set is garbage once the round returns and the next round's major GCs copy only one set.
+(def- big-slab-round ((s i64) (count i64)) -> i64
+  (let* ((live (build-live count 4096 s nil))
+         (_g (churn-garbage 300 s)))
+    (verify-live live (fx+ s (fx- count 1)) 4096 0)))
+
+;; One Phase 8 round set: r rounds, each dropping the last live set, so promotion keeps driving major GCs whose
+;; to-spaces are pooled 1 MiB and 2 MiB slabs; returns the summed checksum.
+(def- big-slab-rounds ((seed i64) (count i64) (r i64) (acc i64)) -> i64
+  (if (fx<= r 0)
+    acc
+    (big-slab-rounds seed count (fx- r 1) (fx+ acc (big-slab-round (fx+ seed (fx* r 7)) count)))))
+
+;; Long-lived Phase 8 worker: on each 'go it runs r rounds and replies with their checksum; on 'zero it allocates a
+;; 160 KiB vector straight into its (recycled) old generation, which must read back zero-filled, and exits.
+(def- big-slab-worker ((parent pid) (seed i64) (count i64) (r i64)) -> i64 !actors
+  (recv-match
+    ('go
+     (send parent (big-slab-rounds seed count r 0))
+     (big-slab-worker parent seed count r))
+    ('zero
+     (let ((v (vec-make 20000 nil)))
+       (if (and (null (at v 0)) (null (at v 9999)) (null (at v 19999)))
+         (send parent 1)
+         (fail "phase8 stale non-nil slot in a recycled 1 MiB / 2 MiB old generation"))
+       0))
+    ((:after 30000) (fail "phase8 worker timeout"))))
+
+;; Spawn k Phase 8 workers with live sets of 24 + 8 * (i mod 5) chunks (96 KiB to 224 KiB): their grown 256 KiB
+;; nurseries promote into 1 MiB and 2 MiB to-spaces.
+(def- spawn-big-slab-loop ((me pid) (k i64) (i i64) (r i64) (acc (list pid))) -> (list pid) !actors
+  (if (fx>= i k)
+    acc
+    (spawn-big-slab-loop me k (fx+ i 1) r
+      (cons (spawn big-slab-worker (list me (fx+ 1000 (fx* i 131)) (fx+ 24 (fx* 8 (fxmod i 5))) r)) acc))))
+
+;; Index of the start of the k-th space-separated token of s at or after i (len s when there is none).
+(def- tok-at ((s str) (i i64) (k i64)) -> i64
+  (cond
+    ((fx>= i (len s)) i)
+    ((fx= (byte s i) 32) (tok-at s (fx+ i 1) k))
+    ((fx= k 0) i)
+    (t (tok-at s (tok-end s i) (fx- k 1)))))
+
+;; Index just past the token of s that starts at i.
+(def- tok-end ((s str) (i i64)) -> i64
+  (if (or (fx>= i (len s)) (fx= (byte s i) 32)) i (tok-end s (fx+ i 1))))
+
+;; Minor page faults of this process so far: field 10 of /proc/self/stat (the 8th token after the comm's ") ").
+(def- minflt () -> i64 !fs-ro
+  (let* ((st (read-file "/proc/self/stat"))
+         (p (string-find st ") " 0)))
+    (if (fx< p 0) -1 (first-int st (tok-at st (fx+ p 2) 7) (len st) 0 nil))))
+
+;; True when this executable is an x86-64 ELF (e_machine 62) and the host does not back every anonymous mapping
+;; with transparent huge pages, so a fresh old-gen mapping costs one minor fault per 4 KiB page it touches.
+(def- page-faults-countable-p () -> bool !fs-ro
+  (let ((img (read-file "/proc/self/exe"))
+        (thp "/sys/kernel/mm/transparent_hugepage/enabled"))
+    (and (fx> (len img) 20) (fx= (byte img 18) 62) (fx= (byte img 19) 0)
+         (or (null (sys-stat thp)) (fx< (string-find (read-file thp) "[always]" 0) 0)))))
+
+;; Send 'go to every Phase 8 worker and return (checksum minor-faults) once all have replied.
+(def- big-slab-wave ((ws (list pid))) -> (list i64) (!fs-ro !actors)
+  (let ((f0 (minflt)))
+    (send-all ws 'go)
+    (let ((sum (collect-sum (len ws) 0)))
+      (list sum (fx- (minflt) f0)))))
+
+;; Short-lived Phase 8 burst worker: three rounds on a 48-chunk (192 KiB) live set, whose to-spaces are 2 MiB slabs,
+;; then a 160 KiB vector straight into its recycled old generation that must read back zero-filled; replies and exits.
+(def- big-burst-worker ((parent pid) (seed i64)) -> i64 !actors
+  (let* ((chk (big-slab-rounds seed 48 3 0))
+         (v (vec-make 20000 nil)))
+    (if (and (null (at v 0)) (null (at v 9999)) (null (at v 19999)))
+      (send parent chk)
+      (fail "phase8 stale non-nil slot in a recycled (possibly cold) 2 MiB old generation"))
+    0))
+
+;; Spawn k burst workers and return their summed checksum: k 2 MiB slabs pooled at once overflow the warm pool budget
+;; (32 MiB up to 4 workers), so the next burst also recycles slabs whose pages were dropped (rt_acr_old_zero).
+(def- big-burst ((k i64)) -> i64 !actors
+  (let ((me (self)))
+    (spawn-n-burst me k 0)
+    (collect-sum k 0)))
+
+;; Spawn burst workers i..k-1 with seeds 3000 + 17 i.
+(def- spawn-n-burst ((me pid) (k i64) (i i64)) -> i64 !actors
+  (if (fx>= i k)
+    0
+    (progn
+      (spawn big-burst-worker (list me (fx+ 3000 (fx* i 17))))
+      (spawn-n-burst me k (fx+ i 1)))))
+
+;; Phase 8: eight long-lived workers (keep-alive shaped) run identical waves that recycle pooled 1 MiB / 2 MiB slabs
+;; with matching checksums. The steady-state wave takes under half the minor faults of the first (which also grows
+;; the nurseries): its to-spaces come back warm from the pool instead of as fresh mappings (checked with the pool on,
+;; on x86-64 without always-on THP). After the 250 ms idle trim another wave settles within 16 MiB of the VmRSS the
+;; first two left (no ratchet), recycled old generations read back zero-filled, and two bursts of 24 short-lived
+;; actors overflow the warm budget and recycle the cold slabs with matching checksums.
+(def- phase8-big-buckets () -> i64 (!io !fs-ro !actors)
+  (let* ((ws (spawn-big-slab-loop (self) 8 0 12 nil))
+         (a (big-slab-wave ws))
+         (b (big-slab-wave ws))
+         (_i1 (recv-match ((:after 320) 0)))
+         (ra (read-status-kb "VmRSS:"))
+         (c (big-slab-wave ws))
+         (_i2 (recv-match ((:after 320) 0)))
+         (rc (read-status-kb "VmRSS:"))
+         (cap-env (env-of "ALIEN_ACR_OLD_POOL_CAP"))
+         (small-cap (and (fx> (len cap-env) 0)
+                         (let ((v (first-int cap-env 0 (len cap-env) 0 nil)))
+                           (and (fx>= v 0) (fx< v 16777216))))))
+    (send-all ws 'zero)
+    (collect-sum 8 0)
+    (print (cat "phase8 faults=" (str (nth 1 a)) "/" (str (nth 1 b)) "/" (str (nth 1 c))
+                " VmRSS_kB=" (str ra) "/" (str rc)))
+    (if (not (and (fx= (nth 0 a) (nth 0 b)) (fx= (nth 0 a) (nth 0 c))))
+      (fail "phase8 checksum mismatch across recycled 1 MiB / 2 MiB waves"))
+    (if (and (fx>= ra 0) (fx> rc (fx+ ra 16384)))
+      (fail (cat "phase8 VmRSS ratchet: " (str ra) " KiB after two waves, " (str rc) " KiB after a third")))
+    (if (and (not small-cap) (page-faults-countable-p) (fx> (nth 1 a) 0) (fx>= (fx* 2 (nth 1 b)) (nth 1 a)))
+      (fail (cat "phase8 pooled slabs not reused: minor faults " (str (nth 1 a)) " then " (str (nth 1 b)))))
+    (if (not (fx= (big-burst 24) (big-burst 24))) (fail "phase8 checksum mismatch across cold 2 MiB bursts"))
+    (nth 0 a)))
+
+;; ---------------------------------------------------------------------------
+;; Phase 9: Deferred idle trim wake under 1 MiB < ALIEN_ACR_OLD_POOL_CAP < 4 MiB
+;; ---------------------------------------------------------------------------
+
+;; Parse a hexadecimal integer in s[i..end), returning -1 on any non-hex byte.
+(def- parse-hex ((s str) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx>= i end)
+    acc
+    (let* ((c (byte s i))
+           (d (cond
+                ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                (t -1))))
+      (if (fx< d 0) -1 (parse-hex s (fx+ i 1) end (fx+ (fx* acc 16) d))))))
+
+;; True when every byte in s[i..end) is an ASCII space.
+(def- all-spaces-p ((s str) (i i64) (end i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((fx= (byte s i) 32) (all-spaces-p s (fx+ i 1) end))
+    (t nil)))
+
+;; Return mapped byte span of one /proc/self/maps line s[ls..le) if it is an anonymous rw-p VMA, else 0.
+(def- anon-rwp-line-bytes ((s str) (ls i64) (le i64)) -> i64
+  (let* ((dash (string-find s "-" ls))
+         (sp1 (if (and (fx> dash ls) (fx< dash le)) (string-find s " " (fx+ dash 1)) -1)))
+    (if (or (fx< sp1 0) (fx>= sp1 le) (not (string-eq-at s (fx+ sp1 1) "rw-p ")))
+      0
+      (let* ((sp2 (string-find s " " (fx+ sp1 6)))
+             (tail (if (and (fx> sp2 (fx+ sp1 5)) (fx< sp2 le) (string-eq-at s (fx+ sp2 1) "00:00 0"))
+                     (fx+ sp2 8)
+                     -1)))
+        (if (or (fx< tail 0) (fx> tail le)
+                (and (fx< tail le) (not (and (fx= (byte s tail) 32) (all-spaces-p s tail le)))))
+          0
+          (let ((a (parse-hex s ls dash 0))
+                (b (parse-hex s (fx+ dash 1) sp1 0)))
+            (if (and (fx>= a 0) (fx> b a)) (fx- b a) 0)))))))
+
+;; Sum mapped byte spans of all anonymous rw-p VMAs in /proc/self/maps text s starting at offset i.
+(def- anon-rwp-scan ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((nl (string-find s "\n" i))
+           (le (if (fx< nl 0) n nl))
+           (next (if (fx< nl 0) n (fx+ nl 1))))
+      (anon-rwp-scan s next n (fx+ acc (anon-rwp-line-bytes s i le))))))
+
+;; Total anonymous rw-p virtual address bytes currently mapped in /proc/self/maps.
+(def- anon-rwp-bytes () -> i64 !fs-ro
+  (let ((s (read-file "/proc/self/maps")))
+    (anon-rwp-scan s 0 (len s) 0)))
+
+;; Worker holding one 1 MiB pooled old-gen slab until released by 'go.
+(def- trim-cap3m-worker ((parent pid)) -> i64 !actors
+  (let ((v (vec-make 20000 nil)))
+    (send parent (list 'ready (len v)))
+    (recv-match
+      ('go (if (null (at v 0)) 0 1))
+      ((:after 15000) (fail "idle-trim-cap3m worker timeout")))))
+
+;; Spawn and monitor k workers that each hold a 1 MiB old-gen slab simultaneously.
+(def- spawn-trim-cap3m ((me pid) (k i64) (acc (list pid))) -> (list pid) !actors
+  (if (fx<= k 0)
+    acc
+    (let* ((p (spawn trim-cap3m-worker (list me)))
+           (_m (monitor p)))
+      (spawn-trim-cap3m me (fx- k 1) (cons p acc)))))
+
+;; Await k ('ready 20000) notices from trim-cap3m workers.
+(def- await-ready-cap3m ((n i64)) -> i64 !actors
+  (if (fx<= n 0)
+    0
+    (recv-match
+      ((list 'ready sz) :when (fx= (int sz) 20000) (await-ready-cap3m (fx- n 1)))
+      ((:after 15000) (fail "idle-trim-cap3m ready timeout")))))
+
+;; Await k normal monitor (down _ 'normal) notices so all workers are reaped and slabs pooled.
+(def- await-down-cap3m ((n i64)) -> i64 !actors
+  (if (fx<= n 0)
+    0
+    (recv-match
+      ((list 'down _who reason) :when (eq reason 'normal) (await-down-cap3m (fx- n 1)))
+      ((:after 15000) (fail "idle-trim-cap3m down timeout")))))
+
+;; Child mode --idle-trim-cap3m (ALIEN_ACR_WORKERS=1 ALIEN_ACR_OLD_POOL_CAP=3145728):
+;; fill the 3 MiB pool with 1 MiB slabs (1 MiB in worker magazine + 2 MiB in global bucket 4), wait once
+;; for 600 ms with no intermediate wake, and assert anonymous rw-p VA drops by at least 1.75 MiB as
+;; rt_acr_old_trim_due wakes the idle worker to trim down to the 1 MiB keep floor.
+(def- run-idle-trim-cap3m-mode () -> i64 (!io !fs-ro !actors)
+  (let* ((ws (spawn-trim-cap3m (self) 4 nil))
+         (_r (await-ready-cap3m 4)))
+    (send-all ws 'go)
+    (await-down-cap3m 4)
+    ;; Warm up /proc/self/maps parsing before sampling va0 so main's own read adds no new mapping.
+    (let* ((_warm (anon-rwp-bytes))
+           (va0 (anon-rwp-bytes))
+           (_idle (recv-match ((:after 600) 0)))
+           (va1 (anon-rwp-bytes))
+           (drop (fx- va0 va1)))
+      (if (fx< drop 1835008)
+        (fail (cat "idle-trim-cap3m failed to trim pooled 1 MiB slabs during 600 ms idle: va0="
+                   (str va0) " va1=" (str va1) " drop=" (str drop)))
+        (progn
+          (print (cat "PASS t65_acr_oldgen_pool_inline_poll idle-trim-cap3m va0="
+                      (str va0) " va1=" (str va1) " drop=" (str drop)))
+          0)))))
+
+;; Phase 9: re-exec self under W=1 and ALIEN_ACR_OLD_POOL_CAP=3145728 to verify deferred idle trim wakes.
+(def- phase9-idle-trim-cap3m () -> i64 (!io !fs-ro !exec)
+  (let ((r (reexec-self (list "ALIEN_ACR_WORKERS=1" "ALIEN_ACR_OLD_POOL_CAP=3145728")
+             "--idle-trim-cap3m" "60")))
+    (if (not (and (fx= (nth 0 r) 0) (fx>= (string-find (nth 1 r) "idle-trim-cap3m" 0) 0)))
+      (fail (cat "phase9 idle-trim-cap3m rc=" (str (nth 0 r)) " out=" (nth 1 r) " err=" (nth 2 r))))
+    29))
+
+;; Run all nine phases (or a Phase 7 / Phase 9 child mode) and print the canonical PASS line.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !actors)
   (let ((args (cli-args)))
     (cond
       ((and (pairp args) (equal (car args) "--split-detach")) (run-split-detach-mode))
       ((and (pairp args) (equal (car args) "--split-reattach")) (run-split-reattach-mode))
       ((and (pairp args) (equal (car args) "--cold-detach")) (run-cold-detach-mode))
+      ((and (pairp args) (equal (car args) "--idle-trim-cap3m")) (run-idle-trim-cap3m-mode))
       (t
        (let* ((p1 (phase1-slab-buckets))
               (p2 (phase2-large-old-alloc))
@@ -530,8 +784,11 @@
               (p4 (phase4-split-vma))
               (p5 (phase5-idle-trim))
               (p6 (phase6-inline-poll-fairness))
-              (p7 (phase7-m2-detach-regress)))
+              (p7 (phase7-m2-detach-regress))
+              (p8 (phase8-big-buckets))
+              (p9 (phase9-idle-trim-cap3m)))
          (print (cat "PASS t65_acr_oldgen_pool_inline_poll p1=" (str p1)
                      " p2=" (str p2) " p3=" (str p3) " p4=" (str p4)
-                     " p5=" (str p5) " p6=" (str p6) " p7=" (str p7)))
+                     " p5=" (str p5) " p6=" (str p6) " p7=" (str p7)
+                     " p8=" (str p8) " p9=" (str p9)))
          0)))))

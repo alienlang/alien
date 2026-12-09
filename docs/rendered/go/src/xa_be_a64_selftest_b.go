@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 43 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 55 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -83,6 +83,7 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -1006,7 +1007,7 @@ func xaBeA64R6CodegenSelftestBranchSensitiveConstTag() any {
 		[]any{alSym("lbl"), "r6_tco"},
 		[]any{alSym("stp-pre"), 29, 30, 31, -2},
 		[]any{alSym("mov-rr"), 29, 31},
-		[]any{alSym("bl"), "rt_str_range_to_sym"},
+		[]any{alSym("bl"), "rt_b_cons"},
 		[]any{alSym("str-x"), 31, 28, 224},
 		[]any{alSym("ldur-x"), 19, 29, -16},
 		[]any{alSym("mov-rr"), 31, 29},
@@ -1030,7 +1031,8 @@ func xaBeA64R6CodegenSelftestBranchSensitiveConstTag() any {
 	}
 }
 
-// Runs bindings `tco-esc-ir` through `tco-esc-out` of `xa-be-a64-r6-codegen-selftest` in order and returns `tco-esc-out`.
+// Runs `tco-esc-ir` (an escaping `x29`) and `tco-raise-ir` (a runtime callee that can raise, whose backtrace needs the
+// caller's frame) through the sibling TCO for `xa-be-a64-r6-codegen-selftest`, returning both outputs appended.
 // local
 func xaBeA64R6CodegenSelftestTcoEscOut(frTco any) any {
 	tcoEscIr := []any{
@@ -1038,13 +1040,24 @@ func xaBeA64R6CodegenSelftestTcoEscOut(frTco any) any {
 		[]any{alSym("stp-pre"), 29, 30, 31, -2},
 		[]any{alSym("mov-rr"), 29, 31},
 		[]any{alSym("add-i"), 0, 29, 16},
-		[]any{alSym("bl"), "rt_str_range_to_sym"},
+		[]any{alSym("bl"), "rt_b_cons"},
+		[]any{alSym("mov-rr"), 31, 29},
+		[]any{alSym("ldp-post"), 29, 30, 31, 2},
+		[]any{alSym("ret")},
+	}
+	tcoRaiseIr := []any{
+		[]any{alSym("lbl"), "r6_tco_raise"},
+		[]any{alSym("stp-pre"), 29, 30, 31, -2},
+		[]any{alSym("mov-rr"), 29, 31},
+		[]any{alSym("bl"), "rt_b_vec_ref"},
+		[]any{alSym("str-x"), 31, 28, 224},
+		[]any{alSym("ldur-x"), 19, 29, -16},
 		[]any{alSym("mov-rr"), 31, 29},
 		[]any{alSym("ldp-post"), 29, 30, 31, 2},
 		[]any{alSym("ret")},
 	}
 	tcoEscOut := xaBeA64PeepSiblingTco(tcoEscIr, frTco, nil, nil)
-	return tcoEscOut
+	return xaAppendFast(tcoEscOut, xaBeA64PeepSiblingTco(tcoRaiseIr, frTco, nil, nil))
 }
 
 // Check segment of `xa-be-a64-r6-codegen-selftest`: Cold-call shrink-wrap (positive frameless hot path + negative cold-setup cs-write guard)
@@ -1204,12 +1217,22 @@ func xaBeA64R6CodegenSelftestColdCallShrinkWrap(ktOut any, tagOut any, rngOut an
 		(xaBeA64IrCountOpLoop(mvBwdOut, alSym("str-x"), 0) == 1) &&
 		(xaBeA64IrCountOpLoop(mvKeepOut, alSym("str-x"), 0) == 1))
 	okTco := alAnd(
-		xaBeA64IrHasExactOpP(tcoOut, []any{alSym("b"), "rt_str_range_to_sym"}),
+		xaBeA64IrHasExactOpP(tcoOut, []any{alSym("b"), "rt_b_cons"}),
 		func() any {
 			return alAnd(
 				(!(alTruthy(xaBeA64IrHasOpP(tcoOut, alSym("bl"))))),
 				func() any {
-					return xaBeA64IrHasExactOpP(tcoEscOut, []any{alSym("bl"), "rt_str_range_to_sym"})
+					return alAnd(
+						xaBeA64IrHasExactOpP(tcoEscOut, []any{alSym("bl"), "rt_b_cons"}),
+						func() any {
+							return alAnd(
+								xaBeA64IrHasExactOpP(tcoEscOut, []any{alSym("bl"), "rt_b_vec_ref"}),
+								func() any {
+									return (!(alTruthy(xaBeA64IrHasExactOpP(tcoEscOut, []any{alSym("b"), "rt_b_vec_ref"}))))
+								},
+							)
+						},
+					)
 				},
 			)
 		},
@@ -4327,6 +4350,219 @@ func xaBeA64MmioSelftest() any {
 		return true
 	} else {
 		panic("a64 selftest: MMIO volatile load/store and hardware I/O fence regression")
+	}
+}
+
+// AIR-L fixture of one function `nm` whose cold block holds the call instruction text `call` (defining `r`), with
+// `x` and `y` live across it; `blk-attr` is the cold block's attribute text (`cold`, or `handler` for the negative).
+func xaBeA64W13aFnSrc(nm any, call any, blkAttr any) any {
+	return alCat("(func ", alCat(nm, alCat(" ((x val) (y val) (n i64)) -> (val) (attrs (effects read write alloc move hp trap div)) ", alCat("(block entry ((x val) (y val) (n i64)) (= (c b1) (l.eq n (i 0))) (br c slow fast)) ", alCat("(block slow () (attrs ", alCat(blkAttr, alCat(") ", alCat(call, alCat(" (jump j r)) ", alCat("(block fast () (jump j y)) ", "(block j ((p val)) (= (lp i64) (l.val.bits p)) (= (s i64) (l.add lp n)) (= (q val) (l.fix.word s)) (ret x)))"))))))))))
+}
+
+// Parsed AIR-L function of xa-be-a64-w13a-fn-src.
+func xaBeA64W13aFn(nm any, call any, blkAttr any) any {
+	return alTail(xaAirParseFunc(alHead(xaStdParseLisp(xaBeA64W13aFnSrc(nm, call, blkAttr)))))
+}
+
+// MIR flags of the first instruction named `op` across the MIR blocks `blks` from block `i`, or -1.
+func xaBeA64W13aOpFlags(blks any, i any, op any) any {
+	if (i >= alLen(blks)) {
+		return -1
+	} else {
+		r := xaBeA64W13aOpFlagsInsts(alVecRef(alVecRef(blks, i), 4), 0, op)
+		if (r >= 0) {
+			return r
+		} else {
+			return xaBeA64W13aOpFlags(blks, alWrap((i + 1)), op)
+		}
+	}
+}
+
+// MIR flags of the first instruction named `op` in minsts from `j`, or -1.
+func xaBeA64W13aOpFlagsInsts(ms any, j any, op any) any {
+	if (j >= alLen(ms)) {
+		return -1
+	} else if alEqual(alVecRef(alVecRef(ms, j), 0), op) {
+		return alVecRef(alVecRef(ms, j), 4)
+	} else {
+		return xaBeA64W13aOpFlagsInsts(ms, alWrap((j + 1)), op)
+	}
+}
+
+// MIR flags of the call `op` of fixture function `f` built with NHR callee map `nhr-m`.
+func xaBeA64W13aCallFlags(f any, op any, nhrM any) any {
+	mir := xaBeA64BuildMirWithScanNhr(f, xaAirRaTargetA64(), map[any]any{}, nhrM)
+	return xaBeA64W13aOpFlags(alVecRef(nth(0, mir), 3), 0, op)
+}
+
+// True when the call `op` of `f` is (`want-p`) or is not a MIR cold safepoint (flag 256).
+func xaBeA64W13aCspIsP(f any, op any, nhrM any, wantP any) any {
+	fl := xaBeA64W13aCallFlags(f, op, nhrM)
+	return alAnd(
+		(fl >= 0),
+		func() any {
+			return func() any { if alTruthy(wantP) { return ((fl & 259) == 259) }; return ((fl & 256) == 0) }()
+		},
+	)
+}
+
+// MIR conversion checks: a safepoint `call.rt` / `call` in a cold block becomes a cold safepoint; a `nogc` runtime
+// call, a `call.clo`, an NHR-demoted call, a hot-block call and any call of a function with a handler block stay
+// ordinary. Returns nil or the first failing label.
+func xaBeA64W13aMirChecks() any {
+	rt := xaBeA64W13aFn("f_rt", "(= (r val) (call.rt (sym rt_add2) x y))", "cold")
+	ng := xaBeA64W13aFn("f_ng", "(= (r val) (call.rt (sym rt_b_ge) x y))", "cold")
+	cl := xaBeA64W13aFn("f_cl", "(= (r val) (call.clo y x))", "cold")
+	us := xaBeA64W13aFn("f_us", "(= (r val) (call (sym g) x y))", "cold")
+	hd := xaBeA64W13aFn("f_hd", "(= (r val) (call.rt (sym rt_add2) x y))", "handler")
+	ht := xaBeA64W13aFn("f_ht", "(= (r val) (call.rt (sym rt_add2) x y))", "loop-header")
+	if (!(alTruthy(xaBeA64W13aCspIsP(rt, "call.rt", nil, true)))) {
+		return "cold call.rt is not a cold safepoint"
+	} else if (!(alTruthy(xaBeA64W13aCspIsP(us, "call", nil, true)))) {
+		return "cold call is not a cold safepoint"
+	} else if (!(alTruthy(xaBeA64W13aCspIsP(ng, "call.rt", nil, nil)))) {
+		return "nogc call.rt became a cold safepoint"
+	} else if (!(alTruthy(xaBeA64W13aCspIsP(cl, "call.clo", nil, nil)))) {
+		return "call.clo became a cold safepoint"
+	} else if (!(alTruthy(xaBeA64W13aCspIsP(us, "call", alPut(map[any]any{}, "g", true), nil)))) {
+		return "NHR-demoted call became a cold safepoint"
+	} else if alTruthy(xaBeA64ColdCspOkP(hd)) {
+		return "handler function admitted cold safepoints"
+	} else if (!(alTruthy(xaBeA64W13aCspIsP(ht, "call.rt", nil, nil)))) {
+		return "hot-block call became a cold safepoint"
+	} else if (!(alTruthy(xaAirRaTgtColdCallsP(xaAirRaTargetA64())) &&
+		alTruthy(xaAirRaTgtColdCallsP(xaAirRaTargetX64())) &&
+		(!alTruthy(xaAirRaTgtColdCallsP(xaAirRaTargetX64Nhr()))))) {
+		return "loop-exit cold-call target predicate"
+	} else {
+		return nil
+	}
+}
+
+// Instruction list of the compiled fixture function `f` (checked; `fast-p` selects the O(N) allocator), or nil on a
+// compile error.
+func xaBeA64W13aCompile(f any, fastP any) any {
+	r := xaBeA64CompileFnWithTgt(
+		f,
+		map[any]any{},
+		map[any]any{},
+		xaCmodNew(),
+		fastP,
+		true,
+		xaAirRaTargetA64(),
+	)
+	if alTruthy(xaAirErrP(r)) {
+		return nil
+	} else {
+		return nth(0, alTail(r))
+	}
+}
+
+// Emission and evidence checks on the compiled `f_rt` fixture: the cold block saves every value live across the call,
+// reloads it after the result capture and scrubs its GC slot, and the `csp-v1` evidence records the frame, every call
+// and the site. Returns nil or the first failing label.
+func xaBeA64W13aEmitChecks() any {
+	fRt := xaBeA64W13aFn("f_rt", "(= (r val) (call.rt (sym rt_add2) x y))", "cold")
+	ir := xaBeA64W13aCompile(fRt, nil)
+	irFast := xaBeA64W13aCompile(fRt, true)
+	v := func() any { if (ir == nil) { return []any{} }; return xaAirListToVec(ir) }()
+	ev := func() any { if (ir == nil) { return "" }; return xaBeA64CspEvText(v) }()
+	pr := xaStdParseLisp(ev)
+	if (ir == nil) {
+		return "f_rt fixture failed to compile"
+	} else if (irFast == nil) {
+		return "f_rt fixture failed to compile (and pass the post-RA check) with the O(N) allocator"
+	} else if (stringFind(ev, "(site ", 0) < 0) {
+		return alCat("no site record in the evidence: ", ev)
+	} else if (stringFind(ev, "(call \"rt_add2\") 1)", 0) < 0) {
+		return alCat("rt_add2 call record missing: ", ev)
+	} else if (!(pairp(pr) && (xaListLen(alHead(pr)) >= 7))) {
+		return alCat("evidence does not parse: ", ev)
+	} else if (stringFind(xaBeA64MirDumpEv(nil, ir), " (ev 1 (csp-v1 ", 0) < 0) {
+		return "dump evidence element shape"
+	} else if (!(alEqual(xaBeA64MirDumpRoot(), "xa-air-a64-mir-dump-v2"))) {
+		return "dump root is not -v2"
+	} else if (stringFind(
+		xaBeA64MirDumpHead("a64-alien-s", nil, nil),
+		"(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil",
+		0,
+	) < 0) {
+		return "Typed Alien-S dump head"
+	} else if alTruthy(xaBeA64CspModeOkP(xaCmodNew(), true, nil)) {
+		return "fast-RA / sandbox compile admitted cold safepoints"
+	} else if alTruthy(xaBeA64CspModeOkP(
+		xaCmodNew(),
+		nil,
+		xaSbPut("__acr_b_self", []any{"rt_acr_self", "rt_acr_clo_self", 0}, map[any]any{}),
+	)) {
+		return "ACR compile admitted cold safepoints"
+	} else if (!(alTruthy(xaBeA64CspModeOkP(xaCmodNew(), nil, nil)))) {
+		return "stock compile refused cold safepoints"
+	} else {
+		return nil
+	}
+}
+
+// Evidence fixture: a counted frame (N = 3), a saved x1 around `bl rt_add2` with reload and scrub, and a noreturn trap.
+func xaBeA64W13aEvFixture() any {
+	return []any{
+		[]any{alSym("lbl"), "f"},
+		[]any{alSym("stp-pre"), 29, 30, 31, -2},
+		[]any{alSym("mov-rr"), 29, 31},
+		[]any{alSym("sub-i"), 31, 31, 32},
+		[]any{alSym("movz"), 16, 3, 0},
+		[]any{alSym("stp-off"), 19, 16, 29, -2},
+		[]any{alSym("movz"), 16, 7, 0},
+		[]any{alSym("stp-off"), 16, 16, 29, -4},
+		[]any{alSym("cbz"), 0, 9},
+		[]any{alSym("stur-x"), 1, 29, -32},
+		[]any{alSym("mov-rr"), 0, 19},
+		[]any{alSym("bl"), "rt_add2"},
+		[]any{alSym("mov-rr"), 2, 0},
+		[]any{alSym("ldur-x"), 1, 29, -32},
+		[]any{alSym("movz"), 16, 7, 0},
+		[]any{alSym("stur-x"), 16, 29, -32},
+		[]any{alSym("mov-rr"), 0, 1},
+		[]any{alSym("ldur-x"), 19, 29, -16},
+		[]any{alSym("mov-rr"), 31, 29},
+		[]any{alSym("ldp-post"), 29, 30, 31, 2},
+		[]any{alSym("ret")},
+		[]any{alSym("lbl"), 9},
+		[]any{alSym("bl"), "rt_err_type"},
+		[]any{alSym("brk"), 0},
+	}
+}
+
+// Producer checks on the hand fixture: frame `(N . PEND)`, call origins and the recognized `val` site.
+func xaBeA64W13aEvChecks() any {
+	v := xaAirListToVec(xaBeA64W13aEvFixture())
+	ev := xaBeA64CspEvText(v)
+	want := alCat("(csp-v1 3 7 (imap) (def) (use) (calls (11 (call \"rt_add2\") 1) (22 (rt trap) 0))", " (site 11 (plan (\"x1\" val -32))))")
+	if alEqual(ev, want) {
+		return nil
+	} else {
+		return alCat("fixture evidence ", ev, " != ", want)
+	}
+}
+
+// W13-A selftest: MIR conversion, emission, producer evidence and the AArch64 RA cold-safepoint group; t on success,
+// else an error naming the first failing check.
+func xaBeA64W13aCspSelftest() any {
+	e1 := xaBeA64W13aMirChecks()
+	if (!(e1 == nil)) {
+		panic(alCat("w13a csp selftest (MIR): ", e1))
+	} else {
+		e2 := xaBeA64W13aEmitChecks()
+		if (!(e2 == nil)) {
+			panic(alCat("w13a csp selftest (emit): ", e2))
+		} else {
+			e3 := xaBeA64W13aEvChecks()
+			if (!(e3 == nil)) {
+				panic(alCat("w13a csp selftest (evidence): ", e3))
+			} else {
+				return true
+			}
+		}
 	}
 }
 

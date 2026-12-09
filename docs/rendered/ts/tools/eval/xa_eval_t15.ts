@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 230 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 229 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -427,7 +427,7 @@ export function xaeT15ValidateRecord(texpr: unknown, smap: unknown, tpset: unkno
     const rec = xaeT15ParseRecord(texpr);
     const fields = al_at(rec, 1n);
     const rvar = al_at(rec, 2n);
-    if (((!(rvar === null)) && (!tpset.has(rvar)))) {
+    if (((!(rvar === null)) && (!(al_truthy(xaeLrTpP(tpset, rvar)))))) {
       return xaeRaise(("Type error: row variable " + rvar + " is not declared in the header"));
     } else {
       return xaeT15ValidateRecFields(fields, smap, tpset, effset, depth);
@@ -1710,7 +1710,7 @@ function xaeT15ParsePatPos(p: unknown, tpset: unknown, tname: string, smap: unkn
     if (al_truthy(xaeT15RecordHeadP(ctor))) {
       return xaeRaise("Impl error: a structural record type cannot be an impl target; wrap it in a struct");
     } else {
-      const [kind, arity] = xaeT15ParCtor(ctor, smap);
+      const [kind, arity] = xaeImplParCtor(ctor, smap);
       if (al_equal(kind, "")) {
         return xaeRaise(("Impl error: invalid target type " + xaeFormatSexp(p) + " for trait " + tname));
       } else if ((!(xaeProperListLenLoop(tail(p), 0n) === arity))) {
@@ -1722,16 +1722,6 @@ function xaeT15ParsePatPos(p: unknown, tpset: unknown, tname: string, smap: unkn
     }
   } else {
     return xaeRaise(("Impl error: invalid target type " + xaeFormatSexp(p) + " for trait " + tname));
-  }
-}
-
-/** Supported constructor heads for parameterized impls (`list`, `vec`, `pvec`, `pair`, `?`, generic struct/ADT). */
-// local
-function xaeT15ParCtor(ctor: string, smap: unknown): unknown {
-  if ((al_equal(ctor, "pvec") || al_equal(ctor, "?"))) {
-    return [ctor, 1n];
-  } else {
-    return xaeImplParCtor(ctor, smap);
   }
 }
 

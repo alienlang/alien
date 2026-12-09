@@ -1093,8 +1093,7 @@ fn xa_air_opt_l_sr_overflow(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blocks
 
 /// Intra-block AIR-L strength reduction and simplification: constant folding, algebraic identities, tag0/fit61
 /// tracking, val.bits/fix.word and sar/shl round-trips, add/sub reassociation, f64 box forwarding, and div/rem lowering.
-// local
-fn xa_air_opt_l_sr_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blocks: Val, tag0_m: Val, ci64_m: Val, cb1_m: Val, not_b1_m: Val, def_m: Val, subst: Val, ext: Val, tmp_id: Val, acc: Val, chg: Val) -> Val {
+pub fn xa_air_opt_l_sr_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blocks: Val, tag0_m: Val, ci64_m: Val, cb1_m: Val, not_b1_m: Val, def_m: Val, subst: Val, ext: Val, tmp_id: Val, acc: Val, chg: Val) -> Val {
     if (i >= n) {
         vec![
             (if al_truthy(&(chg)) { xa_air_list_to_vec(reverse(acc)) } else { insts }),
@@ -1659,6 +1658,30 @@ fn xa_air_opt_l_sr_binop_bits(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, bloc
         let ntag0 = (if al_truthy(&(is_t0)) { map_put(tag0_m, d0, true) } else { tag0_m });
         let ndef = map_put(def_m, d0, vec![sym("shl"), x_op, k]);
         xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, ntag0, ci64_m, cb1_m, not_b1_m, ndef, subst, ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true), true)
+    } else if (!(xa_air_opt_l_match_mul_k(opstr, a0, a1, ca, cb, def_m, tag0_m)).is_none()) {
+        xa_air_opt_l_sr_mul_k(
+            insts,
+            i,
+            n,
+            valtbl,
+            blocks,
+            tag0_m,
+            ci64_m,
+            cb1_m,
+            not_b1_m,
+            def_m,
+            subst,
+            ext1,
+            tmp_id,
+            acc,
+            chg,
+            d0,
+            dsts,
+            facts,
+            isrc,
+            attrs,
+            xa_air_opt_l_match_mul_k(opstr, a0, a1, ca, cb, def_m, tag0_m)
+        )
     } else if (!(xa_air_opt_l_match_bit_reassoc(opstr, a0, a1, ca, cb, def_m, tag0_m)).is_none()) {
         let br = xa_air_opt_l_match_bit_reassoc(opstr, a0, a1, ca, cb, def_m, tag0_m);
         let bk = head(br);
@@ -3107,28 +3130,31 @@ pub fn xa_air_opt_l_sbpos_rt_pure_p(rtn: Val) -> Val {
                     (
                         (rtn == "rt_b_bytes_find_byte_in") ||
                         (
-                            (rtn == "rt_b_bytes_u32_at") ||
+                            (rtn == "rt_b_bytes_find_html_special") ||
                             (
-                                (rtn == "rt_b_string_eq_at") ||
+                                (rtn == "rt_b_bytes_u32_at") ||
                                 (
-                                    (rtn == "rt_b_char_code_at") ||
+                                    (rtn == "rt_b_string_eq_at") ||
                                     (
-                                        (rtn == "rt_add2") ||
+                                        (rtn == "rt_b_char_code_at") ||
                                         (
-                                            (rtn == "rt_sub2") ||
+                                            (rtn == "rt_add2") ||
                                             (
-                                                (rtn == "rt_mul2") ||
+                                                (rtn == "rt_sub2") ||
                                                 (
-                                                    (rtn == "rt_add2_fold") ||
+                                                    (rtn == "rt_mul2") ||
                                                     (
-                                                        (rtn == "rt_sub2_fold") ||
+                                                        (rtn == "rt_add2_fold") ||
                                                         (
-                                                            (rtn == "rt_mul2_fold") ||
+                                                            (rtn == "rt_sub2_fold") ||
                                                             (
-                                                                (rtn == "rt_b_lt") ||
+                                                                (rtn == "rt_mul2_fold") ||
                                                                 (
-                                                                    (rtn == "rt_b_le") ||
-                                                                    ((rtn == "rt_b_gt") || ((rtn == "rt_b_ge") || ((rtn == "rt_b_eq") || (rtn == "rt_f64_unbox"))))
+                                                                    (rtn == "rt_b_lt") ||
+                                                                    (
+                                                                        (rtn == "rt_b_le") ||
+                                                                        ((rtn == "rt_b_gt") || ((rtn == "rt_b_ge") || ((rtn == "rt_b_eq") || (rtn == "rt_f64_unbox"))))
+                                                                    )
                                                                 )
                                                             )
                                                         )

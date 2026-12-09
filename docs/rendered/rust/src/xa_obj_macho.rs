@@ -1239,7 +1239,8 @@ pub fn xa_macho_build_header(plat: Val, minos: Val, sdk: Val, text_sz: Val, data
 
 /// Emit a standard Mach-O 64-bit ARM64 relocatable object (MH_OBJECT) with MH_SUBSECTIONS_VIA_SYMBOLS from an ObjBundle
 /// as one flat byte string (sections are packed into bounded string blocks, never one cons cell per output byte).
-pub fn xa_obj_macho_emit(bundle: Val) -> Val {
+pub fn xa_obj_macho_emit(bundle0: Val) -> Val {
+    let bundle = xa_obj_prune_bss_bundle(bundle0);
     let arch = xa_obj_b_arch(bundle);
     let os = xa_obj_b_os(bundle);
     let _chk_arch = if (arch == "aarch64") {

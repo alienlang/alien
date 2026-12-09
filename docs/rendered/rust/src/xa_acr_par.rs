@@ -428,7 +428,7 @@ fn xa_acr_par_spawn_routines() -> Val {
                                                 0,
                                                 -1
                                             ],
-                                            vec![sym("ret"), -2]
+                                            vec![sym("ret"), vec![sym("if"), vec![sym("=="), sym("cap_b"), -3], 0, -2]]
                                         ]
                                     ],
                                     vec![

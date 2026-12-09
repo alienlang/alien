@@ -75,7 +75,7 @@ pub fn xav_cd_clr_ptr60(cd: Val, mask: Val) -> Val {
 /// (`fpm` key 39 bit 0) and r13(8192) when not saved (`fpm` key 39 bit 1). Saving r12/r13 seeds their bit into `cd.adr`
 /// so they stay tracked as addresses until overwritten with a non-address, and monotone joins preserve one-arm paths.
 pub fn xav_amir_fixed_adr_mask(fpm: XaiFpMap) -> i64 {
-    if (fpm.len() == 0) {
+    if al_truthy(&(xav_fpm_bare_p(fpm))) {
         12336
     } else {
         let nhr = al_map_get_or(fpm, 39, 0);
@@ -88,7 +88,7 @@ pub fn xav_amir_fixed_adr_mask(fpm: XaiFpMap) -> i64 {
 // local
 fn xav_amir_adr_reg_p(r: i64, amask: i64, aux: i64, fpm: XaiFpMap, cd: i64) -> bool {
     let b = xav_bitm(r);
-    if (fpm.len() == 0) {
+    if al_truthy(&(xav_fpm_bare_p(fpm))) {
         (!(((12336 | (amask | (((aux >> 32) & 65535) | xav_cd_adr(cd)))) & b) == 0))
     } else {
         (
@@ -122,7 +122,7 @@ fn xav_amir_adr_any_p(mask: i64, amask: i64, aux: i64, fpm: XaiFpMap, cd: i64, r
     if (mask == 0) {
         None
     } else {
-        let empty_p = (fpm.len() == 0);
+        let empty_p = xav_fpm_bare_p(fpm);
         let fast_mask = ((if al_truthy(&(empty_p)) { 12336 } else { xav_amir_fixed_adr_mask(fpm) }) | (amask | (((aux >> 32) & 65535) | (xav_cd_adr(cd) | if al_truthy(&(empty_p)) {
             0
         } else {
@@ -293,7 +293,8 @@ fn xav_amir_adr_cd_load(ins: Vec<Val>, op: i64, st: XaiAmirSt, cd: i64, wmask: i
                 }
             }
         };
-        if ((fpm.len() > 0) && al_truthy(&(xav_amir_tcb_any_word_p(xav_i2(ins), xav_i3(ins), w, fpm)))) {
+        if ((!al_truthy(&(xav_fpm_bare_p(fpm)))) &&
+            al_truthy(&(xav_amir_tcb_any_word_p(xav_i2(ins), xav_i3(ins), w, fpm)))) {
             ((cd & (clr ^ -1)) | al_wrap(((wmask & 65487) << 21)))
         } else if ((cd & clr) == 0) {
             cd
@@ -395,12 +396,12 @@ fn xav_amir_adr_cd_rmw(ins: Vec<Val>, op: i64, st: XaiAmirSt, cd: i64, wmask: i6
                 }
             }
         }
-    } } else { (if (al_truthy(&(xav_cd_k59_p(cd))) && (fpm.len() > 0)) { xav_amir_tcb_any_word_p(base, off, 8, fpm) } else { None }) });
+    } } else { (if (al_truthy(&(xav_cd_k59_p(cd))) && (!al_truthy(&(xav_fpm_bare_p(fpm))))) { xav_amir_tcb_any_word_p(base, off, 8, fpm) } else { None }) });
     let keep_rax = (if (op == 74) { xav_amir_adr_reg_p(0, amask, aux, fpm, cd) } else { None });
     let set_adr = (if (al_truthy(&(bad_ld)) || al_truthy(&(keep_rax))) { al_wrap((db << 21)) } else { 0 });
     let set_p60 = (if ((op == 74) && (!((xav_cd_ptr60(cd) & 1) == 0))) { al_wrap((1 << 37)) } else { 0 });
     let set_k59 = if ((!al_truthy(&(xav_cd_k59_p(cd)))) &&
-            (fpm.len() > 0) &&
+            (!al_truthy(&(xav_fpm_bare_p(fpm)))) &&
             al_truthy(&(xav_amir_tcb_any_word_p(base, off, 8, fpm))) &&
             al_truthy(&(xav_amir_adr_taint_src_p(src, rsp, framed, amask, aux, nfx, fpm, cd)))) {
         36028797018963968
@@ -570,7 +571,7 @@ fn xav_amir_adr_cd_xmm_ld(ins: Vec<Val>, op: i64, st: XaiAmirSt, cd: i64) -> i64
     };
     if (al_truthy(&(xav_amir_adr_xmm_ld_be_p(be, xav_i3(ins), w, framed, rslots))) ||
         (al_truthy(&(xav_cd_k59_p(cd))) &&
-            (fpm.len() > 0) &&
+            (!al_truthy(&(xav_fpm_bare_p(fpm)))) &&
             al_truthy(&(xav_amir_tcb_any_word_p(xav_i2(ins), xav_i3(ins), w, fpm))))) {
         (cd | 9007199254740992)
     } else {
@@ -612,12 +613,12 @@ pub fn xav_amir_adr_cd_fast(ins: Val, prev_ins: Val, op: Val, mkind: Val, base: 
 fn xav_amir_adr_cd_step(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, cd: i64, rw: i64, code_lbls: XaiStrSet) -> i64 {
     let op = head(ins);
     match op {
-        0 | 5 | 6 | 7 | 8 | 9 | 10 | 13 | 18 | 20 | 21 | 22 | 28 | 41 | 43 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 59 | 60 | 75 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 99 | 100 | 101 | 102 | 105 | 108 | 109 | 110 | 112 | 113 | 116 | 117 | 118 | 119 | 123 | 124 | 125 | 129 | 130 | 131 | 133 | 142 | 150 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 184 | 185 | 186 | 188 | 190 | 191 => {
+        0 | 5 | 6 | 7 | 8 | 9 | 10 | 13 | 18 | 20 | 21 | 22 | 28 | 41 | 43 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 59 | 60 | 75 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 99 | 100 | 101 | 102 | 105 | 108 | 109 | 110 | 112 | 113 | 116 | 117 | 118 | 119 | 123 | 124 | 125 | 129 | 130 | 131 | 133 | 142 | 150 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 184 | 185 | 186 | 188 | 190 | 191 | 239 | 240 | 241 | 242 => {
             cd
         }
         3 | 39 | 136 | 144 => {
             let fpm = al_at(st, 10);
-            if ((fpm.len() == 0) || al_truthy(&(xav_cd_k59_p(cd)))) {
+            if (al_truthy(&(xav_fpm_bare_p(fpm))) || al_truthy(&(xav_cd_k59_p(cd)))) {
                 cd
             } else if (al_truthy(&(xav_amir_tcb_any_word_p(xav_i1(ins), xav_i2(ins), {
                     match op {
@@ -804,7 +805,7 @@ fn xav_amir_adr_cd_step(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, cd: i64, rw
             let fpm = al_at(st, 10);
             if (al_truthy(&(xav_cd_k57_p(cd))) &&
                 (!al_truthy(&(xav_cd_k59_p(cd)))) &&
-                (fpm.len() > 0) &&
+                (!al_truthy(&(xav_fpm_bare_p(fpm)))) &&
                 al_truthy(&(xav_amir_tcb_any_word_p(xav_i1(ins), xav_i2(ins), 1, fpm)))) {
                 (cd | 36028797018963968)
             } else {

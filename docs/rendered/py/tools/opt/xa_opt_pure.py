@@ -228,9 +228,33 @@ def xao_pure_op_p(sym_2):
         return True
     elif al_equal(__xar_case_k, sym("u8-vec-set")):
         return True
+    elif al_equal(__xar_case_k, sym("u8-vec-u16-at")):
+        return True
+    elif al_equal(__xar_case_k, sym("u8-vec-u32-at")):
+        return True
+    elif al_equal(__xar_case_k, sym("u8-vec-u56-at")):
+        return True
+    elif al_equal(__xar_case_k, sym("u8-vec-set-u16")):
+        return True
+    elif al_equal(__xar_case_k, sym("u8-vec-set-u32")):
+        return True
+    elif al_equal(__xar_case_k, sym("u8-vec-set-u56")):
+        return True
+    elif al_equal(__xar_case_k, sym("u8-vec-copy")):
+        return True
+    elif al_equal(__xar_case_k, sym("u8-vec-fill")):
+        return True
     elif al_equal(__xar_case_k, sym("u8-vec-find")):
         return True
     elif al_equal(__xar_case_k, sym("u8-vec-sum")):
+        return True
+    elif al_equal(__xar_case_k, sym("crc32-ieee-str")):
+        return True
+    elif al_equal(__xar_case_k, sym("crc32-ieee-u8-vec")):
+        return True
+    elif al_equal(__xar_case_k, sym("adler32-update")):
+        return True
+    elif al_equal(__xar_case_k, sym("adler32-combine")):
         return True
     else:
         return None

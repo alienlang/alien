@@ -1,0 +1,231 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m17_sm90a_wgmma_ffi_test.aln -- End-to-end C + Alien FFI tests for
+;;; ext/ml/rt_cuda_sm90a_wgmma.h, ext/ml/rt_ffi_sm90a_wgmma.h, and lib/ml/cuda_sm90a_wgmma.aln.
+;;;
+;;; Run from the repository root:
+;;;   ALIEN_BIN=build/alien build/alien-run --lib-dir lib tests/ml/m17_sm90a_wgmma_ffi_test.aln
+
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; Reports a failed check and aborts.
+(def- check! ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "m17_sm90a_wgmma_ffi_test: " label))))
+
+;; Pins NaN propagation in every attention kernel's online softmax: the row max keeps NaN
+;; (max.NaN.f32) and the m/l validity tests are unordered, so NaN scores never become -inf/0.
+(def- ptx-nan-pin! () -> bool (!io !fs-ro)
+  (let ((hdr (read-file "ext/ml/rt_cuda_sm90a_wgmma.h")))
+    (check! "softmax row max is NaN-propagating"
+            (and (s/contains hdr "max.NaN.f32 %f_rm0") (s/contains hdr "max.NaN.f32 %f_nm1")
+                 (not (s/contains hdr "max.f32 %f_rm")) (not (s/contains hdr "max.f32 %f_nm"))))
+    (check! "softmax m/l validity predicates are unordered"
+            (and (s/contains hdr "setp.gtu.f32 %p_v1") (s/contains hdr "setp.gtu.f32 %p_l1v")
+                 (not (s/contains hdr "setp.gt.f32 %p_v")) (not (s/contains hdr "setp.gt.f32 %p_l"))))
+    (print "[PASS] PTX softmax NaN propagation pins (max.NaN.f32 row max, setp.gtu.f32 validity)")
+    t))
+
+;; Prints each line of txt with prefix pfx.
+(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
+  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
+
+;; Relays non-empty output lines with prefix pfx.
+(def- relay ((pfx str) (txt str)) -> bool !io
+  (if (fx= (len txt) 0) t (relay-lines pfx (s/split-lines (s/rstrip-nl txt)))))
+
+;; Strict C11 warning and FP flags matching libalien_ml_rt.so builds.
+(def- c-flags () -> (list str)
+  (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
+
+;; Standard link libraries for libalien_ml_rt.so and C test binaries.
+(def- c-libs () -> (list str)
+  (list "-pthread" "-ldl" "-lm"))
+
+;; Prepends dir to LD_LIBRARY_PATH.
+(def- prepend-ld ((dir str)) -> str !exec
+  (let ((cur (sh/getenv "LD_LIBRARY_PATH")))
+    (if (and (stringp cur) (fx> (len cur) 0)) (cat dir ":" cur) dir)))
+
+;; Runs one command, prints [PASS]/[FAIL], relays output on failure or show-out.
+(def- run-step! ((label str) (argv (list str)) (env (list (pair str str))) (show-out bool)) -> bool (!io !exec)
+  (let* ((res (sh/exec-env env argv ""))
+         (ok (fx= (at res 0) 0)))
+    (print (cat (if ok "[PASS] " "[FAIL] ") label))
+    (if (or show-out (not ok))
+      (progn
+        (relay "  " (at res 1))
+        (relay "  [err] " (at res 2)))
+      nil)
+    ok))
+
+;; Builds (or reuses via ALIEN_ML_RT_LIBDIR) libalien_ml_rt.so, mock_libcuda.so, and test_rt_sm90a_wgmma.
+(def- build-c-artifacts! ((cc str) (tmp str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec !try)
+  (let* ((raw-lib (sh/getenv "ALIEN_ML_RT_LIBDIR"))
+         (env-lib (if (stringp raw-lib) raw-lib ""))
+         (reuse-lib (and (fx> (len env-lib) 0)
+                         (sh/file-p (sh/path-join env-lib "libalien_ml_rt.so"))))
+         (lib-dir (if reuse-lib env-lib (sh/path-join tmp "lib")))
+         (_mk (if reuse-lib nil (sh/exec-cmd (list "mkdir" "-p" lib-dir) "")))
+         (so-path (sh/path-join lib-dir "libalien_ml_rt.so"))
+         (mock-cu (sh/path-join tmp "mock_libcuda.so"))
+         (test-bin (sh/path-join tmp "test_rt_sm90a_wgmma"))
+         (ok1 (if reuse-lib
+                t
+                (run-step! "build libalien_ml_rt.so"
+                           (append (list cc "-O2")
+                                   (append (c-flags)
+                                           (append (list "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
+                                                         "ext/ml/alien_ml_rt_lib.c" "-o" so-path)
+                                                   (c-libs))))
+                           nil nil)))
+         (ok2 (run-step! "build mock_libcuda.so"
+                         (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                               "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c" "-o" mock-cu "-ldl" "-lm")
+                         nil nil))
+         (ok3 (run-step! "build test_rt_sm90a_wgmma"
+                         (append (list cc "-O2")
+                                 (append (c-flags)
+                                         (append (list "-Iext/ml" "ext/ml/test_rt_sm90a_wgmma.c"
+                                                       "-L" lib-dir "-lalien_ml_rt"
+                                                       (cat "-Wl,-rpath," lib-dir) "-o" test-bin)
+                                                 (c-libs))))
+                         nil nil)))
+    (cons (and ok1 ok2 ok3) (list lib-dir mock-cu test-bin))))
+
+;; Alien source for the --link-exe driver testing ml.cuda_sm90a_wgmma end-to-end.
+(def- alien-driver-source () -> str
+  (string-join
+    (list
+      "(import ml.cuda_sm90a_wgmma :as wg)"
+      "(import ml.bin_codec :as bc)"
+      "(def- must-ok ((lbl str) (r (pair sym any))) -> any"
+      "  (if (eq (car r) 'ok) (cdr r) (error (cat lbl \": \" (str (cdr r))))))"
+      "(def- must-err ((lbl str) (r (pair sym any))) -> bool"
+      "  (if (eq (car r) 'err) t (error (cat lbl \": expected err\"))))"
+      "(def- assert! ((lbl str) (ok bool)) -> bool"
+      "  (if ok t (error (cat \"assert failed: \" lbl))))"
+      "(def- push-u16-le ((sb !strbuf) (u i64)) -> !strbuf"
+      "  (strbuf-push-byte! (strbuf-push-byte! sb (fxand u 255)) (fxand (fx/ u 256) 255)))"
+      "(def- push-u32-le ((sb !strbuf) (u i64)) -> !strbuf"
+      "  (strbuf-push-byte!"
+      "    (strbuf-push-byte!"
+      "      (strbuf-push-byte!"
+      "        (strbuf-push-byte! sb (fxand u 255))"
+      "        (fxand (fx/ u 256) 255))"
+      "      (fxand (fx/ u 65536) 255))"
+      "    (fxand (fx/ u 16777216) 255)))"
+      "(def- i32-bytes-loop ((sb !strbuf) (xs (list i64))) -> !strbuf"
+      "  (if (null xs) sb (i32-bytes-loop (push-u32-le sb (car xs)) (cdr xs))))"
+      "(def- i32-bytes ((xs (list i64))) -> str"
+      "  (strbuf-to-str (i32-bytes-loop (strbuf-new (fx* (len xs) 4)) xs)))"
+      "(def- bf16-repeat-loop ((sb !strbuf) (u i64) (i i64) (n i64)) -> !strbuf"
+      "  (if (fx>= i n) sb (bf16-repeat-loop (push-u16-le sb u) u (fx+ i 1) n)))"
+      "(def- bf16-const ((v f64) (n i64)) -> str"
+      "  (let ((bits (fx/ (bc/f32-to-bits v) 65536)))"
+      "    (strbuf-to-str (bf16-repeat-loop (strbuf-new (fx* n 2)) bits 0 n))))"
+      "(def- zero-bytes-loop ((sb !strbuf) (i i64) (n i64)) -> !strbuf"
+      "  (if (fx>= i n) sb (zero-bytes-loop (strbuf-push-byte! sb 0) (fx+ i 1) n)))"
+      "(def- zero-bytes ((n i64)) -> str"
+      "  (strbuf-to-str (zero-bytes-loop (strbuf-new n) 0 n)))"
+      "(def- read-u32-le ((bs str) (off i64)) -> i64"
+      "  (fx+ (byte bs off)"
+      "       (fx+ (fx* (byte bs (fx+ off 1)) 256)"
+      "            (fx+ (fx* (byte bs (fx+ off 2)) 65536)"
+      "                 (fx* (byte bs (fx+ off 3)) 16777216)))))"
+      "(def- read-f32 ((bs str) (idx i64)) -> f64"
+      "  (bc/bits-to-f32 (read-u32-le bs (fx* idx 4))))"
+      "(def- read-bf16 ((bs str) (idx i64)) -> f64"
+      "  (let* ((off (fx* idx 2))"
+      "         (u16 (fx+ (byte bs off) (fx* (byte bs (fx+ off 1)) 256))))"
+      "    (bc/bits-to-f32 (fx* u16 65536))))"
+      "(def- free-all! ((ctx wg/WgmmaCtx) (hs (list i64))) -> bool !ffi"
+      "  (if (null hs) t (progn (must-ok \"free\" (wg/wgmma-free ctx (car hs))) (free-all! ctx (cdr hs)))))"
+      "(def- test-attn! ((ctx wg/WgmmaCtx)) -> bool !ffi"
+      "  (let* ((hq (must-ok \"up-q\" (wg/wgmma-upload-bytes ctx 'bf16 (bf16-const 0.5 256) 256)))"
+      "         (hk (must-ok \"up-k\" (wg/wgmma-upload-bytes ctx 'bf16 (bf16-const 0.5 128) 128)))"
+      "         (hv (must-ok \"up-v\" (wg/wgmma-upload-bytes ctx 'bf16 (bf16-const 1.5 128) 128)))"
+      "         (hcu (must-ok \"up-cu\" (wg/wgmma-upload-bytes ctx 'i32 (i32-bytes (list 0 2)) 2)))"
+      "         (ho (must-ok \"up-o\" (wg/wgmma-upload-bytes ctx 'bf16 (zero-bytes 512) 256)))"
+      "         (hlse (must-ok \"up-lse\" (wg/wgmma-upload-bytes ctx 'f32 (zero-bytes 16) 4)))"
+      "         (ad (wg/wgmma-jagged-attn-desc hq hk hv hcu hcu ho hlse 1 2 2 2 2 1 64 'softmax_causal 0.125 1.0)))"
+      "    (must-ok \"attn\" (wg/wgmma-jagged-attn-fwd! ctx ad))"
+      "    (let ((obs (must-ok \"dl-o\" (wg/wgmma-download-bytes ctx ho 512)))"
+      "          (lbs (must-ok \"dl-lse\" (wg/wgmma-download-bytes ctx hlse 16))))"
+      "      (let ((d (f64- (read-bf16 obs 0) 1.5)))"
+      "        (assert! \"attn out[0] == 1.5\" (and (f64> d -1.0e-3) (f64< d 1.0e-3))))"
+      "      (assert! \"lse[0] finite\" (f64= (read-f32 lbs 0) (read-f32 lbs 0)))"
+      "      (free-all! ctx (list hq hk hv hcu ho hlse)))))"
+      "(def- test-ggemm! ((ctx wg/WgmmaCtx)) -> bool !ffi"
+      "  (let* ((hx (must-ok \"up-x\" (wg/wgmma-upload-bytes ctx 'bf16 (bf16-const 1.0 16) 16)))"
+      "         (hw (must-ok \"up-w\" (wg/wgmma-upload-bytes ctx 'bf16 (bf16-const 0.5 32) 32)))"
+      "         (hoff (must-ok \"up-off\" (wg/wgmma-upload-bytes ctx 'i32 (i32-bytes (list 0 2 4)) 3)))"
+      "         (ho (must-ok \"up-go\" (wg/wgmma-upload-bytes ctx 'f32 (zero-bytes 64) 16)))"
+      "         (gd (wg/wgmma-grouped-gemm-desc hx hw hoff 0 0 ho 2 4 4 4 1.0 1.0 'relu)))"
+      "    (must-ok \"ggemm\" (wg/wgmma-grouped-gemm! ctx gd))"
+      "    (let ((obs (must-ok \"dl-go\" (wg/wgmma-download-bytes ctx ho 64))))"
+      "      (let ((d (f64- (read-f32 obs 0) 2.0)))"
+      "        (assert! \"ggemm out[0] == 2.0\" (and (f64> d -1.0e-5) (f64< d 1.0e-5))))"
+      "      (free-all! ctx (list hx hw hoff ho)))))"
+      "(def main () -> i64 (!io !ffi)"
+      "  (let ((ctx (must-ok \"open\" (wg/wgmma-open \"cpu\" -1 2))))"
+      "    (must-ok \"prep\" (wg/wgmma-prepare! ctx))"
+      "    (test-attn! ctx)"
+      "    (test-ggemm! ctx)"
+      "    (must-err \"bad-dim\" (wg/wgmma-jagged-attn-fwd! ctx (wg/wgmma-jagged-attn-desc 1 1 1 2 2 3 0 1 2 2 2 2 1 96 'softmax_full 0.1 1.0)))"
+      "    (must-err \"bad-mode\" (wg/wgmma-jagged-attn-fwd! ctx (wg/wgmma-jagged-attn-desc 1 1 1 2 2 3 0 1 2 2 2 2 1 64 'bogus 0.1 1.0)))"
+      "    (must-err \"bad-ep\" (wg/wgmma-grouped-gemm! ctx (wg/wgmma-grouped-gemm-desc 1 2 3 0 0 4 1 2 4 4 1.0 1.0 'bogus)))"
+      "    (must-err \"wrap-0\" (wg/wgmma-wrap 0))"
+      "    (let ((st (must-ok \"stats\" (wg/wgmma-stats ctx))))"
+      "      (assert! \"zero active handles\" (fx= (car st) 0)))"
+      "    (must-ok \"close\" (wg/wgmma-close ctx))"
+      "    (print \"[PASS] Alien ml.cuda_sm90a_wgmma end-to-end driver\")"
+      "    0))"
+    )
+    "\n"))
+
+;; Compiles and executes the Alien --link-exe driver testing ml.cuda_sm90a_wgmma.
+(def- run-alien-driver! ((alien-bin str) (lib-dir str) (tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((src (sh/path-join tmp "m17_sm90a_wgmma_ffi_driver.aln"))
+         (bin (sh/path-join tmp "m17_sm90a_wgmma_ffi_driver"))
+         (_w (write-file src (alien-driver-source)))
+         (ok1 (run-step! "compile Alien --link-exe driver (ml.cuda_sm90a_wgmma)"
+                         (list alien-bin "--lib-dir" "lib" "--file" src
+                               "--link-exe" bin "--link-lib" "alien_ml_rt" "--link-dir" lib-dir)
+                         nil nil))
+         (ok2 (and ok1
+                   (run-step! "run Alien ml.cuda_sm90a_wgmma end-to-end driver"
+                              (list bin)
+                              (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir)))
+                              t))))
+    ok2))
+
+;; Runs C + mock CUDA/gating/capture + Alien FFI WGMMA suites in an isolated temp directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+         (env-alien (sh/getenv "ALIEN_BIN"))
+         (alien-bin (if (and (stringp env-alien) (fx> (len env-alien) 0)) env-alien "build/alien")))
+    (cond
+      ((null cc)
+       (tk/skip-suite! "m17_sm90a_wgmma_ffi_test" "no C compiler found")
+       0)
+      (t
+       (ptx-nan-pin!)
+       (sh/with-temp-dir
+         "m17_sm90a_wgmma_ffi"
+         (lambda (tmp)
+           (let* ((built (build-c-artifacts! cc tmp))
+                  (ok-build (car built))
+                  (paths (cdr built))
+                  (lib-dir (at paths 0))
+                  (mock-cu (at paths 1))
+                  (test-bin (at paths 2))
+                  (ok-c (and ok-build
+                             (run-step! "run test_rt_sm90a_wgmma (CPU + Mock CUDA/gating/capture)"
+                                        (list test-bin mock-cu)
+                                        (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir)))
+                                        t)))
+                  (ok-aln (and ok-c (run-alien-driver! alien-bin lib-dir tmp))))
+             (check! "m17_sm90a_wgmma_ffi_test failed" ok-aln)
+             (print "M17_SM90A_WGMMA_FFI_OK")
+             0)))))))

@@ -74,12 +74,9 @@
                         (cons (list (list v '!i64-vec) (list 'put v i (car xs))) acc))))))
       (go go start vals nil)))
 
-  ;; Accumulate zero-filled 8-byte chunks for zero-bytes.
-  (def- zero-bytes-loop ((rem i64) (acc (list str))) -> str
-    (cond
-      ((fx<= rem 0) (bytes-concat acc))
-      ((fx>= rem 8) (zero-bytes-loop (fx- rem 8) (cons (bytes-u64 0) acc)))
-      (t (bytes-concat (cons (sub (bytes-u64 0) 0 rem) acc)))))
+  ;; Append n zero bytes to sb using CT-summarized strbuf-push-byte!.
+  (def- zero-bytes-push! ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (zero-bytes-push! (strbuf-push-byte! sb 0) (fx- n 1))))
 
   ;; Append n zero 32-bit words to sb.
   (def- zero-words ((sb !strbuf) (n i64)) -> !strbuf
@@ -90,28 +87,26 @@
   (def- zero-block64 () -> str
     (strbuf-to-str (zero-words (strbuf-new 64) 16)))
 
-  ;; Return an n-byte string of zero bytes (empty when n <= 0).
+  ;; Return an n-byte string of zero bytes (empty when n <= 0) using CT-summarized strbuf ops.
   (def- zero-bytes ((n i64)) -> str
-    (cond
-      ((fx<= n 0) "")
-      ((fx<= n 8) (sub (bytes-u64 0) 0 n))
-      (t (zero-bytes-loop n nil))))
+    (if (fx<= n 0) "" (strbuf-to-str (zero-bytes-push! (strbuf-new n) n))))
 
-  ;; XOR equal-length byte strings a and b from index i down to 0 into acc.
-  (def- bytes-xor-loop ((a str) (b str) (i i64) (acc (list str))) -> str
-    (if (fx< i 0)
-      (bytes-concat acc)
-      (bytes-xor-loop a b (fx- i 1) (cons (bytes-byte (fxxor (byte a i) (byte b i))) acc))))
+  ;; XOR equal-length byte strings a and b from index i up to n into sb without secret-indexed byte tables.
+  (def- bytes-xor-loop ((a str) (b str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (bytes-xor-loop a b (fx+ i 1) n (strbuf-push-byte! sb (fxxor (byte a i) (byte b i))))))
 
   ;; XOR two equal-length byte strings byte-for-byte.
   (def- bytes-xor ((a str) (b str)) -> str
-    (bytes-xor-loop a b (fx- (len a) 1) nil))
+    (let ((n (len a)))
+      (bytes-xor-loop a b 0 n (strbuf-new n))))
 
-  ;; XOR every byte of s with constant byte mask from index i down to 0 into acc.
-  (def- xor-const-loop ((s str) (mask i64) (i i64) (acc (list str))) -> str
-    (if (fx< i 0)
-      (bytes-concat acc)
-      (xor-const-loop s mask (fx- i 1) (cons (bytes-byte (fxxor (byte s i) mask)) acc))))
+  ;; XOR every byte of s with constant byte mask from index i up to n into sb without secret-indexed byte tables.
+  (def- xor-const-loop ((s str) (mask i64) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (xor-const-loop s mask (fx+ i 1) n (strbuf-push-byte! sb (fxxor (byte s i) mask)))))
 
   ;; Accumulate bytewise differences across a and b without short-circuiting on mismatch.
   (def- ct-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
@@ -700,8 +695,8 @@
     (let* ((kl (len key))
            (k-raw (if (fx> kl 64) (sha256 key) key))
            (k-blk (cat k-raw (zero-bytes (fx- 64 (len k-raw)))))
-           (ipad (xor-const-loop k-blk 54 63 nil))
-           (opad (xor-const-loop k-blk 92 63 nil))
+           (ipad (xor-const-loop k-blk 54 0 64 (strbuf-new 64)))
+           (opad (xor-const-loop k-blk 92 0 64 (strbuf-new 64)))
            ((c1 !i64-vec) (sha256-ctx-set-state (i64-vec-make 72 0) (sha256-iv)))
            ((c1 !i64-vec) (sha256-compress-block ipad 0 k c1))
            (in-st (sha256-ctx-snapshot c1))
@@ -738,8 +733,8 @@
   (def hmac-sha512 ((key str) (msg str)) -> str
     (let* ((k-raw (if (fx> (len key) 128) (sha512 key) key))
            (k-blk (cat k-raw (zero-bytes (fx- 128 (len k-raw)))))
-           (ipad (xor-const-loop k-blk 54 127 nil))
-           (opad (xor-const-loop k-blk 92 127 nil)))
+           (ipad (xor-const-loop k-blk 54 0 128 (strbuf-new 128)))
+           (opad (xor-const-loop k-blk 92 0 128 (strbuf-new 128))))
       (sha512 (cat opad (sha512 (cat ipad msg))))))
 
   ;; Compute the lowercase 128-character hexadecimal HMAC-SHA-512 MAC.
@@ -1165,9 +1160,14 @@
                    (ct (chacha20-stream key 1 nonce plaintext start end)))
               (res/Ok (cat ct (aead-tag-span poly-key aad ct 0 pt-len))))))))))
 
-  ;; Encrypt and authenticate plaintext with RFC 8439 ChaCha20-Poly1305, returning ciphertext || tag16.
+  ;; Encrypt and authenticate plaintext with RFC 8439 ChaCha20-Poly1305 (`bytes-chacha20-poly1305-seal` runtime
+  ;; builtin: fused 8-block AVX2/AVX-512VL on x86-64, NEON on AArch64, portable fallback), returning ct || tag16.
   (def chacha20-poly1305-seal ((key str) (nonce str) (aad str) (plaintext str)) -> (res/Result str str)
-    (chacha20-poly1305-seal-span key nonce aad plaintext 0 (len plaintext)))
+    (cond
+      ((fx> (len plaintext) 67108848) (res/Err "crypto: aead output exceeds string limit"))
+      ((not (fx= (len key) 32)) (res/Err "crypto: chacha20 key must be 32 bytes"))
+      ((not (fx= (len nonce) 12)) (res/Err "crypto: chacha20 nonce must be 12 bytes"))
+      (t (res/Ok (bytes-chacha20-poly1305-seal key nonce aad plaintext)))))
 
   ;; Verify the 16-byte tag in constant time and decrypt ciphertext-tag[start..end) without slicing the input.
   (def chacha20-poly1305-open-span ((key str) (nonce str) (aad str) (ciphertext-tag str) (start i64) (end i64))
@@ -1190,9 +1190,18 @@
                 (res/Ok (chacha20-stream key 1 nonce ciphertext-tag start ct-end))
                 (res/Err "crypto: aead authentication failed")))))))))
 
-  ;; Verify the 16-byte tag in constant time and decrypt RFC 8439 ChaCha20-Poly1305 ciphertext || tag16.
+  ;; Verify the 16-byte tag in constant time and decrypt RFC 8439 ChaCha20-Poly1305 ciphertext || tag16
+  ;; (`bytes-chacha20-poly1305-open` runtime builtin).
   (def chacha20-poly1305-open ((key str) (nonce str) (aad str) (ciphertext-tag str)) -> (res/Result str str)
-    (chacha20-poly1305-open-span key nonce aad ciphertext-tag 0 (len ciphertext-tag)))
+    (cond
+      ((not (fx= (len key) 32)) (res/Err "crypto: chacha20 key must be 32 bytes"))
+      ((not (fx= (len nonce) 12)) (res/Err "crypto: chacha20 nonce must be 12 bytes"))
+      ((fx< (len ciphertext-tag) 16) (res/Err "crypto: aead ciphertext shorter than 16-byte tag"))
+      (t
+       (let ((pt (bytes-chacha20-poly1305-open key nonce aad ciphertext-tag)))
+         (if (null pt)
+           (res/Err "crypto: aead authentication failed")
+           (res/Ok pt))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. RFC 7748 X25519

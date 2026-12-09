@@ -2263,13 +2263,13 @@ pub fn xae_t18b_chk_pat_opaque(pat: Val, sty: Val, arm_idx: i64, smap: Val, tpse
             if ((!dyn_tn.is_none()) && al_truthy(&(xae_t18b_ty_vec_like_p(rty, smap, tpset, 0)))) {
                 xae_t18b_opaque_err(dyn_tn, ctx)
             } else if ((!pure_tn.is_none()) && al_truthy(&(xae_t18b_ty_rec_or_map_p(rty, smap, tpset)))) {
-                xae_raise(concat("Type error", (if fnm.is_none() { "" } else { concat(" in ", fnm) }), ": match arm ", arm_idx.to_string(), " (", xae_format_sexp(pat), ") can never match struct: dyn:", pure_tn))
+                xae_raise(concat("Type error", (if fnm.is_none() { "" } else { concat(" in ", fnm) }), ": match arm ", arm_idx.to_string(), " (", xae_format_sexp(pat), ") can never match struct: dyn:", xae_t18b_dyn_nom(pure_tn)))
             } else {
                 xae_t18b_chk_pat_opaque(sub, sty, arm_idx, smap, tpset, ctx)
             }
         } else if (hn == "record") {
             if (!pure_tn.is_none()) {
-                xae_raise(concat("Type error", (if fnm.is_none() { "" } else { concat(" in ", fnm) }), ": match arm ", arm_idx.to_string(), " (", xae_format_sexp(pat), ") can never match struct: dyn:", pure_tn))
+                xae_raise(concat("Type error", (if fnm.is_none() { "" } else { concat(" in ", fnm) }), ": match arm ", arm_idx.to_string(), " (", xae_format_sexp(pat), ") can never match struct: dyn:", xae_t18b_dyn_nom(pure_tn)))
             } else {
                 xae_t18b_chk_rec_subpats(tail(pat), sty, arm_idx, smap, tpset, ctx)
             }

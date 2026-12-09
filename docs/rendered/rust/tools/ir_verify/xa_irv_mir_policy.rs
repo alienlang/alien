@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 115 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 125 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -121,6 +121,16 @@ pub fn xav_rt_strict_unpriv_p(rt_tbls: Vec<Val>) -> bool {
 /// Construct `rt-tbls` with optional Tier B `--strict-unpriv` capability-free policy enabled (slot 5 = placeholder mir-nhr).
 pub fn xav_make_rt_tables_opts(strict_unpriv: bool) -> Vec<Val> {
     append(xav_make_rt_tables(), vec![HashMap::new(), strict_unpriv])
+}
+
+/// Construct `rt-tbls` for linked-image `--image` mode (slot 7 = t allows byte-grounded FMA/F16C MIR ops 215/216/225/226).
+pub fn xav_make_rt_tables_image() -> Vec<Val> {
+    append(xav_make_rt_tables(), vec![HashMap::new(), None, true])
+}
+
+/// Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7).
+pub fn xav_rt_image_fpx_p(rt_tbls: Vec<Val>) -> bool {
+    (!(xav_rt_tbl(rt_tbls, 7, None)).is_none())
 }
 
 /// Build the `xjtbl_* -> exact .data slot span` map from a function's 6th-element jump-table slot manifests.
@@ -496,7 +506,7 @@ pub fn xav_amir_jtbl_bounds_err(ins: Vec<Val>, st: XaiAmirSt, tlbl: String, span
 /// Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
 /// Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
 /// raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
-/// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
+/// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_sha1_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
 // local
 fn xav_amir_rt_core_allow_p(lbl: String) -> bool {
     if (lbl.len() < 6) {
@@ -548,7 +558,37 @@ fn xav_amir_rt_core_allow_p(lbl: String) -> bool {
                             (lbl == "rt_f64_both") ||
                             (
                                 (lbl == "rt_f64_box") ||
-                                ((lbl == "rt_f64_box_slow") || ((lbl == "rt_f64_to_str_raw") || (lbl == "rt_f64_unbox")))
+                                (
+                                    (lbl == "rt_f64_box_slow") ||
+                                    (
+                                        (lbl == "rt_f64_to_str_raw") ||
+                                        (
+                                            (lbl == "rt_f64_unbox") ||
+                                            (
+                                                (lbl == "rt_fma_soft_f64") ||
+                                                (
+                                                    (lbl == "rt_fma_soft_f32") ||
+                                                    (
+                                                        (lbl == "rt_fmsub_soft_f64") ||
+                                                        (
+                                                            (lbl == "rt_fmsub_soft_f32") ||
+                                                            (
+                                                                (lbl == "rt_fma_soft_v2f64") ||
+                                                                (
+                                                                    (lbl == "rt_fma_soft_v4f32") ||
+                                                                    (
+                                                                        (lbl == "rt_f16_to_f32") ||
+                                                                        ((lbl == "rt_f32_to_f16") || ((lbl == "rt_f16_widen_v") || (lbl == "rt_f16_narrow_v")))
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
                             )
                         )
                     )
@@ -827,9 +867,12 @@ fn xav_amir_rt_ffi_allow_p(lbl: String) -> bool {
 }
 
 /// Tier A fast path for an `rt_*` string already cleared by `internal-unwind-p` and `rt-data-lbl-p`.
+/// Explicitly excludes `rt_err_i64_msg`, an internal returning helper matched by `rt_err_*` in `xav-trap-label-p`.
 // local
 fn xav_amir_rt_callable_fast_p(lbl: String) -> bool {
-    if al_truthy(&(string_eq_at(lbl, 0, "rt_b_"))) {
+    if (lbl == "rt_err_i64_msg") {
+        None
+    } else if al_truthy(&(string_eq_at(lbl, 0, "rt_b_"))) {
         true
     } else if al_truthy(&(xav_trap_label_p(lbl))) {
         true
@@ -1238,6 +1281,10 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 2
             } else if (nm == "rt_b_at") {
                 2
+            } else if (nm == "rt_b_adler32_combine") {
+                3
+            } else if (nm == "rt_b_adler32_update") {
+                4
             } else {
                 -1
             }
@@ -1253,6 +1300,8 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_keccak_f1600") ||
                 (nm == "rt_b_bytes_sha512") ||
                 (nm == "rt_b_bytes_sha384") ||
+                (nm == "rt_b_bytes_sha1") ||
+                (nm == "rt_b_bytes_hmac_sha256_init") ||
                 (nm == "rt_b_bytes_keccak_f1600_4x")) {
                 1
             } else if ((nm == "rt_b_bytes_u32_at") ||
@@ -1268,7 +1317,10 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_skip_ws") ||
                 (nm == "rt_b_bytes_find_non_ascii") ||
                 (nm == "rt_b_bytes_scan_atom") ||
-                (nm == "rt_b_bytes_aes128_ecb_block")) {
+                (nm == "rt_b_bytes_find_html_special") ||
+                (nm == "rt_b_bytes_aes128_ecb_block") ||
+                (nm == "rt_b_bytes_hmac_sha1") ||
+                (nm == "rt_b_bytes_hmac_sha256_mac")) {
                 2
             } else if ((nm == "rt_b_bytes_patch_u32") ||
                 (nm == "rt_b_bytes_write_file") ||
@@ -1281,7 +1333,9 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_to_i32_vec") ||
                 (nm == "rt_b_bytes_to_f32_vec") ||
                 (nm == "rt_b_bytes_crc32c") ||
-                (nm == "rt_b_bytes_keccak_absorb")) {
+                (nm == "rt_b_bytes_keccak_absorb") ||
+                (nm == "rt_b_bytes_blake2b") ||
+                (nm == "rt_b_bytes_modexp_ct")) {
                 3
             } else if ((nm == "rt_b_bytes_find_byte_in") ||
                 (nm == "rt_b_bytes_xxh32") ||
@@ -1291,11 +1345,19 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_aes128_gcm_open") ||
                 (nm == "rt_b_bytes_aes256_gcm_seal") ||
                 (nm == "rt_b_bytes_aes256_gcm_open") ||
+                (nm == "rt_b_bytes_aes128_gcm_seal_iv") ||
+                (nm == "rt_b_bytes_aes128_gcm_open_iv") ||
+                (nm == "rt_b_bytes_aes256_gcm_seal_iv") ||
+                (nm == "rt_b_bytes_aes256_gcm_open_iv") ||
                 (nm == "rt_b_bytes_chacha20_poly1305_seal") ||
                 (nm == "rt_b_bytes_chacha20_poly1305_open") ||
+                (nm == "rt_b_bytes_aes256_gcm_siv_seal") ||
+                (nm == "rt_b_bytes_aes256_gcm_siv_open") ||
                 (nm == "rt_b_bytes_keccak_sponge") ||
                 (nm == "rt_b_bytes_keccak_xof4x")) {
                 4
+            } else if (nm == "rt_b_bytes_blake2b_param") {
+                5
             } else {
                 -1
             }
@@ -1315,7 +1377,10 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_cdar") ||
                 (nm == "rt_b_char_code")) {
                 1
-            } else if ((nm == "rt_b_crc32c_str") || (nm == "rt_b_crc32c_u8_vec")) {
+            } else if ((nm == "rt_b_crc32c_str") ||
+                (nm == "rt_b_crc32c_u8_vec") ||
+                (nm == "rt_b_crc32_ieee_str") ||
+                (nm == "rt_b_crc32_ieee_u8_vec")) {
                 4
             } else {
                 -1
@@ -1351,14 +1416,18 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_f32_vec_len") ||
                 (nm == "rt_b_f32_vec_sum") ||
                 (nm == "rt_b_f64_to_bits") ||
-                (nm == "rt_b_f64_vec_scale_u")) {
+                (nm == "rt_b_f64_vec_scale_u") ||
+                (nm == "rt_b_f16_bits_to_f32") ||
+                (nm == "rt_b_f32_to_f16_bits")) {
                 1
             } else if ((nm == "rt_b_f64_vec_axpy") ||
                 (nm == "rt_b_f64_vec_set") ||
                 (nm == "rt_b_f32_vec_set") ||
                 (nm == "rt_b_f64_beam_sort") ||
                 (nm == "rt_b_f64_vec_dot_sel") ||
-                (nm == "rt_b_f64_vec_mul_add1")) {
+                (nm == "rt_b_f64_vec_mul_add1") ||
+                (nm == "rt_b_f64_fma") ||
+                (nm == "rt_b_f32_fma")) {
                 3
             } else if al_truthy(&(xav_str_starts_with_p(nm, "rt_b_fd_"))) {
                 xav_amir_rt_arity_fd(nm)
@@ -1421,7 +1490,8 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_i64_vec_radix_part8") ||
                 (nm == "rt_b_i64_vec_hash_sum") ||
                 (nm == "rt_b_i64_vec_ntt") ||
-                (nm == "rt_b_i64_vec_pqmul")) {
+                (nm == "rt_b_i64_vec_pqmul") ||
+                (nm == "rt_b_i64_vec_ecc")) {
                 4
             } else if ((nm == "rt_b_i32_vec_mask_range") || (nm == "rt_b_i32_vec_filter_range")) {
                 5
@@ -1582,7 +1652,9 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_sys_getcwd") ||
                 (nm == "rt_b_self")) {
                 0
-            } else if (nm == "rt_b_sys_fd_write_bytes") {
+            } else if ((nm == "rt_b_secret_slot_aead_seal") || (nm == "rt_b_secret_slot_aead_open")) {
+                5
+            } else if ((nm == "rt_b_sys_fd_write_bytes") || (nm == "rt_b_secret_slot_hkdf_expand")) {
                 4
             } else if (nm == "rt_b_strbuf_push_slice") {
                 4
@@ -1594,7 +1666,9 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_sys_fd_read_ptr") ||
                 (nm == "rt_b_sys_fd_read_exact_ptr") ||
                 (nm == "rt_b_sys_fd_write_ptr") ||
-                (nm == "rt_b_strbuf_push_backref")) {
+                (nm == "rt_b_strbuf_push_backref") ||
+                (nm == "rt_b_secret_slot_hmac_into") ||
+                (nm == "rt_b_secret_slot_hkdf_iv12")) {
                 3
             } else if ((nm == "rt_b_string_ref") ||
                 (nm == "rt_b_string_join") ||
@@ -1605,6 +1679,8 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_sys_fd_read_bytes") ||
                 (nm == "rt_b_slice_ref") ||
                 (nm == "rt_b_slice_eq") ||
+                (nm == "rt_b_secret_slot_aes128_ecb") ||
+                (nm == "rt_b_secret_slot_ct_eq") ||
                 al_truthy(&(xav_str_starts_with_p(nm, "rt_b_strbuf_push_")))) {
                 2
             } else if ((nm == "rt_b_symbolp") ||
@@ -1632,6 +1708,10 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_shm_ring_close") ||
                 (nm == "rt_b_strbuf_new") ||
                 (nm == "rt_b_sys_random_bytes") ||
+                (nm == "rt_b_secret_slot_from_bytes") ||
+                (nm == "rt_b_secret_slot_random") ||
+                (nm == "rt_b_secret_slot_len") ||
+                (nm == "rt_b_secret_slot_wipe") ||
                 (nm == "rt_b_strbuf_len") ||
                 (nm == "rt_b_strbuf_to_str") ||
                 (nm == "rt_b_strbuf_clear")) {
@@ -1645,18 +1725,30 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 0
             } else if ((nm == "rt_b_uring_open") || (nm == "rt_b_uring_close")) {
                 1
-            } else if ((nm == "rt_b_uring_batch_pwrite_sync") || (nm == "rt_b_uring_ring_pread_u8")) {
+            } else if ((nm == "rt_b_uring_batch_pwrite_sync") ||
+                (nm == "rt_b_uring_ring_pread_u8") ||
+                (nm == "rt_b_u8_vec_fill")) {
                 4
-            } else if (nm == "rt_b_uring_ring_pwrite_sync") {
+            } else if ((nm == "rt_b_uring_ring_pwrite_sync") ||
+                (nm == "rt_b_u8_vec_copy_str_2d") ||
+                (nm == "rt_b_u8_vec_copy")) {
                 5
             } else if ((nm == "rt_b_unix_read_line_bounded") ||
                 (nm == "rt_b_unix_write_bounded") ||
                 (nm == "rt_b_u8_vec_set") ||
+                (nm == "rt_b_u8_vec_set_u16") ||
+                (nm == "rt_b_u8_vec_set_u32") ||
+                (nm == "rt_b_u8_vec_set_u56") ||
                 (nm == "rt_b_u8_vec_find") ||
                 (nm == "rt_b_u8_vec_copy_str") ||
                 (nm == "rt_b_uring_batch_pread_u8")) {
                 3
-            } else if ((nm == "rt_b_unix_write") || (nm == "rt_b_u8_vec_make") || (nm == "rt_b_u8_vec_ref")) {
+            } else if ((nm == "rt_b_unix_write") ||
+                (nm == "rt_b_u8_vec_make") ||
+                (nm == "rt_b_u8_vec_ref") ||
+                (nm == "rt_b_u8_vec_u16_at") ||
+                (nm == "rt_b_u8_vec_u32_at") ||
+                (nm == "rt_b_u8_vec_u56_at")) {
                 2
             } else if ((nm == "rt_b_unix_listen") ||
                 (nm == "rt_b_unix_accept") ||
@@ -1668,7 +1760,9 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_u8_vec_len") ||
                 (nm == "rt_b_u8_vec_sum")) {
                 1
-            } else if ((nm == "rt_b_u8_vec_adc_rows") || (nm == "rt_b_u8_vec_hamming_rows")) {
+            } else if ((nm == "rt_b_u8_vec_adc_rows") ||
+                (nm == "rt_b_u8_vec_hamming_rows") ||
+                (nm == "rt_b_u8_vec_blit_2d")) {
                 6
             } else {
                 -1
@@ -2081,7 +2175,12 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
         (tgt == "rt_freeze_const_globals") ||
         (tgt == "rt_gc_entry") ||
         (tgt == "rt_prim_oob") ||
-        (tgt == "rt_prim_oob_val")) {
+        (tgt == "rt_prim_oob_val") ||
+        (tgt == "rt_fma_soft_f64") ||
+        (tgt == "rt_fma_soft_f32") ||
+        (tgt == "rt_fmsub_soft_f64") ||
+        (tgt == "rt_fmsub_soft_f32") ||
+        (tgt == "rt_f32_to_f16")) {
         0
     } else if ((tgt == "rt_alloc") ||
         (tgt == "rt_alloc_slow") ||
@@ -2098,6 +2197,10 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
         (tgt == "rt_val_to_i64") ||
         (tgt == "rt_val_to_raw_i64") ||
         (tgt == "rt_neg") ||
+        (tgt == "rt_f16_to_f32") ||
+        (tgt == "rt_fma_soft_v2f64") ||
+        (tgt == "rt_fma_soft_v4f32") ||
+        (tgt == "rt_f16_narrow_v") ||
         (tgt == "rt_fbip_reverse") ||
         (tgt == "rt_sb_longjmp") ||
         (tgt == "rt_aead_hw_probe") ||
@@ -2121,6 +2224,7 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
         (tgt == "rt_rem_slot") ||
         (tgt == "rt_f64_both") ||
         (tgt == "rt_arena_unwind_to_depth") ||
+        (tgt == "rt_f16_widen_v") ||
         (tgt == "rt_cstr_to_num") ||
         (tgt == "rt_vref_f64s") ||
         (tgt == "rt_vref_i64s") ||
@@ -2130,7 +2234,8 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
         (tgt == "rt_str_range_to_str") ||
         (tgt == "rt_str_range_to_sym") ||
         (tgt == "rt_crc32c_hw") ||
-        (tgt == "rt_sha256_blocks_shani")) {
+        (tgt == "rt_sha256_blocks_shani") ||
+        (tgt == "rt_sha1_blocks_shani")) {
         3
     } else if ((tgt == "rt_map_get_str_range") || (tgt == "rt_str_range_eq") || (tgt == "rt_clone_thread")) {
         4
@@ -2143,7 +2248,7 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
 /// (local code labels in `treg` are already rejected by xav-amir-step-call / xav-amir-step-ctl).
 // local
 fn xav_amir_check_ind_tgt(treg: i64, fpm: XaiFpMap, dm: i64, fn_name: String, idx: i64) -> String {
-    if ((fpm.len() == 0) && (dm == 0)) {
+    if (al_truthy(&(xav_fpm_bare_p(fpm))) && (dm == 0)) {
         ""
     } else if fpm.contains_key(al_wrap((treg + 16))) {
         concat(fn_name, "@", idx.to_string(), ": forbidden indirect transfer to thread-context pointer in ", xav_reg_name(treg))
@@ -2176,14 +2281,125 @@ fn xav_amir_user_callee_mask(tgt: Val, rt_tbls: Vec<Val>) -> i64 {
     }
 }
 
+/// Required stack-scratch byte span in `rdi` for the raw-pointer vector software helpers (48 for FMA, 32 for f16
+/// narrow, 16 for f16 widen), or 0 for every other routine.
+pub fn xav_amir_vec_scratch_size(tgt: Val) -> i64 {
+    if (!stringp(tgt)) {
+        0
+    } else if ((tgt == "rt_fma_soft_v2f64") || (tgt == "rt_fma_soft_v4f32")) {
+        48
+    } else if (tgt == "rt_f16_narrow_v") {
+        32
+    } else if (tgt == "rt_f16_widen_v") {
+        16
+    } else {
+        0
+    }
+}
+
+/// True when every 8-byte aligned frame slot covering `[slot, hi)` is already tagged raw (`t` or `'adr`) in `rslots`,
+/// preventing an in-place float/f16 read or write from touching uninitialized/tagged/`'fx`/`'nfx`/`'clob` slots.
+// local
+fn xav_amir_vec_out_raw_ok_p(rslots: XaiRslotsMap, slot: i64, hi: i64) -> bool {
+    if (slot >= hi) {
+        true
+    } else if al_truthy(&({
+        let v = xav_rs_get(rslots, slot);
+        (al_eq(v, true) || al_eq(v, sym("adr")))
+    })) {
+        xav_amir_vec_out_raw_ok_p(rslots, al_wrap((slot + 8)), hi)
+    } else {
+        None
+    }
+}
+
+/// True when some 8-byte aligned frame slot covering `[slot, hi)` is an R2-03 `'adr` address spill in `rslots`
+/// (`all` nil), or when every such slot is one (`all` t).
+// local
+fn xav_amir_vec_adr_p(rslots: XaiRslotsMap, slot: i64, hi: i64, all: bool) -> bool {
+    if (slot >= hi) {
+        all
+    } else if al_eq(al_eq(xav_rs_get(rslots, slot), sym("adr")), (!al_truthy(&(all)))) {
+        (!al_truthy(&(all)))
+    } else {
+        xav_amir_vec_adr_p(rslots, al_wrap((slot + 8)), hi, all)
+    }
+}
+
+/// Verify the raw-pointer stack-scratch buffer in `rdi` (and `rsi` provenance for `rt_f16_widen_v`) before calling
+/// `rt_fma_soft_v2f64`, `rt_fma_soft_v4f32`, `rt_f16_narrow_v`, or `rt_f16_widen_v`: `rdi` must be a proven
+/// known-offset frame pointer with `[buf, buf+sz)` inside the allocated stack, disjoint from the protected frame
+/// header, saved callee-saved slots, GC-root slots, and `'clob` spills. The helper reads all `sz` bytes and writes the
+/// first 16 in place, like an XMM load and store, so every footprint word must already be raw in `rslots` (`t` or
+/// `'adr`: never uninitialized, tagged or fixnum), and an `'adr` word anywhere in it needs `'adr` output words (R2-03).
+pub fn xav_amir_vec_scratch_err(st: XaiAmirSt, sz: i64, tgt: String, fn_name: String, idx: i64) -> String {
+    let rsp = al_at(st, 0);
+    let nslots = al_at(st, 1);
+    let flags = al_at(st, 2);
+    let rslots = al_at(st, 6);
+    let soffs = al_at(st, 7);
+    let fpm = al_at(st, 10);
+    let cd = al_at(st, 13);
+    let dm = xav_cd_dead(cd);
+    let framed = xav_flag_pm(flags, 1);
+    let has_pushi = xav_flag_pm(flags, 2);
+    let rbp_saved = xav_flag_pm(flags, 4);
+    let nhi = (if (xav_hi(flags) > nslots) { xav_hi(flags) } else { nslots });
+    let gc_hi = al_wrap((-8 * al_wrap((nhi + 1))));
+    let be = xav_fp_base_ea(7, rsp, framed, fpm);
+    let e7 = xav_amir_check_arg_reg(7, fpm, dm, tgt, 7, -1, -1, fn_name, idx);
+    let e6 = if (tgt == "rt_f16_widen_v") {
+        xav_amir_check_arg_reg(6, fpm, dm, tgt, -1, -1, -1, fn_name, idx)
+    } else {
+        ""
+    };
+    if (!(e7 == "")) {
+        e7
+    } else if (!(e6 == "")) {
+        e6
+    } else if (!numberp(be)) {
+        concat(fn_name, "@", idx.to_string(), ": vector scratch buffer in rdi is not a known-offset frame pointer for ", tgt)
+    } else if (be < rsp) {
+        concat(fn_name, "@", idx.to_string(), ": vector scratch buffer in rdi below allocated stack rsp for ", tgt)
+    } else if (!al_truthy(&(framed))) {
+        let end_ea = al_wrap((be + sz));
+        if (end_ea > (if al_truthy(&(rbp_saved)) { -8 } else { 0 })) {
+            concat(fn_name, "@", idx.to_string(), ": unframed vector scratch buffer overlaps saved rbp/caller frame for ", tgt)
+        } else if ((!soffs.is_none()) && al_truthy(&(xav_amir_soffs_overlap_p(soffs, be, end_ea)))) {
+            concat(fn_name, "@", idx.to_string(), ": vector scratch buffer overlaps saved callee-saved register slot for ", tgt)
+        } else {
+            ""
+        }
+    } else {
+        let rbp_off = al_wrap((be + 8));
+        let rbp_end = al_wrap((rbp_off + sz));
+        if (rbp_end > -8) {
+            concat(fn_name, "@", idx.to_string(), ": vector scratch buffer [rbp", rbp_off.to_string(), "..", rbp_end.to_string(), ") overlaps protected frame header for ", tgt)
+        } else if al_truthy(&(xav_amir_soffs_overlap_p(soffs, rbp_off, rbp_end))) {
+            concat(fn_name, "@", idx.to_string(), ": vector scratch buffer [rbp", rbp_off.to_string(), "..", rbp_end.to_string(), ") overlaps saved callee-saved register slot for ", tgt)
+        } else if (al_truthy(&(has_pushi)) && (nhi > 0) && (rbp_off < -8) && (rbp_end > gc_hi)) {
+            concat(fn_name, "@", idx.to_string(), ": vector scratch buffer [rbp", rbp_off.to_string(), "..", rbp_end.to_string(), ") overlaps GC-root slots for ", tgt)
+        } else if ((!((cd & 1048576) == 0)) && al_truthy(&(xav_amir_clob_range_p(rslots, rbp_off, sz)))) {
+            concat(fn_name, "@", idx.to_string(), ": vector scratch buffer [rbp", rbp_off.to_string(), "..", rbp_end.to_string(), ") overlaps call-clobbered spill slot for ", tgt)
+        } else if (!(al_truthy(&(xav_amir_vec_out_raw_ok_p(rslots, (rbp_off & -8), rbp_end))))) {
+            concat(fn_name, "@", idx.to_string(), ": vector scratch footprint [rbp", rbp_off.to_string(), "..", rbp_end.to_string(), ") is not pre-initialized raw scratch for ", tgt)
+        } else if (al_truthy(&(xav_amir_vec_adr_p(rslots, (rbp_off & -8), rbp_end, None))) &&
+            (!(al_truthy(&(xav_amir_vec_adr_p(rslots, (rbp_off & -8), al_wrap((rbp_off + 16)), true)))))) {
+            concat(fn_name, "@", idx.to_string(), ": vector scratch reads an address spill into unmarked raw output for ", tgt)
+        } else {
+            ""
+        }
+    }
+}
+
 /// Intra-procedural argument provenance check for direct `rt_*` calls/jumps, direct user calls/tail-jumps (against the
 /// callee's live-on-entry mask) and indirect `call-r`/`jmp-r`. Enforces TC, local-code-label, exact-label,
 /// frame-pointer and call-clobbered-dead rules (with audited exceptions for `rt_alloc_clo`, `rt_tail_guard`,
-/// `rt_call_clo` and variadic staged arrays, rt_b_error included: a trap label is exempt only after those).
+/// `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers; a trap label is exempt only after those).
 pub fn xav_amir_call_prov_err(op: i64, tgt: Val, st: XaiAmirSt, rt_tbls: Vec<Val>, fn_name: String, idx: i64) -> String {
     let fpm = al_at(st, 10);
     let dm = xav_cd_dead(al_at(st, 13));
-    let clean = ((fpm.len() == 0) && (dm == 0));
+    let clean = (if al_truthy(&(xav_fpm_bare_p(fpm))) { (dm == 0) } else { None });
     if ((op == 59) || (op == 60)) {
         if al_truthy(&(clean)) {
             ""
@@ -2225,6 +2441,8 @@ pub fn xav_amir_call_prov_err(op: i64, tgt: Val, st: XaiAmirSt, rt_tbls: Vec<Val
         } else {
             xav_amir_check_sysv_n(2, fpm, dm, tgt, (if al_truthy(&(xav_amir_staged_cnt_pos_p(st, 7))) { 6 } else { -1 }), -1, -1, fn_name, idx)
         }
+    } else if (xav_amir_vec_scratch_size(tgt) > 0) {
+        xav_amir_vec_scratch_err(st, xav_amir_vec_scratch_size(tgt), tgt, fn_name, idx)
     } else if al_truthy(&(xav_trap_label_p(tgt))) {
         ""
     } else if al_truthy(&(clean)) {
@@ -2253,7 +2471,7 @@ pub fn xav_amir_ret_prov_err(st: XaiAmirSt, fn_name: String, idx: i64) -> String
     let fpm = al_at(st, 10);
     let cd = al_at(st, 13);
     let dm = xav_cd_dead(cd);
-    if ((fpm.len() == 0) && (cd == 0)) {
+    if (al_truthy(&(xav_fpm_bare_p(fpm))) && (cd == 0)) {
         ""
     } else {
         let mvraw = xav_cd_mv(cd);
@@ -2461,9 +2679,10 @@ fn xav_amir_clob_range_p(rslots: XaiRslotsMap, roff: i64, w: i64) -> bool {
     xav_amir_clob_slots_p(rslots, (roff & -8), al_wrap((roff + w)))
 }
 
-/// While some frame slot may hold a `'clob` spill (state slot 13 bit 20), only an aligned qword `mov` may touch it: a
-/// reload (`2`, which marks its destination dead) or a full overwrite (`3`, `142`). A partial, vector, atomic, SIB, `pop`
-/// or `rep movs` access, or a load through a frame address of unknown offset, could rebuild the dead value unmarked.
+/// While some frame slot may hold a `'clob` spill (state slot 13 bit 20), only an aligned qword `mov` or `movsd` store
+/// may touch it: a reload (`2`, which marks its destination dead) or a full 8-byte overwrite (`3`, `142`, `96`). A partial,
+/// vector load, wider SIMD, atomic, SIB, `pop` or `rep movs` access, or a load through a frame address of unknown offset,
+/// could rebuild the dead value unmarked.
 pub fn xav_amir_clob_slot_err(ins: Vec<Val>, mkind: i64, base: i64, disp: i64, width: i64, rsp: i64, framed: bool, fpm: XaiFpMap, rslots: XaiRslotsMap) -> String {
     let op = head(ins);
     if (!al_truthy(&(framed))) {
@@ -2498,7 +2717,7 @@ pub fn xav_amir_clob_slot_err(ins: Vec<Val>, mkind: i64, base: i64, disp: i64, w
             let roff = al_wrap((al_wrap((be + disp)) + 8));
             if (!(al_truthy(&(xav_amir_clob_range_p(rslots, roff, width))))) {
                 ""
-            } else if (((op == 2) || (op == 3) || (op == 142)) && (width == 8) && ((roff & 7) == 0)) {
+            } else if (((op == 2) || (op == 3) || (op == 142) || (op == 96)) && (width == 8) && ((roff & 7) == 0)) {
                 ""
             } else {
                 "partial, vector or atomic access to a call-clobbered spill slot"
@@ -2946,7 +3165,20 @@ pub fn xav_amir_cfi_store_map(ins: Vec<Val>, st: XaiAmirSt, a: i64) -> Val {
             xav_cfm_store(m, al_wrap((al_at(st, 0) - 8)), 8, xav_cfi_imm_bits(xav_i1(ins)))
         }
         3 => {
-            xav_cfm_store(m, xav_amir_cfi_mem_key(st, xav_i1(ins), xav_i2(ins)), 8, xav_cfi_src_bits(a, xav_i3(ins)))
+            let k = xav_amir_cfi_mem_key(st, xav_i1(ins), xav_i2(ins));
+            let r = xav_i3(ins);
+            let sb = xav_cfi_src_bits(a, r);
+            let gbit = if (numberp(k) &&
+                    (k < 0) &&
+                    (al_wrap((k + 8)) <= -16) &&
+                    al_truthy(&(xav_flag_pm(al_at(st, 2), 1))) &&
+                    ((sb & 1) == 0) &&
+                    al_truthy(&(xav_cfi_has_p(al_at(st, 15), 0, r)))) {
+                4
+            } else {
+                0
+            };
+            xav_cfm_store(m, k, 8, (sb | gbit))
         }
         142 => {
             xav_cfm_store(m, xav_amir_cfi_mem_key(st, xav_i1(ins), xav_i2(ins)), 8, xav_cfi_imm_bits(xav_i3(ins)))
@@ -3165,7 +3397,7 @@ pub fn xav_amir_cfi_call(ins: Vec<Val>, st: XaiAmirSt) -> Val {
     let a = al_at(st, 14);
     let tgt = (if (head(ins) == 9) { xav_i1(ins) } else { None });
     let tgc = (tgt == "rt_tail_guard_chk");
-    let res = ((if al_truthy(&(tgc)) { 0 } else { 1 }) | if (al_truthy(&(xav_mv_user_call_p(tgt))) &&
+    let res = ((if (al_truthy(&(tgc)) || (xav_amir_vec_scratch_size(tgt) > 0)) { 0 } else { 1 }) | if (al_truthy(&(xav_mv_user_call_p(tgt))) &&
             (!(tgt == "rt_b_funcall")) &&
             (!(stringp(tgt) && al_truthy(&(xav_str_ends_with_p(tgt, "$f64")))))) {
         262
@@ -3177,15 +3409,56 @@ pub fn xav_amir_cfi_call(ins: Vec<Val>, st: XaiAmirSt) -> Val {
     (((a & (c3 ^ -1)) | (c & (res ^ -1))), ((al_at(st, 15) & 4294967295) & ((c | al_wrap((c << 16))) ^ -1)))
 }
 
+/// Drop bit 4 (`G`) from every `cfm` word outside the live GC-scanned root window `[ea = -8*(nslots+2), -24]` across a
+/// call: unscanned frame slots are not updated by a moving GC, so a closure pointer in them may be stale after a call.
+// local
+fn xav_cfm_call_drop_g(m: Val, framed: bool, nslots: i64) -> Val {
+    if (m.is_none() || al_eq(m, sym("all"))) {
+        m
+    } else if ((!al_truthy(&(framed))) || (nslots <= 0)) {
+        xav_cfm_drop_g(m, map_keys(m), m)
+    } else {
+        let lo = al_wrap((-8 * al_wrap((nslots + 2))));
+        let res = al_map_fold((|acc, k: i64, v: i64| {
+            if (((v & 4) == 0) || ((k >= lo) && (k <= -24))) {
+                acc
+            } else if (v == 4) {
+                map_del(acc, k)
+            } else {
+                map_put(acc, k, (v & 3))
+            }
+        }), m, m);
+        if (res.len() == 0) {
+            None
+        } else {
+            res
+        }
+    }
+}
+
 /// `(values cfa cfb cfm cfe)` (slots 14..17) after `ins` stepped from `st`, folded into the step's single post-state
 /// allocation (xav-amir-mk-stf): `sw` packs the GPR read (bits 0..15) and write (bits 16..31) masks of `ins`, and
 /// `fxp` / `nvk` are the post-step fixnum mask and value kinds (xav-amir-cfi-regs, xav-amir-cfi-call,
-/// xav-amir-cfi-store-map, xav-amir-cfi-env-step). A call clobbers r10, so no Q copy or WR code word survives it.
+/// xav-amir-cfi-store-map, xav-amir-cfi-env-step). A call clobbers r10, so no Q copy or WR code word survives it, and
+/// any guarded-closure bit on an unscanned frame slot is cleared.
 pub fn xav_amir_cfi_words(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, sw: i64, fxp: i64, nvk: i64, l2b: XaiStrIntMap, code_lbls: XaiStrSet) -> Val {
     let op = head(ins);
     if ((op == 9) || (op == 59)) {
         let (a, b) = xav_amir_cfi_call(ins, st);
-        (a, b, al_at(st, 16), 0)
+        let m0 = xav_cfm_call_drop_g(al_at(st, 16), xav_flag_pm(al_at(st, 2), 1), al_at(st, 1));
+        let m1 = if ((op == 9) && stringp(xav_i1(ins)) && (xav_amir_vec_scratch_size(xav_i1(ins)) > 0)) {
+            {
+                let be = xav_fp_base_ea(7, al_at(st, 0), xav_flag_pm(al_at(st, 2), 1), al_at(st, 10));
+                if numberp(be) {
+                    xav_cfm_store(m0, be, 16, -1)
+                } else {
+                    sym("all")
+                }
+            }
+        } else {
+            m0
+        };
+        (a, b, m1, 0)
     } else {
         let wmask = ((sw >> 16) & 65535);
         let (a, b) = if ((wmask == 0) && (!al_truthy(&(xav_amir_cfi_regs_op_p(op))))) {
@@ -3324,7 +3597,8 @@ fn xav_amir_cfi_argv0_err(st: XaiAmirSt, tgt: String) -> String {
 
 /// CFI sink kind of a direct transfer target `tgt`, one length dispatch instead of a chain of string compares: 1
 /// rt_tail_guard, 2 rt_call_clo / rt_call_clo_vec, 3 rt_alloc_clo, 4 rt_b_funcall / rt_b_apply, 5 a runtime routine
-/// calling the closure in rdi, 6 one calling the closures in rdi and rsi (xav-amir-rt-clo-arg-mask), 0 anything else.
+/// calling the closure in rdi, 6 one calling the closures in rdi and rsi (xav-amir-rt-clo-arg-mask), 7 rt_f16_widen_v
+/// (needs half selector + cfm taint), 8 rt_f16_narrow_v / rt_fma_soft_v* (needs cfm taint), 0 anything else.
 pub fn xav_amir_cfi_rt_kind(tgt: Val) -> i64 {
     if (!(stringp(tgt) && al_truthy(&(string_eq_at(tgt, 0, "rt_"))))) {
         0
@@ -3387,11 +3661,27 @@ pub fn xav_amir_cfi_rt_kind(tgt: Val) -> i64 {
                     0
                 }
             }
+            14 => {
+                if (tgt == "rt_f16_widen_v") {
+                    7
+                } else {
+                    0
+                }
+            }
             15 => {
                 if (tgt == "rt_call_clo_vec") {
                     2
                 } else if (tgt == "rt_acr_pmap_vec") {
                     5
+                } else if (tgt == "rt_f16_narrow_v") {
+                    8
+                } else {
+                    0
+                }
+            }
+            17 => {
+                if ((tgt == "rt_fma_soft_v2f64") || (tgt == "rt_fma_soft_v4f32")) {
+                    8
                 } else {
                     0
                 }
@@ -3450,7 +3740,7 @@ pub fn xav_amir_cfi_sink_err(ins: Vec<Val>, st: XaiAmirSt, jtbl_last: bool) -> S
         let tgt = (if ((op == 5) || (op == 6)) { xav_i2(ins) } else { xav_i1(ins) });
         let k = xav_amir_cfi_rt_kind(tgt);
         match k {
-            0 => {
+            0 | 7 | 8 => {
                 ""
             }
             1 => {
@@ -3523,12 +3813,13 @@ fn xav_amir_clo_const_p(imap: XaiInstVec, s: i64, i: i64, c: i64) -> bool {
     }
 }
 
-/// Closure tag guard ending block `[s, e)` (`eq0` the copy partition at its entry, xav-amir-copy-eq): nil, or
-/// `(blk reg mask base disp drop)` for the successor `blk` entered when the low 3 bits matched the tag 4. Register forms
-/// `(14 t c -4) (13 t 7) (5|6 cc L)` and `(1 t c) (31 t 7) (10 t 4) (5|6 cc L)` test c (`reg`; `mask` the GPRs then
-/// bit-identical to it); `(2 t base disp) (31 t 7) (10 t 4) (5|6 cc L)` tests a frame word (`reg` -1); `drop` is t when
+/// Closure tag guard ending block `[s, e)` (`eq0` / `slots0` the copy partition and rbp-slot equalities at its entry,
+/// xav-amir-copy-eq): nil, or `(blk reg mask base disp drop eq-slots)` for the successor `blk` entered when the low 3 bits
+/// matched the tag 4. Register forms `(14 t c -4) (13 t 7) (5|6 cc L)` and `(1 t c) (31 t 7) (10 t 4) (5|6 cc L)` test c
+/// (`reg`; `mask` the GPRs and `eq-slots` the rbp frame slots then bit-identical to it); `(2 t base disp) (31 t 7)
+/// (10 t 4) (5|6 cc L)` and `(3 base disp t) (31 t 7) (10 t 4) (5|6 cc L)` test a frame word (`reg` -1); `drop` is t when
 /// c is a block-local constant whose low bits are not 4, so the matching edge is never taken.
-pub fn xav_amir_clo_guard_info(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, fall_blk: i64, eq0: Val) -> Val {
+pub fn xav_amir_clo_guard_info(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, fall_blk: i64, eq0: Val, slots0: XaiIntIntMap) -> Val {
     if (al_wrap((e - s)) < 3) {
         None
     } else {
@@ -3590,7 +3881,62 @@ pub fn xav_amir_clo_guard_info(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntM
         } else {
             None
         };
-        let blk = if (al_truthy(&(lea_p)) || al_truthy(&(and_p))) {
+        let st_p = if (!al_truthy(&(lea_p))) {
+            if (!al_truthy(&(and_p))) {
+                if (head(i1) == 10) {
+                    if (xav_i2(i1) == 4) {
+                        if (head(i2) == 31) {
+                            if (xav_i2(i2) == 7) {
+                                if (xav_i1(i1) == xav_i1(i2)) {
+                                    if (head(i3) == 3) {
+                                        if (xav_i3(i3) == xav_i1(i2)) {
+                                            if al_truthy(&(fixnump(xav_i1(i3)))) {
+                                                if (!(xav_i1(i3) == xav_i3(i3))) {
+                                                    {
+                                                        let tr = xav_i3(i3);
+                                                        if al_truthy(&(fixnump(tr))) {
+                                                            (
+                                                                (tr >= 0) &&
+                                                                ((tr < 16) && ((!(tr == 4)) && ((!(tr == 5)) && ((!(tr == 12)) && (!(tr == 13))))))
+                                                            )
+                                                        } else {
+                                                            None
+                                                        }
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let blk = if (al_truthy(&(lea_p)) || al_truthy(&(and_p)) || al_truthy(&(st_p))) {
             xav_amir_clo_match_blk(i0, l2b, fall_blk)
         } else {
             -1
@@ -3598,20 +3944,48 @@ pub fn xav_amir_clo_guard_info(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntM
         if (blk < 0) {
             None
         } else if (al_truthy(&(and_p)) && (head(i3) == 2)) {
-            vec![blk, -1, 0, xav_i2(i3), xav_i3(i3), None]
+            vec![blk, -1, 0, xav_i2(i3), xav_i3(i3), None, None]
+        } else if al_truthy(&(st_p)) {
+            vec![
+                blk,
+                -1,
+                0,
+                xav_i1(i3),
+                xav_i2(i3),
+                xav_amir_clo_const_p(imap, s, al_wrap((e - 5)), xav_i3(i3)),
+                None
+            ]
         } else {
             let c = xav_i2((if al_truthy(&(lea_p)) { i2 } else { i3 }));
             let lim = al_wrap((e - (if al_truthy(&(lea_p)) { 3 } else { 4 })));
-            let vids = xav_vid_sim_loop(imap, s, al_wrap((e - 1)), xav_eq_to_vids(eq0, 0, HashMap::new()), 16);
+            let (vids, slots1) = xav_slot_eq_sim(imap, s, al_wrap((e - 1)), eq0, slots0);
             let v = al_map_get_or(vids, c, c);
+            let gm = (xav_vid_match_mask_loop(vids, v, v, 0, 0) & 53199);
             vec![
                 blk,
                 c,
-                (xav_vid_match_mask_loop(vids, v, v, 0, 0) & 53199),
+                gm,
                 0,
                 0,
-                xav_amir_clo_const_p(imap, s, al_wrap((lim - 1)), c)
+                xav_amir_clo_const_p(imap, s, al_wrap((lim - 1)), c),
+                xav_slot_eq_match_list(slots1, (gm | xav_bit(c)))
             ]
+        }
+    }
+}
+
+/// Mark every eligible rbp frame slot in `disps` (proven bit-identical to the guarded register) with bit 4 (`G`) in `m`.
+// local
+fn xav_amir_mark_eq_slots(st: XaiAmirSt, disps: XaiIntList, m: Val) -> Val {
+    if disps.is_none() {
+        m
+    } else {
+        let disp = head(disps);
+        if al_truthy(&(xav_amir_cfi_slot_elig_p(st, 5, disp))) {
+            let k = xav_amir_cfi_mem_key(st, 5, disp);
+            xav_amir_mark_eq_slots(st, tail(disps), (if numberp(k) { xav_cfm_put(m, k, (xav_cfm_get(m, k) | 4)) } else { m }))
+        } else {
+            xav_amir_mark_eq_slots(st, tail(disps), m)
         }
     }
 }
@@ -3656,8 +4030,8 @@ fn xav_amir_cfi_slot_elig_p(st: XaiAmirSt, base: i64, disp: Val) -> bool {
 }
 
 /// Apply closure guard `gi` (xav-amir-clo-guard-info) to `edges`: the matching edge into `(car gi)` is dropped when it is
-/// never taken, otherwise a closure-eligible guarded register and its copies become guarded closures (G) and a guarded
-/// eligible frame word is marked guarded (memory-map bit 4) for its reloads.
+/// never taken, otherwise a closure-eligible guarded register, its register copies, and its bit-identical eligible rbp
+/// frame slots become guarded closures (G), and a guarded eligible frame word is marked guarded (memory-map bit 4).
 pub fn xav_amir_mark_clo_edges(edges: XaiEdgeList, gi: Val, acc: XaiEdgeList) -> XaiEdgeList {
     if edges.is_none() {
         reverse(acc)
@@ -3672,11 +4046,9 @@ pub fn xav_amir_mark_clo_edges(edges: XaiEdgeList, gi: Val, acc: XaiEdgeList) ->
         } else if ((c >= 0) && al_truthy(&(xav_amir_cfi_elig_p(st, c)))) {
             let gm = (nth(2, gi) | xav_bit(c));
             let q = (if ((gm & 1024) == 0) { 0 } else { (gm & (1024 ^ 65535)) });
+            let m2 = xav_amir_mark_eq_slots(st, nth(6, gi), al_at(st, 16));
             xav_amir_mark_clo_edges(tail(edges), gi, cons(
-                cons(
-                    head(ed),
-                    xav_amir_st_cfie(st, al_at(st, 14), (al_at(st, 15) | gm), al_at(st, 16), (al_at(st, 17) | q))
-                ),
+                cons(head(ed), xav_amir_st_cfie(st, al_at(st, 14), (al_at(st, 15) | gm), m2, (al_at(st, 17) | q))),
                 acc
             ))
         } else if ((c < 0) && al_truthy(&(xav_amir_cfi_slot_elig_p(st, nth(3, gi), nth(4, gi))))) {
@@ -3731,12 +4103,51 @@ fn xav_amir_lrip_src(imap: XaiInstVec, i: i64, r: i64, rem: i64) -> Val {
     }
 }
 
+/// Immediate last stored into GPR `r` before `imap[i]` within the same straight-line block, following plain `mov` and
+/// `lea r, [s+0]` copies up to `rem` instructions back, or nil when a label, call, other write, or the limit comes first.
+// local
+fn xav_amir_const_copy_src(imap: XaiInstVec, i: i64, r: i64, rem: i64) -> Val {
+    if ((i < 0) || (rem < 0)) {
+        None
+    } else {
+        let ins = al_at(imap, i);
+        let op = head(ins);
+        if ((op == 0) || (op == 9) || (op == 59)) {
+            None
+        } else if ((xav_gpr_write_superset(ins) & xav_bit(r)) == 0) {
+            xav_amir_const_copy_src(imap, al_wrap((i - 1)), r, al_wrap((rem - 1)))
+        } else if ((op == 4) && (xav_i1(ins) == r) && al_truthy(&(fixnump(xav_i2(ins))))) {
+            xav_i2(ins)
+        } else if (((op == 24) || (op == 27) || (op == 163)) && (xav_i1(ins) == r) && (xav_i2(ins) == r)) {
+            0
+        } else if ((op == 1) && (xav_i1(ins) == r) && al_truthy(&(fixnump(xav_i2(ins))))) {
+            xav_amir_const_copy_src(imap, al_wrap((i - 1)), xav_i2(ins), al_wrap((rem - 1)))
+        } else if ((op == 14) && (xav_i1(ins) == r) && al_truthy(&(fixnump(xav_i2(ins)))) && (xav_i3(ins) == 0)) {
+            xav_amir_const_copy_src(imap, al_wrap((i - 1)), xav_i2(ins), al_wrap((rem - 1)))
+        } else {
+            None
+        }
+    }
+}
+
+/// True when `rt_f16_widen_v`'s `half` selector in `rsi` (reg 6) is proven in `{0, 1}` via a same-block constant/copy
+/// or an active unsigned upper bound `<= 2`, bounding `[buf + (half << 3) .. +8)` inside the 16-byte scratch buffer.
+// local
+fn xav_amir_half_ok_p(st: XaiAmirSt, imap: XaiInstVec, idx: i64) -> bool {
+    let h = xav_amir_const_copy_src(imap, al_wrap((idx - 1)), 6, 64);
+    al_or(
+        (if al_truthy(&(fixnump(h))) { ((h == 0) || (h == 1)) } else { None }),
+        || ((!((al_at(st, 12) & 64) == 0)) && ((al_at(st, 11)).get(6) <= 2))
+    )
+}
+
 /// Closure-environment check of transfer `ins` at `idx` of function `fn-name` in state `st`: a user function that reads
 /// r10 on entry (xav-amir-env-reader-p) takes its captured values from the closure in r10, which holds them only when it
 /// is the closure the body was allocated for, the one whose code word an indirect closure transfer jumps through
 /// (xav-amir-cfi-tgt-err). Any other entry is refused: a direct call or jump naming the reader, and an indirect
 /// transfer through an exact entry address (E, resolved to its same-block lea-rip by xav-amir-lrip-src, unresolved
 /// while the dump has a reader: fail closed), except a self transfer whose r10 is still its entry closure (EN).
+/// Also verifies that `rt_f16_widen_v`'s `half` selector in `rsi` is proven in `{0, 1}`.
 pub fn xav_amir_cfi_env_err(ins: Vec<Val>, st: XaiAmirSt, imap: XaiInstVec, rt_tbls: Vec<Val>, idx: i64, fn_name: String) -> String {
     let op = head(ins);
     let tgt = (if ((op == 7) || (op == 8) || (op == 9)) { xav_i1(ins) } else { (if ((op == 5) || (op == 6)) { xav_i2(ins) } else { None }) });
@@ -3752,7 +4163,13 @@ pub fn xav_amir_cfi_env_err(ins: Vec<Val>, st: XaiAmirSt, imap: XaiInstVec, rt_t
             l
         }
     } } else { None }) });
-    if (!(al_eq(lbl, sym("unknown")) ||
+    if (tgt == "rt_f16_widen_v") {
+        if al_truthy(&(xav_amir_half_ok_p(st, imap, idx))) {
+            ""
+        } else {
+            "rt_f16_widen_v half selector in rsi is not proven in {0, 1}"
+        }
+    } else if (!(al_eq(lbl, sym("unknown")) ||
         (stringp(lbl) && al_truthy(&(xav_amir_env_reader_p(lbl, rt_tbls)))))) {
         ""
     } else if ((lbl == fn_name) && al_truthy(&(xav_cfe_en_p(al_at(st, 17))))) {

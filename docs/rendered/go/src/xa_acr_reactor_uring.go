@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 15 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 16 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5924,10 +5924,121 @@ func xaAcrReactorUringInlineRoutines() any {
 	}
 }
 
-// Emit deadline expiry, SQ staging of parked waiters and ring failure fallback.
+// Emit deferred relative-timeout arming and shard deadline expiry under the shard lock.
 // local
-func xaAcrReactorUringStageRoutines() any {
+func xaAcrReactorExpireRoutines() any {
 	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_acr_reactor_arm_rel_locked",
+			[]any{
+				[]any{alSym("sb"), alSym("i64")},
+				[]any{alSym("now"), alSym("i64")},
+				[]any{alSym("wake0"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("store-rel"),
+				alSym("i64"),
+				[]any{alSym("i64->ptr"), alSym("sb")},
+				80,
+				[]any{
+					alSym("and"),
+					[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sb")}, 80},
+					-3,
+				},
+			},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("whd"), alSym("i64"), []any{alSym("+"), alSym("sb"), 24}},
+					[]any{
+						alSym("cur"),
+						alSym("i64"),
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("sb"), 24}},
+							0,
+						},
+					},
+					[]any{alSym("wake"), alSym("i64"), alSym("wake0")},
+				},
+				[]any{
+					alSym("while"),
+					[]any{alSym("!="), alSym("cur"), 0},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("nxt"),
+								alSym("i64"),
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 0},
+							},
+							[]any{
+								alSym("tns"),
+								alSym("i64"),
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 144},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym("!="), alSym("tns"), 0},
+								[]any{
+									alSym("=="),
+									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 88},
+									0,
+								},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("<"), alSym("now"), 4611686018427387904},
+								[]any{
+									alSym("progn"),
+									[]any{
+										alSym("store"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), alSym("cur")},
+										32,
+										[]any{alSym("+"), alSym("now"), alSym("tns")},
+									},
+									[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 144, 0},
+									[]any{
+										alSym("if"),
+										[]any{
+											alSym("<"),
+											[]any{alSym("call"), "rt_acr_reactor_heap_push", alSym("sb"), alSym("cur")},
+											0,
+										},
+										[]any{
+											alSym("progn"),
+											[]any{alSym("call-void"), "rt_acr_reactor_unlink_locked", alSym("whd"), alSym("cur")},
+											[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 48, 0},
+											[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 0, alSym("wake")},
+											[]any{alSym("set!"), alSym("wake"), alSym("cur")},
+										},
+									},
+								},
+								[]any{
+									alSym("progn"),
+									[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 144, 0},
+									[]any{alSym("call-void"), "rt_acr_reactor_unlink_locked", alSym("whd"), alSym("cur")},
+									[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 48, 0},
+									[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 0, alSym("wake")},
+									[]any{alSym("set!"), alSym("wake"), alSym("cur")},
+								},
+							},
+						},
+						[]any{alSym("set!"), alSym("cur"), alSym("nxt")},
+					},
+				},
+				[]any{alSym("ret"), alSym("wake")},
+			},
+		},
 		[]any{
 			alSym("routine"),
 			"rt_acr_reactor_expire_locked",
@@ -5958,11 +6069,36 @@ func xaAcrReactorUringStageRoutines() any {
 					},
 					[]any{alSym("whd"), alSym("i64"), []any{alSym("+"), alSym("sb"), 24}},
 					[]any{
+						alSym("wake"),
+						alSym("i64"),
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{
+									alSym("!="),
+									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sb")}, 64},
+									0,
+								},
+								[]any{
+									alSym("!="),
+									[]any{
+										alSym("and"),
+										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sb")}, 80},
+										2,
+									},
+									0,
+								},
+							},
+							[]any{alSym("call"), "rt_acr_reactor_arm_rel_locked", alSym("sb"), alSym("now"), alSym("wake0")},
+							alSym("wake0"),
+						},
+					},
+					[]any{
 						alSym("hp"),
 						alSym("i64"),
 						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sb")}, 96},
 					},
-					[]any{alSym("wake"), alSym("i64"), alSym("wake0")},
 					[]any{alSym("cnt"), alSym("i64"), 0},
 				},
 				[]any{
@@ -6006,25 +6142,28 @@ func xaAcrReactorUringStageRoutines() any {
 								[]any{alSym("<"), alSym("now"), 4611686018427387904},
 							},
 							[]any{
-								alSym("progn"),
+								alSym("let"),
 								[]any{
-									alSym("store"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), alSym("w")},
-									32,
 									[]any{
-										alSym("+"),
-										alSym("now"),
-										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 144},
+										alSym("adl"),
+										alSym("i64"),
+										[]any{
+											alSym("+"),
+											alSym("now"),
+											[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 144},
+										},
 									},
 								},
+								[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 32, alSym("adl")},
 								[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 144, 0},
-								[]any{alSym("call-void"), "rt_acr_reactor_heap_remove", alSym("sb"), alSym("w")},
-								[]any{alSym("call"), "rt_acr_reactor_heap_push", alSym("sb"), alSym("w")},
 								[]any{
-									alSym("set!"),
+									alSym("call-void"),
+									"rt_acr_reactor_heap_down",
 									alSym("hp"),
-									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sb")}, 96},
+									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sb")}, 104},
+									0,
+									alSym("adl"),
+									alSym("w"),
 								},
 								[]any{alSym("set!"), alSym("cnt"), []any{alSym("+"), alSym("cnt"), 1}},
 								[]any{alSym("continue")},
@@ -6131,6 +6270,13 @@ func xaAcrReactorUringStageRoutines() any {
 				},
 			},
 		},
+	}
+}
+
+// Emit SQ staging of parked waiters and ring failure fallback under the shard lock.
+// local
+func xaAcrReactorUringStageRoutines() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_acr_uring_stage_locked",
@@ -7131,6 +7277,7 @@ func xaAcrReactorUringRoutines() any {
 			xaAcrReactorUringHarvestRoutines(),
 			xaAcrReactorUringWaitRoutines(),
 			xaAcrReactorUringInlineRoutines(),
+			xaAcrReactorExpireRoutines(),
 			xaAcrReactorUringStageRoutines(),
 			xaAcrReactorUringEntryRoutines(),
 		},

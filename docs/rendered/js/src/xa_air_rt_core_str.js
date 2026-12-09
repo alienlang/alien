@@ -4792,6 +4792,15 @@ function xaAirRtCoreVecIoPart5() {
                     0n
                   ],
                   [sym("set!"), sym("flags"), [sym("or"), sym("flags"), 2n]]
+                ],
+                [
+                  sym("if"),
+                  [
+                    sym("!="),
+                    [sym("call"), "rt_cli_env_prefix_eq1", sym("ent"), [sym("data"), "rt_d_env_noavx2"], 14n],
+                    0n
+                  ],
+                  [sym("set!"), sym("flags"), [sym("or"), sym("flags"), 4n]]
                 ]
               ]
             ],

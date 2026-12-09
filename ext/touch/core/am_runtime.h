@@ -802,6 +802,95 @@ int am_app_hot_reload_authenticated(AmApp *app, AmReloadAuth *auth,
                                     AmPatchEnvelope *out_patch,
                                     AmMeasureEnvelope *out_measure,
                                     uint8_t out_host_mac[32]);
+
+/* ========================================================================= */
+/* Wave 10 Track B: Dev-only AMDP v1 delta patcher, structural field-name    */
+/* State migration + am_app_hot_reload_live, deterministic AMEV gesture-tape */
+/* replay. Zero bytes added to AmApp: AmDevTape and AmLiveReloadReport are   */
+/* caller-owned structs. Under -DALIEN_TOUCH_RELEASE none of these symbols   */
+/* exist (strict audit by tests/touch/run_touch_tests.aln).                  */
+/* ========================================================================= */
+
+/* AMDP v1 delta-patch applicator: validates the base AMBC + AMDP strictly,
+ * rebuilds the full target AMBC into caller-owned out_ambc (appending new
+ * consts/strings, splicing patched function code, updating pc_start/pc_end
+ * and header counts, preserving AMSD descriptor verbatim, writing trailing
+ * SHA-256) and verifies the result matches amdp.target_sha256 before
+ * returning AM_OK. Returns AM_ERR_INVALID on malformed AMDP, AM_ERR_VERIFY
+ * on bad base SHA-256 or any AMBC limit violation, AM_ERR_UTF8 on invalid
+ * new string, AM_ERR_OOM when out_cap is too small. */
+int am_bc_apply_delta(const uint8_t *base_ambc, size_t base_len,
+                      const uint8_t *amdp, size_t amdp_len,
+                      uint8_t *out_ambc, size_t out_cap, size_t *out_len);
+
+#define AM_RELOAD_FLAG_DIFF         (1U << 0)
+#define AM_RELOAD_FLAG_AUTO_MIGRATE (1U << 1)
+#define AM_RELOAD_FLAG_FORCE_RESET  (1U << 2)
+
+#define AM_RELOAD_MODE_SAME_SCHEMA      0U
+#define AM_RELOAD_MODE_AUTO_MIGRATED    1U
+#define AM_RELOAD_MODE_EXPLICIT_MIGRATE 2U
+#define AM_RELOAD_MODE_RESET            3U
+
+typedef struct AmLiveReloadReport {
+    uint32_t mode;             /* one of AM_RELOAD_MODE_* */
+    uint32_t fields_preserved; /* leaf-value matches during structural migrate */
+    uint32_t fields_defaulted; /* fields taken from init()'s default */
+    uint32_t was_full_reset;   /* 1 iff the emitted patch had AMBP_FLAG_FULL_RESET */
+} AmLiveReloadReport;
+
+/* Flagged hot reload dispatch used by the dev live-reload server. flags is
+ * a bitmask of AM_RELOAD_FLAG_*; out_report is optional (may be NULL). */
+int am_app_hot_reload_live(AmApp *app, const uint8_t *ambc, size_t len,
+                           const uint8_t *opt_viewport_amev, size_t opt_vp_len,
+                           uint32_t flags,
+                           AmPatchEnvelope *out_patch,
+                           AmMeasureEnvelope *out_measure,
+                           AmLiveReloadReport *out_report);
+
+#define AM_DEV_TAPE_MAX_TURNS 64U
+#define AM_DEV_TAPE_BUF_BYTES 65536U
+
+/* Caller-owned gesture tape. Holds one checkpoint (encoded AMST + descriptor)
+ * and a ring of recorded AMEV turns so the dev server can replay historical
+ * gestures against an edited update(). Never embedded in AmApp (zero slab
+ * bloat). */
+typedef struct AmDevTape {
+    uint8_t  ckpt_amst[65536];
+    uint32_t ckpt_len;
+    uint64_t ckpt_schema_hash;
+    uint8_t  ckpt_desc[AM_SCHEMA_MAX_BYTES];
+    uint32_t ckpt_desc_len;
+    bool     has_ckpt;
+    uint8_t  ev_buf[AM_DEV_TAPE_BUF_BYTES];
+    uint32_t ev_off[AM_DEV_TAPE_MAX_TURNS];
+    uint32_t ev_len[AM_DEV_TAPE_MAX_TURNS];
+    uint32_t turn_count;
+    uint32_t ev_used;
+} AmDevTape;
+
+typedef struct AmTapeReplayReport {
+    uint32_t turns_replayed;
+    int32_t  failed_turn_idx; /* -1 iff every recorded turn applied cleanly */
+    AmLiveReloadReport reload;
+} AmTapeReplayReport;
+
+void am_dev_tape_init(AmDevTape *tape);
+int  am_dev_tape_checkpoint(AmDevTape *tape, AmApp *app);
+int  am_dev_tape_record(AmDevTape *tape, const uint8_t *amev, size_t len);
+/* Replays `tape` against `ambc`: starts from the checkpoint AMST (auto-
+ * migrating when AM_RELOAD_FLAG_AUTO_MIGRATE is set), runs every recorded
+ * AMEV turn through the NEW update() (each turn with a fresh per-turn fuel
+ * and work budget, as it ran live), and emits the final differential AMBP
+ * patch (or MEASURE_PENDING). On any trap the app is restored to its exact
+ * prior committed state / code / tree and out_report->failed_turn_idx names
+ * the offending turn. */
+int  am_dev_tape_replay_reload(AmApp *app, const AmDevTape *tape,
+                               const uint8_t *ambc, size_t len,
+                               uint32_t flags,
+                               AmPatchEnvelope *out_patch,
+                               AmMeasureEnvelope *out_measure,
+                               AmTapeReplayReport *out_report);
 #endif
 
 #ifdef __cplusplus

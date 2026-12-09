@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 75 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -238,7 +238,7 @@ pub fn xca_wrap64(u: Val) -> Val {
 /// Carry the pointer provenance of source a onto a partial rewrite r (movk, sbfm): a stack pointer whose offset is
 /// lost becomes unattributed, and the exact offset positions are dropped (a TCB pointer then fails closed).
 pub fn xca_keep_rs(r: Val, a: Val) -> Val {
-    let rs = (if xct_so(a).is_none() { xct_rs(a) } else { xct_rs_add_unk(xct_rs(a)) });
+    let rs = xct_mem_rs(a);
     if rs.is_none() {
         r
     } else {
@@ -258,14 +258,15 @@ pub fn xca_step_movw(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     (c, xca_wz(st, d, r, xcb_fresh(idx)), 0, None)
 }
 
-/// Apply a constant shift kind ("lsl" / "lsr" / "asr") by k to av; a known small constant stays an exact constant.
+/// Apply a constant shift kind ("lsl" / "lsr" / "asr") by k to av; a known small constant stays an exact constant. A
+/// shifted stack address loses its offset, so its region set becomes unattributed (xct-mem-rs).
 pub fn xca_shift_av(av: Val, kind: String, k: i64) -> Val {
     if (k == 0) {
         av
     } else if (al_truthy(&(xct_known_p(av))) && (kind == "lsl") && (al_wrap((k + 16)) < 60)) {
-        xct_with_rs(xct_const(al_wrap((xct_ko(av) << (k & 63)))), xct_rs(av), None)
+        xct_with_rs(xct_const(al_wrap((xct_ko(av) << (k & 63)))), xct_mem_rs(av), None)
     } else if (al_truthy(&(xct_known_p(av))) && (!(kind == "lsl"))) {
-        xct_with_rs(xct_const((xct_ko(av) >> (k & 63))), xct_rs(av), None)
+        xct_with_rs(xct_const((xct_ko(av) >> (k & 63))), xct_mem_rs(av), None)
     } else if (kind == "lsl") {
         xct_shl_k(av, k)
     } else if (kind == "lsr") {
@@ -359,7 +360,7 @@ pub fn xca_step_alu(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         xca_wz(st, d, r, xcb_fresh(idx))
     };
     if al_eq(op, sym("subs-r")) {
-        let va0 = (if (n == 31) { None } else { xcb_vn(st1, n) });
+        let va0 = (if ((n == 31) || (d == n)) { None } else { xcb_vn(st, n) });
         let need_vn = ((!(n == 31)) && ((!(d == n)) && va0.is_none()));
         let va = (if al_truthy(&(need_vn)) { xcb_fresh(idx) } else { va0 });
         let st2 = (if al_truthy(&(need_vn)) { xcb_set_vn(st1, n, a, va) } else { st1 });
@@ -404,7 +405,7 @@ pub fn xca_step_addi(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     ) }) });
     if al_truthy(&(fl)) {
         let rn = nth(2, ins);
-        let va0 = xcb_vn(st1, rn);
+        let va0 = (if ((rn == 31) || (d == rn)) { None } else { xcb_vn(st, rn) });
         let need_vn = (if al_truthy(&(sub_p)) { ((!(rn == 31)) && ((!(d == rn)) && va0.is_none())) } else { None });
         let va = (if al_truthy(&(need_vn)) { xcb_fresh(idx) } else { va0 });
         let st2 = (if al_truthy(&(need_vn)) { xcb_set_vn(st1, rn, a, va) } else { st1 });
@@ -465,9 +466,10 @@ pub fn xca_step_bfm(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     }, 0, None)
 }
 
-/// Keep the low w bits of a (ubfx / uxtb / uxth / uxtw): non-negative, and a fixnum when w <= 60.
+/// Keep the low w bits of a (ubfx / uxtb / uxth / uxtw): non-negative, and a fixnum when w <= 60; a stack address
+/// loses its offset (xct-mem-rs).
 pub fn xca_ubfx(a: Val, w: i64) -> Val {
-    let r = (if (w <= 16) { xct_and(a, xct_const(al_wrap((al_wrap((1 << (w & 63))) - 1)))) } else { xct_mk(xct_s(a), xct_kz(a), xct_ko(a), None, (w <= 60), xct_rs(a), None) });
+    let r = (if (w <= 16) { xct_and(a, xct_const(al_wrap((al_wrap((1 << (w & 63))) - 1)))) } else { xct_mk(xct_s(a), xct_kz(a), xct_ko(a), None, (w <= 60), xct_mem_rs(a), None) });
     xct_with_nn(r)
 }
 
@@ -519,7 +521,7 @@ pub fn xca_step_mul(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     } else {
         None
     };
-    let div = (al_eq(op, sym("sdiv")) || al_eq(op, sym("udiv")));
+    let div = (al_eq(op, sym("sdiv")) || (al_eq(op, sym("udiv")) || al_eq(op, sym("udiv32"))));
     let vsh = (
         al_eq(op, sym("lslv")) ||
         (
@@ -533,7 +535,9 @@ pub fn xca_step_mul(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     } else {
         None
     };
-    let r = (if al_eq(op, sym("mul")) { (if (al_truthy(&(xct_known_p(b))) && (xct_ko(b) == 8)) { xct_shl_k(a, 3) } else { (if (al_truthy(&(xct_known_p(a))) && (xct_ko(a) == 8)) { xct_shl_k(b, 3) } else { xct_mul(a, b) }) }) } else { (if al_eq(op, sym("madd")) { xct_addsub(acc, xct_mul(a, b), None) } else { (if al_eq(op, sym("msub")) { xct_addsub(acc, xct_mul(a, b), true) } else { (if (al_truthy(&(vsh)) && al_truthy(&(xct_known_p(b)))) { xca_vshift_k(op, a, (xct_ko(b) & (if al_eq(op, sym("rorv32")) { 31 } else { 63 }))) } else { (if (al_eq(op, sym("rorv32")) || al_truthy(&(xav_str_starts_with_p(op.to_string(), "crc32c")))) { xct_zext(xct_data(vec![a, b]), 32) } else { xct_data(vec![a, b]) }) }) }) }) });
+    let r = (if al_eq(op, sym("mul")) { (if (al_truthy(&(xct_known_p(b))) && (xct_ko(b) == 8)) { xct_shl_k(a, 3) } else { (if (al_truthy(&(xct_known_p(a))) && (xct_ko(a) == 8)) { xct_shl_k(b, 3) } else { xct_mul(a, b) }) }) } else { (if al_eq(op, sym("madd")) { xct_addsub(acc, xct_mul(a, b), None) } else { (if al_eq(op, sym("msub")) { xct_addsub(acc, xct_mul(a, b), true) } else { (if (al_truthy(&(vsh)) && al_truthy(&(xct_known_p(b)))) { xca_vshift_k(op, a, (xct_ko(b) & (if al_eq(op, sym("rorv32")) { 31 } else { 63 }))) } else { (if (al_eq(op, sym("udiv32")) ||
+        al_eq(op, sym("rorv32")) ||
+        al_truthy(&(xav_str_starts_with_p(op.to_string(), "crc32c")))) { xct_zext(xct_data(vec![a, b]), 32) } else { xct_data(vec![a, b]) }) }) }) }) });
     let nvn = xcb_fresh(idx);
     let st1 = xca_wz(st, d, r, nvn);
     let st2 = if ((!ftag.is_none()) && (!(d == 31))) {
@@ -571,8 +575,8 @@ pub fn xca_step_mov(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     if (d == 31) {
         (c, xcb_set(st, 31, xcb_reg(st, s)), 0, None)
     } else if ((s == 27) && al_truthy(&(xct_hp_reg_p(xcb_reg(st, 27))))) {
-        let (c2, av) = xct_hp_copy(c, idx);
-        (c2, xcb_set_vn(st, d, av, xcb_fresh(idx)), 0, None)
+        let (c2, st2) = xcb_hp_copy(c, st, d, 27, idx);
+        (c2, st2, 0, None)
     } else {
         (c, xcb_set_vn(st, d, xcb_reg(st, s), xcb_vn(st, s)), 0, None)
     }
@@ -764,8 +768,7 @@ pub fn xca_st_val(st: Val, rt: i64, vec_p: bool) -> Val {
 pub fn xca_ld(c: XaiCfgMap, st: Val, idx: i64, dst: i64, b: i64, ix: i64, disp: i64, w: i64, signed_p: bool, vn: String) -> Val {
     let tco = (if (ix < 0) { xca_tc_off(xcb_reg(st, b), disp) } else { None });
     if (!tco.is_none()) {
-        let (c1, v0) = xcb_tc_path_load(c, st, tco, xcb_where(c, idx));
-        let v = xca_tc_region_join(c1, v0);
+        let (c1, v) = xcb_tc_load_w(c, st, tco, w, signed_p, xcb_where(c, idx));
         (xcb_addr_check(c1, st, b, ix, idx), (if (dst == 31) { st } else { xcb_set_vn(st, dst, v, vn) }), 0, None)
     } else {
         let (c2, av) = xcb_load(c, st, b, ix, disp, w, signed_p, idx);
@@ -773,8 +776,9 @@ pub fn xca_ld(c: XaiCfgMap, st: Val, idx: i64, dst: i64, b: i64, ix: i64, disp: 
     }
 }
 
-/// An exact TCB slot value joined with the taint of the "tcb" region (and sticky "unkst" for unattributed secret
-/// stores), so the "gs" map and region store never disagree or launder an unattributed secret store through TCB.
+/// An exact TCB slot value joined with the taint the "tcb" region record collected from stores through TCB pointers
+/// (read raw here: xct-rg-get reads the region as fully secret) and with sticky "unkst" for unattributed secret
+/// stores, so the "gs" map and region store never disagree or launder an unattributed secret store through TCB.
 pub fn xca_tc_region_join(c: XaiCfgMap, v: Val) -> Val {
     let r = c.get("store").get("tcb");
     if (al_truthy(&(c.get("unkst"))) ||
@@ -791,36 +795,20 @@ pub fn xca_tc_p(b: Val) -> bool {
     ((!rs.is_none()) && rs.contains_key("tcb"))
 }
 
-/// Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
-/// block is a sink (exact, indexed via either base or index reg, computed or joined) unless it is an exact 8-byte write
-/// of a GC-scanned value slot of a tagged fixnum (xct-tc-fix-slot-p) or of a public pointer (whose region taint the
-/// slot carries back to its reader, as a GC frame slot would); exact offsets update "gs" and the path-tracked slots.
+/// Store w bytes of v to [b + ix + disp]. Any store through a pointer that may reach the thread control block
+/// (exact, indexed via either base or index reg, computed or joined) passes the TCB sink check (xcb-tc-store-check: a
+/// secret value is a sink unless it is an exact 8-byte write of a tagged fixnum or of a public pointer into a GC-scanned
+/// value slot, whose region taint the slot carries back to its reader as a GC frame slot would; a stack address only
+/// as the multi-value marker; never over the self-pointer word); exact offsets update "gs" and the path-tracked slots,
+/// and any other offset may land anywhere, so xcb-store treats it as an unattributed store.
 pub fn xca_st(c: XaiCfgMap, st: Val, idx: i64, b: i64, ix: i64, disp: i64, w: i64, v: Val) -> Val {
     let base = xcb_reg(st, b);
     let tco = (if (ix < 0) { xca_tc_off(base, disp) } else { None });
     let tc_p = al_or(xca_tc_p(base), || (if (ix >= 0) { xca_tc_p(xcb_reg(st, ix)) } else { None }));
-    let fix_ok = if (!tco.is_none()) {
-        if (w == 8) {
-            al_or(
-                xct_tc_fix_slot_p(tco, v),
-                || (if al_truthy(&(xct_tc_val_slot_p(tco))) { (!al_truthy(&(xct_s(v)))) } else { None })
-            )
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let c1 = if (al_truthy(&(tc_p)) &&
-            (al_truthy(&(xct_s(v))) || al_truthy(&(xct_store_taint(c, v)))) &&
-            (!al_truthy(&(fix_ok)))) {
-        xct_viol(c, concat(xcb_where(c, idx), ": secret store into the thread control block"))
-    } else {
-        c
-    };
+    let c1 = (if al_truthy(&(tc_p)) { xcb_tc_store_check(c, tco, w, v, xcb_where(c, idx)) } else { c });
     if (!tco.is_none()) {
         let c2 = xcb_addr_check(c1, st, b, ix, idx);
-        (map_put(c2, "gs", map_put(c2.get("gs"), tco, xct_join(c2.get("gs").get(tco), v))), (if (w == 8) { xcb_tc_path_store(st, tco, v) } else { xcb_drop_tc(st) }), 0, None)
+        (xcb_tc_gs_store(c2, tco, w, v), xcb_tc_store_path(st, tco, w, v), 0, None)
     } else {
         let (c2, st2) = xcb_store(c1, st, b, ix, disp, w, v, idx);
         (c2, (if al_truthy(&(tc_p)) { xcb_drop_tc(st2) } else { st2 }), 0, None)
@@ -914,15 +902,15 @@ pub fn xca_step_adr(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
 /// Floating-point scalar/vector mnemonics (variable latency on subnormals and division: a sink on secrets).
 pub fn xca_float_op_p(op: Val) -> bool {
     let __xar_case_k = op;
-    if __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("fmadd-d") || __xar_case_k == sym("fmsub-d") || __xar_case_k == sym("fcmp-d") || __xar_case_k == sym("scvtf-dx") || __xar_case_k == sym("fcvtzs-xd") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") || __xar_case_k == sym("fsqrt-s") || __xar_case_k == sym("fmadd-s") || __xar_case_k == sym("fmsub-s") || __xar_case_k == sym("fcmp-s") || __xar_case_k == sym("fcvt-ds") || __xar_case_k == sym("fcvt-sd") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fsub") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fdiv") || __xar_case_k == sym("v-fsqrt") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") || __xar_case_k == sym("v-fcvtl") || __xar_case_k == sym("v-fcvtl2") || __xar_case_k == sym("v-faddp-d") {
+    if __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("fmadd-d") || __xar_case_k == sym("fmsub-d") || __xar_case_k == sym("fcmp-d") || __xar_case_k == sym("scvtf-dx") || __xar_case_k == sym("fcvtzs-xd") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") || __xar_case_k == sym("fsqrt-s") || __xar_case_k == sym("fmadd-s") || __xar_case_k == sym("fmsub-s") || __xar_case_k == sym("fcmp-s") || __xar_case_k == sym("fcvt-ds") || __xar_case_k == sym("fcvt-sd") || __xar_case_k == sym("fcvt-sh") || __xar_case_k == sym("fcvt-hs") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fsub") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fdiv") || __xar_case_k == sym("v-fsqrt") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fmls") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") || __xar_case_k == sym("v-fcvtl") || __xar_case_k == sym("v-fcvtl2") || __xar_case_k == sym("v-fcvtl-h") || __xar_case_k == sym("v-fcvtl2-h") || __xar_case_k == sym("v-fcvtn-h") || __xar_case_k == sym("v-fcvtn2-h") || __xar_case_k == sym("v-faddp-d") {
         true
     } else {
         None
     }
 }
 
-/// Source register keys read by an FP/SIMD instruction (destination included when it accumulates). v-eor has a
-/// 5-operand (arr vd vn vm) and a 4-operand 16B (vd vn vm) form; either reads exactly vn and vm.
+/// Source register keys read by an FP/SIMD instruction (destination included when it accumulates or `v-fcvtn2-h`
+/// inserts into it). v-eor has 5-operand (arr vd vn vm) and 4-operand 16B forms; either reads exactly vn and vm.
 pub fn xca_simd_srcs(ins: Vec<Val>) -> Vec<Val> {
     let op = head(ins);
     let __xar_case_k = op;
@@ -934,7 +922,7 @@ pub fn xca_simd_srcs(ins: Vec<Val>) -> Vec<Val> {
         }
     } else if __xar_case_k == sym("v-add") || __xar_case_k == sym("v-sub") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-smin") || __xar_case_k == sym("v-smax") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-orr") || __xar_case_k == sym("v-and") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fsub") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fdiv") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") {
         vec![xca_v(nth(3, ins)), xca_v(nth(4, ins))]
-    } else if __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-bsl") {
+    } else if __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fmls") || __xar_case_k == sym("v-bsl") {
         vec![xca_v(nth(2, ins)), xca_v(nth(3, ins)), xca_v(nth(4, ins))]
     } else if __xar_case_k == sym("v-ushr") || __xar_case_k == sym("v-addv") || __xar_case_k == sym("v-sminv") || __xar_case_k == sym("v-smaxv") || __xar_case_k == sym("v-dup-elt") || __xar_case_k == sym("v-fsqrt") {
         vec![xca_v(nth(3, ins))]
@@ -942,9 +930,9 @@ pub fn xca_simd_srcs(ins: Vec<Val>) -> Vec<Val> {
         vec![xca_v(nth(2, ins)), xca_v(nth(3, ins))]
     } else if __xar_case_k == sym("v-dup-gpr") {
         vec![nth(3, ins)]
-    } else if __xar_case_k == sym("v-sha256h") || __xar_case_k == sym("v-sha256h2") || __xar_case_k == sym("v-sha256su1") {
+    } else if __xar_case_k == sym("v-sha1c") || __xar_case_k == sym("v-sha1p") || __xar_case_k == sym("v-sha1m") || __xar_case_k == sym("v-sha1su0") || __xar_case_k == sym("v-sha256h") || __xar_case_k == sym("v-sha256h2") || __xar_case_k == sym("v-sha256su1") {
         vec![xca_v(nth(1, ins)), xca_v(nth(2, ins)), xca_v(nth(3, ins))]
-    } else if __xar_case_k == sym("v-sha256su0") {
+    } else if __xar_case_k == sym("v-sha1su1") || __xar_case_k == sym("v-sha256su0") || __xar_case_k == sym("v-fcvtn2-h") {
         vec![xca_v(nth(1, ins)), xca_v(nth(2, ins))]
     } else if __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") {
         vec![xca_v(nth(2, ins)), xca_v(nth(3, ins))]
@@ -971,7 +959,7 @@ pub fn xca_simd_dst(ins: Vec<Val>) -> i64 {
         -1
     } else if __xar_case_k == sym("fmov-xd") || __xar_case_k == sym("fmov-xs") || __xar_case_k == sym("fcvtzs-xd") || __xar_case_k == sym("v-umov-b") || __xar_case_k == sym("v-umov-h") || __xar_case_k == sym("v-umov-s") || __xar_case_k == sym("v-umov-d") || __xar_case_k == sym("v-smov-b") || __xar_case_k == sym("v-smov-h") || __xar_case_k == sym("v-smov-s") {
         nth(1, ins)
-    } else if __xar_case_k == sym("v-add") || __xar_case_k == sym("v-sub") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-smin") || __xar_case_k == sym("v-smax") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-orr") || __xar_case_k == sym("v-and") || __xar_case_k == sym("v-bsl") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fsub") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") || __xar_case_k == sym("v-ushr") || __xar_case_k == sym("v-usra") || __xar_case_k == sym("v-addv") || __xar_case_k == sym("v-sminv") || __xar_case_k == sym("v-smaxv") || __xar_case_k == sym("v-dup-gpr") || __xar_case_k == sym("v-dup-elt") || __xar_case_k == sym("v-fdiv") || __xar_case_k == sym("v-fsqrt") {
+    } else if __xar_case_k == sym("v-add") || __xar_case_k == sym("v-sub") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-smin") || __xar_case_k == sym("v-smax") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-orr") || __xar_case_k == sym("v-and") || __xar_case_k == sym("v-bsl") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fsub") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fmls") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") || __xar_case_k == sym("v-ushr") || __xar_case_k == sym("v-usra") || __xar_case_k == sym("v-addv") || __xar_case_k == sym("v-sminv") || __xar_case_k == sym("v-smaxv") || __xar_case_k == sym("v-dup-gpr") || __xar_case_k == sym("v-dup-elt") || __xar_case_k == sym("v-fdiv") || __xar_case_k == sym("v-fsqrt") {
         xca_v(nth(2, ins))
     } else {
         xca_v(nth(1, ins))
@@ -1040,16 +1028,18 @@ pub fn xca_clobber(st: Val, k: i64) -> Val {
 
 /// Audited runtime helper call: (values c st-after-or-nil). Unaudited helpers fail closed (no blind whitelist).
 pub fn xca_rt_call(c: XaiCfgMap, st: Val, name: String, idx: i64) -> Val {
-    let (c2, r, handled) = xct_rt_apply(c, name, xca_arg_avs(st), concat(c.get("fn"), "@", idx.to_string()), xcb_where(c, idx));
+    let where_ = xcb_where(c, idx);
+    let args = xca_arg_avs(st);
+    let site = concat(c.get("fn"), "@", idx.to_string());
+    let (c2, r, handled) = xct_rt_apply(c, name, args, site, where_);
     if (!al_truthy(&(handled))) {
-        (xct_viol(
-            c2,
-            concat(xcb_where(c, idx), ": call to unaudited runtime helper ", name, " (fail closed)")
-        ), None)
+        (xct_viol(c2, concat(where_, ": call to unaudited runtime helper ", name, " (fail closed)")), None)
     } else if r.is_none() {
         (c2, None)
     } else {
-        (c2, xcb_drop_tc(xcb_set_flags(xcb_set(xca_clobber(st, 0), 0, r), true, None)))
+        let (c3, st3) = xcb_rt_unk_write(c2, xca_clobber(st, 0), name, args, where_);
+        let (c4, st4, r4) = xcb_rt_consume(c3, st3, name, args, r, site, where_);
+        (c4, xcb_drop_tc_words(xcb_set_flags(xcb_set(xcb_set(st4, 0, r4), 30, xct_pub()), true, None)))
     }
 }
 
@@ -1211,7 +1201,9 @@ pub fn xca_step_cond(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
 pub fn xca_step_jmp(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = head(ins);
     if al_eq(op, sym("ret")) {
-        if ((!xca_sp(st).is_none()) && (xca_sp(st) == 0)) {
+        if al_truthy(&(xct_s(xca_rz(st, 30)))) {
+            (xct_viol(c, concat(xcb_where(c, idx), ": ret on secret link register x30")), st, 3, None)
+        } else if ((!xca_sp(st).is_none()) && (xca_sp(st) == 0)) {
             (xcb_add_exit(c, st), st, 3, None)
         } else {
             (xct_viol(c, concat(xcb_where(c, idx), ": ret with unbalanced or untracked stack (fail closed)")), st, 3, None)
@@ -1244,8 +1236,20 @@ pub fn xca_step_jmp(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     }
 }
 
-/// Dispatch one AArch64 MIR instruction: (values c st ctl tgt) as in xcb-step. Unmodeled opcodes fail closed.
+/// Dispatch one AArch64 MIR instruction: (values c st ctl tgt) as in xcb-step. Unmodeled opcodes fail closed, and so
+/// does any write that changes x28: the runtime reaches its thread control block through x28 (compiled code never
+/// writes it), so a helper called after a rewrite would read and write thread state the model never sees.
 pub fn xca_step(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
+    let (c2, st2, ctl, tgt) = xca_step_op(c, st, ins, idx);
+    if (st2.is_none() || al_truthy(&(xct_same_p(xcb_reg(st, 28), xcb_reg(st2, 28))))) {
+        (c2, st2, ctl, tgt)
+    } else {
+        (xct_viol(c2, concat(xcb_where(c, idx), ": write to the TCB register x28 (fail closed)")), st2, ctl, tgt)
+    }
+}
+
+/// Per-opcode dispatch of xca-step.
+pub fn xca_step_op(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = (if pairp(ins) { head(ins) } else { None });
     if (!symbolp(op)) {
         (xct_viol(c, concat(xcb_where(c, idx), ": malformed AArch64 MIR instruction")), st, 3, None)
@@ -1382,7 +1386,7 @@ pub fn xca_addi_op_p(op: Val) -> bool {
 /// Multiply/divide/variable-shift/CRC mnemonics handled by xca-step-mul.
 pub fn xca_mul_op_p(op: Val) -> bool {
     let __xar_case_k = op;
-    if __xar_case_k == sym("mul") || __xar_case_k == sym("madd") || __xar_case_k == sym("msub") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("crc32cb") || __xar_case_k == sym("crc32ch") || __xar_case_k == sym("crc32cw") || __xar_case_k == sym("crc32cx") {
+    if __xar_case_k == sym("mul") || __xar_case_k == sym("madd") || __xar_case_k == sym("msub") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("udiv32") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("crc32cb") || __xar_case_k == sym("crc32ch") || __xar_case_k == sym("crc32cw") || __xar_case_k == sym("crc32cx") {
         true
     } else {
         None
@@ -1415,7 +1419,7 @@ pub fn xca_simd_op_p(op: Val) -> bool {
         xca_float_op_p(op),
         || {
             let __xar_case_k = op;
-            if __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("fmov-dx") || __xar_case_k == sym("fmov-xd") || __xar_case_k == sym("fmov-ss") || __xar_case_k == sym("fmov-sx") || __xar_case_k == sym("fmov-xs") || __xar_case_k == sym("cnt-8b") || __xar_case_k == sym("addv-8b") || __xar_case_k == sym("v-add") || __xar_case_k == sym("v-sub") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-smin") || __xar_case_k == sym("v-smax") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-orr") || __xar_case_k == sym("v-and") || __xar_case_k == sym("v-eor") || __xar_case_k == sym("v-bsl") || __xar_case_k == sym("v-mov") || __xar_case_k == sym("v-sxtl") || __xar_case_k == sym("v-ushr") || __xar_case_k == sym("v-usra") || __xar_case_k == sym("v-addv") || __xar_case_k == sym("v-sminv") || __xar_case_k == sym("v-smaxv") || __xar_case_k == sym("v-addp-d") || __xar_case_k == sym("v-dup-gpr") || __xar_case_k == sym("v-dup-elt") || __xar_case_k == sym("v-dup-s") || __xar_case_k == sym("v-dup-d") || __xar_case_k == sym("v-movi0") || __xar_case_k == sym("v-umov-b") || __xar_case_k == sym("v-umov-h") || __xar_case_k == sym("v-umov-s") || __xar_case_k == sym("v-umov-d") || __xar_case_k == sym("v-smov-b") || __xar_case_k == sym("v-smov-h") || __xar_case_k == sym("v-smov-s") || __xar_case_k == sym("v-rev32") || __xar_case_k == sym("v-sha256h") || __xar_case_k == sym("v-sha256h2") || __xar_case_k == sym("v-sha256su0") || __xar_case_k == sym("v-sha256su1") {
+            if __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("fmov-dx") || __xar_case_k == sym("fmov-xd") || __xar_case_k == sym("fmov-ss") || __xar_case_k == sym("fmov-sx") || __xar_case_k == sym("fmov-xs") || __xar_case_k == sym("cnt-8b") || __xar_case_k == sym("addv-8b") || __xar_case_k == sym("v-add") || __xar_case_k == sym("v-sub") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-smin") || __xar_case_k == sym("v-smax") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-orr") || __xar_case_k == sym("v-and") || __xar_case_k == sym("v-eor") || __xar_case_k == sym("v-bsl") || __xar_case_k == sym("v-mov") || __xar_case_k == sym("v-sxtl") || __xar_case_k == sym("v-ushr") || __xar_case_k == sym("v-usra") || __xar_case_k == sym("v-addv") || __xar_case_k == sym("v-sminv") || __xar_case_k == sym("v-smaxv") || __xar_case_k == sym("v-addp-d") || __xar_case_k == sym("v-dup-gpr") || __xar_case_k == sym("v-dup-elt") || __xar_case_k == sym("v-dup-s") || __xar_case_k == sym("v-dup-d") || __xar_case_k == sym("v-movi0") || __xar_case_k == sym("v-umov-b") || __xar_case_k == sym("v-umov-h") || __xar_case_k == sym("v-umov-s") || __xar_case_k == sym("v-umov-d") || __xar_case_k == sym("v-smov-b") || __xar_case_k == sym("v-smov-h") || __xar_case_k == sym("v-smov-s") || __xar_case_k == sym("v-rev32") || __xar_case_k == sym("v-sha1c") || __xar_case_k == sym("v-sha1p") || __xar_case_k == sym("v-sha1m") || __xar_case_k == sym("v-sha1su0") || __xar_case_k == sym("v-sha1h") || __xar_case_k == sym("v-sha1su1") || __xar_case_k == sym("v-sha256h") || __xar_case_k == sym("v-sha256h2") || __xar_case_k == sym("v-sha256su0") || __xar_case_k == sym("v-sha256su1") {
                 true
             } else {
                 None
@@ -1424,14 +1428,20 @@ pub fn xca_simd_op_p(op: Val) -> bool {
     )
 }
 
-/// Entry register file: secret arguments in x0..x7, every other register public, x28 the thread control block,
-/// x27 the pinned heap pointer (a public pointer into the "hp" region of inline-allocated objects), sp at offset 0
-/// and flags public.
-pub fn xca_entry_state(avs: Vec<Val>) -> Val {
+/// Entry register file: integer arguments in x0..x7 and FP arguments in v0..v7 (keys 32..39) according to AIR-L
+/// parameter types (positional GPRs when ps is nil); x28 is TC, x27 is pinned heap, sp at offset 0, flags public,
+/// "tcself" ([x28, #0] holds the TCB address, xcb-tc-self-av) and an empty "sbfree" set (xcb-rt-consume).
+pub fn xca_entry_state(avs: Vec<Val>, ps: Val) -> Val {
     let regs = xca_entry_pub_loop(0, HashMap::new());
-    let regs2 = xcb_bind_arg_regs(regs, vec![0, 1, 2, 3, 4, 5, 6, 7], avs);
+    let regs2 = xcb_bind_typed_args(
+        regs,
+        vec![0, 1, 2, 3, 4, 5, 6, 7],
+        vec![32, 33, 34, 35, 36, 37, 38, 39],
+        ps,
+        avs
+    );
     vec![
-        map_put(map_put(map_put(regs2, 27, xct_hp_av()), 28, xca_tc_av()), 31, xct_mk(None, 0, 0, None, None, None, 0)),
+        map_put(map_put(map_put(map_put(map_put(regs2, 27, xct_hp_entry_av()), 28, xca_tc_av()), 31, xct_mk(None, 0, 0, None, None, None, 0)), "tcself", xca_tc_av()), "sbfree", xcb_sbfree0()),
         vec![None, None, None],
         HashMap::new(),
         HashMap::new()

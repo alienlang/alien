@@ -899,7 +899,7 @@ func xaVecnFreshLen(l any, tmap any, uvmap any, gid any) any {
 	if alTruthy(xaVlinP(l)) {
 		return xaVluFreshLen(l, tmap, uvmap, gid)
 	} else if (alTruthy(xaVecnLenRigidP(l)) && (!(tmap == nil))) {
-		th := xaAvlGet(nth(1, l), tmap)
+		th := xaGtypLrGet(nth(1, l), tmap)
 		return []any{func() any { if (th == nil) { return l }; return alTail(th) }(), uvmap, gid}
 	} else if alTruthy(xaVecnLenVarP(l)) {
 		uk := alStr(nth(1, l))

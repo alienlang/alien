@@ -35,6 +35,7 @@
 
   (import result :as res)
   (import acr_net :as net)
+  (import acr_http_parse :as hp)
   (import acr_supervisor :as sup)
   (import web.types :as wt)
   (import web.mw :as mw)
@@ -246,22 +247,23 @@
       ((ip-in-prefix-p addr (car pfxs)) t)
       (t (ip-in-prefixes-p addr (cdr pfxs)))))
 
-  ;; Unwrap an IPv4-mapped IPv6 address (::ffff:0:0/96) to its underlying IPv4 address for policy checks.
-  (def- ip-unwrap-mapped ((addr IpAddr)) -> IpAddr
-    (match addr
-      ((IpV6 w0 w1 w2 w3)
-       (if (and (fx= w0 0) (fx= w1 0) (fx= w2 65535)) (IpV4 w3) addr))
-      (_ addr)))
+  ;; True iff parsed addr or its unwrapped IPv4-mapped IPv6 form matches any trusted proxy prefix.
+  (def- addr-trusted-p ((addr IpAddr) (cfg TrustedProxyCfg)) -> bool
+    (let ((pfxs (trustedproxycfg-prefixes cfg)))
+      (if (ip-in-prefixes-p addr pfxs)
+        t
+        (match addr
+          ((IpV6 w0 w1 w2 w3)
+           (if (and (fx= w0 0) (fx= w1 0) (fx= w2 65535))
+             (ip-in-prefixes-p (IpV4 w3) pfxs)
+             nil))
+          (_ nil)))))
 
   ;; True iff literal IP string s is valid and belongs to cfg's trusted proxy allowlist
   ;; (matching either the raw address or its unwrapped IPv4-mapped form, consistent with cidr/telemetry).
   (def ip-trusted-p ((s str) (cfg TrustedProxyCfg)) -> bool
     (let ((addr (ip-parse s)))
-      (if (null addr)
-        nil
-        (let ((pfxs (trustedproxycfg-prefixes cfg))
-              (unwrapped (ip-unwrap-mapped addr)))
-          (or (ip-in-prefixes-p addr pfxs) (ip-in-prefixes-p unwrapped pfxs))))))
+      (if (null addr) nil (addr-trusted-p addr cfg))))
 
   ;; Parse a list of CIDR strings into IpPrefixes, failing closed on the first malformed entry.
   (def- parse-cidr-list ((cs (list str)) (acc (list IpPrefix))) -> (res/Result (list IpPrefix) str)
@@ -423,90 +425,226 @@
                 (addr (ip-parse cand)))
            (cond
              ((null addr) (cons last-valid nil))
-             ((not (ip-in-prefixes-p addr (trustedproxycfg-prefixes cfg))) (cons cand (null rest)))
+             ((not (addr-trusted-p addr cfg)) (cons cand (null rest)))
              (t (walk-xff-rtl rest cfg (fx+ hops-used 1) cand))))))))
 
-  ;; Strip surrounding double quotes from an RFC 7239 Forwarded parameter value (rejecting invalid escapes/CTL).
-  (def- unquote-fwd-val ((v str)) -> (? str)
-    (let ((n (len v)))
-      (cond
-        ((not (wt/valid-header-val-p v)) nil)
-        ((and (fx>= n 2) (fx= (byte v 0) 34) (fx= (byte v (fx- n 1)) 34))
-         (let ((inner (sub v 1 (fx- n 1))))
-           (if (or (fx>= (bytes-find-byte inner 0 34) 0) (fx>= (bytes-find-byte inner 0 92) 0)) nil inner)))
-        ((fx>= (bytes-find-byte v 0 34) 0) nil)
-        (t v))))
+  ;; Retreat left from i while bytes are ASCII backslash (92), returning the first non-backslash index or -1.
+  (def- fwd-skip-bs-rtl ((s str) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx= (byte s i) 92))
+      (fwd-skip-bs-rtl s (fx- i 1))
+      i))
 
-  ;; Extract one parameter value (e.g. "for", "proto", "host") from a semicolon-delimited Forwarded element.
-  (def- fwd-elem-param ((elem str) (pos i64) (n i64) (key str)) -> (? str)
+  ;; Scan backward inside a quoted-string from i down to 0 until the matching unescaped opening quote,
+  ;; then resume outside-quote comma scanning; returns -1 if the opening quote is absent.
+  (def- fwd-prev-comma-in-q ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte s i) 34)
+       (let* ((prev (fx- i 1))
+              (j (fwd-skip-bs-rtl s prev)))
+         (if (fx= (fxand (fx- prev j) 1) 1)
+           (fwd-prev-comma-in-q s j)
+           (fwd-prev-comma-rtl s j))))
+      (t (fwd-prev-comma-in-q s (fx- i 1)))))
+
+  ;; Scan backward outside quotes from i down to 0 for the rightmost unquoted comma (44),
+  ;; honoring RFC 7239 quoted-strings right-to-left in strictly O(N) time; returns comma index or -1.
+  (def- fwd-prev-comma-rtl ((s str) (i i64)) -> i64
+    (if (fx< i 0)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 44) i)
+          ((fx= b 34) (fwd-prev-comma-in-q s (fx- i 1)))
+          (t (fwd-prev-comma-rtl s (fx- i 1)))))))
+
+  ;; Advance past the closing double-quote of a quoted-string in s[pos..n),
+  ;; honoring backslash escapes in one strictly O(N) byte pass; returns index after quote or -1 if unterminated.
+  (def- fwd-skip-quoted ((s str) (pos i64) (n i64)) -> i64
     (if (fx>= pos n)
-      nil
-      (let* ((sc (bytes-find-byte-in elem pos n 59))
-             (end (if (fx< sc 0) n sc))
-             (eqp (bytes-find-byte-in elem pos end 61))
-             (next (if (fx< sc 0) n (fx+ sc 1))))
-        (if (and (fx> eqp pos) (equal (wt/ascii-lower (wt/trim-ows (sub elem pos eqp))) key))
-          (unquote-fwd-val (wt/trim-ows (sub elem (fx+ eqp 1) end)))
-          (fwd-elem-param elem next n key)))))
+      -1
+      (let ((b (byte s pos)))
+        (cond
+          ((fx= b 34) (fx+ pos 1))
+          ((fx= b 92) (fwd-skip-quoted s (fx+ pos 2) n))
+          (t (fwd-skip-quoted s (fx+ pos 1) n))))))
 
-  ;; Extract normalized IP strings from Forwarded elements (already in right-to-left order).
-  (def- fwd-extract-ips-rtl ((elems (list str)) (acc (list str))) -> (list str)
-    (if (null elems)
-      (reverse acc)
-      (let* ((e (car elems))
-             (raw (fwd-elem-param e 0 (len e) "for"))
-             (ip (if (null raw) nil (extract-peer-ip raw))))
-        (fwd-extract-ips-rtl (cdr elems) (cons (if (null ip) "" ip) acc)))))
+  ;; Find the next unquoted delimiter byte delim in s[pos..n) carrying the next delimiter index lim (or n);
+  ;; skips quoted spans in strictly O(N) time and returns -1 on an unclosed double-quote.
+  (def- fwd-delim-end-at ((s str) (pos i64) (lim i64) (n i64) (delim i64)) -> i64
+    (if (fx>= pos lim)
+      lim
+      (let ((q (if (fx= (byte s pos) 34) pos (bytes-find-byte-in s (fx+ pos 1) lim 34))))
+        (if (fx< q 0)
+          lim
+          (let ((after-q (fwd-skip-quoted s (fx+ q 1) n)))
+            (cond
+              ((fx< after-q 0) -1)
+              ((fx<= after-q lim) (fwd-delim-end-at s after-q lim n delim))
+              (t
+               (let* ((d (bytes-find-byte-in s after-q n delim))
+                      (nlim (if (fx< d 0) n d)))
+                 (fwd-delim-end-at s after-q nlim n delim)))))))))
 
-  ;; Walk Forwarded elements right-to-left across trusted proxy hops (bounded by max-hops) to find key.
-  ;; Stops at the first untrusted or invalid hop so spoofed client elements further left are never read.
-  (def- fwd-find-param-rtl ((elems (list str)) (cfg TrustedProxyCfg) (hops-used i64) (key str)) -> (? str)
-    (if (or (null elems) (fx>= hops-used (trustedproxycfg-max-hops cfg)))
-      nil
-      (let* ((e (car elems))
-             (hit (fwd-elem-param e 0 (len e) key)))
-        (if (not (null hit))
-          hit
-          (let* ((raw-for (fwd-elem-param e 0 (len e) "for"))
-                 (ip (if (null raw-for) nil (extract-peer-ip raw-for)))
-                 (addr (if (null ip) nil (ip-parse ip))))
-            (if (and (not (null addr)) (ip-in-prefixes-p addr (trustedproxycfg-prefixes cfg)))
-              (fwd-find-param-rtl (cdr elems) cfg (fx+ hops-used 1) key)
-              nil))))))
+  ;; Find the next unquoted delimiter byte delim in s[pos..n), skipping quoted spans in strictly O(N) time;
+  ;; returns -1 if an unclosed double-quote is encountered before n.
+  (def- fwd-delim-end ((s str) (pos i64) (n i64) (delim i64)) -> i64
+    (if (fx>= pos n)
+      n
+      (let* ((d (bytes-find-byte-in s pos n delim))
+             (lim (if (fx< d 0) n d)))
+        (fwd-delim-end-at s pos lim n delim))))
 
-  ;; Validate X-Forwarded-Proto (when every walked hop is trusted) or Forwarded proto=: accepts "http"/"https".
-  (def- resolve-forwarded-proto ((req wt/WebReq) (fwd-rtl (list str)) (cfg TrustedProxyCfg)
-                                  (xf-trust bool) (fallback str)) -> str
-    (let ((xfps (wt/req-headers-all req "x-forwarded-proto")))
+  ;; Advance index past ASCII space/tab (OWS) within [pos, end).
+  (def- fwd-skip-ows ((s str) (pos i64) (end i64)) -> i64
+    (if (fx>= pos end)
+      pos
+      (let ((b (byte s pos)))
+        (if (or (fx= b 32) (fx= b 9)) (fwd-skip-ows s (fx+ pos 1) end) pos))))
+
+  ;; Retreat index before trailing ASCII space/tab (OWS) within [start, end).
+  (def- fwd-trim-ows-end ((s str) (start i64) (end i64)) -> i64
+    (if (fx<= end start)
+      start
+      (let ((b (byte s (fx- end 1))))
+        (if (or (fx= b 32) (fx= b 9)) (fwd-trim-ows-end s start (fx- end 1)) end))))
+
+  ;; Classify trimmed ASCII parameter key elem[pos..eqp) without allocation: 1=for, 2=proto, 4=host, 0=other.
+  (def- fwd-key-kind ((elem str) (pos i64) (eqp i64)) -> i64
+    (let* ((ks (fwd-skip-ows elem pos eqp))
+           (ke (fwd-trim-ows-end elem ks eqp))
+           (klen (fx- ke ks)))
       (cond
-        ((not (null xfps))
-         (if (and xf-trust (null (cdr xfps)))
-           (let ((v (wt/ascii-lower (wt/trim-ows (car xfps)))))
-             (if (or (equal v "http") (equal v "https")) v fallback))
-           fallback))
-        ((not (null fwd-rtl))
-         (let* ((pv (fwd-find-param-rtl fwd-rtl cfg 0 "proto"))
-                (lv (if (null pv) "" (wt/ascii-lower pv))))
-           (if (or (equal lv "http") (equal lv "https")) lv fallback)))
-        (t fallback))))
+        ((and (fx= klen 3)
+              (fx= (fxor (byte elem ks) 32) 102)
+              (fx= (fxor (byte elem (fx+ ks 1)) 32) 111)
+              (fx= (fxor (byte elem (fx+ ks 2)) 32) 114))
+         1)
+        ((and (fx= klen 5)
+              (fx= (fxor (byte elem ks) 32) 112)
+              (fx= (fxor (byte elem (fx+ ks 1)) 32) 114)
+              (fx= (fxor (byte elem (fx+ ks 2)) 32) 111)
+              (fx= (fxor (byte elem (fx+ ks 3)) 32) 116)
+              (fx= (fxor (byte elem (fx+ ks 4)) 32) 111))
+         2)
+        ((and (fx= klen 4)
+              (fx= (fxor (byte elem ks) 32) 104)
+              (fx= (fxor (byte elem (fx+ ks 1)) 32) 111)
+              (fx= (fxor (byte elem (fx+ ks 2)) 32) 115)
+              (fx= (fxor (byte elem (fx+ ks 3)) 32) 116))
+         4)
+        (t 0))))
 
-  ;; Validate X-Forwarded-Host (when every walked hop is trusted) or Forwarded host= against strict RFC 9110 authority.
-  (def- resolve-forwarded-host ((req wt/WebReq) (fwd-rtl (list str)) (cfg TrustedProxyCfg)
-                                 (xf-trust bool) (fallback str)) -> str
-    (let ((xfhs (wt/req-headers-all req "x-forwarded-host")))
+  ;; Extract and unquote trimmed Forwarded parameter value slice elem[lo..hi), rejecting escapes, inner quotes, and CTL.
+  (def- fwd-param-val ((elem str) (lo i64) (hi i64)) -> (? str)
+    (let* ((vs (fwd-skip-ows elem lo hi))
+           (ve (fwd-trim-ows-end elem vs hi))
+           (n (fx- ve vs)))
       (cond
-        ((not (null xfhs))
-         (if (and xf-trust (null (cdr xfhs)))
-           (let ((v (wt/trim-ows (car xfhs))))
-             (if (proxy-valid-authority-p v) v fallback))
-           fallback))
-        ((not (null fwd-rtl))
-         (let ((hv (fwd-find-param-rtl fwd-rtl cfg 0 "host")))
-           (if (and (not (null hv)) (proxy-valid-authority-p hv)) hv fallback)))
-        (t fallback))))
+        ((and (fx>= n 2) (fx= (byte elem vs) 34) (fx= (byte elem (fx- ve 1)) 34))
+         (let ((is (fx+ vs 1))
+               (ie (fx- ve 1)))
+           (if (or (fx>= (bytes-find-byte-in elem is ie 34) 0)
+                   (fx>= (bytes-find-byte-in elem is ie 92) 0))
+             nil
+             (let ((inner (sub elem is ie)))
+               (if (wt/valid-header-val-p inner) inner nil)))))
+        ((fx>= (bytes-find-byte-in elem vs ve 34) 0) nil)
+        (t
+         (let ((v (sub elem vs ve)))
+           (if (wt/valid-header-val-p v) v nil))))))
+
+  ;; Scan one Forwarded element once for singleton for/proto/host; fails closed on duplicates or unclosed quotes.
+  (def- fwd-parse-elem-loop ((elem str) (pos i64) (n i64) (has-q bool) (seen i64)
+                             (fv (? str)) (pv (? str)) (hv (? str)))
+    -> (values (? str) (? str) (? str))
+    (if (fx>= pos n)
+      (values fv pv hv)
+      (let ((end (if has-q
+                   (fwd-delim-end elem pos n 59)
+                   (let ((sc (bytes-find-byte-in elem pos n 59))) (if (fx< sc 0) n sc)))))
+        (if (fx< end 0)
+          (values nil nil nil)
+          (let* ((eqp (bytes-find-byte-in elem pos end 61))
+                 (next (if (fx>= end n) n (fx+ end 1)))
+                 (kind (if (fx> eqp pos) (fwd-key-kind elem pos eqp) 0)))
+            (if (fx= kind 0)
+              (fwd-parse-elem-loop elem next n has-q seen fv pv hv)
+              (let* ((dup (not (fx= (fxand seen kind) 0)))
+                     (val (if dup nil (fwd-param-val elem (fx+ eqp 1) end)))
+                     (seen1 (fxor seen kind)))
+                (cond
+                  ((fx= kind 1) (fwd-parse-elem-loop elem next n has-q seen1 val pv hv))
+                  ((fx= kind 2) (fwd-parse-elem-loop elem next n has-q seen1 fv val hv))
+                  (t (fwd-parse-elem-loop elem next n has-q seen1 fv pv val))))))))))
+
+  ;; Parse singleton for, proto, and host parameters from one quote-aware RFC 7239 Forwarded element.
+  (def- fwd-parse-elem ((elem str) (pos i64) (n i64)) -> (values (? str) (? str) (? str))
+    (fwd-parse-elem-loop elem pos n (fx>= (bytes-find-byte-in elem pos n 34) 0) 0 nil nil nil))
+
+  ;; Walk one Forwarded header line right-to-left from end down to 0, then continue onto earlier lines.
+  ;; Stops at the first untrusted or malformed hop so client bytes further left can never steer element splitting.
+  (def- walk-fwd-line-rtl ((s str) (end i64) (prev-lines (list str)) (cfg TrustedProxyCfg) (hops-used i64)
+                           (last-valid str) (proto-acc (? str)) (host-acc (? str)))
+    -> (values str bool (? str) (? str))
+    (let ((max-h (trustedproxycfg-max-hops cfg)))
+      (if (fx>= hops-used max-h)
+        (values last-valid nil proto-acc host-acc)
+        (let* ((c (fwd-prev-comma-rtl s (fx- end 1)))
+               (elem-start (fx+ c 1))
+               (has-more (or (fx>= c 0) (not (null prev-lines)))))
+          (bind ((raw-for (? str)) (raw-proto (? str)) (raw-host (? str)))
+            (fwd-parse-elem s elem-start end)
+            (let ((ip (if (null raw-for) nil (extract-peer-ip raw-for))))
+              (if (null ip)
+                (values last-valid nil proto-acc host-acc)
+                (let ((addr (ip-parse ip)))
+                  (if (null addr)
+                    (values last-valid nil proto-acc host-acc)
+                    (let ((p1 (if (null proto-acc) raw-proto proto-acc))
+                          (h1 (if (null host-acc) raw-host host-acc)))
+                      (cond
+                        ((not (addr-trusted-p addr cfg)) (values ip (not has-more) p1 h1))
+                        ((fx>= c 0)
+                         (walk-fwd-line-rtl s c prev-lines cfg (fx+ hops-used 1) ip p1 h1))
+                        (t
+                         (walk-fwd-lines-rtl prev-lines cfg (fx+ hops-used 1) ip p1 h1)))))))))))))
+
+  ;; Walk reversed Forwarded header lines right-to-left across trusted proxy hops in one lazy pass.
+  (def- walk-fwd-lines-rtl ((lines-rtl (list str)) (cfg TrustedProxyCfg) (hops-used i64)
+                            (last-valid str) (proto-acc (? str)) (host-acc (? str)))
+    -> (values str bool (? str) (? str))
+    (if (null lines-rtl)
+      (values last-valid (fx> (trustedproxycfg-max-hops cfg) 0) proto-acc host-acc)
+      (let ((h (car lines-rtl)))
+        (walk-fwd-line-rtl h (len h) (cdr lines-rtl) cfg hops-used last-valid proto-acc host-acc))))
+
+  ;; Validate X-Forwarded-Proto or Forwarded proto= (only when every walked hop is trusted): accepts "http"/"https".
+  (def- resolve-forwarded-proto ((xfps (list str)) (fwd-proto (? str)) (xf-trust bool) (fallback str)) -> str
+    (cond
+      ((not (null xfps))
+       (if (and xf-trust (null (cdr xfps)))
+         (let ((v (wt/ascii-lower (wt/trim-ows (car xfps)))))
+           (if (or (equal v "http") (equal v "https")) v fallback))
+         fallback))
+      ((and xf-trust (not (null fwd-proto)))
+       (let ((lv (wt/ascii-lower fwd-proto)))
+         (if (or (equal lv "http") (equal lv "https")) lv fallback)))
+      (t fallback)))
+
+  ;; Validate X-Forwarded-Host or Forwarded host= (only when every walked hop is trusted) against strict RFC 9110 authority.
+  (def- resolve-forwarded-host ((xfhs (list str)) (fwd-host (? str)) (xf-trust bool) (fallback str)) -> str
+    (cond
+      ((not (null xfhs))
+       (if (and xf-trust (null (cdr xfhs)))
+         (let ((v (wt/trim-ows (car xfhs))))
+           (if (proxy-valid-authority-p v) v fallback))
+         fallback))
+      ((and xf-trust (not (null fwd-host)) (proxy-valid-authority-p fwd-host)) fwd-host)
+      (t fallback)))
 
   ;; Extract client IP, scheme, and host fail-closed: ignores ALL forwarded headers unless peer-addr is trusted,
-  ;; and honors X-Forwarded-Proto/Host only when every walked proxy hop up to the client is trusted.
+  ;; fails closed when XFF and Forwarded mix, isolates Forwarded from X-Forwarded-Proto/Host, and requires full trust.
   (def proxy-extract-client ((req wt/WebReq) (cfg TrustedProxyCfg)) -> ClientInfo
     (let* ((raw-peer (wt/webreq-peer-addr req))
            (peer-ip (extract-peer-ip raw-peer))
@@ -519,17 +657,32 @@
         (t
          (let* ((xffs (wt/req-headers-all req "x-forwarded-for"))
                 (fwds (wt/req-headers-all req "forwarded"))
-                (fwd-rtl (if (null fwds) nil (collect-xff-rtl fwds nil)))
-                (walk-res
-                  (cond
-                    ((not (null xffs)) (walk-xff-rtl (collect-xff-rtl xffs nil) cfg 0 peer-ip))
-                    ((not (null fwd-rtl)) (walk-xff-rtl (fwd-extract-ips-rtl fwd-rtl nil) cfg 0 peer-ip))
-                    (t (cons peer-ip (fx> (trustedproxycfg-max-hops cfg) 0)))))
-                (client-ip (car walk-res))
-                (xf-trust (cdr walk-res))
-                (proto (resolve-forwarded-proto req fwd-rtl cfg xf-trust def-proto))
-                (host (resolve-forwarded-host req fwd-rtl cfg xf-trust def-host)))
-           (make-clientinfo client-ip proto host t))))))
+                (xfps (wt/req-headers-all req "x-forwarded-proto"))
+                (xfhs (wt/req-headers-all req "x-forwarded-host")))
+           (cond
+             ((and (not (null xffs)) (not (null fwds)))
+              (make-clientinfo peer-ip def-proto def-host t))
+             ((not (null xffs))
+              (let* ((walk-res (walk-xff-rtl (collect-xff-rtl xffs nil) cfg 0 peer-ip))
+                     (client-ip (car walk-res))
+                     (xf-trust (cdr walk-res)))
+                (make-clientinfo client-ip
+                  (resolve-forwarded-proto xfps nil xf-trust def-proto)
+                  (resolve-forwarded-host xfhs nil xf-trust def-host)
+                  t)))
+             ((not (null fwds))
+              (bind ((client-ip str) (xf-trust bool) (fwd-p (? str)) (fwd-h (? str)))
+                (walk-fwd-lines-rtl (if (null (cdr fwds)) fwds (reverse fwds)) cfg 0 peer-ip nil nil)
+                (make-clientinfo client-ip
+                  (resolve-forwarded-proto nil fwd-p xf-trust def-proto)
+                  (resolve-forwarded-host nil fwd-h xf-trust def-host)
+                  t)))
+             (t
+              (let ((xf-trust (fx> (trustedproxycfg-max-hops cfg) 0)))
+                (make-clientinfo peer-ip
+                  (resolve-forwarded-proto xfps nil xf-trust def-proto)
+                  (resolve-forwarded-host xfhs nil xf-trust def-host)
+                  t)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. RFC 9110 7.6.1 Hop-by-Hop Sanitizer & Upstream Forwarding Header Prep
@@ -1096,16 +1249,44 @@
                           (ntail (if (fx>= plen 3) (sub probe (fx- plen 3) plen) probe)))
                      (upstream-read-head fd chunks1 ntail tot1 max-bytes dl-ns)))))))))))
 
+  ;; Status code of an HTTP/1.x status line raw[0..eol) ("HTTP/1.1 " or "HTTP/1.0 ", 3 digits, then SP or the end),
+  ;; or -1 when the line is malformed.
+  (def- resp-status-code ((raw str) (eol i64)) -> i64
+    (if (or (fx< eol 12)
+            (not (or (string-eq-at raw 0 "HTTP/1.1 ") (string-eq-at raw 0 "HTTP/1.0 ")))
+            (and (fx> eol 12) (not (fx= (byte raw 12) 32))))
+      -1
+      (let ((st (wt/parse-nonneg-i64-strict (sub raw 9 12))))
+        (if (null st) -1 st))))
+
   ;; Parse HTTP/1.x status line from raw[0..eol), returning final status 200..599 or 502 error.
   (def- parse-resp-status-line ((raw str) (eol i64)) -> (res/Result i64 i64)
-    (if (or (fx< eol 12)
-            (not (or (string-eq-at raw 0 "HTTP/1.1 ") (string-eq-at raw 0 "HTTP/1.0 "))))
-      (res/Err 502)
-      (let ((st (wt/parse-nonneg-i64-strict (sub raw 9 12))))
-        (if (or (null st) (not (wt/resp-status-final-p st))
-                (and (fx> eol 12) (not (fx= (byte raw 12) 32))))
-          (res/Err 502)
-          (res/Ok st)))))
+    (let ((st (resp-status-code raw eol)))
+      (if (wt/resp-status-final-p st) (res/Ok st) (res/Err 502))))
+
+  ;; Read upstream response heads from pre and fd until a final one, skipping interim 1xx responses (RFC 9110 15.2:
+  ;; 100 Continue, 103 Early Hints) but not 101, inside one header byte budget shared by every head; returns the
+  ;; final head buffer and the index of its blank line.
+  (def- upstream-read-final-head ((fd i64) (pre str) (budget i64) (dl-ns i64)) -> (res/Result (pair str i64) i64) !io
+    (let* ((n (len pre))
+           (hit (string-find pre "\r\n\r\n" 0))
+           (hr (cond
+                 ((fx< hit 0)
+                  (upstream-read-head fd (if (fx= n 0) nil (list pre)) (if (fx> n 3) (sub pre (fx- n 3) n) pre) n
+                    budget dl-ns))
+                 ((fx> hit budget) (res/Err 502))
+                 (t (res/Ok (cons pre hit))))))
+      (match hr
+        ((res/Err st) (res/Err st))
+        ((res/Ok hp)
+         (let ((raw (car hp))
+               (hend (cdr hp)))
+           ;; Only a status code starting with 1 can be interim, so final heads skip the status parse.
+           (if (and (fx>= hend 12) (fx= (byte raw 9) 49)
+                    (let ((st (resp-status-code raw (string-find raw "\r\n" 0))))
+                      (and (fx>= st 100) (fx<= st 199) (not (fx= st 101)))))
+             (upstream-read-final-head fd (sub raw (fx+ hend 4) (len raw)) (fx- budget (fx+ hend 4)) dl-ns)
+             hr))))))
 
   ;; Parse upstream response headers strictly: detects content-length and chunked transfer-encoding, rejects smuggling.
   (def- parse-resp-hdrs ((raw str) (pos i64) (hend i64) (cnt i64) (acc (list (pair str str)))
@@ -1185,19 +1366,7 @@
               ((fx= (len c) 0) (BrOk (if (null chunks) "" (bytes-concat (reverse chunks)))))
               (t (upstream-read-eof fd (cons c chunks) (fx+ tot (len c)) max-body dl-ns))))))))
 
-  ;; Parse hexadecimal chunk size up to optional ';' extension in s[i..end).
-  (def- parse-hex-size ((s str) (i i64) (end i64) (acc i64) (digits i64)) -> (? i64)
-    (if (fx>= i end)
-      (if (fx> digits 0) acc nil)
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 59) (fx= b 32) (fx= b 9)) (if (fx> digits 0) acc nil))
-          ((fx> acc 268435455) nil)
-          (t
-           (let ((v (hex-val b)))
-             (if (fx< v 0) nil (parse-hex-size s (fx+ i 1) end (fxor (fxshl acc 4) v) (fx+ digits 1)))))))))
-
-  ;; Ensure buf contains at least want bytes (or needle) by reading bounded chunks from fd under dl-ns.
+  ;; Append one bounded 4 KiB read from fd to buf under dl-ns (504 past the deadline, 502 on EOF or error).
   (def- read-more-buf ((fd i64) (buf str) (dl-ns i64)) -> (res/Result str i64) !io
     (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
       (if (fx<= rem-ms 0)
@@ -1208,52 +1377,160 @@
             ((fx= (len c) 0) (res/Err 502))
             (t (res/Ok (if (fx= (len buf) 0) c (cat buf c)))))))))
 
-  ;; Read linearly into chunks until at least need bytes are buffered without discarding trailing bytes.
-  (def- upstream-read-at-least ((fd i64) (chunks (list str)) (tot i64) (need i64) (dl-ns i64)) -> (res/Result str i64) !io
-    (if (fx>= tot need)
-      (res/Ok (if (null (cdr chunks)) (car chunks) (bytes-concat (reverse chunks))))
-      (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
-        (if (fx<= rem-ms 0)
-          (res/Err 504)
-          (let* ((want (fx- need tot))
-                 (cap
-                   (cond
-                     ((fx> want 8192) 8192)
-                     ((fx< want 1024) 1024)
-                     (t want)))
-                 (c (net/acr-tcp-read-opt fd cap (fx+ rem-ms 1))))
-            (cond
-              ((null c) (res/Err (if (fx>= (net/acr-monotonic-ns) (fx- dl-ns 2000000)) 504 502)))
-              ((fx= (len c) 0) (res/Err 502))
-              (t (upstream-read-at-least fd (cons c chunks) (fx+ tot (len c)) need dl-ns))))))))
+  ;; True iff s[i..end) holds no control byte other than HTAB (DEL included), as chunk extensions require.
+  (def- no-ctl-p ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((let ((b (byte s i))) (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127))) nil)
+      (t (no-ctl-p s (fx+ i 1) end))))
 
-  ;; Decode an HTTP/1.1 chunked response body in O(N) time, separating max-body BrLimit from malformed BrFail.
-  (def- upstream-read-chunked ((fd i64) (buf str) (acc (list str)) (tot i64) (max-body i64) (dl-ns i64))
+  ;; RFC 9112 7.1 text after the chunk-size digits: end of line, or BWS then ';' and CTL-free extension bytes.
+  ;; Junk after the size ("1 2") and trailing whitespace without an extension are rejected.
+  (def- chunk-ext-ok-p ((s str) (i i64) (end i64) (saw-ws bool)) -> bool
+    (if (fx>= i end)
+      (not saw-ws)
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 32) (fx= b 9)) (chunk-ext-ok-p s (fx+ i 1) end t))
+          ((fx= b 59) (no-ctl-p s (fx+ i 1) end))
+          (t nil)))))
+
+  ;; One pass over the chunk-size line s[i..eol): the size (at most 2^32-1) shifted left 11 bits plus the count of
+  ;; extension bytes after the digits (at most 1023, the line being capped at 1024 bytes), or -1 when the line breaks
+  ;; RFC 9112 7.1.
+  (def- chunk-line-scan ((s str) (i i64) (eol i64) (acc i64) (nd i64)) -> i64
+    (if (fx>= i eol)
+      (if (fx> nd 0) (fxshl acc 11) -1)
+      (let ((v (hex-val (byte s i))))
+        (cond
+          ((fx>= v 0)
+           (if (fx> acc 268435455) -1 (chunk-line-scan s (fx+ i 1) eol (fxor (fxshl acc 4) v) (fx+ nd 1))))
+          ((and (fx> nd 0) (chunk-ext-ok-p s i eol nil)) (fxor (fxshl acc 11) (fx- eol i)))
+          (t -1)))))
+
+  ;; Initial chunk budget word: chunk extension bytes allowed per body in the low 20 bits (64 KiB) and chunks above
+  ;; them, 65536 or one per 16 bytes of the body limit when that is larger, so tiny chunks cannot buy unbounded
+  ;; per-chunk work while legitimately streamed bodies still fit.
+  (def- up-chunk-budget ((max-body i64)) -> i64
+    (let ((per16 (fx/ max-body 16)))
+      (fxor (fxshl (if (fx> per16 65536) per16 65536) 20) 65536)))
+
+  ;; Materialize the decoded body by consuming the builder; kept separate so the conversion retags the builder's
+  ;; storage in place instead of copying it.
+  (def- sb-finish ((sb !strbuf)) -> str
+    (strbuf-to-str sb))
+
+  ;; Honor the shared trailer limit and final empty line without allocating on a buffered empty trailer section.
+  (def- upstream-chunk-end ((fd i64) (buf str) (pos i64) (body str) (dl-ns i64)) -> BodyReadRes !io
+    (if (string-eq-at buf pos "\r\n") (BrOk body)
+      (case (hp/dlres-tag (hp/read-chunked-trailers-dl (hp/DlFd fd) (sub buf pos (len buf)) dl-ns))
+        (ok (BrOk body))
+        (timeout (BrFail 504))
+        (else (BrFail 502)))))
+
+  ;; Decode an HTTP/1.1 chunked upstream body from buf[pos..) and fd into sb in O(wire) time: chunk data is appended
+  ;; in place with no per-chunk copy of the buffered rest; rem is the body bytes still allowed and bud the chunk
+  ;; budget word. A chunk-size line holds at most 1024 bytes before its CRLF, and a one-digit line (a chunk under 16
+  ;; bytes or the last chunk) skips the line scan. BrLimit reports body or budget overruns; BrFail reports malformed
+  ;; framing, timeouts and EOF.
+  (def- upstream-read-chunked ((fd i64) (buf str) (pos i64) (sb !strbuf) (rem i64) (bud i64) (dl-ns i64))
     -> BodyReadRes !io
-    (let ((eol (string-find buf "\r\n" 0)))
-      (if (fx< eol 0)
-        (if (fx> (len buf) 1024)
-          (BrFail 502)
-          (match (read-more-buf fd buf dl-ns)
-            ((res/Err st) (BrFail st))
-            ((res/Ok nb) (upstream-read-chunked fd nb acc tot max-body dl-ns))))
-        (let ((csz (parse-hex-size buf 0 eol 0 0)))
+    (let ((eol (string-find buf "\r\n" pos)))
+      (cond
+        ((fx< eol 0)
+         (if (fx> (fx- (len buf) pos) 1025)
+           (BrFail 502)
+           (match (read-more-buf fd (if (fx= pos 0) buf (sub buf pos (len buf))) dl-ns)
+             ((res/Err st) (BrFail st))
+             ((res/Ok nb) (upstream-read-chunked fd nb 0 sb rem bud dl-ns)))))
+        ((fx> (fx- eol pos) 1024) (BrFail 502))
+        (t
+         (let* ((pk (if (fx= eol (fx+ pos 1))
+                      (let ((v (hex-val (byte buf pos)))) (if (fx< v 0) -1 (fxshl v 11)))
+                      (chunk-line-scan buf pos eol 0 0)))
+                (csz (fxshr pk 11))
+                (ext (fxand pk 2047))
+                (dend (fx+ (fx+ eol 2) csz)))
+           (cond
+             ((fx< pk 0) (BrFail 502))
+             ((fx> ext (fxand bud 1048575)) (BrLimit))
+             ((fx= csz 0) (upstream-chunk-end fd buf (fx+ eol 2) (sb-finish sb) dl-ns))
+             ((or (fx> csz rem) (fx< bud 1048576)) (BrLimit))
+             ((fx<= (fx+ dend 2) (len buf))
+              (if (and (fx= (byte buf dend) 13) (fx= (byte buf (fx+ dend 1)) 10))
+                (upstream-read-chunked fd buf (fx+ dend 2) (strbuf-push-slice! sb buf (fx+ eol 2) dend) (fx- rem csz)
+                  (fx- bud (fx+ 1048576 ext)) dl-ns)
+                (BrFail 502)))
+             (t (upstream-chunk-data fd buf (fx+ eol 2) csz sb (fx- rem csz) (fx- bud (fx+ 1048576 ext)) dl-ns))))))))
+
+  ;; Slow path for a chunk whose data or CRLF is not fully buffered: append the buffered part of the csz data bytes
+  ;; at buf[dstart..) to sb, stream the rest from fd, then require the CRLF that ends the chunk.
+  (def- upstream-chunk-data ((fd i64) (buf str) (dstart i64) (csz i64) (sb !strbuf) (rem i64) (bud i64) (dl-ns i64))
+    -> BodyReadRes !io
+    (let ((n (len buf))
+          (dend (fx+ dstart csz)))
+      (if (fx<= dend n)
+        (upstream-chunk-crlf fd buf dend (strbuf-push-slice! sb buf dstart dend) rem bud dl-ns)
+        (upstream-chunk-stream fd (fx- dend n) (strbuf-push-slice! sb buf dstart n) rem bud dl-ns))))
+
+  ;; Stream the need data bytes still missing from the current chunk out of fd into sb with bounded 8 KiB reads
+  ;; (never buffering the whole chunk); bytes read past the data are kept for the CRLF check.
+  (def- upstream-chunk-stream ((fd i64) (need i64) (sb !strbuf) (rem i64) (bud i64) (dl-ns i64)) -> BodyReadRes !io
+    (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+      (if (fx<= rem-ms 0)
+        (BrFail 504)
+        (let ((c (net/acr-tcp-read-opt fd 8192 (fx+ rem-ms 1))))
           (cond
-            ((null csz) (BrFail 502))
-            ((fx> (fx+ tot csz) max-body) (BrLimit))
-            ((fx= csz 0) (BrOk (if (null acc) "" (bytes-concat (reverse acc)))))
-            (t
-             (let ((need (fx+ (fx+ eol 2) (fx+ csz 2))))
-               (if (fx< (len buf) need)
-                 (match (upstream-read-at-least fd (list buf) (len buf) need dl-ns)
-                   ((res/Err st) (BrFail st))
-                   ((res/Ok nb) (upstream-read-chunked fd nb acc tot max-body dl-ns)))
-                 (let ((dstart (fx+ eol 2))
-                       (dend (fx+ (fx+ eol 2) csz)))
-                   (if (not (and (fx= (byte buf dend) 13) (fx= (byte buf (fx+ dend 1)) 10)))
-                     (BrFail 502)
-                     (upstream-read-chunked fd (sub buf need (len buf))
-                       (cons (sub buf dstart dend) acc) (fx+ tot csz) max-body dl-ns)))))))))))
+            ((null c) (BrFail (if (fx>= (net/acr-monotonic-ns) (fx- dl-ns 2000000)) 504 502)))
+            ((fx= (len c) 0) (BrFail 502))
+            ((fx< (len c) need) (upstream-chunk-stream fd (fx- need (len c)) (strbuf-push-str! sb c) rem bud dl-ns))
+            (t (upstream-chunk-crlf fd c need (strbuf-push-slice! sb c 0 need) rem bud dl-ns)))))))
+
+  ;; Require the CRLF that ends chunk data at buf[p..), reading more when it is not buffered yet, then parse the
+  ;; next chunk-size line in place.
+  (def- upstream-chunk-crlf ((fd i64) (buf str) (p i64) (sb !strbuf) (rem i64) (bud i64) (dl-ns i64))
+    -> BodyReadRes !io
+    (let ((have (fx- (len buf) p)))
+      (cond
+        ((fx>= have 2)
+         (if (and (fx= (byte buf p) 13) (fx= (byte buf (fx+ p 1)) 10))
+           (upstream-read-chunked fd buf (fx+ p 2) sb rem bud dl-ns)
+           (BrFail 502)))
+        ((and (fx= have 1) (not (fx= (byte buf p) 13))) (BrFail 502))
+        (t
+         (match (read-more-buf fd (if (fx= have 0) "" (sub buf p (len buf))) dl-ns)
+           ((res/Err st) (BrFail st))
+           ((res/Ok nb) (upstream-chunk-crlf fd nb 0 sb rem bud dl-ns)))))))
+
+  ;; Decode a chunked upstream body whose first bytes are rest, with the body limit clamped to the 2^28-byte
+  ;; string builder cap. The first chunk-size line is parsed before any builder exists: a buffered empty body or
+  ;; single chunk (data, CRLF, then a bare "0" line) is answered from rest, a buffered first chunk followed by more
+  ;; is pushed and charged here (one line never exhausts a fresh budget), and anything else starts the general
+  ;; decoder at rest[0..).
+  (def- upstream-read-chunked-body ((fd i64) (rest str) (max-body i64) (dl-ns i64)) -> BodyReadRes !io
+    (let* ((mb (if (fx> max-body 268435456) 268435456 max-body))
+           (n (len rest))
+           (eol (string-find rest "\r\n" 0))
+           (pk (cond
+                 ((or (fx< eol 0) (fx> eol 1024)) -1)
+                 ((fx= eol 1) (let ((v (hex-val (byte rest 0)))) (if (fx< v 0) -1 (fxshl v 11))))
+                 (t (chunk-line-scan rest 0 eol 0 0))))
+           (csz (fxshr pk 11))
+           (dstart (fx+ eol 2))
+           (dend (fx+ dstart csz))
+           (crlf (and (fx> csz 0) (fx<= csz mb) (fx<= (fx+ dend 2) n) (fx= (byte rest dend) 13)
+                      (fx= (byte rest (fx+ dend 1)) 10))))
+      (cond
+        ((fx= csz 0) (upstream-chunk-end fd rest dstart "" dl-ns))
+        ((and crlf (string-eq-at rest (fx+ dend 2) "0\r\n\r\n"))
+         (BrOk (sub rest dstart dend)))
+        (t
+         (let* ((n64 (if (fx< n 64) 64 n))
+                (cap (if (fx< mb n64) mb n64)))
+           (if crlf
+             (upstream-read-chunked fd rest (fx+ dend 2) (strbuf-push-slice! (strbuf-new cap) rest dstart dend)
+               (fx- mb csz) (fx- (up-chunk-budget mb) (fx+ 1048576 (fxand pk 2047))) dl-ns)
+             (upstream-read-chunked fd rest 0 (strbuf-new cap) mb (up-chunk-budget mb) dl-ns)))))))
 
   ;; True iff hs already contains a Content-Type header (case-insensitive).
   (def- has-content-type-p ((hs (list (pair str str)))) -> bool
@@ -1264,7 +1541,7 @@
 
   ;; Read, validate, and sanitize an HTTP/1.1 response from connected upstream socket fd.
   (def- read-upstream-resp ((fd i64) (is-head bool) (max-body i64) (dl-ns i64)) -> FwdResult !io
-    (match (upstream-read-head fd nil "" 0 (wt/WEB-MAX-HEADER-BYTES) dl-ns)
+    (match (upstream-read-final-head fd "" (wt/WEB-MAX-HEADER-BYTES) dl-ns)
       ((res/Err st) (FwdUpstreamErr st))
       ((res/Ok hp)
        (let* ((raw (car hp))
@@ -1286,7 +1563,7 @@
                         (rest (if (fx< bstart (len raw)) (sub raw bstart (len raw)) ""))
                         (br (cond
                               ((or is-head (wt/resp-status-bodyless-p status)) (BrOk ""))
-                              (chunked (upstream-read-chunked fd rest nil 0 max-body dl-ns))
+                              (chunked (upstream-read-chunked-body fd rest max-body dl-ns))
                               (has-cl (if (fx> cl max-body)
                                         (BrLimit)
                                         (upstream-read-exact fd (list rest) (len rest) cl dl-ns)))

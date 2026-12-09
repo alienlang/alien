@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 43 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 55 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -41,6 +41,11 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
 }
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -843,7 +848,7 @@ function xaBeA64R6CodegenSelftestBranchSensitiveConstTag(): unknown {
     [sym("lbl"), "r6_tco"],
     [sym("stp-pre"), 29n, 30n, 31n, -2n],
     [sym("mov-rr"), 29n, 31n],
-    [sym("bl"), "rt_str_range_to_sym"],
+    [sym("bl"), "rt_b_cons"],
     [sym("str-x"), 31n, 28n, 224n],
     [sym("ldur-x"), 19n, 29n, -16n],
     [sym("mov-rr"), 31n, 29n],
@@ -867,7 +872,10 @@ function xaBeA64R6CodegenSelftestBranchSensitiveConstTag(): unknown {
   ];
 }
 
-/** Runs bindings `tco-esc-ir` through `tco-esc-out` of `xa-be-a64-r6-codegen-selftest` in order and returns `tco-esc-out`. */
+/**
+ * Runs `tco-esc-ir` (an escaping `x29`) and `tco-raise-ir` (a runtime callee that can raise, whose backtrace needs the
+ * caller's frame) through the sibling TCO for `xa-be-a64-r6-codegen-selftest`, returning both outputs appended.
+ */
 // local
 function xaBeA64R6CodegenSelftestTcoEscOut(frTco: unknown): unknown {
   const tcoEscIr = [
@@ -875,13 +883,24 @@ function xaBeA64R6CodegenSelftestTcoEscOut(frTco: unknown): unknown {
     [sym("stp-pre"), 29n, 30n, 31n, -2n],
     [sym("mov-rr"), 29n, 31n],
     [sym("add-i"), 0n, 29n, 16n],
-    [sym("bl"), "rt_str_range_to_sym"],
+    [sym("bl"), "rt_b_cons"],
+    [sym("mov-rr"), 31n, 29n],
+    [sym("ldp-post"), 29n, 30n, 31n, 2n],
+    [sym("ret")]
+  ];
+  const tcoRaiseIr = [
+    [sym("lbl"), "r6_tco_raise"],
+    [sym("stp-pre"), 29n, 30n, 31n, -2n],
+    [sym("mov-rr"), 29n, 31n],
+    [sym("bl"), "rt_b_vec_ref"],
+    [sym("str-x"), 31n, 28n, 224n],
+    [sym("ldur-x"), 19n, 29n, -16n],
     [sym("mov-rr"), 31n, 29n],
     [sym("ldp-post"), 29n, 30n, 31n, 2n],
     [sym("ret")]
   ];
   const tcoEscOut = xaBeA64PeepSiblingTco(tcoEscIr, frTco, null, null);
-  return tcoEscOut;
+  return xaAppendFast(tcoEscOut, xaBeA64PeepSiblingTco(tcoRaiseIr, frTco, null, null));
 }
 
 /**
@@ -1032,10 +1051,18 @@ function xaBeA64R6CodegenSelftestColdCallShrinkWrap(ktOut: unknown, tagOut: unkn
     )
   );
   const okTco = (
-    al_truthy(xaBeA64IrHasExactOpP(tcoOut, [sym("b"), "rt_str_range_to_sym"]))
+    al_truthy(xaBeA64IrHasExactOpP(tcoOut, [sym("b"), "rt_b_cons"]))
       ? (
         (!(al_truthy(xaBeA64IrHasOpP(tcoOut, sym("bl")))))
-          ? xaBeA64IrHasExactOpP(tcoEscOut, [sym("bl"), "rt_str_range_to_sym"])
+          ? (
+            al_truthy(xaBeA64IrHasExactOpP(tcoEscOut, [sym("bl"), "rt_b_cons"]))
+              ? (
+                al_truthy(xaBeA64IrHasExactOpP(tcoEscOut, [sym("bl"), "rt_b_vec_ref"]))
+                  ? al_bool((!(al_truthy(xaBeA64IrHasExactOpP(tcoEscOut, [sym("b"), "rt_b_vec_ref"])))))
+                  : null
+              )
+              : null
+          )
           : null
       )
       : null
@@ -3926,6 +3953,220 @@ export function xaBeA64MmioSelftest(): unknown {
     return true;
   } else {
     throw new Error("a64 selftest: MMIO volatile load/store and hardware I/O fence regression");
+  }
+}
+
+/**
+ * AIR-L fixture of one function `nm` whose cold block holds the call instruction text `call` (defining `r`), with
+ * `x` and `y` live across it; `blk-attr` is the cold block's attribute text (`cold`, or `handler` for the negative).
+ */
+export function xaBeA64W13aFnSrc(nm: unknown, call: unknown, blkAttr: unknown): unknown {
+  return ("(func " + (nm + (" ((x val) (y val) (n i64)) -> (val) (attrs (effects read write alloc move hp trap div)) " + ("(block entry ((x val) (y val) (n i64)) (= (c b1) (l.eq n (i 0))) (br c slow fast)) " + ("(block slow () (attrs " + (blkAttr + (") " + (call + (" (jump j r)) " + ("(block fast () (jump j y)) " + "(block j ((p val)) (= (lp i64) (l.val.bits p)) (= (s i64) (l.add lp n)) (= (q val) (l.fix.word s)) (ret x)))"))))))))));
+}
+
+/** Parsed AIR-L function of xa-be-a64-w13a-fn-src. */
+export function xaBeA64W13aFn(nm: unknown, call: unknown, blkAttr: unknown): unknown {
+  return tail(xaAirParseFunc(head(xaStdParseLisp(xaBeA64W13aFnSrc(nm, call, blkAttr)))));
+}
+
+/** MIR flags of the first instruction named `op` across the MIR blocks `blks` from block `i`, or -1. */
+export function xaBeA64W13aOpFlags(blks: unknown, i: unknown, op: unknown): unknown {
+  if ((i >= al_len(blks))) {
+    return -1n;
+  } else {
+    const r = xaBeA64W13aOpFlagsInsts(al_vec_ref(al_vec_ref(blks, i), 4n), 0n, op);
+    if ((r >= 0n)) {
+      return r;
+    } else {
+      return xaBeA64W13aOpFlags(blks, al_wrap((i + 1n)), op);
+    }
+  }
+}
+
+/** MIR flags of the first instruction named `op` in minsts from `j`, or -1. */
+export function xaBeA64W13aOpFlagsInsts(ms: unknown, j: unknown, op: unknown): unknown {
+  if ((j >= al_len(ms))) {
+    return -1n;
+  } else if (al_equal(al_vec_ref(al_vec_ref(ms, j), 0n), op)) {
+    return al_vec_ref(al_vec_ref(ms, j), 4n);
+  } else {
+    return xaBeA64W13aOpFlagsInsts(ms, al_wrap((j + 1n)), op);
+  }
+}
+
+/** MIR flags of the call `op` of fixture function `f` built with NHR callee map `nhr-m`. */
+export function xaBeA64W13aCallFlags(f: unknown, op: unknown, nhrM: unknown): unknown {
+  const mir = xaBeA64BuildMirWithScanNhr(f, xaAirRaTargetA64(), new Map(), nhrM);
+  return xaBeA64W13aOpFlags(al_vec_ref(nth(0n, mir), 3n), 0n, op);
+}
+
+/** True when the call `op` of `f` is (`want-p`) or is not a MIR cold safepoint (flag 256). */
+export function xaBeA64W13aCspIsP(f: unknown, op: unknown, nhrM: unknown, wantP: unknown): unknown {
+  const fl = xaBeA64W13aCallFlags(f, op, nhrM);
+  return (
+    (fl >= 0n)
+      ? (al_truthy(wantP) ? al_bool(((fl & 259n) === 259n)) : al_bool(((fl & 256n) === 0n)))
+      : null
+  );
+}
+
+/**
+ * MIR conversion checks: a safepoint `call.rt` / `call` in a cold block becomes a cold safepoint; a `nogc` runtime
+ * call, a `call.clo`, an NHR-demoted call, a hot-block call and any call of a function with a handler block stay
+ * ordinary. Returns nil or the first failing label.
+ */
+export function xaBeA64W13aMirChecks(): unknown {
+  const rt = xaBeA64W13aFn("f_rt", "(= (r val) (call.rt (sym rt_add2) x y))", "cold");
+  const ng = xaBeA64W13aFn("f_ng", "(= (r val) (call.rt (sym rt_b_ge) x y))", "cold");
+  const cl = xaBeA64W13aFn("f_cl", "(= (r val) (call.clo y x))", "cold");
+  const us = xaBeA64W13aFn("f_us", "(= (r val) (call (sym g) x y))", "cold");
+  const hd = xaBeA64W13aFn("f_hd", "(= (r val) (call.rt (sym rt_add2) x y))", "handler");
+  const ht = xaBeA64W13aFn("f_ht", "(= (r val) (call.rt (sym rt_add2) x y))", "loop-header");
+  if ((!(al_truthy(xaBeA64W13aCspIsP(rt, "call.rt", null, true))))) {
+    return "cold call.rt is not a cold safepoint";
+  } else if ((!(al_truthy(xaBeA64W13aCspIsP(us, "call", null, true))))) {
+    return "cold call is not a cold safepoint";
+  } else if ((!(al_truthy(xaBeA64W13aCspIsP(ng, "call.rt", null, null))))) {
+    return "nogc call.rt became a cold safepoint";
+  } else if ((!(al_truthy(xaBeA64W13aCspIsP(cl, "call.clo", null, null))))) {
+    return "call.clo became a cold safepoint";
+  } else if ((!(al_truthy(xaBeA64W13aCspIsP(us, "call", mapPut(new Map(), "g", true), null))))) {
+    return "NHR-demoted call became a cold safepoint";
+  } else if (al_truthy(xaBeA64ColdCspOkP(hd))) {
+    return "handler function admitted cold safepoints";
+  } else if ((!(al_truthy(xaBeA64W13aCspIsP(ht, "call.rt", null, null))))) {
+    return "hot-block call became a cold safepoint";
+  } else if ((!(al_truthy(xaAirRaTgtColdCallsP(xaAirRaTargetA64())) &&
+    al_truthy(xaAirRaTgtColdCallsP(xaAirRaTargetX64())) &&
+    (!al_truthy(xaAirRaTgtColdCallsP(xaAirRaTargetX64Nhr())))))) {
+    return "loop-exit cold-call target predicate";
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Instruction list of the compiled fixture function `f` (checked; `fast-p` selects the O(N) allocator), or nil on a
+ * compile error.
+ */
+export function xaBeA64W13aCompile(f: unknown, fastP: unknown): unknown {
+  const r = xaBeA64CompileFnWithTgt(f, new Map(), new Map(), xaCmodNew(), fastP, true, xaAirRaTargetA64());
+  if (al_truthy(xaAirErrP(r))) {
+    return null;
+  } else {
+    return nth(0n, tail(r));
+  }
+}
+
+/**
+ * Emission and evidence checks on the compiled `f_rt` fixture: the cold block saves every value live across the call,
+ * reloads it after the result capture and scrubs its GC slot, and the `csp-v1` evidence records the frame, every call
+ * and the site. Returns nil or the first failing label.
+ */
+export function xaBeA64W13aEmitChecks(): unknown {
+  const fRt = xaBeA64W13aFn("f_rt", "(= (r val) (call.rt (sym rt_add2) x y))", "cold");
+  const ir = xaBeA64W13aCompile(fRt, null);
+  const irFast = xaBeA64W13aCompile(fRt, true);
+  const v = ((ir === null) ? [] : xaAirListToVec(ir));
+  const ev = ((ir === null) ? "" : xaBeA64CspEvText(v));
+  const pr = xaStdParseLisp(ev);
+  if ((ir === null)) {
+    return "f_rt fixture failed to compile";
+  } else if ((irFast === null)) {
+    return "f_rt fixture failed to compile (and pass the post-RA check) with the O(N) allocator";
+  } else if ((stringFind(ev, "(site ", 0n) < 0n)) {
+    return ("no site record in the evidence: " + ev);
+  } else if ((stringFind(ev, "(call \"rt_add2\") 1)", 0n) < 0n)) {
+    return ("rt_add2 call record missing: " + ev);
+  } else if ((!(pairp(pr) && (xaListLen(head(pr)) >= 7n)))) {
+    return ("evidence does not parse: " + ev);
+  } else if ((stringFind(xaBeA64MirDumpEv(null, ir), " (ev 1 (csp-v1 ", 0n) < 0n)) {
+    return "dump evidence element shape";
+  } else if ((!(al_equal(xaBeA64MirDumpRoot(), "xa-air-a64-mir-dump-v2")))) {
+    return "dump root is not -v2";
+  } else if ((stringFind(
+    xaBeA64MirDumpHead("a64-alien-s", null, null),
+    "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil",
+    0n
+  ) < 0n)) {
+    return "Typed Alien-S dump head";
+  } else if (al_truthy(xaBeA64CspModeOkP(xaCmodNew(), true, null))) {
+    return "fast-RA / sandbox compile admitted cold safepoints";
+  } else if (al_truthy(xaBeA64CspModeOkP(
+    xaCmodNew(),
+    null,
+    xaSbPut("__acr_b_self", ["rt_acr_self", "rt_acr_clo_self", 0n], new Map())
+  ))) {
+    return "ACR compile admitted cold safepoints";
+  } else if ((!(al_truthy(xaBeA64CspModeOkP(xaCmodNew(), null, null))))) {
+    return "stock compile refused cold safepoints";
+  } else {
+    return null;
+  }
+}
+
+/** Evidence fixture: a counted frame (N = 3), a saved x1 around `bl rt_add2` with reload and scrub, and a noreturn trap. */
+export function xaBeA64W13aEvFixture(): unknown {
+  return [
+    [sym("lbl"), "f"],
+    [sym("stp-pre"), 29n, 30n, 31n, -2n],
+    [sym("mov-rr"), 29n, 31n],
+    [sym("sub-i"), 31n, 31n, 32n],
+    [sym("movz"), 16n, 3n, 0n],
+    [sym("stp-off"), 19n, 16n, 29n, -2n],
+    [sym("movz"), 16n, 7n, 0n],
+    [sym("stp-off"), 16n, 16n, 29n, -4n],
+    [sym("cbz"), 0n, 9n],
+    [sym("stur-x"), 1n, 29n, -32n],
+    [sym("mov-rr"), 0n, 19n],
+    [sym("bl"), "rt_add2"],
+    [sym("mov-rr"), 2n, 0n],
+    [sym("ldur-x"), 1n, 29n, -32n],
+    [sym("movz"), 16n, 7n, 0n],
+    [sym("stur-x"), 16n, 29n, -32n],
+    [sym("mov-rr"), 0n, 1n],
+    [sym("ldur-x"), 19n, 29n, -16n],
+    [sym("mov-rr"), 31n, 29n],
+    [sym("ldp-post"), 29n, 30n, 31n, 2n],
+    [sym("ret")],
+    [sym("lbl"), 9n],
+    [sym("bl"), "rt_err_type"],
+    [sym("brk"), 0n]
+  ];
+}
+
+/** Producer checks on the hand fixture: frame `(N . PEND)`, call origins and the recognized `val` site. */
+export function xaBeA64W13aEvChecks(): unknown {
+  const v = xaAirListToVec(xaBeA64W13aEvFixture());
+  const ev = xaBeA64CspEvText(v);
+  const want = ("(csp-v1 3 7 (imap) (def) (use) (calls (11 (call \"rt_add2\") 1) (22 (rt trap) 0))" + " (site 11 (plan (\"x1\" val -32))))");
+  if (al_equal(ev, want)) {
+    return null;
+  } else {
+    return ("fixture evidence " + ev + " != " + want);
+  }
+}
+
+/**
+ * W13-A selftest: MIR conversion, emission, producer evidence and the AArch64 RA cold-safepoint group; t on success,
+ * else an error naming the first failing check.
+ */
+export function xaBeA64W13aCspSelftest(): unknown {
+  const e1 = xaBeA64W13aMirChecks();
+  if ((!(e1 === null))) {
+    throw new Error(("w13a csp selftest (MIR): " + e1));
+  } else {
+    const e2 = xaBeA64W13aEmitChecks();
+    if ((!(e2 === null))) {
+      throw new Error(("w13a csp selftest (emit): " + e2));
+    } else {
+      const e3 = xaBeA64W13aEvChecks();
+      if ((!(e3 === null))) {
+        throw new Error(("w13a csp selftest (evidence): " + e3));
+      } else {
+        return true;
+      }
+    }
   }
 }
 

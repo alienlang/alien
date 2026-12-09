@@ -1147,8 +1147,14 @@ def xa_air_l_finish_args_simple(tag, data, vnames, kstk, st):
         want_mv = nth(1, data)
         return xa_air_l_return([sym("mv"), vnames], in_tail, want_mv, kstk, st)
     elif al_eq(tag, sym("prim-h")):
-        r = xa_air_l_emit1("v", "val", nth(0, data), xa_air_l_map_vars(vnames, None), st)
-        return xa_air_l_return([sym("ok"), head(r)], nth(1, data), nth(2, data), kstk, tail(r))
+        op = nth(0, data)
+        r = xa_air_l_emit1("v", "val", op, xa_air_l_map_vars(vnames, None), st)
+        st1 = (
+            xa_vlin_sv_put_vs(head(r), 104, xa_list_len(vnames), tail(r))
+            if al_equal(op, "h.vec.new")
+            else tail(r)
+        )
+        return xa_air_l_return([sym("ok"), head(r)], nth(1, data), nth(2, data), kstk, st1)
     elif al_eq(tag, sym("prim-pair2")):
         r1 = xa_air_l_emit1("v", "val", nth(0, data), [[sym("var"), head(vnames)]], st)
         r2 = xa_air_l_emit1("v", "val", nth(1, data), [[sym("var"), head(r1)]], tail(r1))
@@ -1403,8 +1409,13 @@ def xa_air_l_finish_args_call_rt(data, vnames, kstk, st):
         r = xa_air_l_emit_ffi_scalar(rt_name, vnames, st1)
         return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
     else:
-        r = xa_air_l_emit1_attrs("r", "val", "call.rt", call_args, attrs, st1)
-        return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+        svr = xa_vlin_sv_try_call_rt(rt_name, vnames, st1)
+        if (not (svr is None)):
+            return xa_air_l_return([sym("ok"), head(svr)], in_tail, want_mv, kstk, tail(svr))
+        else:
+            r = xa_air_l_emit1_attrs("r", "val", "call.rt", call_args, attrs, st1)
+            st2 = xa_vlin_sv_note_rt_res(rt_name, vnames, head(r), tail(r))
+            return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, st2)
 
 # Direct function call completion for finished call arguments, covering self tail calls, guarded tail calls, and multi-value returns.
 # local
@@ -1445,7 +1456,10 @@ def xa_air_l_finish_args_call_fn(data, vnames, kstk, st):
     callee_rty = ("val" if (rcc is None) else tail(rcc))
     rty_ok = al_equal(callee_rty, xa_air_l_rcc_cur_rty(st0))
     tg = xa_air_l_tail_retguard_kind(st0)
-    bm = xa_bor_utbl_bmask(fname, xa_air_l_nth_or_nil(xa_air_l_st_fbip(st0), 5))
+    bm = xa_bor_utbl_bmask(
+        xa_air_l_dual_root(fname, xa_air_l_st_fnsigs(st0)),
+        xa_air_l_nth_or_nil(xa_air_l_st_fbip(st0), 5)
+    )
     battrs = ([["bmask", bm]] if (bm > 0) else None)
     if (xa_list_len(vnames) > 1030):
         return xa_air_l_cont([sym("err"), "Too many call arguments (max 1030)"], kstk, st0)
@@ -1521,7 +1535,7 @@ def xa_air_l_finish_args_call_fn(data, vnames, kstk, st):
     elif al_num_eq(retcnt, 1):
         rg0 = (head(callee_rg) if (pairp(callee_rg) and (tail(callee_rg) is None)) else None)
         r = xa_air_l_emit_call1_attrs(fname, vargs, rg0, battrs, st0)
-        return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, xa_air_l_sacc_note(head(r), rg0, tail(r)))
+        return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, xa_vlin_sv_note_retguard(head(r), rg0, xa_air_l_sacc_note(head(r), rg0, tail(r))))
     else:
         r = xa_air_l_emit_mv(
             "r",
@@ -2738,7 +2752,7 @@ def xa_air_l_known_struct_map(kst, env, acc):
         it = head(kst)
         vh = xa_sb_get_val(nth(0, it), env)
         tag = nth(1, it)
-        return xa_air_l_known_struct_map(tail(kst), env, (acc if (not stringp(vh)) else (xa_sb_put(xa_air_l_sacc_key(vh), nth(2, it), acc) if al_eq(tag, sym("st")) else (xa_sb_put(vh, cons(tag, nth(2, it)), acc) if (numberp(tag) or al_eq(tag, sym("opt"))) else acc))))
+        return xa_air_l_known_struct_map(tail(kst), env, (xa_sb_put(" ?notc", True, acc) if al_eq(tag, sym("notc")) else (acc if (not stringp(vh)) else (xa_sb_put(xa_air_l_sacc_key(vh), nth(2, it), acc) if al_eq(tag, sym("st")) else (xa_sb_put(xa_vlin_sv_vs_key(vh), nth(2, it), acc) if al_eq(tag, sym("vs")) else (xa_sb_put(vh, cons(tag, nth(2, it)), acc) if (numberp(tag) or al_eq(tag, sym("opt"))) else acc))))))
 
 # Map `(pname uniq base)` unique (`!T`) parameter entries through the entry environment to ownership entries at arena
 # depth 0 (the `__u:<param>` seeds).

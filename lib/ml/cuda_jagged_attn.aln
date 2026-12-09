@@ -9,6 +9,9 @@
 ;;;   JAGGED_TO_PADDED / PADDED_TO_JAGGED  coalesced layout conversion
 ;;; plus pure helpers for cu_seqlens offsets, HSTU defaults and deterministic Zipfian length batches.
 ;;; Options for the HSTU / LayerNorm verbs are (key . value) pairs rendered as key=value tokens.
+;;;
+;;; The ja-tc-* API below uses the separate Tensor Core engine in rt_cuda_jagged_bmm_attn.h.
+;;; Its eager-only V1 verbs support BF16 and explicitly tagged FP8 byte tensors.
 
 (module ml.cuda_jagged_attn
   (import str :as s)
@@ -16,6 +19,8 @@
   (import ml.math_pure :as mp)
   (export ja-prepare! ja-prepare-dt! ja-info!
           ja-varlen-fwd! ja-varlen-bwd! ja-hstu-fwd! ja-hstu-bwd!
+          ja-tc-fwd! ja-tc-bwd! ja-tc-dense-bmm!
+          ja-tc-fwd-cmd ja-tc-bwd-cmd ja-tc-dense-bmm-cmd
           ja-layernorm-fwd! ja-layernorm-bwd! ja-to-padded! ja-to-jagged!
           ja-call! ja-upload-cu! ja-update-cu!
           ja-cu-seqlens ja-total ja-max-len ja-hstu-alpha ja-hstu-inv-n ja-opts->toks
@@ -125,23 +130,106 @@
     -> (pair sym any) (!io !net !try)
     (ja-call! sess "PADDED_TO_JAGGED" (list padded cu values max-len f)))
 
+  ;; ---------------------------------------------------------------------------
+  ;; Tensor Core RPCs (eager-only; returns after the selected runtime stream finishes)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Whitelists format tokens before they enter the RPC command line.
+  (def- tc-format? ((fmt sym)) -> bool
+    (or (eq fmt 'bf16) (eq fmt 'e4m3) (eq fmt 'e5m2)))
+
+  ;; Dispatch a validated Tensor Core command without rebuilding its wire payload.
+  (def- tc-rpc! ((sess rt/RtSession) (cmd (pair sym any))) -> (pair sym any) (!io !net !try)
+    (if (eq (car cmd) 'err) cmd (rpc! sess (cdr cmd))))
+
+  ;; Renders an eager Tensor Core command for daemon or in-process RPC.
+  (def- tc-cmd ((verb str) (args (list any))) -> (pair sym any)
+    (cons 'ok (string-join (cons verb (toks args)) " ")))
+
+  ;; Packed [total,H,D] / [total_k,Hkv,D] attention for D=32,64,128.
+  ;; Mode 0/1 is full/causal softmax; 2/3 is full/causal HSTU SiLU. Masks are bottom-right aligned.
+  ;; cu-q/cu-k are i32 [B+1] with exact packed bounds; lse is f32 [H,total] (0 skips it).
+  ;; in-fmt bf16 or e4m3; out-fmt bf16 or native (sm_89+) e4m3. FP8 slots store u8 bits.
+  ;; eff-scale includes Q/K scales; out-scale includes V/output scales and 1/N for HSTU.
+  (def ja-tc-fwd-cmd ((q i64) (k i64) (v i64) (cu-q i64) (cu-k i64)
+                      (out i64) (lse i64) (in-fmt sym) (out-fmt sym) (h i64) (hkv i64) (d i64)
+                      (mode i64) (eff-scale f64) (out-scale f64)) -> (pair sym any)
+    (if (and (tc-format? in-fmt) (tc-format? out-fmt))
+      (tc-cmd "JBA_ATTN_FWD" (list q k v cu-q cu-k out lse in-fmt out-fmt h hkv d mode eff-scale out-scale))
+      (cons 'err "invalid Tensor Core attention format")))
+
+  ;; Calls eager Tensor Core attention forward through the daemon transport.
+  (def ja-tc-fwd! ((sess rt/RtSession) (q i64) (k i64) (v i64) (cu-q i64) (cu-k i64)
+                   (out i64) (lse i64) (in-fmt sym) (out-fmt sym) (h i64) (hkv i64) (d i64)
+                   (mode i64) (eff-scale f64) (out-scale f64)) -> (pair sym any) (!io !net !try)
+    (tc-rpc! sess (ja-tc-fwd-cmd q k v cu-q cu-k out lse in-fmt out-fmt h hkv d mode eff-scale out-scale)))
+
+  ;; Deterministic backward. BF16 gradients match Q/K/V shapes; FP8 uses E4M3 Q/K/V and E5M2 dO (u8 slots).
+  ;; Softmax needs BF16 forward out, f32 lse and writable f32 delta [H,total]; HSTU may pass 0 for all three.
+  ;; Use the same mode and offsets as forward. Scales are the kernel's effective f32 multipliers.
+  (def ja-tc-bwd-cmd ((q i64) (k i64) (v i64) (cu-q i64) (cu-k i64) (out i64) (lse i64)
+                      (dout i64) (delta i64) (dq i64) (dk i64) (dv i64) (in-fmt sym) (h i64) (hkv i64) (d i64)
+                      (mode i64) (qk-scale f64) (dp-scale f64) (dq-scale f64) (dk-scale f64) (dv-scale f64)
+                      (o-do-scale f64)) -> (pair sym any)
+    (if (tc-format? in-fmt)
+      (tc-cmd "JBA_ATTN_BWD" (list q k v cu-q cu-k out lse dout delta dq dk dv in-fmt h hkv d mode
+                                 qk-scale dp-scale dq-scale dk-scale dv-scale o-do-scale))
+      (cons 'err "invalid Tensor Core attention format")))
+
+  ;; Calls eager Tensor Core attention backward through the daemon transport.
+  (def ja-tc-bwd! ((sess rt/RtSession) (q i64) (k i64) (v i64) (cu-q i64) (cu-k i64) (out i64) (lse i64)
+                   (dout i64) (delta i64) (dq i64) (dk i64) (dv i64) (in-fmt sym) (h i64) (hkv i64) (d i64)
+                   (mode i64) (qk-scale f64) (dp-scale f64) (dq-scale f64) (dk-scale f64) (dv-scale f64)
+                   (o-do-scale f64)) -> (pair sym any) (!io !net !try)
+    (tc-rpc! sess (ja-tc-bwd-cmd q k v cu-q cu-k out lse dout delta dq dk dv in-fmt h hkv d mode
+                               qk-scale dp-scale dq-scale dk-scale dv-scale o-do-scale)))
+
+  ;; Packed X[total,K] @ Y[B,K,N] (or [B,N,K] if trans-y); writes Out[total,N], no bias.
+  ;; Supports K=0 and N>0. Transpose: BF16/BF16 or E4M3/BF16; SiLU: non-transposed BF16/BF16 only.
+  ;; Non-transposed FP8: E4M3 or E5M2 to BF16, or E4M3 to native E4M3 (sm_89+).
+  (def ja-tc-dense-bmm-cmd ((x i64) (y i64) (offsets i64) (out i64)
+                            (in-fmt sym) (out-fmt sym) (k i64) (n i64) (trans-y bool) (silu bool)
+                            (ab-scale f64) (out-inv-scale f64)) -> (pair sym any)
+    (if (and (tc-format? in-fmt) (tc-format? out-fmt))
+      (tc-cmd "JBA_DENSE_BMM" (list x y offsets out in-fmt out-fmt k n (b01 trans-y) (b01 silu) ab-scale out-inv-scale))
+      (cons 'err "invalid Tensor Core BMM format")))
+
+  ;; Calls eager Tensor Core jagged-dense BMM through the daemon transport.
+  (def ja-tc-dense-bmm! ((sess rt/RtSession) (x i64) (y i64) (offsets i64) (out i64)
+                         (in-fmt sym) (out-fmt sym) (k i64) (n i64) (trans-y bool) (silu bool)
+                         (ab-scale f64) (out-inv-scale f64)) -> (pair sym any) (!io !net !try)
+    (tc-rpc! sess (ja-tc-dense-bmm-cmd x y offsets out in-fmt out-fmt k n trans-y silu ab-scale out-inv-scale)))
+
   (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
     (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
 
+  ;; Validates that lens is non-empty and all lengths are >= 0; returns "" or an error string.
+  (def- lens-nonneg-error ((lens (list i64)) (i i64)) -> str
+    (cond
+      ((null lens) (if (fx= i 0) "lens must be non-empty" ""))
+      ((fx< (car lens) 0) (cat "negative sequence length " (str (car lens)) " at index " (str i)))
+      (t (lens-nonneg-error (cdr lens) (fx+ i 1)))))
+
   ;; Uploads cu_seqlens (i32 [B+1]) for a list of sequence lengths.
   (def ja-upload-cu! ((sess rt/RtSession) (lens (list i64))) -> (pair sym any) (!io !fs !net !try)
-    (let* ((cu (ja-cu-seqlens lens))
-           ((v !i32-vec) (i32-vec-make (length cu) 0)))
-      (rt/rt-upload-i32 sess (fill-i32 cu v 0))))
+    (let ((ve (lens-nonneg-error lens 0)))
+      (if (not (equal ve ""))
+        (cons 'err (cat "ja-upload-cu!: " ve))
+        (let* ((cu (ja-cu-seqlens lens))
+               ((v !i32-vec) (i32-vec-make (length cu) 0)))
+          (rt/rt-upload-i32 sess (fill-i32 cu v 0))))))
 
   ;; Rewrites cu_seqlens in place (stream-ordered copy) so captured CUDA Graphs replay new lengths.
   (def ja-update-cu! ((sess rt/RtSession) (dst i64) (lens (list i64))) -> (pair sym any) (!io !fs !net !try)
-    (let ((up (ja-upload-cu! sess lens)))
-      (if (eq (car up) 'err)
-        up
-        (let ((cp (rpc! sess (cat "COPY_INTO " (str (cdr up)) " " (str dst)))))
-          (rt/rt-free sess (cdr up))
-          cp))))
+    (let ((ve (lens-nonneg-error lens 0)))
+      (if (not (equal ve ""))
+        (cons 'err (cat "ja-update-cu!: " ve))
+        (let ((up (ja-upload-cu! sess lens)))
+          (if (eq (car up) 'err)
+            up
+            (let ((cp (rpc! sess (cat "COPY_INTO " (str (cdr up)) " " (str dst)))))
+              (rt/rt-free sess (cdr up))
+              cp))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure helpers

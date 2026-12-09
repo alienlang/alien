@@ -39,17 +39,30 @@
       (xar-t18-variants (cdr vs) owner
         (put index (cat "variant:" (str name)) owner) (cons name acc)))))
 
-;; Keep raw aliases and nominal declarations available before target erasure; a parameterized `data` or `struct`
-;; header `(Box a)` is indexed under its constructor name, so typed matches over its variants keep their fallthrough.
+;; Drop prior declaration keys for a type name when an inner module or generic header shadows it.
+(def- xar-t18-clear-type-keys ((acc map) (name sym)) -> map
+  (let ((ns (str name)))
+    (del (del (del (del acc name) (cat "newtype:" ns)) (cat "struct:" ns)) (cat "data:" ns))))
+
+;; Keep raw aliases, newtypes, and nominal declarations available before target erasure; parameterized `data`
+;; and `struct` headers index under their constructor name, while parameterized `type` and `newtype` clear keys.
 (def- xar-t18-aliases (forms (acc map)) -> map
   (if (not (pairp forms)) acc
     (let* ((f (car forms)) (h (if (pairp f) (car f) nil)) (raw (if (pairp f) (cadr f) nil))
-           (name (if (and (pairp raw) (not (eq h 'type)) (symbolp (car raw))) (car raw) raw)))
+           (name (if (and (pairp raw) (not (eq h 'type)) (not (eq h 'newtype)) (symbolp (car raw))) (car raw) raw)))
       (xar-t18-aliases (cdr forms)
-        (cond ((and (eq h 'type) (symbolp name)) (put acc name (nth 2 f)))
-              ((and (eq h 'data) (symbolp name)) (xar-t18-variants (cddr f) name acc nil))
+        (cond ((and (eq h 'type) (symbolp name) (pairp (cddr f)))
+               (put (xar-t18-clear-type-keys acc name) name (nth 2 f)))
+              ((and (eq h 'type) (pairp raw) (symbolp (car raw)))
+               (xar-t18-clear-type-keys acc (car raw)))
+              ((and (eq h 'newtype) (symbolp name) (pairp (cddr f)))
+               (put (xar-t18-clear-type-keys acc name) (cat "newtype:" (str name)) (nth 2 f)))
+              ((and (eq h 'newtype) (pairp raw) (symbolp (car raw)))
+               (xar-t18-clear-type-keys acc (car raw)))
+              ((and (or (eq h 'data) (eq h 'deftype)) (symbolp name))
+               (xar-t18-variants (cddr f) name (xar-t18-clear-type-keys acc name) nil))
               ((and (or (eq h 'struct) (eq h 'defstruct)) (symbolp name))
-               (put acc (cat "struct:" (str name)) t))
+               (put (xar-t18-clear-type-keys acc name) (cat "struct:" (str name)) t))
               (t acc))))))
 
 ;; Detect typed fallthrough even when there is no new explicit pattern head.
@@ -150,6 +163,74 @@
          (cons (if opt (list 'or (list 'not has) test) (list 'and has test)) checks)
          (cons (if opt (list 'if has 1 0) 1) counts))))))
 
+;; True when a normalized primitive type name is provably disjoint from `str`/`string`/`slice` and `bool`/`boolean`.
+(def- xar-t18-str-disjoint-prim-p ((nm str)) -> bool
+  (or (equal nm "nil") (equal nm "i64") (equal nm "fixnum") (equal nm "int")
+      (equal nm "f64") (equal nm "float") (equal nm "f32") (equal nm "num") (equal nm "number")
+      (equal nm "sym") (equal nm "symbol")
+      (equal nm "i64-vec") (equal nm "f64-vec") (equal nm "f32-vec")
+      (equal nm "i32-vec") (equal nm "u8-vec") (equal nm "map") (equal nm "vec")
+      (equal nm "vector") (equal nm "pvec") (equal nm "list") (equal nm "pair")
+      (equal nm "tuple") (equal nm "fn") (equal nm "pid") (equal nm "future")))
+
+;; True when a compound type head always builds a non-string runtime representation.
+(def- xar-t18-str-disjoint-head-p ((hn str)) -> bool
+  (or (equal hn "record") (equal hn "map") (equal hn "vec") (equal hn "vector")
+      (equal hn "pvec") (equal hn "list") (equal hn "pair") (equal hn "tuple")
+      (equal hn "fn") (equal hn "pid") (equal hn "future")))
+
+;; Verify every alternative in a union type is provably disjoint from `str`.
+(def- xar-t18-str-disjoint-all-p (ts (aliases map) (fuel i64)) -> bool
+  (cond ((null ts) t)
+        ((not (pairp ts)) nil)
+        ((xar-t18-str-disjoint-p (car ts) aliases fuel)
+         (xar-t18-str-disjoint-all-p (cdr ts) aliases fuel))
+        (t nil)))
+
+;; Return `t` only when every runtime value in `raw-ty` provably cannot be a `str`/`string`/`slice`;
+;; fails closed (`nil`) on `str`, `any`, unknown type variables, fuel exhaustion, or unrecognized forms.
+(def- xar-t18-str-disjoint-p (raw-ty (aliases map) (fuel i64)) -> bool
+  (cond
+    ((fx<= fuel 0) nil)
+    ((null raw-ty) t)
+    ((symbolp raw-ty)
+     (let ((ns (str raw-ty)))
+       (cond
+         ((has aliases raw-ty)
+          (xar-t18-str-disjoint-p (get aliases raw-ty) aliases (fx- fuel 1)))
+         ((has aliases (cat "newtype:" ns))
+          (xar-t18-str-disjoint-p (get aliases (cat "newtype:" ns)) aliases (fx- fuel 1)))
+         ((or (has aliases (cat "struct:" ns)) (has aliases (cat "data:" ns))) t)
+         (t (xar-t18-str-disjoint-prim-p (xar-t18-st-ty-name raw-ty))))))
+    ((pairp raw-ty)
+     (let ((hd (car raw-ty)))
+       (cond
+         ((eq hd 'quote)
+          (and (pairp (cdr raw-ty)) (null (cddr raw-ty)) (not (stringp (cadr raw-ty)))))
+         ((eq hd '?)
+          (and (pairp (cdr raw-ty)) (null (cddr raw-ty))
+               (xar-t18-str-disjoint-p (cadr raw-ty) aliases (fx- fuel 1))))
+         ((eq hd 'or)
+          (and (pairp (cdr raw-ty))
+               (xar-t18-str-disjoint-all-p (cdr raw-ty) aliases (fx- fuel 1))))
+         ((and (symbolp hd)
+               (or (has aliases (cat "struct:" (str hd))) (has aliases (cat "data:" (str hd)))))
+          t)
+         ((and (symbolp hd) (xar-t18-str-disjoint-head-p (xar-t18-st-ty-name hd))) t)
+         (t nil))))
+    (t nil)))
+
+;; True when expression `v` has a known static type in `aliases` that is provably disjoint from `str`.
+(def- xar-t18-value-str-disjoint-p (v (aliases map)) -> bool
+  (let ((raw-ty (xar-t18-value-type v aliases)))
+    (and (not (null raw-ty)) (xar-t18-str-disjoint-p raw-ty aliases 24))))
+
+;; True when Swift or Kotlin tests `sym`/`symbol` on a value whose static type excludes `str`.
+(def- xar-t18-sk-sym-disjoint-p (ty v (aliases map) (lang str)) -> bool
+  (and (or (equal lang "swift") (equal lang "kotlin"))
+       (xar-str-eq2 (xar-t18-st-ty-name ty) "sym" "symbol")
+       (xar-t18-value-str-disjoint-p v aliases)))
+
 ;; Expand aliases and composite predicates before sending runtime kinds to target emitters.
 (def- xar-t18-type-test (ty v (aliases map) (seen map) (lang str))
   (cond
@@ -160,7 +241,10 @@
     ((and (symbolp ty) (has aliases (cat "data:" (str ty))))
      (xar-t18-nominal-any (get aliases (cat "data:" (str ty))) v nil))
     ((and (symbolp ty) (has aliases (cat "struct:" (str ty)))) (xar-t18-op '__xar_t18_nominal ty v))
-    ((not (pairp ty)) (xar-t18-kind ty v))
+    ((not (pairp ty))
+     (if (xar-t18-sk-sym-disjoint-p ty v aliases lang)
+       (xar-t18-op '__xar_t18_sym_kind v)
+       (xar-t18-kind ty v)))
     ((eq (car ty) 'quote) (xar-t18-equal v ty))
     ((and (symbolp (car ty)) (has aliases (cat "data:" (str (car ty)))))
      (xar-t18-nominal-any (get aliases (cat "data:" (str (car ty)))) v nil))
@@ -180,6 +264,14 @@
   (if (or (eq ty 'i64) (eq ty 'fixnum) (eq ty 'int) (eq ty 'f64) (eq ty 'str))
     (xar-t18-op '__xar_t18_as ty v) v))
 
+;; Narrow a typed-pattern binder, emitting the str-disjoint symbol narrow for Swift and Kotlin only on plain binders.
+(def- xar-t18-narrow-for (pat ty v (aliases map) (lang str))
+  (let ((base (xar-t18-base-type ty aliases 24)))
+    (if (and (symbolp pat) (not (null pat)) (not (eq pat t)) (not (eq pat '_))
+             (xar-t18-sk-sym-disjoint-p base v aliases lang))
+      (xar-t18-op '__xar_t18_sym_as v)
+      (xar-t18-narrow ty v))))
+
 ;; Match records and types recursively; each plan carries a pure test and ordered bindings.
 (def- xar-t18-plan (p v aliases (lang str))
   (cond
@@ -193,7 +285,7 @@
      (if (not (fx= (xar-proper-list-len p) 3))
        (error (cat "Match error: type pattern expects (: pattern type), got " (format-sexp p)))
        (let* ((ty (nth 2 p))
-              (sub (xar-t18-plan (cadr p) (xar-t18-narrow ty v) aliases lang)))
+              (sub (xar-t18-plan (cadr p) (xar-t18-narrow-for (cadr p) ty v aliases lang) aliases lang)))
          (vec (xar-t18-all (list (xar-t18-type-test ty v aliases (map) lang) (at sub 0))) (at sub 1)))))
     ((eq (car p) 'record)
      (xar-t18-record-plan (cdr p) v aliases lang (map) (list (xar-t18-kind 'map v)) nil nil))
@@ -277,12 +369,17 @@
             ((or (null hit) (equal ty hit)) (xar-t18-field-type-union (cdr ts) key index ty))
             (t 'any)))))
 
-;; Recover the raw type of the scrutinee or a nested record projection.
+;; Recover the raw type of the scrutinee, a narrowed/nonnil wrapper, or a nested record projection.
 (def- xar-t18-value-type (v (index map))
   (cond
     ((symbolp v) (get index (cat "value:" (str v))))
     ((and (pairp v) (eq (car v) '__xar_t18_map_get))
      (xar-t18-field-type (xar-t18-value-type (cadr v) index) (cadr (nth 2 v)) index))
+    ((and (pairp v) (eq (car v) '__xar_t18_nonnil))
+     (let ((inner (xar-t18-value-type (cadr v) index)))
+       (if (null inner) nil (xar-t18-nonnil-type inner index))))
+    ((and (pairp v) (eq (car v) '__xar_t18_as)) (cadr v))
+    ((and (pairp v) (eq (car v) '__xar_t18_sym_as)) 'sym)
     (t nil)))
 
 ;; Use projected scalar types only in hosts that require an explicit narrowing conversion.
@@ -596,17 +693,81 @@
           (tl (xar-t18-walk-list (cdr xs) index used lang)))
       (if (and (eq hd (car xs)) (eq tl (cdr xs))) xs (cons hd tl)))))
 
-;; Only the expression side of a let binder may contain a Wave-T18 call.
-(def- xar-t18-walk-bindings (bs (index map) (used map) (lang str))
+;; Only the expression side of a let binder may contain a Wave-T18 call; thread sequential types for let*.
+(def- xar-t18-walk-bindings (bs (index map) (used map) (lang str) sequential)
   (if (not (pairp bs)) bs
-    (cons (if (pairp (car bs)) (cons (caar bs) (xar-t18-walk-list (cdr (car bs)) index used lang)) (car bs))
-      (xar-t18-walk-bindings (cdr bs) index used lang))))
+    (let* ((b (car bs))
+           (wb (if (pairp b) (cons (car b) (xar-t18-walk-list (cdr b) index used lang)) b))
+           (next (if sequential (xar-t18-let-types (list b) index index t) index)))
+      (cons wb (xar-t18-walk-bindings (cdr bs) next used lang sequential)))))
 
-;; The clause head is a pattern, not an expression; only guard and body are walked here.
-(def- xar-t18-walk-clauses (cs (index map) (used map) (lang str))
+;; Clear outer type declarations shadowed by a generic function, trait, or parameterized impl's type parameters.
+(def- xar-t18-clear-tparams (tps (index map)) -> map
+  (if (or (not (pairp tps)) (eq (car tps) ':where)) index
+    (let* ((tp (car tps))
+           (tn (if (pairp tp) (car tp) tp)))
+      (xar-t18-clear-tparams (cdr tps)
+        (if (and (symbolp tn) (not (null tn)) (not (string-eq-at (str tn) 0 "!")))
+          (xar-t18-clear-type-keys index tn)
+          index)))))
+
+;; Clear outer value-type bindings shadowed by a list of match sub-patterns, including dotted tails.
+(def- xar-t18-clear-pat-list (ps (index map)) -> map
+  (cond ((null ps) index)
+        ((pairp ps) (xar-t18-clear-pat-list (cdr ps) (xar-t18-clear-pat-binders (car ps) index)))
+        (t (xar-t18-clear-pat-binders ps index))))
+
+;; Clear outer value-type bindings shadowed by `(record ...)` pattern fields (puns, required, and optional).
+(def- xar-t18-clear-rec-binders (fs (index map)) -> map
+  (if (not (pairp fs)) index
+    (let ((f (car fs)))
+      (xar-t18-clear-rec-binders (cdr fs)
+        (cond
+          ((eq f '&open) index)
+          ((and (symbolp f) (fx> (len (str f)) 1) (string-eq-at (str f) 0 ":"))
+           (xar-t18-clear-pat-binders (sym (sub (str f) 1 (len (str f)))) index))
+          ((pairp f)
+           (let* ((n (xar-proper-list-len f))
+                  (k (car f))
+                  (ks (if (symbolp k) (str k) ""))
+                  (opt (and (pairp (cdr f)) (eq (cadr f) ':opt))))
+             (cond
+               ((and (fx= n 1) (fx> (len ks) 1) (string-eq-at ks 0 ":"))
+                (xar-t18-clear-pat-binders (sym (sub ks 1 (len ks))) index))
+               ((and opt (pairp (cddr f))) (xar-t18-clear-pat-binders (nth 2 f) index))
+               ((and (not opt) (pairp (cdr f))) (xar-t18-clear-pat-binders (cadr f) index))
+               (t index))))
+          (t index))))))
+
+;; Clear outer value-type bindings shadowed by any variable binder introduced in match pattern `pat`.
+(def- xar-t18-clear-pat-binders (pat (index map)) -> map
+  (cond
+    ((or (null pat) (eq pat t) (numberp pat) (f64p pat) (stringp pat)) index)
+    ((symbolp pat)
+     (let ((s (str pat)))
+       (if (or (equal s "_") (equal s "else") (equal s "nil") (equal s "t")
+               (equal s "&rest") (equal s "&open") (string-eq-at s 0 ":"))
+         index
+         (put index (cat "value:" s) nil))))
+    ((not (pairp pat)) index)
+    ((symbolp (car pat))
+     (let ((h (car pat)))
+       (cond
+         ((or (eq h 'quote) (eq h 'quasiquote)) index)
+         ((eq h ':) (if (pairp (cdr pat)) (xar-t18-clear-pat-binders (cadr pat) index) index))
+         ((eq h 'record) (xar-t18-clear-rec-binders (cdr pat) index))
+         (t (xar-t18-clear-pat-list (cdr pat) index)))))
+    (t (xar-t18-clear-pat-list pat index))))
+
+;; Walk match/case/recv-match clauses; clear pattern binders before guard/body except for datum `case`.
+(def- xar-t18-walk-clauses (cs (index map) (used map) (lang str) (bind-p bool))
   (if (not (pairp cs)) cs
-    (cons (if (pairp (car cs)) (cons (caar cs) (xar-t18-walk-list (cdr (car cs)) index used lang)) (car cs))
-      (xar-t18-walk-clauses (cdr cs) index used lang))))
+    (let ((c (car cs)))
+      (cons (if (pairp c)
+              (let ((inner (if bind-p (xar-t18-clear-pat-binders (car c) index) index)))
+                (cons (car c) (xar-t18-walk-list (cdr c) inner used lang)))
+              c)
+        (xar-t18-walk-clauses (cdr cs) index used lang bind-p)))))
 
 ;; Reattach two fixed syntax fields in front of an already-walked tail.
 (def- xar-t18-list2 (a b tail) (cons a (cons b tail)))
@@ -632,21 +793,33 @@
          (xar-t18-unsupported "Wave-T18 recv-match pattern" lang))
         ((eq h '->>)
          (progn (xar-t18-check-thread (cddr e)) (xar-t18-walk-list e index used lang)))
-        ((eq h 'recv-match) (cons h (xar-t18-walk-clauses (cdr e) index used lang)))
-        ((or (eq h 'match) (eq h 'case)) (xar-t18-list2 h (xar-t18-walk (cadr e) index used lang) (xar-t18-walk-clauses (cddr e) index used lang)))
+        ((eq h 'recv-match) (cons h (xar-t18-walk-clauses (cdr e) index used lang t)))
+        ((eq h 'match) (xar-t18-list2 h (xar-t18-walk (cadr e) index used lang) (xar-t18-walk-clauses (cddr e) index used lang t)))
+        ((eq h 'case) (xar-t18-list2 h (xar-t18-walk (cadr e) index used lang) (xar-t18-walk-clauses (cddr e) index used lang nil)))
         ((eq h 'module)
          (let ((inside (xar-t18-aliases (cddr e) index)))
            (xar-t18-list2 h (cadr e) (xar-t18-walk-list (cddr e) inside used lang))))
+        ((eq h 'impl)
+         (if (xar-t15-param-impl-p e)
+           (let ((scoped (xar-t18-clear-tparams (xar-impl-cons e) index)))
+             (xar-t18-list3 h (cadr e) (nth 2 e) (xar-t18-walk-list (cdr (cddr e)) scoped used lang)))
+           (xar-t18-list2 h (cadr e) (xar-t18-walk-list (cddr e) index used lang))))
+        ((eq h 'trait)
+         (let* ((hdr (cadr e))
+                (scoped (if (pairp hdr) (xar-t18-clear-tparams (cdr hdr) index) index)))
+           (xar-t18-list2 h hdr (xar-t18-walk-list (cddr e) scoped used lang))))
         ((or (eq h 'type) (eq h 'struct) (eq h 'defstruct) (eq h 'data) (eq h 'newtype) (eq h 'import) (eq h 'export)) e)
         ((or (eq h 'def) (eq h 'def-) (eq h 'defun) (eq h 'defun-local) (eq h 'defmacro))
-         (let ((params (nth 2 e)))
-           (xar-t18-list3 h (cadr e) params
-             (xar-t18-walk-list (cdr (cddr e)) (xar-t18-parameters params index) used lang))))
+         (let* ((hdr (cadr e))
+                (params (nth 2 e))
+                (scoped (if (pairp hdr) (xar-t18-clear-tparams (cdr hdr) index) index)))
+           (xar-t18-list3 h hdr params
+             (xar-t18-walk-list (cdr (cddr e)) (xar-t18-parameters params scoped) used lang))))
         ((eq h 'lambda)
          (xar-t18-list2 h (cadr e) (xar-t18-walk-list (cddr e) (xar-t18-parameters (cadr e) index) used lang)))
         ((or (eq h 'let) (eq h 'let*) (eq h 'par-let))
          (let* ((bs (cadr e)) (star (eq h 'let*)) (inner (xar-t18-let-types bs index index star)))
-           (xar-t18-list2 h (xar-t18-walk-bindings bs index used lang) (xar-t18-walk-list (cddr e) inner used lang))))
+           (xar-t18-list2 h (xar-t18-walk-bindings bs index used lang star) (xar-t18-walk-list (cddr e) inner used lang))))
         ((or (eq h 'mv-let) (eq h 'bind))
          (xar-t18-list3 h (cadr e) (xar-t18-walk (nth 2 e) index used lang)
            (xar-t18-walk-list (cdr (cddr e)) (xar-t18-parameters (cadr e) index) used lang)))
@@ -663,16 +836,18 @@
 (def xar-t18-marker-p (e) -> bool
   (and (pairp e)
        (let ((h (car e)))
-         (and (or (eq h '__xar_t18_kind) (eq h '__xar_t18_as) (eq h '__xar_t18_map_has)
-             (eq h '__xar_t18_map_get) (eq h '__xar_t18_map_get_req) (eq h '__xar_t18_map_size) (eq h '__xar_t18_failure)
-             (eq h '__xar_t18_nominal) (eq h '__xar_t18_field) (eq h '__xar_t18_equal) (eq h '__xar_t18_exact)
+         (and (or (eq h '__xar_t18_kind) (eq h '__xar_t18_as) (eq h '__xar_t18_sym_kind) (eq h '__xar_t18_sym_as)
+             (eq h '__xar_t18_map_has) (eq h '__xar_t18_map_get) (eq h '__xar_t18_map_get_req)
+             (eq h '__xar_t18_map_size) (eq h '__xar_t18_failure) (eq h '__xar_t18_nominal)
+             (eq h '__xar_t18_field) (eq h '__xar_t18_equal) (eq h '__xar_t18_exact)
              (eq h '__xar_t18_nonnil) (eq h '__xar_t18_rs_some))
               (xar-t18-sealed-p (cdr e))))))
 
 ;; Let host condition emitters consume raw predicates without Alien truth conversion.
 (def xar-t18-predicate-p (e) -> bool
-  (and (xar-t18-marker-p e) (or (eq (car e) '__xar_t18_kind) (eq (car e) '__xar_t18_map_has)
-                     (eq (car e) '__xar_t18_nominal) (eq (car e) '__xar_t18_equal) (eq (car e) '__xar_t18_exact))))
+  (and (xar-t18-marker-p e)
+       (or (eq (car e) '__xar_t18_kind) (eq (car e) '__xar_t18_sym_kind) (eq (car e) '__xar_t18_map_has)
+           (eq (car e) '__xar_t18_nominal) (eq (car e) '__xar_t18_equal) (eq (car e) '__xar_t18_exact))))
 
 ;; Dispatch subexpressions through the target's existing lexical and type environment.
 (def xar-t18-render-operand (expr env stbl (lang str)) -> str
@@ -1346,6 +1521,14 @@
        (xar-t18-st-sw-kind (cadr expr) (xar-t18-render-operand (nth 2 expr) env stbl "swift") env stbl))
       ((eq h '__xar_t18_as)
        (xar-t18-st-sw-as (cadr expr) (xar-t18-render-operand (nth 2 expr) env stbl "swift") env stbl))
+      ((eq h '__xar_t18_sym_kind)
+       (let ((v (xar-t18-render-operand (cadr expr) env stbl "swift")))
+         (cat "({ (_ x: Any?) -> Bool in guard let v = x else { return false }; "
+              "if v is String { return true }; if let b = v as? Bool { return b }; return false }(" v "))")))
+      ((eq h '__xar_t18_sym_as)
+       (let ((v (xar-t18-render-operand (cadr expr) env stbl "swift")))
+         (cat "({ (_ x: Any?) -> String in if let s = x as? String { return s }; "
+              "if let b = x as? Bool, b { return \"t\" }; fatalError(\"Match narrow failed\") }(" v "))")))
       ((eq h '__xar_t18_map_has)
        (let ((m (xar-t18-render-operand (cadr expr) env stbl "swift"))
              (k (xar-t18-render-operand (nth 2 expr) env stbl "swift")))
@@ -1429,6 +1612,12 @@
        (xar-t18-st-kt-kind (cadr expr) (xar-t18-render-operand (nth 2 expr) env stbl "kotlin") env stbl))
       ((eq h '__xar_t18_as)
        (xar-t18-st-kt-as (cadr expr) (xar-t18-render-operand (nth 2 expr) env stbl "kotlin") env stbl))
+      ((eq h '__xar_t18_sym_kind)
+       (let ((v (xar-t18-render-operand (cadr expr) env stbl "kotlin")))
+         (cat "((" v " as Any?).let { _x -> _x is String || _x == true })")))
+      ((eq h '__xar_t18_sym_as)
+       (let ((v (xar-t18-render-operand (cadr expr) env stbl "kotlin")))
+         (cat "((" v " as Any?).let { _x -> when (_x) { is String -> _x; true -> \"t\"; else -> _x as String } })")))
       ((eq h '__xar_t18_map_has)
        (let ((m (xar-t18-render-operand (cadr expr) env stbl "kotlin"))
              (k (xar-t18-render-operand (nth 2 expr) env stbl "kotlin")))

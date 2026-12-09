@@ -1,0 +1,519 @@
+;;; lib/png_unfilter.aln -- Fast pure flat-string PNG scanline unfiltering kernels (bpp 1..4 + generic).
+;;; Internal shard imported by png_filter; zero image imports, pool-free, compiles with --caps none --strict-types
+;;; across x86-64, AArch64, and wasm32.
+
+(module png_unfilter
+  (export unfilter-str-row)
+
+  (import result :as res)
+  (import png_geom :as pg)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Hygienic SWAR helpers (all constants verified in 61-bit signed fixnums)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Wrapping 4-byte lane sum mod 256 without cross-byte carries.
+  (defmacro add-bytes4 (a b)
+    `(let ((__a ,a) (__b ,b))
+       (fxxor (fx+ (fxand __a 2139062143) (fxand __b 2139062143)) (fxand (fxxor __a __b) 2155905152))))
+
+  ;; Wrapping 7-byte lane sum mod 256 without cross-byte carries (56 bits < 2^60).
+  (defmacro add-bytes7 (a b)
+    `(let ((__a ,a) (__b ,b))
+       (fxxor (fx+ (fxand __a 35887507618889599) (fxand __b 35887507618889599))
+              (fxand (fxxor __a __b) 36170086419038336))))
+
+  ;; Wrapping 2-byte lane sum mod 256 without cross-byte carries.
+  (defmacro add-bytes2 (a b)
+    `(let ((__a ,a) (__b ,b))
+       (fxxor (fx+ (fxand __a 32639) (fxand __b 32639)) (fxand (fxxor __a __b) 32896))))
+
+  ;; 2-lane 16-bit SWAR Paeth predictor (lanes at bits 0, 16; M_SIGN2=2147516416, ONE2=65537).
+  (defmacro swar-paeth2 (a b c)
+    `(let* ((__a ,a) (__b ,b) (__c ,c)
+            (__c3 (fx+ (fxshl __c 1) __c))
+            (__c3m (fx- (fxor __c3 2147516416) 65537))
+            (__c3p (fx+ __c3 65537))
+            (__d1 (fxand (fx- (fxor __a 2147516416) __b) 2147516416))
+            (__mk1 (fx- __d1 (fxshr __d1 15)))
+            (__daxb (fxand (fxxor __a __b) __mk1))
+            (__lo (fxxor __a __daxb))
+            (__hi (fxxor __b __daxb))
+            (__ab (fx+ __a __b))
+            (__dlo (fxand (fx- __c3m (fx+ __ab __lo)) 2147516416))
+            (__mlo (fx- __dlo (fxshr __dlo 15)))
+            (__dhi (fxand (fx- (fxor (fx+ __ab __hi) 2147516416) __c3p) 2147516416))
+            (__mhi (fx- __dhi (fxshr __dhi 15)))
+            (__r1 (fxxor __lo (fxand (fxxor __c __lo) __mhi))))
+       (fxxor __hi (fxand (fxxor __r1 __hi) __mlo))))
+
+  ;; 3-lane 16-bit SWAR Paeth predictor (lanes at bits 0, 16, 32; M_SIGN3=140739635871744, ONE3=4295032833).
+  (defmacro swar-paeth3 (a b c)
+    `(let* ((__a ,a) (__b ,b) (__c ,c)
+            (__c3 (fx+ (fxshl __c 1) __c))
+            (__c3m (fx- (fxor __c3 140739635871744) 4295032833))
+            (__c3p (fx+ __c3 4295032833))
+            (__d1 (fxand (fx- (fxor __a 140739635871744) __b) 140739635871744))
+            (__mk1 (fx- __d1 (fxshr __d1 15)))
+            (__daxb (fxand (fxxor __a __b) __mk1))
+            (__lo (fxxor __a __daxb))
+            (__hi (fxxor __b __daxb))
+            (__ab (fx+ __a __b))
+            (__dlo (fxand (fx- __c3m (fx+ __ab __lo)) 140739635871744))
+            (__mlo (fx- __dlo (fxshr __dlo 15)))
+            (__dhi (fxand (fx- (fxor (fx+ __ab __hi) 140739635871744) __c3p) 140739635871744))
+            (__mhi (fx- __dhi (fxshr __dhi 15)))
+            (__r1 (fxxor __lo (fxand (fxxor __c __lo) __mhi))))
+       (fxxor __hi (fxand (fxxor __r1 __hi) __mlo))))
+
+  ;; 4-lane 14-bit SWAR Paeth predictor (lanes at bits 0, 14, 28, 42; M_SIGN4=36030996176445440, ONE4=4398314962945).
+  (defmacro swar-paeth4 (a b c)
+    `(let* ((__a ,a) (__b ,b) (__c ,c)
+            (__c3 (fx+ (fxshl __c 1) __c))
+            (__c3m (fx- (fxor __c3 36030996176445440) 4398314962945))
+            (__c3p (fx+ __c3 4398314962945))
+            (__d1 (fxand (fx- (fxor __a 36030996176445440) __b) 36030996176445440))
+            (__mk1 (fx- __d1 (fxshr __d1 13)))
+            (__daxb (fxand (fxxor __a __b) __mk1))
+            (__lo (fxxor __a __daxb))
+            (__hi (fxxor __b __daxb))
+            (__ab (fx+ __a __b))
+            (__dlo (fxand (fx- __c3m (fx+ __ab __lo)) 36030996176445440))
+            (__mlo (fx- __dlo (fxshr __dlo 13)))
+            (__dhi (fxand (fx- (fxor (fx+ __ab __hi) 36030996176445440) __c3p) 36030996176445440))
+            (__mhi (fx- __dhi (fxshr __dhi 13)))
+            (__r1 (fxxor __lo (fxand (fxxor __c __lo) __mhi))))
+       (fxxor __hi (fxand (fxxor __r1 __hi) __mlo))))
+
+  ;; Unpacks 4 LE bytes into 4x14-bit lanes (shifts 0, 14, 28, 42).
+  (defmacro unpack4-14 (w)
+    `(let ((__w ,w))
+       (fxor (fxor (fxand __w 255) (fxshl (fxand __w 65280) 6))
+             (fxor (fxshl (fxand __w 16711680) 12) (fxshl (fxshr __w 24) 42)))))
+
+  ;; Packs 4x14-bit lanes (each 0..255) back into 4 LE bytes.
+  (defmacro pack4-14 (r)
+    `(let ((__r ,r))
+       (fxor (fxor (fxand __r 255) (fxshr (fxand __r 4177920) 6))
+             (fxor (fxshr (fxand __r 68451041280) 12) (fxshl (fxshr __r 42) 24)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Up filter (type 2, all bpp): 7-byte SWAR via bytes-u56-at + strbuf-push-u56!
+  ;; ---------------------------------------------------------------------------
+
+  ;; SWAR Up unfilter: 7 bytes/step (requires sb capacity >= rb + 1 for inline u56 push), 4-byte + 1-byte tails.
+  (def- s-up-swar-sb ((raw str) (si i64) (prev str) (x i64) (end i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= (fx+ si 7) end)
+       (let* ((w1 (bytes-u56-at raw si)) (w2 (bytes-u56-at prev x)) (o (add-bytes7 w1 w2)))
+         (s-up-swar-sb raw (fx+ si 7) prev (fx+ x 7) end (strbuf-push-u56! sb o))))
+      ((fx<= (fx+ si 4) end)
+       (let* ((w1 (bytes-u32-at raw si)) (w2 (bytes-u32-at prev x)) (o (add-bytes4 w1 w2)))
+         (s-up-swar-sb raw (fx+ si 4) prev (fx+ x 4) end (strbuf-push-u32! sb o))))
+      ((fx< si end)
+       (s-up-swar-sb raw (fx+ si 1) prev (fx+ x 1) end
+                     (strbuf-push-byte! sb (fxand (fx+ (byte raw si) (byte prev x)) 255))))
+      (t (strbuf-to-str sb))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; bpp = 1 (gray8, palette8, sub-byte 1/2/4-bit)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sub unfilter for bpp=1: 4 bytes/step via bytes-u32-at + strbuf-push-u32!.
+  (def- s-sub1-sb ((raw str) (si i64) (end i64) (a0 i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= (fx+ si 4) end)
+       (let* ((w (bytes-u32-at raw si))
+              (r0 (fxand (fx+ (fxand w 255) a0) 255))
+              (r1 (fxand (fx+ (fxand (fxshr w 8) 255) r0) 255))
+              (r2 (fxand (fx+ (fxand (fxshr w 16) 255) r1) 255))
+              (r3 (fxand (fx+ (fxshr w 24) r2) 255))
+              (o (fxor (fxor r0 (fxshl r1 8)) (fxor (fxshl r2 16) (fxshl r3 24)))))
+         (s-sub1-sb raw (fx+ si 4) end r3 (strbuf-push-u32! sb o))))
+      ((fx< si end)
+       (let ((r0 (fxand (fx+ (byte raw si) a0) 255)))
+         (s-sub1-sb raw (fx+ si 1) end r0 (strbuf-push-byte! sb r0))))
+      (t (strbuf-to-str sb))))
+
+  ;; Row-0 Average unfilter for bpp=1 (prev = 0, pred = a >> 1): 4 bytes/step.
+  (def- s-avg1-r0-sb ((raw str) (si i64) (end i64) (a0 i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= (fx+ si 4) end)
+       (let* ((w (bytes-u32-at raw si))
+              (r0 (fxand (fx+ (fxand w 255) (fxshr a0 1)) 255))
+              (r1 (fxand (fx+ (fxand (fxshr w 8) 255) (fxshr r0 1)) 255))
+              (r2 (fxand (fx+ (fxand (fxshr w 16) 255) (fxshr r1 1)) 255))
+              (r3 (fxand (fx+ (fxshr w 24) (fxshr r2 1)) 255))
+              (o (fxor (fxor r0 (fxshl r1 8)) (fxor (fxshl r2 16) (fxshl r3 24)))))
+         (s-avg1-r0-sb raw (fx+ si 4) end r3 (strbuf-push-u32! sb o))))
+      ((fx< si end)
+       (let ((r0 (fxand (fx+ (byte raw si) (fxshr a0 1)) 255)))
+         (s-avg1-r0-sb raw (fx+ si 1) end r0 (strbuf-push-byte! sb r0))))
+      (t (strbuf-to-str sb))))
+
+  ;; Average unfilter for bpp=1 (row > 0): 4 bytes/step via bytes-u32-at + strbuf-push-u32!.
+  (def- s-avg1-sb ((raw str) (si i64) (prev str) (x i64) (end i64) (a0 i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= (fx+ si 4) end)
+       (let* ((w (bytes-u32-at raw si))
+              (p (bytes-u32-at prev x))
+              (r0 (fxand (fx+ (fxand w 255) (fxshr (fx+ a0 (fxand p 255)) 1)) 255))
+              (r1 (fxand (fx+ (fxand (fxshr w 8) 255) (fxshr (fx+ r0 (fxand (fxshr p 8) 255)) 1)) 255))
+              (r2 (fxand (fx+ (fxand (fxshr w 16) 255) (fxshr (fx+ r1 (fxand (fxshr p 16) 255)) 1)) 255))
+              (r3 (fxand (fx+ (fxshr w 24) (fxshr (fx+ r2 (fxshr p 24)) 1)) 255))
+              (o (fxor (fxor r0 (fxshl r1 8)) (fxor (fxshl r2 16) (fxshl r3 24)))))
+         (s-avg1-sb raw (fx+ si 4) prev (fx+ x 4) end r3 (strbuf-push-u32! sb o))))
+      ((fx< si end)
+       (let ((r0 (fxand (fx+ (byte raw si) (fxshr (fx+ a0 (byte prev x)) 1)) 255)))
+         (s-avg1-sb raw (fx+ si 1) prev (fx+ x 1) end r0 (strbuf-push-byte! sb r0))))
+      (t (strbuf-to-str sb))))
+
+  ;; Paeth unfilter for bpp=1 (row > 0): 4 bytes/step using branchless pg/paeth + strbuf-push-u32!.
+  (def- s-paeth1-sb ((raw str) (si i64) (prev str) (x i64) (end i64) (a0 i64) (c0 i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= (fx+ si 4) end)
+       (let* ((w (bytes-u32-at raw si))
+              (p (bytes-u32-at prev x))
+              (b0 (fxand p 255)) (b1 (fxand (fxshr p 8) 255)) (b2 (fxand (fxshr p 16) 255)) (b3 (fxshr p 24))
+              (r0 (fxand (fx+ (fxand w 255) (pg/paeth a0 b0 c0)) 255))
+              (r1 (fxand (fx+ (fxand (fxshr w 8) 255) (pg/paeth r0 b1 b0)) 255))
+              (r2 (fxand (fx+ (fxand (fxshr w 16) 255) (pg/paeth r1 b2 b1)) 255))
+              (r3 (fxand (fx+ (fxshr w 24) (pg/paeth r2 b3 b2)) 255))
+              (o (fxor (fxor r0 (fxshl r1 8)) (fxor (fxshl r2 16) (fxshl r3 24)))))
+         (s-paeth1-sb raw (fx+ si 4) prev (fx+ x 4) end r3 b3 (strbuf-push-u32! sb o))))
+      ((fx< si end)
+       (let* ((b0 (byte prev x))
+              (r0 (fxand (fx+ (byte raw si) (pg/paeth a0 b0 c0)) 255)))
+         (s-paeth1-sb raw (fx+ si 1) prev (fx+ x 1) end r0 b0 (strbuf-push-byte! sb r0))))
+      (t (strbuf-to-str sb))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; bpp = 2 (gray-alpha8, gray16)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sub unfilter for bpp=2: 2 pixels (4 bytes)/step using 2-byte SWAR add.
+  (def- s-sub2-sb ((raw str) (si i64) (end i64) (left i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= (fx+ si 4) end)
+       (let* ((w (bytes-u32-at raw si))
+              (r0 (add-bytes2 (fxand w 65535) left))
+              (r1 (add-bytes2 (fxshr w 16) r0)))
+         (s-sub2-sb raw (fx+ si 4) end r1 (strbuf-push-u32! sb (fxor r0 (fxshl r1 16))))))
+      ((fx<= (fx+ si 2) end)
+       (let ((r0 (add-bytes2 (bytes-u16-at raw si) left)))
+         (s-sub2-sb raw (fx+ si 2) end r0 (strbuf-push-u16! sb r0))))
+      (t (strbuf-to-str sb))))
+
+  ;; Average unfilter for bpp=2 (row > 0): 2 pixels (4 bytes)/step using 2-byte SWAR floor avg.
+  (def- s-avg2-sb ((raw str) (si i64) (prev str) (x i64) (end i64) (left i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= (fx+ si 4) end)
+       (let* ((w (bytes-u32-at raw si)) (p (bytes-u32-at prev x))
+              (p0 (fxand p 65535))
+              (pred0 (fx+ (fxand left p0) (fxand (fxshr (fxxor left p0) 1) 32639)))
+              (r0 (add-bytes2 (fxand w 65535) pred0))
+              (p1 (fxshr p 16))
+              (pred1 (fx+ (fxand r0 p1) (fxand (fxshr (fxxor r0 p1) 1) 32639)))
+              (r1 (add-bytes2 (fxshr w 16) pred1)))
+         (s-avg2-sb raw (fx+ si 4) prev (fx+ x 4) end r1 (strbuf-push-u32! sb (fxor r0 (fxshl r1 16))))))
+      ((fx<= (fx+ si 2) end)
+       (let* ((w (bytes-u16-at raw si)) (p0 (bytes-u16-at prev x))
+              (pred0 (fx+ (fxand left p0) (fxand (fxshr (fxxor left p0) 1) 32639)))
+              (r0 (add-bytes2 w pred0)))
+         (s-avg2-sb raw (fx+ si 2) prev (fx+ x 2) end r0 (strbuf-push-u16! sb r0))))
+      (t (strbuf-to-str sb))))
+
+  ;; Paeth unfilter for bpp=2 (row > 0): 2 pixels (4 bytes)/step using 2-lane 16-bit SWAR Paeth.
+  (def- s-paeth2-sb ((raw str) (si i64) (prev str) (x i64) (end i64) (a i64) (c i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= (fx+ si 4) end)
+       (let* ((w (bytes-u32-at raw si)) (p (bytes-u32-at prev x))
+              (rw0 (fxor (fxand w 255) (fxshl (fxand w 65280) 8)))
+              (b0 (fxor (fxand p 255) (fxshl (fxand p 65280) 8)))
+              (r0 (fxand (fx+ rw0 (swar-paeth2 a b0 c)) 16711935))
+              (rw1 (fxor (fxand (fxshr w 16) 255) (fxshl (fxshr w 24) 16)))
+              (b1 (fxor (fxand (fxshr p 16) 255) (fxshl (fxshr p 24) 16)))
+              (r1 (fxand (fx+ rw1 (swar-paeth2 r0 b1 b0)) 16711935))
+              (o (fxor (fxor (fxand r0 255) (fxshr (fxand r0 16711680) 8))
+                       (fxor (fxshl (fxand r1 255) 16) (fxshl (fxand r1 16711680) 8)))))
+         (s-paeth2-sb raw (fx+ si 4) prev (fx+ x 4) end r1 b1 (strbuf-push-u32! sb o))))
+      ((fx<= (fx+ si 2) end)
+       (let* ((w (bytes-u16-at raw si)) (p (bytes-u16-at prev x))
+              (rw0 (fxor (fxand w 255) (fxshl (fxshr w 8) 16)))
+              (b0 (fxor (fxand p 255) (fxshl (fxshr p 8) 16)))
+              (r0 (fxand (fx+ rw0 (swar-paeth2 a b0 c)) 16711935))
+              (o (fxor (fxand r0 255) (fxshr (fxand r0 16711680) 8))))
+         (s-paeth2-sb raw (fx+ si 2) prev (fx+ x 2) end r0 b0 (strbuf-push-u16! sb o))))
+      (t (strbuf-to-str sb))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; bpp = 3 (RGB8): 12B (4px) u32x3 + 6B (2px) u32+u16 + 3B tail (zero heap allocs)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sub unfilter for bpp=3: 4px (12B) unrolled 3-lane 16-bit SWAR + 6B + 3B tail.
+  (def- s-sub3-sb ((raw str) (si i64) (end i64) (a i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= (fx+ si 12) end)
+       (let* ((w0 (bytes-u32-at raw si)) (w1 (bytes-u32-at raw (fx+ si 4))) (w2 (bytes-u32-at raw (fx+ si 8)))
+              (rw0 (fxor (fxand w0 255) (fxor (fxshl (fxand w0 65280) 8) (fxshl (fxand w0 16711680) 16))))
+              (r0 (fxand (fx+ rw0 a) 1095233372415))
+              (rw1 (fxor (fxshr w0 24) (fxor (fxshl (fxand w1 255) 16) (fxshl (fxand w1 65280) 24))))
+              (r1 (fxand (fx+ rw1 r0) 1095233372415))
+              (rw2 (fxor (fxand (fxshr w1 16) 255) (fxor (fxshl (fxshr w1 24) 16) (fxshl (fxand w2 255) 32))))
+              (r2 (fxand (fx+ rw2 r1) 1095233372415))
+              (rw3 (fxor (fxand (fxshr w2 8) 255) (fxor (fxand w2 16711680) (fxshl (fxshr w2 24) 32))))
+              (r3 (fxand (fx+ rw3 r2) 1095233372415))
+              (o0 (fxor (fxor (fxand r0 255) (fxshr (fxand r0 16711680) 8))
+                        (fxor (fxshr (fxand r0 1095216660480) 16) (fxshl (fxand r1 255) 24))))
+              (o1 (fxor (fxor (fxand (fxshr r1 16) 255) (fxshr (fxand r1 1095216660480) 24))
+                        (fxor (fxshl (fxand r2 255) 16) (fxshl (fxand r2 16711680) 8))))
+              (o2 (fxor (fxor (fxshr r2 32) (fxshl (fxand r3 255) 8))
+                        (fxor (fxand r3 16711680) (fxshr (fxand r3 1095216660480) 8))))
+              ((s1 !strbuf) (strbuf-push-u32! sb o0))
+              ((s2 !strbuf) (strbuf-push-u32! s1 o1)))
+         (s-sub3-sb raw (fx+ si 12) end r3 (strbuf-push-u32! s2 o2))))
+      ((fx<= (fx+ si 6) end)
+       (let* ((w0 (bytes-u32-at raw si)) (w1 (bytes-u16-at raw (fx+ si 4)))
+              (rw0 (fxor (fxand w0 255) (fxor (fxshl (fxand w0 65280) 8) (fxshl (fxand w0 16711680) 16))))
+              (r0 (fxand (fx+ rw0 a) 1095233372415))
+              (rw1 (fxor (fxshr w0 24) (fxor (fxshl (fxand w1 255) 16) (fxshl (fxshr w1 8) 32))))
+              (r1 (fxand (fx+ rw1 r0) 1095233372415))
+              (o4 (fxor (fxor (fxand r0 255) (fxshr (fxand r0 16711680) 8))
+                        (fxor (fxshr (fxand r0 1095216660480) 16) (fxshl (fxand r1 255) 24))))
+              (o2 (fxor (fxand (fxshr r1 16) 255) (fxshr (fxand r1 1095216660480) 24))))
+         (s-sub3-sb raw (fx+ si 6) end r1 (strbuf-push-u16! (strbuf-push-u32! sb o4) o2))))
+      ((fx<= (fx+ si 3) end)
+       (let* ((w0 (bytes-u16-at raw si)) (b2 (byte raw (fx+ si 2)))
+              (rw0 (fxor (fxand w0 255) (fxor (fxshl (fxshr w0 8) 16) (fxshl b2 32))))
+              (r0 (fxand (fx+ rw0 a) 1095233372415))
+              (o2 (fxor (fxand r0 255) (fxshr (fxand r0 16711680) 8))))
+         (s-sub3-sb raw (fx+ si 3) end r0 (strbuf-push-byte! (strbuf-push-u16! sb o2) (fxshr r0 32)))))
+      (t (strbuf-to-str sb))))
+
+  ;; Average unfilter for bpp=3 (row > 0): 4px (12B) unrolled 3-lane 16-bit SWAR + 6B + 3B tail.
+  (def- s-avg3-sb ((raw str) (si i64) (prev str) (x i64) (end i64) (a i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= (fx+ si 12) end)
+       (let* ((w0 (bytes-u32-at raw si)) (w1 (bytes-u32-at raw (fx+ si 4))) (w2 (bytes-u32-at raw (fx+ si 8)))
+              (p0 (bytes-u32-at prev x)) (p1 (bytes-u32-at prev (fx+ x 4))) (p2 (bytes-u32-at prev (fx+ x 8)))
+              (rw0 (fxor (fxand w0 255) (fxor (fxshl (fxand w0 65280) 8) (fxshl (fxand w0 16711680) 16))))
+              (b0 (fxor (fxand p0 255) (fxor (fxshl (fxand p0 65280) 8) (fxshl (fxand p0 16711680) 16))))
+              (r0 (fxand (fx+ rw0 (fxand (fxshr (fx+ a b0) 1) 1095233372415)) 1095233372415))
+              (rw1 (fxor (fxshr w0 24) (fxor (fxshl (fxand w1 255) 16) (fxshl (fxand w1 65280) 24))))
+              (b1 (fxor (fxshr p0 24) (fxor (fxshl (fxand p1 255) 16) (fxshl (fxand p1 65280) 24))))
+              (r1 (fxand (fx+ rw1 (fxand (fxshr (fx+ r0 b1) 1) 1095233372415)) 1095233372415))
+              (rw2 (fxor (fxand (fxshr w1 16) 255) (fxor (fxshl (fxshr w1 24) 16) (fxshl (fxand w2 255) 32))))
+              (b2 (fxor (fxand (fxshr p1 16) 255) (fxor (fxshl (fxshr p1 24) 16) (fxshl (fxand p2 255) 32))))
+              (r2 (fxand (fx+ rw2 (fxand (fxshr (fx+ r1 b2) 1) 1095233372415)) 1095233372415))
+              (rw3 (fxor (fxand (fxshr w2 8) 255) (fxor (fxand w2 16711680) (fxshl (fxshr w2 24) 32))))
+              (b3 (fxor (fxand (fxshr p2 8) 255) (fxor (fxand p2 16711680) (fxshl (fxshr p2 24) 32))))
+              (r3 (fxand (fx+ rw3 (fxand (fxshr (fx+ r2 b3) 1) 1095233372415)) 1095233372415))
+              (o0 (fxor (fxor (fxand r0 255) (fxshr (fxand r0 16711680) 8))
+                        (fxor (fxshr (fxand r0 1095216660480) 16) (fxshl (fxand r1 255) 24))))
+              (o1 (fxor (fxor (fxand (fxshr r1 16) 255) (fxshr (fxand r1 1095216660480) 24))
+                        (fxor (fxshl (fxand r2 255) 16) (fxshl (fxand r2 16711680) 8))))
+              (o2 (fxor (fxor (fxshr r2 32) (fxshl (fxand r3 255) 8))
+                        (fxor (fxand r3 16711680) (fxshr (fxand r3 1095216660480) 8))))
+              ((s1 !strbuf) (strbuf-push-u32! sb o0))
+              ((s2 !strbuf) (strbuf-push-u32! s1 o1)))
+         (s-avg3-sb raw (fx+ si 12) prev (fx+ x 12) end r3 (strbuf-push-u32! s2 o2))))
+      ((fx<= (fx+ si 6) end)
+       (let* ((w0 (bytes-u32-at raw si)) (w1 (bytes-u16-at raw (fx+ si 4)))
+              (p0 (bytes-u32-at prev x)) (p1 (bytes-u16-at prev (fx+ x 4)))
+              (rw0 (fxor (fxand w0 255) (fxor (fxshl (fxand w0 65280) 8) (fxshl (fxand w0 16711680) 16))))
+              (b0 (fxor (fxand p0 255) (fxor (fxshl (fxand p0 65280) 8) (fxshl (fxand p0 16711680) 16))))
+              (r0 (fxand (fx+ rw0 (fxand (fxshr (fx+ a b0) 1) 1095233372415)) 1095233372415))
+              (rw1 (fxor (fxshr w0 24) (fxor (fxshl (fxand w1 255) 16) (fxshl (fxshr w1 8) 32))))
+              (b1 (fxor (fxshr p0 24) (fxor (fxshl (fxand p1 255) 16) (fxshl (fxshr p1 8) 32))))
+              (r1 (fxand (fx+ rw1 (fxand (fxshr (fx+ r0 b1) 1) 1095233372415)) 1095233372415))
+              (o4 (fxor (fxor (fxand r0 255) (fxshr (fxand r0 16711680) 8))
+                        (fxor (fxshr (fxand r0 1095216660480) 16) (fxshl (fxand r1 255) 24))))
+              (o2 (fxor (fxand (fxshr r1 16) 255) (fxshr (fxand r1 1095216660480) 24))))
+         (s-avg3-sb raw (fx+ si 6) prev (fx+ x 6) end r1 (strbuf-push-u16! (strbuf-push-u32! sb o4) o2))))
+      ((fx<= (fx+ si 3) end)
+       (let* ((w0 (bytes-u16-at raw si)) (wb (byte raw (fx+ si 2)))
+              (p0 (bytes-u16-at prev x)) (pb (byte prev (fx+ x 2)))
+              (rw0 (fxor (fxand w0 255) (fxor (fxshl (fxshr w0 8) 16) (fxshl wb 32))))
+              (b0 (fxor (fxand p0 255) (fxor (fxshl (fxshr p0 8) 16) (fxshl pb 32))))
+              (r0 (fxand (fx+ rw0 (fxand (fxshr (fx+ a b0) 1) 1095233372415)) 1095233372415))
+              (o2 (fxor (fxand r0 255) (fxshr (fxand r0 16711680) 8))))
+         (s-avg3-sb raw (fx+ si 3) prev (fx+ x 3) end r0 (strbuf-push-byte! (strbuf-push-u16! sb o2) (fxshr r0 32)))))
+      (t (strbuf-to-str sb))))
+
+  ;; Paeth unfilter for bpp=3 (row > 0): 4px (12B) unrolled 3-lane 16-bit SWAR Paeth + 6B + 3B tail.
+  (def- s-paeth3-sb ((raw str) (si i64) (prev str) (x i64) (end i64) (a i64) (c i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= (fx+ si 12) end)
+       (let* ((w0 (bytes-u32-at raw si)) (w1 (bytes-u32-at raw (fx+ si 4))) (w2 (bytes-u32-at raw (fx+ si 8)))
+              (p0 (bytes-u32-at prev x)) (p1 (bytes-u32-at prev (fx+ x 4))) (p2 (bytes-u32-at prev (fx+ x 8)))
+              (rw0 (fxor (fxand w0 255) (fxor (fxshl (fxand w0 65280) 8) (fxshl (fxand w0 16711680) 16))))
+              (b0 (fxor (fxand p0 255) (fxor (fxshl (fxand p0 65280) 8) (fxshl (fxand p0 16711680) 16))))
+              (r0 (fxand (fx+ rw0 (swar-paeth3 a b0 c)) 1095233372415))
+              (rw1 (fxor (fxshr w0 24) (fxor (fxshl (fxand w1 255) 16) (fxshl (fxand w1 65280) 24))))
+              (b1 (fxor (fxshr p0 24) (fxor (fxshl (fxand p1 255) 16) (fxshl (fxand p1 65280) 24))))
+              (r1 (fxand (fx+ rw1 (swar-paeth3 r0 b1 b0)) 1095233372415))
+              (rw2 (fxor (fxand (fxshr w1 16) 255) (fxor (fxshl (fxshr w1 24) 16) (fxshl (fxand w2 255) 32))))
+              (b2 (fxor (fxand (fxshr p1 16) 255) (fxor (fxshl (fxshr p1 24) 16) (fxshl (fxand p2 255) 32))))
+              (r2 (fxand (fx+ rw2 (swar-paeth3 r1 b2 b1)) 1095233372415))
+              (rw3 (fxor (fxand (fxshr w2 8) 255) (fxor (fxand w2 16711680) (fxshl (fxshr w2 24) 32))))
+              (b3 (fxor (fxand (fxshr p2 8) 255) (fxor (fxand p2 16711680) (fxshl (fxshr p2 24) 32))))
+              (r3 (fxand (fx+ rw3 (swar-paeth3 r2 b3 b2)) 1095233372415))
+              (o0 (fxor (fxor (fxand r0 255) (fxshr (fxand r0 16711680) 8))
+                        (fxor (fxshr (fxand r0 1095216660480) 16) (fxshl (fxand r1 255) 24))))
+              (o1 (fxor (fxor (fxand (fxshr r1 16) 255) (fxshr (fxand r1 1095216660480) 24))
+                        (fxor (fxshl (fxand r2 255) 16) (fxshl (fxand r2 16711680) 8))))
+              (o2 (fxor (fxor (fxshr r2 32) (fxshl (fxand r3 255) 8))
+                        (fxor (fxand r3 16711680) (fxshr (fxand r3 1095216660480) 8))))
+              ((s1 !strbuf) (strbuf-push-u32! sb o0))
+              ((s2 !strbuf) (strbuf-push-u32! s1 o1)))
+         (s-paeth3-sb raw (fx+ si 12) prev (fx+ x 12) end r3 b3 (strbuf-push-u32! s2 o2))))
+      ((fx<= (fx+ si 6) end)
+       (let* ((w0 (bytes-u32-at raw si)) (w1 (bytes-u16-at raw (fx+ si 4)))
+              (p0 (bytes-u32-at prev x)) (p1 (bytes-u16-at prev (fx+ x 4)))
+              (rw0 (fxor (fxand w0 255) (fxor (fxshl (fxand w0 65280) 8) (fxshl (fxand w0 16711680) 16))))
+              (b0 (fxor (fxand p0 255) (fxor (fxshl (fxand p0 65280) 8) (fxshl (fxand p0 16711680) 16))))
+              (r0 (fxand (fx+ rw0 (swar-paeth3 a b0 c)) 1095233372415))
+              (rw1 (fxor (fxshr w0 24) (fxor (fxshl (fxand w1 255) 16) (fxshl (fxshr w1 8) 32))))
+              (b1 (fxor (fxshr p0 24) (fxor (fxshl (fxand p1 255) 16) (fxshl (fxshr p1 8) 32))))
+              (r1 (fxand (fx+ rw1 (swar-paeth3 r0 b1 b0)) 1095233372415))
+              (o4 (fxor (fxor (fxand r0 255) (fxshr (fxand r0 16711680) 8))
+                        (fxor (fxshr (fxand r0 1095216660480) 16) (fxshl (fxand r1 255) 24))))
+              (o2 (fxor (fxand (fxshr r1 16) 255) (fxshr (fxand r1 1095216660480) 24))))
+         (s-paeth3-sb raw (fx+ si 6) prev (fx+ x 6) end r1 b1 (strbuf-push-u16! (strbuf-push-u32! sb o4) o2))))
+      ((fx<= (fx+ si 3) end)
+       (let* ((w0 (bytes-u16-at raw si)) (wb (byte raw (fx+ si 2)))
+              (p0 (bytes-u16-at prev x)) (pb (byte prev (fx+ x 2)))
+              (rw0 (fxor (fxand w0 255) (fxor (fxshl (fxshr w0 8) 16) (fxshl wb 32))))
+              (b0 (fxor (fxand p0 255) (fxor (fxshl (fxshr p0 8) 16) (fxshl pb 32))))
+              (r0 (fxand (fx+ rw0 (swar-paeth3 a b0 c)) 1095233372415))
+              (o2 (fxor (fxand r0 255) (fxshr (fxand r0 16711680) 8))))
+         (s-paeth3-sb raw (fx+ si 3) prev (fx+ x 3) end r0 b0 (strbuf-push-byte! (strbuf-push-u16! sb o2) (fxshr r0 32)))))
+      (t (strbuf-to-str sb))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; bpp = 4 (RGBA8, gray-alpha16): 8B (2px) unrolled 4-lane SWAR + 4B tail
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sub unfilter for bpp=4: 2px (8B)/step using 4-byte SWAR add.
+  (def- s-sub4-sb ((raw str) (si i64) (end i64) (left i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= (fx+ si 8) end)
+       (let* ((r0 (add-bytes4 (bytes-u32-at raw si) left))
+              (r1 (add-bytes4 (bytes-u32-at raw (fx+ si 4)) r0))
+              ((s1 !strbuf) (strbuf-push-u32! sb r0)))
+         (s-sub4-sb raw (fx+ si 8) end r1 (strbuf-push-u32! s1 r1))))
+      ((fx<= (fx+ si 4) end)
+       (let ((r0 (add-bytes4 (bytes-u32-at raw si) left)))
+         (s-sub4-sb raw (fx+ si 4) end r0 (strbuf-push-u32! sb r0))))
+      (t (strbuf-to-str sb))))
+
+  ;; Average unfilter for bpp=4 (row > 0): 2px (8B)/step using 4-byte SWAR floor avg.
+  (def- s-avg4-sb ((raw str) (si i64) (prev str) (x i64) (end i64) (left i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= (fx+ si 8) end)
+       (let* ((a0 (bytes-u32-at prev x))
+              (p0 (fx+ (fxand left a0) (fxand (fxshr (fxxor left a0) 1) 2139062143)))
+              (r0 (add-bytes4 (bytes-u32-at raw si) p0))
+              (a1 (bytes-u32-at prev (fx+ x 4)))
+              (p1 (fx+ (fxand r0 a1) (fxand (fxshr (fxxor r0 a1) 1) 2139062143)))
+              (r1 (add-bytes4 (bytes-u32-at raw (fx+ si 4)) p1))
+              ((s1 !strbuf) (strbuf-push-u32! sb r0)))
+         (s-avg4-sb raw (fx+ si 8) prev (fx+ x 8) end r1 (strbuf-push-u32! s1 r1))))
+      ((fx<= (fx+ si 4) end)
+       (let* ((a0 (bytes-u32-at prev x))
+              (p0 (fx+ (fxand left a0) (fxand (fxshr (fxxor left a0) 1) 2139062143)))
+              (r0 (add-bytes4 (bytes-u32-at raw si) p0)))
+         (s-avg4-sb raw (fx+ si 4) prev (fx+ x 4) end r0 (strbuf-push-u32! sb r0))))
+      (t (strbuf-to-str sb))))
+
+  ;; Paeth unfilter for bpp=4 (row > 0): 2px (8B)/step using 4-lane 14-bit SWAR Paeth.
+  (def- s-paeth4-sb ((raw str) (si i64) (prev str) (x i64) (end i64) (a i64) (c i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= (fx+ si 8) end)
+       (let* ((rw0 (unpack4-14 (bytes-u32-at raw si)))
+              (b0 (unpack4-14 (bytes-u32-at prev x)))
+              (r0 (fxand (fx+ rw0 (swar-paeth4 a b0 c)) 1121570315550975))
+              (o0 (pack4-14 r0))
+              (rw1 (unpack4-14 (bytes-u32-at raw (fx+ si 4))))
+              (b1 (unpack4-14 (bytes-u32-at prev (fx+ x 4))))
+              (r1 (fxand (fx+ rw1 (swar-paeth4 r0 b1 b0)) 1121570315550975))
+              (o1 (pack4-14 r1))
+              ((s1 !strbuf) (strbuf-push-u32! sb o0)))
+         (s-paeth4-sb raw (fx+ si 8) prev (fx+ x 8) end r1 b1 (strbuf-push-u32! s1 o1))))
+      ((fx<= (fx+ si 4) end)
+       (let* ((rw0 (unpack4-14 (bytes-u32-at raw si)))
+              (b0 (unpack4-14 (bytes-u32-at prev x)))
+              (r0 (fxand (fx+ rw0 (swar-paeth4 a b0 c)) 1121570315550975))
+              (o0 (pack4-14 r0)))
+         (s-paeth4-sb raw (fx+ si 4) prev (fx+ x 4) end r0 b0 (strbuf-push-u32! sb o0))))
+      (t (strbuf-to-str sb))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Generic fallback for bpp = 6, 8 (16-bit RGB/RGBA) and rare row-0 Average
+  ;; ---------------------------------------------------------------------------
+
+  ;; Packs u8-vec row into strbuf using u8-vec-u32-at + inline strbuf-push-u32! (zero temp strings).
+  (def- u8-to-str-loop ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (u8-to-str-loop v (fx+ i 4) n (strbuf-push-u32! sb (u8-vec-u32-at v i))))
+      ((fx< i n) (u8-to-str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i))))
+      (t (strbuf-to-str sb))))
+
+  ;; Freezes a finished affine !u8-vec into an immutable u8-vec.
+  (def- freeze-u8 ((v !u8-vec)) -> u8-vec v)
+
+  ;; Generic unfilter of one row raw[si..si+rb) for ft in (1, 3, 4) and any bpp using branchless pg/paeth.
+  (def- s-gen-row ((raw str) (si i64) (prev str) (has-prev bool) (rb i64) (bpp i64) (ft i64)
+                   (i i64) (row !u8-vec)) -> str
+    (if (fx>= i rb)
+      (u8-to-str-loop (freeze-u8 row) 0 rb (strbuf-new rb))
+      (let* ((a (if (fx>= i bpp) (u8-vec-ref row (fx- i bpp)) 0))
+             (b (if has-prev (byte prev i) 0))
+             (c (if (and has-prev (fx>= i bpp)) (byte prev (fx- i bpp)) 0))
+             (pred (cond ((fx= ft 1) a) ((fx= ft 3) (fxshr (fx+ a b) 1)) (t (pg/paeth a b c))))
+             (v (fxand (fx+ (byte raw (fx+ si i)) pred) 255)))
+        (s-gen-row raw si prev has-prev rb bpp ft (fx+ i 1) (u8-vec-set row i v)))))
+
+  ;; Unfilters one flat-string PNG scanline at raw[pos .. pos+1+rb) given previous unfiltered row prev.
+  ;; Validates pos/raw/prev spans, bpp in 1..8, rb > 0 divisible by bpp, and filter type in 0..4 before dispatch.
+  (def unfilter-str-row ((raw str) (pos i64) (prev str) (has-prev bool) (rb i64) (bpp i64)) -> (res/Result str str)
+    (let ((rlen (len raw)))
+      (cond
+        ((or (fx< pos 0) (fx<= rb 0) (fx< bpp 1) (fx> bpp 8) (fx>= pos rlen) (fx> rb (fx- (fx- rlen pos) 1)))
+         (res/Err "png: invalid scanline span"))
+        ((and has-prev (fx< (len prev) rb))
+         (res/Err "png: previous scanline too short"))
+        ((not (fx= (fxmod rb bpp) 0))
+         (res/Err "png: scanline width not divisible by bpp"))
+        (t
+         (let ((ft (byte raw pos))
+               (si (fx+ pos 1)))
+           (if (fx> ft 4)
+             (res/Err "png: invalid scanline filter type")
+             (let ((end (fx+ si rb)))
+               (res/Ok
+                 (cond
+                   ((or (fx= ft 0) (and (fx= ft 2) (not has-prev))) (sub raw si end))
+                   ((or (fx= ft 1) (and (fx= ft 4) (not has-prev)))
+                    (cond
+                      ((fx= bpp 3) (s-sub3-sb raw si end 0 (strbuf-new rb)))
+                      ((fx= bpp 4) (s-sub4-sb raw si end 0 (strbuf-new rb)))
+                      ((fx= bpp 1) (s-sub1-sb raw si end 0 (strbuf-new rb)))
+                      ((fx= bpp 2) (s-sub2-sb raw si end 0 (strbuf-new rb)))
+                      (t (s-gen-row raw si prev nil rb bpp 1 0 (u8-vec-make rb 0)))))
+                   ((fx= ft 2) (s-up-swar-sb raw si prev 0 end (strbuf-new (fx+ rb 1))))
+                   ((fx= ft 3)
+                    (cond
+                      ((and has-prev (fx= bpp 3)) (s-avg3-sb raw si prev 0 end 0 (strbuf-new rb)))
+                      ((and has-prev (fx= bpp 4)) (s-avg4-sb raw si prev 0 end 0 (strbuf-new rb)))
+                      ((and has-prev (fx= bpp 1)) (s-avg1-sb raw si prev 0 end 0 (strbuf-new rb)))
+                      ((and has-prev (fx= bpp 2)) (s-avg2-sb raw si prev 0 end 0 (strbuf-new rb)))
+                      ((and (not has-prev) (fx= bpp 1)) (s-avg1-r0-sb raw si end 0 (strbuf-new rb)))
+                      (t (s-gen-row raw si prev has-prev rb bpp 3 0 (u8-vec-make rb 0)))))
+                   (t (cond
+                        ((fx= bpp 3) (s-paeth3-sb raw si prev 0 end 0 0 (strbuf-new rb)))
+                        ((fx= bpp 4) (s-paeth4-sb raw si prev 0 end 0 0 (strbuf-new rb)))
+                        ((fx= bpp 1) (s-paeth1-sb raw si prev 0 end 0 0 (strbuf-new rb)))
+                        ((fx= bpp 2) (s-paeth2-sb raw si prev 0 end 0 0 (strbuf-new rb)))
+                        (t (s-gen-row raw si prev t rb bpp 4 0 (u8-vec-make rb 0)))))))))))))))

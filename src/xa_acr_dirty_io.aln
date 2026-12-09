@@ -1,5 +1,5 @@
 ;;; ============================================================================
-;;; src/xa_acr_dirty_io.aln -- Dirty I/O ABI, State & Epoll
+;;; src/xa_acr_dirty_io.aln -- Dirty I/O ABI & State
 ;;; ============================================================================
 ;;; Pure Stage-0 compliant compiler module (xa-acr-dio-* prefix, zero non-tail
 ;;; direct self-recursion, no stock edits). Provides:
@@ -7,14 +7,12 @@
 ;;;     * Fast lane (cap 32, max 24 blocking SHM waits): regular-file read-file, write-file, append-file,
 ;;;       bytes-write-file, sys-stat, sys-lstat, sys-mkdir, sys-rename, sys-unlink, sys-readlink,
 ;;;       sys-getcwd, sys-readdir, fd-fdatasync, fd-fsync-dir, and shm-ring-call (OP 20)
-;;;     * Slow lane (cap 64, max 56 blocking waits): epoll_wait_fd, read-line, sys-exec,
+;;;     * Slow lane (cap 64, max 56 blocking waits): read-line, sys-exec,
 ;;;       proc-spawn, proc-write, proc-read-line, proc-wait, non-regular read-file streams (OP 21),
 ;;;       unblocking slow-lane write-file/append-file/bytes-write-file streams (OP 22), and contended fd-flock
 ;;;   - Zero-mmap small-read fast path: read-file (<= 4 KiB regular, zero-stat, or slow-lane stream) and
 ;;;     sys-readdir (<= 4 KiB packed names) write directly into caller-pinned stack scratch buffers,
 ;;;     escalating to mmap only when payloads exceed 4 KiB
-;;;   - Linux epoll_create1 / epoll_ctl / epoll_wait / eventfd2 ASM syscall stubs
-;;;   - Nonblocking rt_acr_epoll_wait_fd(fd, events, timeout_ms) -> i64
 ;;;   - GC-safe off-heap dirty-pool wrappers for blocking filesystem builtins:
 ;;;     read-file, write-file, append-file, bytes-write-file,
 ;;;     sys-stat, sys-mkdir, sys-rename, sys-unlink
@@ -208,49 +206,13 @@
     "rt_acr_io_fd_fdatasync" "rt_acr_io_fd_fsync_dir"))
 
 ;;; ============================================================================
-;;; 3. Handwritten x86-64 Syscall Stubs for epoll_create1/ctl/wait & eventfd2
-;;; ============================================================================
-
-;; Emit forward normalized x86-64 ASM IR for raw Linux epoll and eventfd2 syscalls.
-;; Linux x86-64 numbers: epoll_create1=291, epoll_ctl=233, epoll_wait=232, eventfd2=290.
-(def xa-acr-dio-asm-ir ()
-  (reverse
-    (xa-asm nil
-      (label "rt_acr_sys_epoll_create1")
-      (mov-ri 0 291)
-      (syscall)
-      (ret)
-      (label "rt_acr_sys_epoll_ctl")
-      (mov-rr 10 1)
-      (mov-ri 0 233)
-      (syscall)
-      (ret)
-      (label "rt_acr_sys_epoll_wait")
-      (mov-rr 10 1)
-      (mov-ri 0 232)
-      (syscall)
-      (ret)
-      (label "rt_acr_sys_eventfd2")
-      (mov-ri 0 290)
-      (syscall)
-      (ret))))
-
-;; Declare handwritten ASM root signatures checked by xa-acr-c-check-asm-calls.
-(def xa-acr-dio-asm-roots ()
-  (list
-    (list "rt_acr_sys_epoll_create1" (list "i64") (list "i64"))
-    (list "rt_acr_sys_epoll_ctl" (list "i64" "i64" "i64" "i64") (list "i64"))
-    (list "rt_acr_sys_epoll_wait" (list "i64" "i64" "i64" "i64") (list "i64"))
-    (list "rt_acr_sys_eventfd2" (list "i64" "i64") (list "i64"))))
-
-;;; ============================================================================
-;;; 4. Trusted Alien-S v2 Dirty I/O Pool & Wrapper Routines
+;;; 3. Trusted Alien-S v2 Dirty I/O Pool & Wrapper Routines
 ;;; ============================================================================
 ;;; Dirty I/O Job Struct layout (128 bytes, stack-pinned on caller while parked):
 ;;;   +0:  next     (i64) intrusive FIFO queue link
 ;;;   +8:  act      (i64) AcrActor* to wake via rt_acr_wake_from_io
 ;;;   +16: op       (i64) 1=read 2=write 3=append 4=bytes_write 5=stat
-;;;                       6=mkdir 7=rename 8=unlink 9=epoll_wait_fd ... 19=proc_wait
+;;;                       6=mkdir 7=rename 8=unlink (9 unused) 10=lstat ... 19=proc_wait
 ;;;                       20=shm-ring-call wait (arg0 = rt_shm_tab entry, arg1 = deadline ns)
 ;;;                       21=read-file slow-lane stream (arg0 = open nonblocking fd, arg1 = scratch)
 ;;;                       22=write-file/append-file/bytes-write-file slow-lane stream (arg0 = fd or -1,
@@ -260,10 +222,10 @@
 ;;;                          +104 = short retry count (saturates at 4))
 ;;;                       24=fd-fdatasync (arg0 = borrowed fd), 25=fd-fsync-dir (arg0 = detached path)
 ;;;   +24: arg0     (i64) cpath1 or fd
-;;;   +32: arg1     (i64) cpath2 / data_buf / events_mask
-;;;   +40: arg2     (i64) data_len / timeout_ms
+;;;   +32: arg1     (i64) cpath2 / data_buf
+;;;   +40: arg2     (i64) data_len
 ;;;   +48: arg3     (i64) sandbox_level or (mode | (sb << 16))
-;;;   +56: res0     (i64) rc / out_buf / revents
+;;;   +56: res0     (i64) rc / out_buf
 ;;;   +64: res1     (i64) out_len / st_mode
 ;;;   +72: res2     (i64) out_cap / st_size
 ;;;   +80: res3     (i64) st_mtime
@@ -293,23 +255,9 @@
     (data "acr_d_dio_argv_big" "string" "sys-exec/proc-spawn: argv exceeds 1048576 entries\n")
     (data "acr_d_dio_argv_bytes" "string" "sys-exec/proc-spawn: argv exceeds 16777216 bytes\n")))
 
-;; Emit the actor-side epoll wait and read-file wrappers.
+;; Emit the actor-side read-file wrapper that parks the caller during blocking reads.
 (def- xa-acr-dio-abi-read ()
   '(
-    ;; Nonblocking epoll wait on fd with events mask and bounded timeout_ms (clamped to 0..60000 ms).
-    (routine "rt_acr_epoll_wait_fd" ((fd_i64 i64) (events_i64 i64) (timeout_ms_i64 i64)) -> (i64)
-      (attrs noguard)
-      (let* ((act i64 (call "rt_acr_current_actor"))
-             (job i64 (ptr->i64 (alloca 128)))
-             (tmo i64 (if (or (< timeout_ms_i64 0) (> timeout_ms_i64 60000)) 60000 timeout_ms_i64)))
-        (store i64 (i64->ptr job) 16 9)
-        (store i64 (i64->ptr job) 24 fd_i64)
-        (store i64 (i64->ptr job) 32 events_i64)
-        (store i64 (i64->ptr job) 40 tmo)
-        (store i64 (i64->ptr job) 48 0)
-        (call-void "rt_acr_dio_submit_and_wait" act job)
-        (ret (load i64 (i64->ptr job) 56))))
-
     ;; Nonblocking dirty-pool wrapper for (read-file path).
     (routine "rt_acr_io_read_file" ((path val)) -> (val)
       (call-void "rt_w1s_chk_cap" 2)
@@ -1214,7 +1162,6 @@
     (list "rt_acr_dio_fast_ensure" nil nil)
     (list "rt_acr_dio_enqueue" (list "i64" "i64") nil)
     (list "rt_acr_dio_submit_and_wait" (list "i64" "i64") nil)
-    (list "rt_acr_epoll_wait_fd" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_io_read_file" (list "val") (list "val"))
     (list "rt_acr_dio_finish_write_handoff" (list "i64" "i64" "i64" "i64" "i64" "i64") nil)
     (list "rt_acr_io_write_file" (list "val" "val") (list "val"))
@@ -1242,7 +1189,7 @@
     (list "rt_acr_io_fd_fsync_dir" (list "val") (list "val"))))
 
 ;;; ============================================================================
-;;; 5. Builtin Closure Map & Combined Manifest Helpers
+;;; 4. Builtin Closure Map & Combined Manifest Helpers
 ;;; ============================================================================
 
 ;; Extend fn-lbl-map with first-class ACR dirty I/O builtin closure mappings.
@@ -1278,8 +1225,8 @@
     (xa-append-fast (xa-acr-rt-forms) (xa-acr-dio-forms))
     (xa-append-fast (xa-acr-rt-expected-sigs) (xa-acr-dio-expected-sigs))
     nil
-    (xa-append-fast (xa-acr-rt-asm-ir) (xa-acr-dio-asm-ir))
-    (xa-append-fast (xa-acr-rt-asm-roots) (xa-acr-dio-asm-roots))
+    (xa-acr-rt-asm-ir)
+    (xa-acr-rt-asm-roots)
     (xa-append-fast (xa-acr-rt-data-ir) (xa-acr-dio-data-ir))
     (xa-append-fast (xa-acr-rt-data-labels) (xa-acr-dio-data-labels))
     (xa-append-fast (xa-acr-rt-reloc-targets) (xa-acr-dio-reloc-targets))))

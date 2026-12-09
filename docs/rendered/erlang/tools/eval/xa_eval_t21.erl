@@ -867,7 +867,7 @@ xae_t21_norm_vec_len(Kind, Expr) ->
 xae_t21_chk_names(Ns, Tpset, Texpr) ->
     case (Ns =:= nil orelse Ns =:= []) of
         true -> true;
-        false -> case maps:is_key(al_car(Ns), Tpset) of
+        false -> case al_truthy(xae_lr_tp_p(Tpset, al_car(Ns))) of
             true -> xae_t21_chk_names(al_cdr(Ns), Tpset, Texpr);
             false -> xae_raise(("Type error: undeclared length variable " ++ al_car(Ns) ++ " in " ++ xae_format_sexp(Texpr)))
         end

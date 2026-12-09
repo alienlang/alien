@@ -36,6 +36,47 @@ function xaAirRtW2sConcat(parts) {
  */
 function xaAirRtW2sData() {
   return [
+    [
+      sym("data"),
+      "rt_vdso_clock_clo",
+      "raw",
+      [
+        32n,
+        32n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        2n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n
+      ]
+    ],
+    [sym("data"), "rt_d_vdso_clock_x64", "raw", "__vdso_clock_gettime"],
+    [sym("data"), "rt_d_vdso_clock_a64", "raw", "__kernel_clock_gettime"],
     [sym("data"), "rt_d_w2s_ok", "string", "ok"],
     [sym("data"), "rt_d_w2s_err", "string", "err"],
     [sym("data"), "rt_d_w2s_jit_comp", "string", "xa-jit-compile"],
@@ -4624,7 +4665,16 @@ function xaAirRtW2sJitHelpersPart03() {
           [
             sym("if"),
             [sym("and"), [sym(">"), sym("m"), 0n], [sym("u<="), sym("m"), -4096n]],
-            [sym("ret"), sym("m")]
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym("u<="), sym("m"), 1515870975n],
+                [sym("u>"), [sym("+"), sym("m"), 33554432n], 1515870720n]
+              ],
+              [sym("sys-void"), sym("munmap"), sym("m"), 33554432n],
+              [sym("ret"), sym("m")]
+            ]
           ]
         ]
       ],

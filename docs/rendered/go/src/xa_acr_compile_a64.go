@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 69 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 70 fns, 0 structs | 14 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -266,8 +266,6 @@ func xaAcrA64ScanAsmLbls(insts any, seen any, acc any) any {
 func xaAcrA64StripSvcApple(ir any, acc any) any {
 	if (ir == nil) {
 		return reverse(acc)
-	} else if alEqual(alHead(ir), []any{alSym("lbl"), "rt_acr_sys_epoll_wait"}) {
-		return xaAcrA64StripSvcApple(xaAcrA64SkipToRet(alTail(ir)), acc)
 	} else if alEqual(alHead(ir), []any{alSym("lbl"), "rt_acr_madvise"}) {
 		return xaAcrA64StripSvcApple(
 			xaAcrA64SkipToRet(alTail(ir)),
@@ -355,27 +353,13 @@ func xaAcrA64ManifestFor(a64AsmIr any, td any) any {
 			panic(alTail(lsr))
 		} else {
 			linuxK := alOr((td == nil), func() any { return xaTgtLinuxKernelP(td) })
-			dioForms := xaAcrCDropDioEpollForms(xaAcrDioForms(), nil)
-			dioSigs := xaAcrCDropDioEpollSigs(xaAcrDioExpectedSigs(), nil)
-			asmRoots := func() any {
-				if alTruthy(linuxK) {
-					return xaAppendFast(
-						xaAcrRtAsmRoots(),
-						xaAppendFast(
-							xaAcrReactorAsmRoots(nil),
-							[]any{[]any{"rt_acr_sys_epoll_wait", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}}},
-						),
-					)
-				} else {
-					return xaAcrRtAsmRoots()
-				}
-			}()
+			asmRoots := func() any { if alTruthy(linuxK) { return xaAppendFast(xaAcrRtAsmRoots(), xaAcrReactorAsmRoots(nil)) }; return xaAcrRtAsmRoots() }()
 			return xaAcrMkManifest(
 				"xa_acr_runtime_dio_reactor_par_a64",
 				xaAppendFast(
 					xaAcrRtForms(),
 					xaAppendFast(
-						dioForms,
+						xaAcrDioForms(),
 						xaAppendFast(
 							xaAcrReactorForms(),
 							xaAppendFast(xaAcrReactorAppleFormsFor(td), xaAppendFast(xaAcrParForms(), xaAcrLibForms())),
@@ -385,7 +369,7 @@ func xaAcrA64ManifestFor(a64AsmIr any, td any) any {
 				xaAppendFast(
 					xaAcrRtExpectedSigs(),
 					xaAppendFast(
-						dioSigs,
+						xaAcrDioExpectedSigs(),
 						xaAppendFast(
 							xaAcrReactorExpectedSigs(),
 							xaAppendFast(
@@ -1604,7 +1588,11 @@ func xaAcrA64LowerAndVerifyOpt(man any, optData any, optRforms any, mergedSigs a
 		if alTruthy(xaAirRtTargetPalSysP(td)) {
 			return xaAppendFast(
 				optData,
-				alHead(xaAirRtSplitModItems(xaAppendFast(xaAirRtPalData(), xaAirRtW1sData()), nil, nil)),
+				alHead(xaAirRtSplitModItems(
+					xaAppendFast(xaAirRtPalData(), xaAppendFast(xaAirRtW1sData(), xaAirRtW2sData())),
+					nil,
+					nil,
+				)),
 			)
 		} else {
 			return optData
@@ -1703,6 +1691,12 @@ func xaAcrA64CheckObjTarget(td any) any {
 // nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 // !caps: (!jit !io !try)
 func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, libPfx any, nurseryBytes any) any {
+	return xaAcrCompileA64ObjTdFpc(forms, td, o2P, preemptP, libP, libPfx, nurseryBytes, nil)
+}
+
+// `xa-acr-compile-a64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+// !caps: (!jit !io !try)
+func xaAcrCompileA64ObjTdFpc(forms any, td any, o2P any, preemptP any, libP any, libPfx any, nurseryBytes any, fpContract any) any {
 	td0 := xaAcrA64CheckObjTarget(td)
 	td1 := xaAcrLibTd(td0, alOr(libP, func() any { return xaTgtIosP(td0) }))
 	appleP := xaTgtAppleP(td1)
@@ -1710,14 +1704,15 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 	pthreadP := alOr(appleP, func() any { return androidP })
 	libP1 := alOr(libP, func() any { return xaTgtIosP(td1) })
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
-	s1 := xaAirM4bStage1UserMtOpts(
+	s1 := xaAirM4bStage1UserMtFpc(
 		forms,
 		"all",
 		true,
 		true,
 		o2P,
-		xaBeA64MtOptsWithLse(xaMtOptsMk(td1, true, libP1, pfx, nil, nil), xaBeA64CliLseP()),
+		xaMtOptsMkCli(td1, true, libP1, pfx, nil, nil, xaBeA64CliLseP()),
 		preemptP,
+		fpContract,
 	)
 	topFn := nth(0, s1)
 	fnLblMap0 := nth(1, s1)
@@ -1909,10 +1904,20 @@ func xaAcrCompileA64ObjCli() any {
 	_chk2 := func() any { if (stringp(filePath) && (alLen(filePath) > 0)) { return true }; return func() any { panic("xa-acr-compile-a64-obj-cli: missing --file <path.aln>") }() }()
 	_chk3 := xaAcrA64CheckObjTarget(tgt)
 	forms := xaObjReadFormsLoop([]any{filePath}, nil)
-	__th_1 := _chk3
-	__th_2 := xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), __th_1)
-	__th_3 := xaAcrCompileA64ObjTd(forms, _chk3, o2, true, libP, libPfx, __th_2)
-	return xaAcrObjWriteOutputs(opts, outObj, __th_3)
+	return xaAcrObjWriteOutputs(
+		opts,
+		outObj,
+		xaAcrCompileA64ObjTdFpc(
+			forms,
+			_chk3,
+			o2,
+			true,
+			libP,
+			libPfx,
+			xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), _chk3),
+			alGet(opts, "fp-contract"),
+		),
+	)
 }
 
 // Check that an AArch64 ASM IR list contains zero raw svc instructions.

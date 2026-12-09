@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 70 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 73 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -106,10 +106,15 @@ def xar_sk_sanitize_blk_loop(s: str, i: int, n: int, seg: int, acc) -> str:
         cc = al_at(s, i)
         if (al_num_eq(cc, 0) or al_num_eq(cc, 10) or al_num_eq(cc, 13)):
             return xar_sk_sanitize_blk_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(" ", xar_cge_flush(s, seg, i, acc)))
-        elif (al_num_eq(cc, 42) and (al_wrap((i + 1)) < n) and al_num_eq(al_at(s, al_wrap((i + 1))), 47)):
-            return xar_sk_sanitize_blk_loop(s, al_wrap((i + 2)), n, al_wrap((i + 2)), cons("* /", xar_cge_flush(s, seg, i, acc)))
-        elif (al_num_eq(cc, 47) and (al_wrap((i + 1)) < n) and al_num_eq(al_at(s, al_wrap((i + 1))), 42)):
-            return xar_sk_sanitize_blk_loop(s, al_wrap((i + 2)), n, al_wrap((i + 2)), cons("/ *", xar_cge_flush(s, seg, i, acc)))
+        elif ((al_wrap((i + 1)) < n) and
+            al_truthy((
+                lambda d:
+                    (
+                        (al_bool(al_num_eq(cc, 42)) and al_bool(al_num_eq(d, 47))) or
+                        (al_bool(al_num_eq(cc, 47)) and al_bool(al_num_eq(d, 42)))
+                    )
+            )(al_at(s, al_wrap((i + 1)))))):
+            return xar_sk_sanitize_blk_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(" ", xar_cge_flush(s, seg, al_wrap((i + 1)), acc)))
         elif (cc >= 128):
             k = xar_utf8_seq_len(s, i, n)
             if (k > 0):
@@ -123,13 +128,76 @@ def xar_sk_sanitize_blk_loop(s: str, i: int, n: int, seg: int, acc) -> str:
 def xar_sk_sanitize_blk_cmt(s: str) -> str:
     return xar_sk_sanitize_blk_loop(s, 0, al_len(s), 0, None)
 
-# Insert `?` on a rendered Swift/Kotlin type before any trailing ` /* ... */` comment, avoiding `??`.
+# Skip a Swift/Kotlin nested `/* ... */` block comment starting right after its opening `/*`.
+# local
+def xar_sk_skip_blk_cmt(s: str, i: int, n: int, cdepth: int) -> int:
+    if ((cdepth <= 0) or (i >= n)):
+        return i
+    elif ((al_wrap((i + 2)) <= n) and al_truthy(string_eq_at(s, i, "/*"))):
+        return xar_sk_skip_blk_cmt(s, al_wrap((i + 2)), n, al_wrap((cdepth + 1)))
+    elif ((al_wrap((i + 2)) <= n) and al_truthy(string_eq_at(s, i, "*/"))):
+        return xar_sk_skip_blk_cmt(s, al_wrap((i + 2)), n, al_wrap((cdepth - 1)))
+    else:
+        return xar_sk_skip_blk_cmt(s, al_wrap((i + 1)), n, cdepth)
+
+# Index of the first top-level ` /* ` trailing comment outside every `[...]`, `<...>`, and `(...)`
+# of rendered Swift/Kotlin type `s` (ignoring `->` and nested `/* ... */`), or -1.
+# local
+def xar_sk_top_cmt(s: str, i: int, n: int, depth: int) -> int:
+    if (i >= n):
+        return -1
+    elif (al_num_eq(depth, 0) and (al_wrap((i + 4)) <= n) and al_truthy(string_eq_at(s, i, " /* "))):
+        return i
+    elif ((al_wrap((i + 2)) <= n) and al_truthy(string_eq_at(s, i, "/*"))):
+        return xar_sk_top_cmt(s, xar_sk_skip_blk_cmt(s, al_wrap((i + 2)), n, 1), n, depth)
+    elif ((al_wrap((i + 2)) <= n) and al_truthy(string_eq_at(s, i, "->"))):
+        return xar_sk_top_cmt(s, al_wrap((i + 2)), n, depth)
+    elif al_truthy((
+        lambda c:
+            (al_bool(al_num_eq(c, 91)) or (al_bool(al_num_eq(c, 60)) or al_bool(al_num_eq(c, 40))))
+    )(al_at(s, i))):
+        return xar_sk_top_cmt(s, al_wrap((i + 1)), n, al_wrap((depth + 1)))
+    elif al_truthy((
+        lambda c:
+            (al_bool(al_num_eq(c, 93)) or (al_bool(al_num_eq(c, 62)) or al_bool(al_num_eq(c, 41))))
+    )(al_at(s, i))):
+        return xar_sk_top_cmt(s, al_wrap((i + 1)), n, (al_wrap((depth - 1)) if (depth > 0) else 0))
+    else:
+        return xar_sk_top_cmt(s, al_wrap((i + 1)), n, depth)
+
+# True when `->` appears at top level (outside `[...]`, `<...>`, `(...)`, and `/* ... */`) in Swift/Kotlin type `s`.
+# local
+def xar_sk_top_arrow_p(s: str, i: int, n: int, depth: int) -> bool:
+    if (i >= n):
+        return None
+    elif ((al_wrap((i + 2)) <= n) and al_truthy(string_eq_at(s, i, "/*"))):
+        return xar_sk_top_arrow_p(s, xar_sk_skip_blk_cmt(s, al_wrap((i + 2)), n, 1), n, depth)
+    elif ((al_wrap((i + 2)) <= n) and al_truthy(string_eq_at(s, i, "->"))):
+        if al_num_eq(depth, 0):
+            return True
+        else:
+            return xar_sk_top_arrow_p(s, al_wrap((i + 2)), n, depth)
+    elif al_truthy((
+        lambda c:
+            (al_bool(al_num_eq(c, 91)) or (al_bool(al_num_eq(c, 60)) or al_bool(al_num_eq(c, 40))))
+    )(al_at(s, i))):
+        return xar_sk_top_arrow_p(s, al_wrap((i + 1)), n, al_wrap((depth + 1)))
+    elif al_truthy((
+        lambda c:
+            (al_bool(al_num_eq(c, 93)) or (al_bool(al_num_eq(c, 62)) or al_bool(al_num_eq(c, 41))))
+    )(al_at(s, i))):
+        return xar_sk_top_arrow_p(s, al_wrap((i + 1)), n, (al_wrap((depth - 1)) if (depth > 0) else 0))
+    else:
+        return xar_sk_top_arrow_p(s, al_wrap((i + 1)), n, depth)
+
+# Insert `?` on a rendered Swift/Kotlin type before any top-level trailing ` /* ... */` comment, avoiding `??`.
 def xar_sk_make_optional(inner: str) -> str:
-    cp = string_find(inner, " /* ", 0)
+    n = al_len(inner)
+    cp = xar_sk_top_cmt(inner, 0, n, 0)
     base = (al_sub(inner, 0, cp) if (cp >= 0) else inner)
-    tail_2 = (al_sub(inner, cp, al_len(inner)) if (cp >= 0) else "")
+    tail_2 = (al_sub(inner, cp, n) if (cp >= 0) else "")
     blen = al_len(base)
-    opt = (base if ((blen > 0) and al_num_eq(al_at(base, al_wrap((blen - 1))), 63)) else (("(" + base + ")?") if al_truthy(xar_str_contains_p(base, "->")) else (base + "?")))
+    opt = (("(" + base + ")?") if al_truthy(xar_sk_top_arrow_p(base, 0, blen, 0)) else (base if ((blen > 0) and al_num_eq(al_at(base, al_wrap((blen - 1))), 63)) else (base + "?")))
     return (opt + tail_2)
 
 # Format a Swift/Kotlin `/* 'a | 'b */` singleton symbol comment with nested `/*` and `*/` neutralized.

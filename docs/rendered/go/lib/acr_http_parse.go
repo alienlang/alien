@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 110 fns, 2 structs | 22 effectful]
+// [Alien pure view (go) | 128 fns, 4 structs | 37 effectful]
 package acr_http_parse
 
 // Alien semantics helpers used below
@@ -182,7 +182,7 @@ func alNarrow[T any](x any) T {
 
 // module acr_http_parse
 
-// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
+// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl
 
 // import acr_net as net
 
@@ -415,38 +415,38 @@ func chunkExtOkP(s string, i int64, n int64, sawWs bool) bool {
 	}
 }
 
-// Parses leading ASCII hex digits of a chunk-size line, returning -1 on invalid framing or a size
-// above 2^60-1 so a lenient front end and this parser can never disagree on chunk boundaries.
+// Parses leading ASCII hex digits of a chunk-size line, returning (values size ext-bytes) or (values -1 0) on error.
+// Rejects sizes above 2^60-1 so a lenient front end and this parser can never disagree on chunk boundaries.
 // local
-func parseHexLoop(s string, i int64, n int64, acc int64, digits int64) int64 {
+func parseHexLoop(s string, i int64, n int64, acc int64, digits int64) (int64, int64) {
 	if (i >= n) {
 		if (digits > 0) {
-			return acc
+			return acc, 0
 		} else {
-			return -1
+			return -1, 0
 		}
 	} else {
 		v := hexDigitVal(alAt(s, i))
 		if (v >= 0) {
 			if (acc > 72057594037927935) {
-				return -1
+				return -1, 0
 			} else {
 				return parseHexLoop(s, alWrap((i + 1)), n, alWrap((alWrap((acc * 16)) + v)), alWrap((digits + 1)))
 			}
 		} else if ((digits > 0) && alTruthy(chunkExtOkP(s, i, n, nil))) {
-			return acc
+			return acc, alWrap((n - i))
 		} else {
-			return -1
+			return -1, 0
 		}
 	}
 }
 
-// Parses an HTTP/1.1 chunk-size line strictly (1*HEXDIG with an optional ';ext'), returning -1 on error.
+// Parses an HTTP/1.1 chunk-size line strictly (1*HEXDIG with an optional ';ext'), returning (values size ext-bytes).
 // local
-func parseHexInt(s string) int64 {
+func parseHexIntExt(s string) (int64, int64) {
 	n := alLen(s)
 	if (n == 0) {
-		return -1
+		return -1, 0
 	} else {
 		return parseHexLoop(s, 0, n, 0, 0)
 	}
@@ -581,7 +581,8 @@ func formatStatusLine(code int64) string {
 	case 503:
 		return "HTTP/1.1 503 Service Unavailable\r\n"
 	default:
-		return alCat("HTTP/1.1 ", alStr(code), " ", statusReason(code), "\r\n")
+		c := func() any { if ((code >= 100) && (code <= 999)) { return code }; return 200 }()
+		return alCat("HTTP/1.1 ", alStr(c), " ", statusReason(c), "\r\n")
 	}
 }
 
@@ -1397,20 +1398,28 @@ func consumeTrailers(fd int64, buf string, timeoutMs int64, maxLines int64) RdRe
 	}
 }
 
-// Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf),
-// #('body-too-large detail ""), or #('err detail ""). Checks 61-bit sum wrap before max-body - total.
+// Packed initial chunked amplification budget: (65536 chunks << 20) | 65536 cumulative extension bytes.
+// local
+func chunkBudgetInit() int64 {
+	return 68719542272
+}
+
+// Reads HTTP/1.1 chunked body with packed chunk-count (<= 65536) and cumulative extension-byte (<= 64 KiB) bounds.
 // local
 // !caps: !io
-func readChunkedLoop(fd int64, buf string, maxBody int64, timeoutMs int64, total int64, parts []string) RdRes {
+func readChunkedBounded(fd int64, buf string, maxBody int64, timeoutMs int64, total int64, budget int64, parts []string) RdRes {
 	lr := readLineCrlf(fd, buf, 1024, timeoutMs, 0)
 	if (!(alEq(alAt(lr, 0), alSym("ok")))) {
 		return lr
 	} else {
-		szLine := alAt(lr, 1)
 		buf1 := alAt(lr, 2)
-		sz := parseHexInt(szLine)
+		chunksLeft := alShr(budget, 20)
+		extLeft := (budget & 1048575)
+		sz, elen := parseHexIntExt(alAt(lr, 1))
 		if (sz < 0) {
 			return []any{alSym("err"), "invalid chunk size", ""}
+		} else if (elen > extLeft) {
+			return []any{alSym("err"), "chunk extensions too large", ""}
 		} else if (sz == 0) {
 			tr := consumeTrailers(fd, buf1, timeoutMs, 64)
 			if (!(alEq(alAt(tr, 0), alSym("ok")))) {
@@ -1418,35 +1427,42 @@ func readChunkedLoop(fd int64, buf string, maxBody int64, timeoutMs int64, total
 			} else {
 				return []any{alSym("ok"), bytesConcat(reverse(parts)), alAt(tr, 2)}
 			}
-		} else if (sz > alWrap((1152921504606846975 - total))) {
+		} else if (chunksLeft <= 0) {
+			return []any{alSym("err"), "too many chunks", ""}
+		} else if (sz > alWrap((1152921504606846973 - total))) {
 			return []any{alSym("err"), "chunk size overflow", ""}
 		} else if (sz > alWrap((maxBody - total))) {
 			return []any{alSym("body-too-large"), "chunked body too large", ""}
 		} else {
-			br := readExactBody(fd, buf1, sz, timeoutMs)
+			br := readExactBody(fd, buf1, alWrap((sz + 2)), timeoutMs)
 			if (!(alEq(alAt(br, 0), alSym("ok")))) {
 				return br
 			} else {
-				chunkData := alAt(br, 1)
-				buf2 := alAt(br, 2)
-				cr := readExactBody(fd, buf2, 2, timeoutMs)
-				if (!(alEq(alAt(cr, 0), alSym("ok")))) {
-					return cr
-				} else if (!(alEqual(alAt(cr, 1), "\r\n"))) {
+				chunkWire := alAt(br, 1)
+				if (!(alTruthy(stringEqAt(chunkWire, sz, "\r\n")))) {
 					return []any{alSym("err"), "missing chunk CRLF", ""}
 				} else {
-					return readChunkedLoop(
+					return readChunkedBounded(
 						fd,
-						alAt(cr, 2),
+						alAt(br, 2),
 						maxBody,
 						timeoutMs,
 						alWrap((total + sz)),
-						alCons(chunkData, parts),
+						alWrap((alWrap((budget - 1048576)) - elen)),
+						alCons(alSub(chunkWire, 0, sz), parts),
 					)
 				}
 			}
 		}
 	}
+}
+
+// Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf),
+// #('body-too-large detail ""), or #('err detail ""). Checks 61-bit sum wrap before max-body - total.
+// local
+// !caps: !io
+func readChunkedLoop(fd int64, buf string, maxBody int64, timeoutMs int64, total int64, parts []string) RdRes {
+	return readChunkedBounded(fd, buf, maxBody, timeoutMs, total, chunkBudgetInit(), parts)
 }
 
 // Reads all remaining bytes from fd until clean EOF, allowing up to max-body bytes inclusively.
@@ -1643,10 +1659,10 @@ func tlsConsumeTrailers(conn tls.Tlsconnection, buf string, timeoutMs int64, max
 	}
 }
 
-// Reads HTTP/1.1 chunked transfer-encoded body chunks over TLS 1.3.
-// Checks 61-bit sum wrap before max-body - total and distinguishes body-too-large (413) from parse errors.
+// Reads HTTP/1.1 chunked body over TLS 1.3 with packed chunk-count and cumulative extension-byte bounds.
+// local
 // !caps: !io
-func tlsReadChunkedLoop(conn tls.Tlsconnection, buf string, maxBody int64, timeoutMs int64, total int64, parts []string) TlsBufRes {
+func tlsReadChunkedBounded(conn tls.Tlsconnection, buf string, maxBody int64, timeoutMs int64, total int64, budget int64, parts []string) TlsBufRes {
 	__xar_m := tlsReadLineCrlf(conn, buf, 1024, timeoutMs, 0)
 	if __xar_v, ok := __xar_m.(TlsBufErr); ok {
 		c1 := __xar_v.Conn
@@ -1669,9 +1685,13 @@ func tlsReadChunkedLoop(conn tls.Tlsconnection, buf string, maxBody int64, timeo
 		_ = szLine
 		buf1 := __xar_v.Rest
 		_ = buf1
-		sz := parseHexInt(szLine)
+		chunksLeft := alShr(budget, 20)
+		extLeft := (budget & 1048575)
+		sz, elen := parseHexIntExt(szLine)
 		if (sz < 0) {
 			return TlsBufErr{Conn: c1, Detail: "invalid chunk size"}
+		} else if (elen > extLeft) {
+			return TlsBufErr{Conn: c1, Detail: "chunk extensions too large"}
 		} else if (sz == 0) {
 			__xar_m_2 := tlsConsumeTrailers(c1, buf1, timeoutMs, 64)
 			if __xar_v_2, ok := __xar_m_2.(TlsBufErr); ok {
@@ -1696,7 +1716,9 @@ func tlsReadChunkedLoop(conn tls.Tlsconnection, buf string, maxBody int64, timeo
 				return TlsBufOk{Conn: c2, Data: bytesConcat(reverse(parts)), Rest: rest}
 			}
 			panic("non-exhaustive")
-		} else if (sz > alWrap((1152921504606846975 - total))) {
+		} else if (chunksLeft <= 0) {
+			return TlsBufErr{Conn: c1, Detail: "too many chunks"}
+		} else if (sz > alWrap((1152921504606846973 - total))) {
 			return TlsBufErr{Conn: c1, Detail: "chunk size overflow"}
 		} else if (sz > alWrap((maxBody - total))) {
 			return TlsBufTooLarge{Conn: c1, Detail: "chunked body too large"}
@@ -1748,7 +1770,15 @@ func tlsReadChunkedLoop(conn tls.Tlsconnection, buf string, maxBody int64, timeo
 					if (!(alEqual(crlf, "\r\n"))) {
 						return TlsBufErr{Conn: c3, Detail: "missing chunk CRLF"}
 					} else {
-						return tlsReadChunkedLoop(c3, buf3, maxBody, timeoutMs, alWrap((total + sz)), alCons(chunkData, parts))
+						return tlsReadChunkedBounded(
+							c3,
+							buf3,
+							maxBody,
+							timeoutMs,
+							alWrap((total + sz)),
+							alWrap((alWrap((budget - 1048576)) - elen)),
+							alCons(chunkData, parts),
+						)
 					}
 				}
 				panic("non-exhaustive")
@@ -1757,6 +1787,13 @@ func tlsReadChunkedLoop(conn tls.Tlsconnection, buf string, maxBody int64, timeo
 		}
 	}
 	panic("non-exhaustive")
+}
+
+// Reads HTTP/1.1 chunked transfer-encoded body chunks over TLS 1.3.
+// Checks 61-bit sum wrap before max-body - total and distinguishes body-too-large (413) from parse errors.
+// !caps: !io
+func tlsReadChunkedLoop(conn tls.Tlsconnection, buf string, maxBody int64, timeoutMs int64, total int64, parts []string) TlsBufRes {
+	return tlsReadChunkedBounded(conn, buf, maxBody, timeoutMs, total, chunkBudgetInit(), parts)
 }
 
 // Reads all remaining TLS application data until authenticated close_notify EOF, allowing up to max-body bytes inclusively.
@@ -1778,6 +1815,327 @@ func tlsReadUntilEofLoop(conn tls.Tlsconnection, maxBody int64, timeoutMs int64,
 			} else {
 				return tlsReadUntilEofLoop(c1, maxBody, timeoutMs, alWrap((total + alLen(d1))), alCons(d1, chunks))
 			}
+		}
+	}
+}
+
+// A byte source of the -dl readers: a plain TCP fd, or a TLS 1.3 connection threaded through every read.
+type DlSrc interface {
+	isDlSrc()
+}
+
+type DlFd struct {
+	Fd int64
+}
+
+func (DlFd) isDlSrc() {}
+
+type DlTls struct {
+	Conn tls.Tlsconnection
+}
+
+func (DlTls) isDlSrc() {}
+
+// -dl reader result: tag 'ok, 'timeout, 'too-large, 'eof / 'err (nothing read), 'eof-partial / 'err-partial, or
+// 'bad (malformed framing); the bytes read (or a detail), the bytes buffered past them, and the latest source.
+type DlRes struct {
+	Tag AlSym
+	Data string
+	Rest string
+	Src DlSrc
+}
+
+func makeDlres(tag AlSym, data string, rest string, src DlSrc) DlRes {
+	return DlRes{Tag: tag, Data: data, Rest: rest, Src: src}
+}
+
+// Milliseconds left before the monotonic deadline dl-ns (0 once it passed).
+// !caps: !io
+func dlLeftMs(dlNs int64) int64 {
+	rem := alWrap((dlNs - net.acrMonotonicNs()))
+	if (rem <= 0) {
+		return 0
+	} else {
+		return alWrap(alDiv(alWrap((rem + 999999)), 1000000))
+	}
+}
+
+// Plain socket reads may resume after a one-second slice, but early failures are terminal.
+// local
+// !caps: !io
+func dlReadFd(s DlSrc, fd int64, want int64, dl int64) []any {
+	left := dlLeftMs(dl)
+	w := func() any { if (left > 1000) { return 1000 }; return left }()
+	slack := func() any { if (w < 40) { return alWrap(alDiv(alWrap((w + 1)), 2)) }; return 20 }()
+	t0 := net.acrMonotonicNs()
+	r := func() any { if (left <= 0) { return nil }; return net.acrTcpReadOpt(fd, want, w) }()
+	if (!(r == nil)) {
+		return []any{alSym("ok"), s, r}
+	} else if (left <= 0) {
+		return []any{alSym("timeout"), s, ""}
+	} else if (alWrap((net.acrMonotonicNs() - t0)) < alWrap((alWrap((w - slack)) * 1000000))) {
+		return []any{alSym("err"), s, ""}
+	} else if (dlLeftMs(dl) <= 0) {
+		return []any{alSym("timeout"), s, ""}
+	} else {
+		return dlReadFd(s, fd, want, dl)
+	}
+}
+
+// A TLS read claims its state and closes on failure, so it gets the full remaining deadline exactly once.
+// local
+// !caps: !io
+func dlRead(s DlSrc, want int64, dl int64) []any {
+	__xar_m := s
+	if __xar_v, ok := __xar_m.(DlFd); ok {
+		fd := __xar_v.Fd
+		_ = fd
+		return dlReadFd(s, fd, want, dl)
+	}
+	if __xar_v, ok := __xar_m.(DlTls); ok {
+		c := __xar_v.Conn
+		_ = c
+		r := tlsReadChunkDl(c, dl)
+		return []any{alAt(r, 0), DlTls{Conn: alAt(r, 1)}, alAt(r, 2)}
+	}
+	panic("non-exhaustive")
+}
+
+// DlRes for a failed dl-read: 'timeout, or err-tag for any other failure.
+// local
+func dlFail(rd []any, errTag AlSym) DlRes {
+	return makeDlres(
+		func() any { if alEq(alAt(rd, 0), alSym("timeout")) { return alSym("timeout") }; return errTag }(),
+		"read failed",
+		"",
+		alAt(rd, 1),
+	)
+}
+
+// Joined reversed pieces.
+// local
+func dlJoin(parts []string) string {
+	if (alTail(parts) == nil) {
+		if (parts == nil) {
+			return ""
+		} else {
+			return alHead(parts)
+		}
+	} else {
+		return bytesConcat(reverse(parts))
+	}
+}
+
+// Bytes from buf then s until delim, the cap checked as bytes arrive: 'ok with the bytes before delim and the rest,
+// 'too-large once cap bytes hold no delimiter or it starts beyond cap (no byte after it is ever parsed).
+// !caps: !io
+func readHeaderRangeDl(s DlSrc, buf string, delim string, cap_2 int64, dl int64) DlRes {
+	k := stringFind(buf, delim, 0)
+	if (k > cap_2) {
+		return makeDlres(alSym("too-large"), "head too large", "", s)
+	} else if (k >= 0) {
+		return makeDlres(alSym("ok"), alSub(buf, 0, k), alSub(buf, alWrap((k + alLen(delim))), alLen(buf)), s)
+	} else if (alLen(buf) >= alWrap((cap_2 + alLen(delim)))) {
+		return makeDlres(alSym("too-large"), "head too large", "", s)
+	} else {
+		return delimDlLoop(
+			s,
+			func() any { if alEqual(buf, "") { return nil }; return []any{buf} }(),
+			alLen(buf),
+			tlsTail(buf, alWrap((alLen(delim) - 1))),
+			delim,
+			cap_2,
+			dl,
+		)
+	}
+}
+
+// Gather loop of read-header-range-dl: searches only each new read and the tail before it.
+// local
+// !caps: !io
+func delimDlLoop(s DlSrc, parts []string, total int64, tail string, delim string, cap_2 int64, dl int64) DlRes {
+	rd := dlRead(s, 4096, dl)
+	if (!(alEq(alAt(rd, 0), alSym("ok")))) {
+		return dlFail(
+			rd,
+			func() any { if (total == 0) { return alSym("err") }; return alSym("err-partial") }(),
+		)
+	} else if (alLen(alAt(rd, 2)) == 0) {
+		return makeDlres(
+			func() any { if (total == 0) { return alSym("eof") }; return alSym("eof-partial") }(),
+			"eof",
+			"",
+			alAt(rd, 1),
+		)
+	} else {
+		d := alAt(rd, 2)
+		probe := alCat(tail, d)
+		k := stringFind(probe, delim, 0)
+		n := alWrap((total + alLen(d)))
+		if (k >= 0) {
+			return readHeaderRangeDl(alAt(rd, 1), dlJoin(alCons(d, parts)), delim, cap_2, dl)
+		} else if (n >= alWrap((cap_2 + alLen(delim)))) {
+			return makeDlres(alSym("too-large"), "head too large", "", alAt(rd, 1))
+		} else {
+			return delimDlLoop(
+				alAt(rd, 1),
+				alCons(d, parts),
+				n,
+				tlsTail(probe, alWrap((alLen(delim) - 1))),
+				delim,
+				cap_2,
+				dl,
+			)
+		}
+	}
+}
+
+// Exactly want bytes from buf then s before dl: 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
+// !caps: !io
+func readExactLoopDl(s DlSrc, buf string, want int64, dl int64) DlRes {
+	if (alLen(buf) >= want) {
+		return makeDlres(alSym("ok"), alSub(buf, 0, want), alSub(buf, want, alLen(buf)), s)
+	} else {
+		return exactDlLoop(s, []any{buf}, alLen(buf), want, dl)
+	}
+}
+
+// Read loop of read-exact-loop-dl over reversed pieces (no quadratic copying).
+// local
+// !caps: !io
+func exactDlLoop(s DlSrc, parts []string, got int64, want int64, dl int64) DlRes {
+	if (got >= want) {
+		return readExactLoopDl(s, dlJoin(parts), want, dl)
+	} else {
+		rd := dlRead(
+			s,
+			func() any { if (alWrap((want - got)) < 16384) { return alWrap((want - got)) }; return 16384 }(),
+			dl,
+		)
+		if (!(alEq(alAt(rd, 0), alSym("ok")))) {
+			return dlFail(rd, alSym("err-partial"))
+		} else if (alLen(alAt(rd, 2)) == 0) {
+			return makeDlres(alSym("eof-partial"), "eof in body", "", alAt(rd, 1))
+		} else {
+			return exactDlLoop(
+				alAt(rd, 1),
+				alCons(alAt(rd, 2), parts),
+				alWrap((got + alLen(alAt(rd, 2)))),
+				want,
+				dl,
+			)
+		}
+	}
+}
+
+// One CRLF-terminated line of at most max-line bytes before dl.
+// !caps: !io
+func readLineCrlfDl(s DlSrc, buf string, maxLine int64, dl int64) DlRes {
+	r := readHeaderRangeDl(s, buf, "\r\n", maxLine, dl)
+	if alEq(dlresTag(r), alSym("too-large")) {
+		return makeDlres(alSym("bad"), "line too long", "", dlresSrc(r))
+	} else {
+		return r
+	}
+}
+
+// Chunked trailer lines until the empty line (each checked by trailer-line-ok-p, at most n lines).
+// local
+// !caps: !io
+func trailersDl(s DlSrc, buf string, dl int64, n int64) DlRes {
+	lr := readLineCrlfDl(s, buf, 8192, dl)
+	if (!(alEq(dlresTag(lr), alSym("ok")))) {
+		return lr
+	} else if (alLen(dlresData(lr)) == 0) {
+		return makeDlres(alSym("ok"), "", dlresRest(lr), dlresSrc(lr))
+	} else if ((n <= 0) || (!alTruthy(trailerLineOkP(dlresData(lr))))) {
+		return makeDlres(alSym("bad"), "invalid trailer line", "", dlresSrc(lr))
+	} else {
+		return trailersDl(dlresSrc(lr), dlresRest(lr), dl, alWrap((n - 1)))
+	}
+}
+
+// Discard up to 64 well-formed HTTP/1.1 trailers, requiring a final empty line before reporting success.
+// !caps: !io
+func readChunkedTrailersDl(s DlSrc, buf string, dl int64) DlRes {
+	return trailersDl(s, buf, dl, 64)
+}
+
+// Deadline-bounded chunked body loop with packed chunk-count and cumulative extension-byte bounds.
+// local
+// !caps: !io
+func readChunkedDlBounded(s DlSrc, buf string, maxBody int64, dl int64, total int64, budget int64, parts []string) DlRes {
+	lr := readLineCrlfDl(s, buf, 1024, dl)
+	if (!(alEq(dlresTag(lr), alSym("ok")))) {
+		return lr
+	} else {
+		s1 := dlresSrc(lr)
+		chunksLeft := alShr(budget, 20)
+		extLeft := (budget & 1048575)
+		sz, elen := parseHexIntExt(dlresData(lr))
+		if (sz < 0) {
+			return makeDlres(alSym("bad"), "invalid chunk size", "", s1)
+		} else if (elen > extLeft) {
+			return makeDlres(alSym("bad"), "chunk extensions too large", "", s1)
+		} else if (sz == 0) {
+			tr := readChunkedTrailersDl(s1, dlresRest(lr), dl)
+			if alEq(dlresTag(tr), alSym("ok")) {
+				return makeDlres(alSym("ok"), dlJoin(parts), dlresRest(tr), dlresSrc(tr))
+			} else {
+				return tr
+			}
+		} else if (chunksLeft <= 0) {
+			return makeDlres(alSym("bad"), "too many chunks", "", s1)
+		} else if (sz > alWrap((1152921504606846973 - total))) {
+			return makeDlres(alSym("bad"), "chunk size overflow", "", s1)
+		} else if (sz > alWrap((maxBody - total))) {
+			return makeDlres(alSym("too-large"), "chunked body too large", "", s1)
+		} else {
+			br := readExactLoopDl(s1, dlresRest(lr), alWrap((sz + 2)), dl)
+			if (!(alEq(dlresTag(br), alSym("ok")))) {
+				return br
+			} else if (!(alTruthy(stringEqAt(dlresData(br), sz, "\r\n")))) {
+				return makeDlres(alSym("bad"), "missing chunk CRLF", "", dlresSrc(br))
+			} else {
+				return readChunkedDlBounded(
+					dlresSrc(br),
+					dlresRest(br),
+					maxBody,
+					dl,
+					alWrap((total + sz)),
+					alWrap((alWrap((budget - 1048576)) - elen)),
+					alCons(alSub(dlresData(br), 0, sz), parts),
+				)
+			}
+		}
+	}
+}
+
+// Chunked body of at most max-body bytes before dl ('too-large past max-body, 'bad on malformed framing).
+// !caps: !io
+func readChunkedLoopDl(s DlSrc, buf string, maxBody int64, dl int64, total int64, parts []string) DlRes {
+	return readChunkedDlBounded(s, buf, maxBody, dl, total, chunkBudgetInit(), parts)
+}
+
+// Body delimited by connection close: every byte until EOF, at most max-body bytes, before dl.
+// !caps: !io
+func readUntilEofDl(s DlSrc, parts []string, total int64, maxBody int64, dl int64) DlRes {
+	if (total > maxBody) {
+		return makeDlres(alSym("too-large"), "body too large", "", s)
+	} else {
+		rd := dlRead(s, 16384, dl)
+		if (!(alEq(alAt(rd, 0), alSym("ok")))) {
+			return dlFail(rd, alSym("err-partial"))
+		} else if (alLen(alAt(rd, 2)) == 0) {
+			return makeDlres(alSym("ok"), dlJoin(parts), "", alAt(rd, 1))
+		} else {
+			return readUntilEofDl(
+				alAt(rd, 1),
+				alCons(alAt(rd, 2), parts),
+				alWrap((total + alLen(alAt(rd, 2)))),
+				maxBody,
+				dl,
+			)
 		}
 	}
 }

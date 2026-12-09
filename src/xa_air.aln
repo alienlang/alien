@@ -806,15 +806,48 @@
           (let ((k (nth 1 f))) (and (numberp k) (null (f64p k)) (>= k 0) (<= k 1048576))))
          ((and (equal hd "len-class") (equal n 2))
           (and (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)))
+         ((and (equal hd "len-lin") (fx>= n 2) (fx<= n 6)) (xa-air-fact-len-lin-ok-p (nth 1 f) (cdr (cdr f))))
+         ((and (equal hd "shape") (equal n 2))
+          (and (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)))
          (t nil))))
     (t nil)))
+
+;; True for one `(C P)` term of a `len-lin` fact: integer coefficient `1 <= C <= 2^16` over a named peer `P`.
+(def xa-air-fact-len-lin-term-ok-p (tm)
+  (and (pairp tm) (xa-air-proper-list-p tm) (fx= (xa-list-len tm) 2)
+       (let ((c (nth 0 tm)) (p (nth 1 tm)))
+         (and (numberp c) (null (f64p c)) (>= c 1) (<= c 65536) (stringp p) (fx> (len p) 0)))))
+
+;; Validates the `len-lin` schema of Section 7.2: integer `K` with `|K| < 2^40` (`K >= 0` without terms) and
+;; 0..4 well-formed peer terms.
+(def xa-air-fact-len-lin-ok-p (k terms)
+  (and (numberp k) (null (f64p k)) (< k 1099511627776) (> k -1099511627776)
+       (or (pairp terms) (>= k 0))
+       (fx<= (xa-list-len terms) 4)
+       (xa-air-fact-len-lin-terms-ok-p terms)))
+
+;; True when every element of a proper `len-lin` term list passes `xa-air-fact-len-lin-term-ok-p`.
+(def xa-air-fact-len-lin-terms-ok-p (terms)
+  (cond
+    ((null terms) t)
+    ((not (pairp terms)) nil)
+    ((xa-air-fact-len-lin-term-ok-p (car terms)) (xa-air-fact-len-lin-terms-ok-p (cdr terms)))
+    (t nil)))
+
+;; True for a valid fact that names another value of the same function (`len-of`, `len-lin` with peer terms);
+;; such facts must be dropped or renamed whenever their carrier is copied out of that function.
+(def xa-air-fact-peer-p (f)
+  (and (pairp f) (xa-air-fact-valid-p f)
+       (or (equal (car f) "len-of")
+           (and (equal (car f) "len-lin") (pairp (cdr (cdr f)))))))
 
 ;; Tests whether a valid AIR fact is dynamically checkable at runtime vs. static ownership metadata.
 (def xa-air-fact-dyn-p (f)
   (cond
     ((not (xa-air-fact-valid-p f)) nil)
     ((stringp f) (or (equal f "fix") (equal f "nonzero")))
-    ((or (equal (car f) "len-is") (equal (car f) "len-class")) nil)
+    ((or (equal (car f) "len-is") (equal (car f) "len-class") (equal (car f) "len-lin")) nil)
+    ((equal (car f) "shape") t)
     (t t)))
 
 ;;; ============================================================================
@@ -957,6 +990,8 @@
     ((equal op "l.fsqrt")        '("l" "op" 1 1 0   0))
     ((equal op "l.fma")          '("l" "op" 3 3 0   0))
     ((equal op "l.fmsub")        '("l" "op" 3 3 0   0))
+    ((equal op "l.f16.widen")    '("l" "op" 1 1 0   0))
+    ((equal op "l.f16.narrow")   '("l" "op" 1 1 0   0))
     ((equal op "l.fcmp")         '("l" "op" 2 3 0   0))
     ((equal op "l.fmin")         '("l" "op" 2 2 0   0))
     ((equal op "l.fmax")         '("l" "op" 2 2 0   0))
@@ -971,6 +1006,7 @@
     ((equal op "l.hl.set")       '("l" "op" 1 1 16  1040))
     ((equal op "l.i64.to.ptr")   '("l" "op" 1 1 0   1024))
     ((equal op "l.icache.flush") '("l" "op" 2 2 128 1024))
+    ((equal op "l.isa")          '("l" "op" 0 4 131 1552))
     ((equal op "l.le")           '("l" "op" 2 2 0   0))
     ((equal op "l.lt")           '("l" "op" 2 2 0   0))
     ((equal op "l.load")         '("l" "op" 3 3 1   16))
@@ -1059,8 +1095,9 @@
 
 ;; Operation metadata table for AIR-L SIMD vector ops (v.*). `v.widen` widens the low lanes of a vector to
 ;; double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
-;; `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` quotient and square root (each lane exactly `l.fdiv` /
-;; `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+;; `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` (or x86-64 `(vec f64 4)`) quotient and square root (each
+;; lane exactly `l.fdiv` / `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+;; `v.sdot` accumulates signed i16/i8 dot products in i32 lanes; FP16 conversions have separate width and lane rules.
 (def xa-air-op-info-v (op)
   (cond
     ((equal op "v.load")      '("l" "op" 3 3 1 16))
@@ -1076,6 +1113,9 @@
     ((equal op "v.and")       '("l" "op" 2 2 0 0))
     ((equal op "v.xor")       '("l" "op" 2 2 0 0))
     ((equal op "v.fma")       '("l" "op" 3 3 0 0))
+    ((equal op "v.sdot")      '("l" "op" 3 3 0 0))
+    ((equal op "v.f16.widen") '("l" "op" 2 2 0 0))
+    ((equal op "v.f16.narrow") '("l" "op" 2 2 0 0))
     ((equal op "v.broadcast") '("l" "op" 1 2 0 0))
     ((equal op "v.cmpeq")     '("l" "op" 2 2 0 0))
     ((equal op "v.cmpgt")     '("l" "op" 2 2 0 0))
@@ -1463,6 +1503,45 @@
 (def xa-air-v-vec-type-p (ty)
   (and (pairp ty) (equal (car ty) 'vec) (pairp (cdr ty)) (pairp (cdr (cdr ty)))))
 
+;; Identifies the signed-dot and FP16 conversion ops that use the W13-D operand shape checks.
+(def xa-air-v-typing-w13-op-p (opstr) -> bool
+  (or (equal opstr "v.sdot") (equal opstr "v.f16.widen") (equal opstr "v.f16.narrow")
+      (equal opstr "l.f16.widen") (equal opstr "l.f16.narrow")))
+
+;; True when `ty` is exactly the vector type `(vec EL N)`.
+(def xa-air-v-vec-shape-p (ty (el str) (n i64)) -> bool
+  (and (xa-air-v-vec-type-p ty) (equal (str (nth 1 ty)) el) (equal (nth 2 ty) n)))
+
+;; Operand and result types of the W13-D ops (Section 8.1): `v.sdot` into `(vec i32 4)` from i16x8 or i8x16 pairs,
+;; the f16 widen/narrow lane forms between `(vec i16 8)` and `(vec f32 4)`, and the scalar `i64` <-> `f32` forms.
+(def xa-air-v-check-inst-typing-w13 (inst valtbl fn-name blk-name errs)
+  (let* ((opstr (str (xa-air-inst-op inst)))
+         (args (xa-air-inst-args inst))
+         (dsts (xa-air-inst-dsts inst))
+         (src (xa-air-inst-src inst))
+         (d0ty (if (and (pairp dsts) (null (cdr dsts))) (xa-air-v-dst-type (car dsts)) nil))
+         (nargs (xa-list-len args))
+         (t0 (if (fx>= nargs 1) (xa-air-v-op-type (nth 0 args) valtbl) nil))
+         (t1 (if (fx>= nargs 2) (xa-air-v-op-type (nth 1 args) valtbl) nil))
+         (t2 (if (fx>= nargs 3) (xa-air-v-op-type (nth 2 args) valtbl) nil))
+         (ok (cond
+               ((equal opstr "v.sdot")
+                (and (fx= nargs 3) (xa-air-v-vec-shape-p d0ty "i32" 4) (xa-air-v-vec-shape-p t0 "i32" 4)
+                     (or (and (xa-air-v-vec-shape-p t1 "i16" 8) (xa-air-v-vec-shape-p t2 "i16" 8))
+                         (and (xa-air-v-vec-shape-p t1 "i8" 16) (xa-air-v-vec-shape-p t2 "i8" 16)))))
+               ((equal opstr "v.f16.widen")
+                (let ((h (nth 1 args)))
+                  (and (fx= nargs 2) (xa-air-v-vec-shape-p d0ty "f32" 4) (xa-air-v-vec-shape-p t0 "i16" 8)
+                       (eq (xa-air-v-op-tag h) 'imm-i)
+                       (or (equal (xa-air-v-op-arg1 h) 0) (equal (xa-air-v-op-arg1 h) 1)))))
+               ((equal opstr "v.f16.narrow")
+                (and (fx= nargs 2) (xa-air-v-vec-shape-p d0ty "i16" 8) (xa-air-v-vec-shape-p t0 "f32" 4)
+                     (xa-air-v-vec-shape-p t1 "f32" 4)))
+               ((equal opstr "l.f16.widen")
+                (and (fx= nargs 1) (xa-air-v-type-is-p d0ty "f32") (xa-air-v-type-is-p t0 "i64")))
+               (t (and (fx= nargs 1) (xa-air-v-type-is-p d0ty "i64") (xa-air-v-type-is-p t0 "f32"))))))
+    (if ok errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " has invalid operand or result types")))))
+
 ;; Whether a `v.extract` sub-vector result is 4, 8 or 16 bytes (the part sizes both backends move as one unit).
 (def xa-air-v-extract-part-bytes-ok-p (vty)
   (let* ((ety (str (nth 1 vty)))
@@ -1622,6 +1701,151 @@
       (equal opstr "call.u")
       (equal opstr "tailcall")
       (equal opstr "tailcall.u")))
+
+;; Module function an op charges at its effective mask: a direct call's callee, or the module function an h.clo.new
+;; packs (xa-air-v-clo-local) other than a (dyn Trait) thunk (whose packing charges nothing); nil for anything else.
+(def xa-air-v-eff-dep (opstr args fn-map)
+  (let* ((clo (equal opstr "h.clo.new"))
+         (cn (if (or clo (xa-air-v-call-op-p opstr)) (xa-air-v-callee-name args) nil)))
+    (if (and (stringp cn) (not (and clo (xa-air-v-dyn-thunk-p cn)))
+             (not (null (if clo (xa-air-v-clo-local cn fn-map) (xa-sb-get-val cn fn-map)))))
+      cn
+      nil)))
+
+;; True for an h.clo.new target name that never denotes a module function: a `__xa_b_*` builtin alias, which every
+;; backend resolves to the builtin's closure first, or an `__acr_b_*` ACR builtin closure, which the ACR backends' label
+;; map (xa-acr-all-bclo-fn-lbls) binds over any module function of that name.
+(def xa-air-v-clo-builtin-name-p (name)
+  (or (string-eq-at name 0 "__xa_b_") (string-eq-at name 0 "__acr_b_")))
+
+;; Module function record an h.clo.new of `name` packs, resolved as the backends' closure labels are: nil for a builtin
+;; closure name (xa-air-v-clo-builtin-name-p), even when a module function has that name.
+(def xa-air-v-clo-local (name fn-map)
+  (if (and (stringp name) (not (xa-air-v-clo-builtin-name-p name))) (xa-sb-get-val name fn-map) nil))
+
+;; Compiler-validated sibling signature `(arity rets caps)` an h.clo.new of `name` packs when it names neither a module
+;; function nor a builtin closure, or nil.
+(def xa-air-v-clo-ext (name fn-map)
+  (if (and (stringp name) (not (xa-air-v-clo-builtin-name-p name)) (null (xa-sb-get-val name fn-map)))
+    (xa-sb-get-val name (xa-sb-get-val 'xa-verify-extern-sigs fn-map))
+    nil))
+
+;; True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
+;; and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
+(def xa-air-v-dyn-thunk-p (nm)
+  (and (stringp nm) (> (len nm) 10) (equal (sub nm 0 10) "__xat_dyn_")))
+
+;; True for a capability mask, a fixnum in 0..1023.
+(def xa-air-v-cap-mask-p (m)
+  (and (numberp m) (>= m 0) (<= m 1023)))
+
+;; Declared caps of the module function an h.clo.new charges at its effective mask (xa-air-v-eff-dep): the lowering
+;; copies them onto the op's (cap ...) / (caps ...) attrs, so those attrs may name them too; 0 for any other op.
+(def xa-air-v-clo-decl-mask (opstr args fn-map)
+  (let* ((dep (if (equal opstr "h.clo.new") (xa-air-v-eff-dep opstr args fn-map) nil))
+         (d (if (null dep) nil (xa-air-fn-caps (xa-sb-get-val dep fn-map)))))
+    (if (xa-air-v-cap-mask-p d) d 0)))
+
+;; Capabilities an op's (cap ...) / (caps ...) attrs may name: the function's own, plus, once the module's effective
+;; masks are attached to `fn-map`, the declared caps of the module function an h.clo.new packs (xa-air-v-clo-decl-mask).
+;; Unknown names and bits beyond both still fail, and the target's effective mask is charged separately.
+(def xa-air-v-attr-allowed (opstr args fn-caps fn-map)
+  (if (and (equal opstr "h.clo.new") (xa-air-v-cap-mask-p fn-caps)
+           (not (null (xa-sb-get-val 'xa-verify-eff-caps fn-map))))
+    (fxor fn-caps (xa-air-v-clo-decl-mask opstr args fn-map))
+    fn-caps))
+
+;; Bits of the mask `req` that `allowed` does not grant (fs-rw also granting fs-ro, as xa-air-cap-allowed-p reads it).
+(def xa-air-v-cap-minus (req allowed)
+  (fx- req (fxand req (if (fx= (fxand allowed 4) 0) allowed (fxor allowed 2)))))
+
+;; The function map a module's functions are verified against, with an unprivileged module's effective capability masks
+;; (xa-air-v-eff-caps-map) attached; every module-level verifier entry builds it this way, so they agree.
+(def xa-air-v-attach-eff-caps (funcs fn-map priv-p)
+  (if priv-p fn-map (put fn-map 'xa-verify-eff-caps (xa-air-v-eff-caps-map funcs fn-map))))
+
+;; Mask a capability requirement charges (nil, a mask, a name or a list of them) OR'ed onto `acc`.
+(def xa-air-v-req-mask (req acc)
+  (cond
+    ((null req) acc)
+    ((pairp req) (xa-air-v-req-mask (cdr req) (fxor acc (xa-air-v-cap-atom-mask (car req)))))
+    (t (fxor acc (xa-air-v-cap-atom-mask req)))))
+
+;; Mask one capability (a mask or a name) charges; an unknown name or a nested list, which the verifier's own check
+;; rejects, charges all 10 bits.
+(def xa-air-v-cap-atom-mask (r)
+  (cond
+    ((numberp r) r)
+    ((pairp r) 1023)
+    (t (let ((b (xa-air-cap-bit (str r)))) (if (fx= b 0) 1023 b)))))
+
+;; Mask of the (cap ...) / (caps ...) attrs of an op, as the AIR verifier checks them, OR'ed onto `acc`.
+(def xa-air-v-attrs-req-mask (attrs acc)
+  (if (null attrs)
+    acc
+    (let ((a (car attrs)))
+      (xa-air-v-attrs-req-mask (cdr attrs)
+        (cond
+          ((not (pairp a)) acc)
+          ((and (equal (str (car a)) "cap") (pairp (cdr a))) (xa-air-v-req-mask (nth 1 a) acc))
+          ((equal (str (car a)) "caps") (xa-air-v-req-mask (cdr a) acc))
+          (t acc))))))
+
+;; Seed map of xa-air-v-eff-fp: the name of each `(name own . deps)` summary of `ss` to its own mask (OR'ed when a
+;; name repeats).
+(def xa-air-v-eff-seed (ss em)
+  (if (null ss)
+    em
+    (let ((s (car ss)))
+      (xa-air-v-eff-seed (cdr ss) (put em (car s) (fxor (if (has em (car s)) (get em (car s)) 0) (nth 1 s)))))))
+
+;; Least fixpoint of the capability summaries `ss` from the seed `em`: each mask grows by its dependencies' masks until a
+;; sweep changes none (masks only grow, so it ends); an unknown dependency charges all 10 bits.
+(def xa-air-v-eff-fp (ss em)
+  (let ((r (xa-air-v-eff-sweep ss em nil)))
+    (if (cdr r) (xa-air-v-eff-fp ss (car r)) (car r))))
+
+;; One sweep of xa-air-v-eff-fp over `ss`, returning `(em . changed)`.
+(def xa-air-v-eff-sweep (ss em chg)
+  (if (null ss)
+    (cons em chg)
+    (let* ((s (car ss))
+           (old (get em (car s)))
+           (new (xa-air-v-eff-deps-or (cdr (cdr s)) em old)))
+      (if (fx= new old)
+        (xa-air-v-eff-sweep (cdr ss) em chg)
+        (xa-air-v-eff-sweep (cdr ss) (put em (car s) new) t)))))
+
+;; `acc` OR'ed with the masks in `em` of the names `deps`.
+(def xa-air-v-eff-deps-or (deps em acc)
+  (if (null deps)
+    acc
+    (xa-air-v-eff-deps-or (cdr deps) em (fxor acc (if (has em (car deps)) (get em (car deps)) 1023)))))
+
+;; `(name own . deps)` summaries of `funcs` onto `acc`: own is the body's charges plus the declared !dyn, or the declared
+;; caps alone (every bit when not a mask) for a body with a direct call out of the module.
+(def xa-air-v-eff-summs (funcs fn-map acc)
+  (if (null funcs)
+    acc
+    (let* ((f (car funcs))
+           (d (xa-air-fn-caps f))
+           (bs (xa-air-fn-blocks f))
+           (s (if (numberp d) (xa-air-v-eff-blks bs 0 (xa-air-v-nblks bs) fn-map (cons (fxand d 256) nil)) 'unk)))
+      (xa-air-v-eff-summs (cdr funcs) fn-map
+        (cons (cons (xa-air-fn-name f) (if (eq s 'unk) (list (if (numberp d) d 1023)) s)) acc)))))
+
+;; Effective capability masks (name -> mask) of `funcs`, the least fixpoint the frontend's transitive inference
+;; (xa-fncap-fp-loop) computes: calling or packing a function that declares more than it uses needs only what it uses.
+(def xa-air-v-eff-caps-map (funcs fn-map)
+  (let ((ss (xa-air-v-eff-summs funcs fn-map nil)))
+    (xa-air-v-eff-fp ss (xa-air-v-eff-seed ss (map)))))
+
+;; Capability mask a call or closure of module function `name` (record `f`) needs: its effective mask when the module's
+;; xa-air-v-eff-caps-map is attached to `fn-map`, else its declared caps.
+(def xa-air-v-fn-eff-caps (name f fn-map)
+  (let* ((em (xa-sb-get-val 'xa-verify-eff-caps fn-map))
+         (m (if (and (not (null em)) (has em name)) (get em name) nil)))
+    (if (numberp m) m (xa-air-fn-caps f))))
 
 ;; Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, call.ext, call.ext.raw, h.mv.call).
 (def xa-air-v-any-call-op-p (opstr)
@@ -2257,3 +2481,127 @@
       (equal nm "rt_ffi_write_leb128") (equal nm "rt_ffi_write_zigzag")
       (equal nm "rt_ffi_write_zigzag_from") (equal nm "rt_ffi_write_zigzag_array")
       (equal nm "rt_ffi_write_bytes") (equal nm "rt_ffi_write_i64_dec")))
+
+;; Returns `(arch nargs ndsts sysreg-dir)` for a known privileged `l.isa` intrinsic kind, or nil when unknown.
+(def xa-air-isa-info (kind)
+  (cond
+    ((or (equal kind "x64-in8") (equal kind "x64-in16") (equal kind "x64-in32") (equal kind "x64-rdmsr"))
+     '("x64" 1 1 nil))
+    ((or (equal kind "x64-out8") (equal kind "x64-out16") (equal kind "x64-out32") (equal kind "x64-wrmsr"))
+     '("x64" 2 0 nil))
+    ((equal kind "x64-cpuid") '("x64" 2 4 nil))
+    ((equal kind "x64-rdtsc") '("x64" 0 1 nil))
+    ((or (equal kind "x64-rdrand") (equal kind "x64-rdseed")) '("x64" 0 2 nil))
+    ((equal kind "x64-hlt") '("x64" 0 0 nil))
+    ((equal kind "a64-mrs") '("a64" 0 1 "r"))
+    ((equal kind "a64-msr") '("a64" 1 0 "w"))
+    ((or (equal kind "a64-rndr") (equal kind "a64-rndrrs")) '("a64" 0 2 nil))
+    ((or (equal kind "a64-hvc0") (equal kind "a64-smc0")) '("a64" 4 4 nil))
+    ((or (equal kind "a64-wfi") (equal kind "a64-dsb-sy") (equal kind "a64-dsb-ish")
+         (equal kind "a64-dsb-ishst") (equal kind "a64-isb"))
+     '("a64" 0 0 nil))
+    ((or (equal kind "a64-dc-cvac") (equal kind "a64-dc-civac")
+         (equal kind "a64-dc-ivac") (equal kind "a64-ic-ivau"))
+     '("a64" 1 0 nil))
+    (t nil)))
+
+;; Tail-recursively compares two strings of equal length ASCII case-insensitively.
+(def- xa-air-ascii-eq-ci-loop (a b i n)
+  (if (fx>= i n)
+    t
+    (let* ((ca (char-code-at a i))
+           (cb (char-code-at b i))
+           (ua (if (and (fx>= ca 97) (fx<= ca 122)) (fx- ca 32) ca))
+           (ub (if (and (fx>= cb 97) (fx<= cb 122)) (fx- cb 32) cb)))
+      (if (fx= ua ub) (xa-air-ascii-eq-ci-loop a b (fx+ i 1) n) nil))))
+
+;; True when string `a` equals ASCII uppercase string `b` case-insensitively.
+(def- xa-air-ascii-eq-ci (a b)
+  (and (stringp a) (fx= (len a) (len b)) (xa-air-ascii-eq-ci-loop a b 0 (len b))))
+
+;; Returns `(enc15 access)` (`"ro"`, `"wo"`, or `"rw"`) for an allowlisted AArch64 system register, or nil.
+(def xa-air-a64-sysreg-info (name)
+  (cond
+    ((xa-air-ascii-eq-ci name "CNTVCT_EL0")       '(24322 "ro"))
+    ((xa-air-ascii-eq-ci name "CNTFRQ_EL0")       '(24320 "ro"))
+    ((xa-air-ascii-eq-ci name "CNTV_CTL_EL0")     '(24345 "rw"))
+    ((xa-air-ascii-eq-ci name "CNTV_CVAL_EL0")    '(24346 "rw"))
+    ((xa-air-ascii-eq-ci name "CNTV_TVAL_EL0")    '(24344 "rw"))
+    ((xa-air-ascii-eq-ci name "MPIDR_EL1")        '(16389 "ro"))
+    ((xa-air-ascii-eq-ci name "ID_AA64ISAR0_EL1") '(16432 "ro"))
+    ((xa-air-ascii-eq-ci name "RNDR")             '(22816 "ro"))
+    ((xa-air-ascii-eq-ci name "RNDRRS")           '(22817 "ro"))
+    ((xa-air-ascii-eq-ci name "ICC_PMR_EL1")      '(16944 "rw"))
+    ((xa-air-ascii-eq-ci name "ICC_IAR0_EL1")     '(17984 "ro"))
+    ((xa-air-ascii-eq-ci name "ICC_EOIR0_EL1")    '(17985 "wo"))
+    ((xa-air-ascii-eq-ci name "ICC_HPPIR0_EL1")   '(17986 "ro"))
+    ((xa-air-ascii-eq-ci name "ICC_BPR0_EL1")     '(17987 "rw"))
+    ((xa-air-ascii-eq-ci name "ICC_DIR_EL1")      '(18009 "wo"))
+    ((xa-air-ascii-eq-ci name "ICC_RPR_EL1")      '(18011 "ro"))
+    ((xa-air-ascii-eq-ci name "ICC_SGI1R_EL1")    '(18013 "wo"))
+    ((xa-air-ascii-eq-ci name "ICC_ASGI1R_EL1")   '(18014 "wo"))
+    ((xa-air-ascii-eq-ci name "ICC_SGI0R_EL1")    '(18015 "wo"))
+    ((xa-air-ascii-eq-ci name "ICC_IAR1_EL1")     '(18016 "ro"))
+    ((xa-air-ascii-eq-ci name "ICC_EOIR1_EL1")    '(18017 "wo"))
+    ((xa-air-ascii-eq-ci name "ICC_HPPIR1_EL1")   '(18018 "ro"))
+    ((xa-air-ascii-eq-ci name "ICC_BPR1_EL1")     '(18019 "rw"))
+    ((xa-air-ascii-eq-ci name "ICC_CTLR_EL1")     '(18020 "rw"))
+    ((xa-air-ascii-eq-ci name "ICC_SRE_EL1")      '(18021 "rw"))
+    ((xa-air-ascii-eq-ci name "ICC_IGRPEN0_EL1")  '(18022 "rw"))
+    ((xa-air-ascii-eq-ci name "ICC_IGRPEN1_EL1")  '(18023 "rw"))
+    (t nil)))
+
+;; Checks that every operand in `args` has type `i64` for `l.isa`.
+(def- xa-air-v-check-isa-args (args valtbl fn-name blk-name src errs)
+  (if (null args)
+    errs
+    (let* ((ty (xa-air-v-op-type (car args) valtbl))
+           (e1 (if (and (not (null ty)) (xa-air-v-type-is-p ty "i64"))
+                 errs
+                 (xa-air-v-push-err errs fn-name blk-name src "l.isa operands must have type i64"))))
+      (xa-air-v-check-isa-args (cdr args) valtbl fn-name blk-name src e1))))
+
+;; Checks that every destination in `dsts` has type `i64` for `l.isa`.
+(def- xa-air-v-check-isa-dsts (dsts fn-name blk-name src errs)
+  (if (null dsts)
+    errs
+    (let* ((ty (xa-air-v-dst-type (car dsts)))
+           (e1 (if (xa-air-v-type-is-p ty "i64")
+                 errs
+                 (xa-air-v-push-err errs fn-name blk-name src "l.isa destinations must have type i64"))))
+      (xa-air-v-check-isa-dsts (cdr dsts) fn-name blk-name src e1))))
+
+;; Fail-closed AIR verifier check for privileged `l.isa` instructions (kind, arity, i64 types, and sysreg allowlist).
+(def xa-air-v-check-isa-inst (inst valtbl fn-name blk-name errs)
+  (let* ((attrs (xa-air-inst-attrs inst))
+         (args (xa-air-inst-args inst))
+         (dsts (xa-air-inst-dsts inst))
+         (src (xa-air-inst-src inst))
+         (ka (xa-air-v-get-attr attrs "isa"))
+         (kind (if (and (not (null ka)) (stringp (cdr ka))) (cdr ka) nil))
+         (info (if (null kind) nil (xa-air-isa-info kind))))
+    (if (null info)
+      (xa-air-v-push-err errs fn-name blk-name src "l.isa requires valid (attr isa ...) kind")
+      (let* ((nargs (nth 1 info))
+             (ndsts (nth 2 info))
+             (sdir (nth 3 info))
+             (e1 (if (fx= (xa-list-len args) nargs) errs
+                   (xa-air-v-push-err errs fn-name blk-name src (cat "l.isa wrong arg count for " kind))))
+             (e2 (if (fx= (xa-list-len dsts) ndsts) e1
+                   (xa-air-v-push-err e1 fn-name blk-name src (cat "l.isa wrong dst count for " kind))))
+             (e3 (xa-air-v-check-isa-args args valtbl fn-name blk-name src e2))
+             (e4 (xa-air-v-check-isa-dsts dsts fn-name blk-name src e3))
+             (sa (xa-air-v-get-attr attrs "sysreg")))
+        (if (null sdir)
+          (if (null sa) e4
+            (xa-air-v-push-err e4 fn-name blk-name src (cat "l.isa unexpected sysreg attr for " kind)))
+          (let* ((sname (if (and (not (null sa)) (stringp (cdr sa))) (cdr sa) nil))
+                 (sinfo (if (null sname) nil (xa-air-a64-sysreg-info sname))))
+            (cond
+              ((null sinfo)
+               (xa-air-v-push-err e4 fn-name blk-name src "l.isa unknown or disallowed AArch64 sysreg"))
+              ((and (equal sdir "r") (equal (nth 1 sinfo) "wo"))
+               (xa-air-v-push-err e4 fn-name blk-name src (cat "l.isa cannot read write-only sysreg " sname)))
+              ((and (equal sdir "w") (equal (nth 1 sinfo) "ro"))
+               (xa-air-v-push-err e4 fn-name blk-name src (cat "l.isa cannot write read-only sysreg " sname)))
+              (t e4))))))))

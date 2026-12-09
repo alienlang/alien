@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 19 fns, 0 structs | 11 effectful]
+// [Alien pure view (rust) | 25 fns, 2 structs | 15 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -16,7 +16,7 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_http_client {
-    // export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split
+    // export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split, httprespex, make-httprespex, httprespex-p, httprespex-status, httprespex-version, httprespex-header-list, httprespex-head-bytes, httprespex-body, httprespex-keep-alive, httpreadex, make-httpreadex, httpreadex-p, httpreadex-tag, httpreadex-why, httpreadex-resp, httpreadex-rest, httpreadex-src, read-http-response-ex, tls-read-http-response-ex
 
     use acr_net as net;
 
@@ -594,6 +594,203 @@ pub mod acr_http_client {
             } else {
                 tls_exchange_once(conn, sni, port, method, req_path, headers, body, timeout_ms)
             }
+        }
+    }
+
+    /// Typed final response: status, version, raw header lines (name . value) in wire order, the final head's raw byte
+    /// count, the body, and whether the connection may be pooled (RFC 9112 framing, no bytes past the body).
+    pub struct HttpRespEx {
+        pub status: i64,
+        pub version: String,
+        pub header_list: Vec<(String, String)>,
+        pub head_bytes: i64,
+        pub body: String,
+        pub keep_alive: bool,
+    }
+
+    pub fn make_httprespex(status: i64, version: String, header_list: Vec<(String, String)>, head_bytes: i64, body: String, keep_alive: bool) -> HttpRespEx {
+        HttpRespEx { status, version, header_list, head_bytes, body, keep_alive }
+    }
+
+    /// Outcome of an -ex read: tag 'ok (resp set), 'timeout, 'head-too-large, 'body-too-large, 'protocol, 'closed (clean
+    /// EOF before any response byte), 'reset0 (a read failure before any byte) or 'reset; a detail, the rest and the source.
+    pub struct HttpReadEx {
+        pub tag: Symbol,
+        pub why: String,
+        pub resp: Option<HttpRespEx>,
+        pub rest: String,
+        pub src: Dlsrc,
+    }
+
+    pub fn make_httpreadex(tag: Symbol, why: String, resp: Option<HttpRespEx>, rest: String, src: Dlsrc) -> HttpReadEx {
+        HttpReadEx { tag, why, resp, rest, src }
+    }
+
+    /// HttpReadEx of a failed -dl read: 'too-large becomes big, a clean EOF or read failure before any byte of the first
+    /// head becomes 'closed / 'reset0. EOF or transport failure after any response bytes is 'reset.
+    // local
+    fn ex_fail(r: Dlres, first: bool, big: Symbol) -> HttpReadEx {
+        let tg = dlres_tag(r);
+        make_httpreadex(
+            (if al_eq(tg, sym("timeout")) { sym("timeout") } else { (if al_eq(tg, sym("too-large")) { big } else { (if (al_truthy(&(first)) && al_eq(tg, sym("eof"))) { sym("closed") } else { (if (al_truthy(&(first)) && al_eq(tg, sym("err"))) { sym("reset0") } else { (if (al_eq(tg, sym("err")) ||
+                al_eq(tg, sym("err-partial")) ||
+                al_eq(tg, sym("eof")) ||
+                al_eq(tg, sym("eof-partial"))) { sym("reset") } else { sym("protocol") }) }) }) }) }),
+            dlres_data(r),
+            None,
+            "",
+            dlres_src(r)
+        )
+    }
+
+    /// Raw (name . OWS-trimmed value) header lines of the validated head blk[i, n) in wire order.
+    // local
+    fn raw_header_list(blk: String, i: i64, n: i64, acc: Vec<(String, String)>) -> Vec<(String, String)> {
+        if (i >= n) {
+            reverse(acc)
+        } else {
+            let e0 = string_find(blk, "\r\n", i);
+            let e = (if ((e0 < 0) || (e0 > n)) { n } else { e0 });
+            let c = bytes_find_byte(blk, i, 58);
+            raw_header_list(blk, al_wrap((e + 2)), n, if ((c < 0) || (c > e)) {
+                acc
+            } else {
+                cons(
+                    cons(
+                        (&blk[i..c] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                        http_trim_ows((&blk[al_wrap((c + 1))..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+                    ),
+                    acc
+                )
+            })
+        }
+    }
+
+    /// One HTTP/1.1 response from s (buf already buffered) before the absolute monotonic deadline dl: the raw bytes of every
+    /// interim 1xx head (at most 8; 101 is 'protocol "switching-protocols") and of the final head count against one
+    /// cumulative max-head cap, enforced before any body byte is parsed or read; the body is capped at max-body.
+    // !caps: !io
+    pub fn read_http_response_ex(s: Dlsrc, buf: String, method: String, dl: i64, max_head: i64, max_body: i64) -> HttpReadEx {
+        resp_ex_loop(s, buf, method, dl, max_head, max_body, 0, 0)
+    }
+
+    /// read-http-response-ex over a TLS 1.3 connection (the result's source carries the latest connection).
+    // !caps: !io
+    pub fn tls_read_http_response_ex(conn: tls::Tlsconnection, buf: String, method: String, dl: i64, max_head: i64, max_body: i64) -> HttpReadEx {
+        read_http_response_ex(dltls(conn), buf, method, dl, max_head, max_body)
+    }
+
+    /// Head loop of read-http-response-ex: used raw head bytes so far and n interim heads consumed.
+    // local
+    // !caps: !io
+    fn resp_ex_loop(s: Dlsrc, buf: String, method: String, dl: i64, max_head: i64, max_body: i64, used: i64, n: i64) -> HttpReadEx {
+        let hr = if (al_wrap((max_head - used)) < 4) {
+            make_dlres(sym("too-large"), "head too large", "", s)
+        } else {
+            read_header_range_dl(s, buf, "\r\n\r\n", al_wrap((al_wrap((max_head - used)) - 4)), dl)
+        };
+        if (!(al_eq(dlres_tag(hr), sym("ok")))) {
+            ex_fail(hr, (used == 0), sym("head-too-large"))
+        } else {
+            let blk = dlres_data(hr);
+            let s1 = dlres_src(hr);
+            let fc0 = string_find(blk, "\r\n", 0);
+            let fc = (if (fc0 < 0) { blk.len() } else { fc0 });
+            let hs = (if (fc0 < 0) { blk.len() } else { al_wrap((fc0 + 2)) });
+            let sl = if al_truthy(&(http_head_framing_ok_p(blk))) {
+                parse_status_line((&blk[0..fc] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+            } else {
+                vec![sym("err"), "invalid header framing", 0, ""]
+            };
+            let hm = http_parse_headers(blk, hs, blk.len());
+            let st = al_at(sl, 2);
+            if ((!(al_eq(al_at(sl, 0), sym("ok")))) || hm.is_none()) {
+                make_httpreadex(sym("protocol"), "malformed response head", None, "", s1)
+            } else if (st == 101) {
+                make_httpreadex(sym("protocol"), "switching-protocols", None, "", s1)
+            } else if ((st >= 100) && (st < 200)) {
+                if (n >= 8) {
+                    make_httpreadex(sym("head-too-large"), "too many interim heads", None, "", s1)
+                } else {
+                    resp_ex_loop(s1, dlres_rest(hr), method, dl, max_head, max_body, al_wrap((used + al_wrap((blk.len() + 4)))), al_wrap((n + 1)))
+                }
+            } else {
+                resp_ex_body(s1, dlres_rest(hr), method, dl, max_body, al_at(sl, 1), st, hm, raw_header_list(blk, hs, blk.len(), None), al_wrap((blk.len() + 4)))
+            }
+        }
+    }
+
+    /// Body of a final response (RFC 9112 framing: HEAD, 204 and 304 have none; Transfer-Encoding with Content-Length,
+    /// a non-chunked coding or a bad length is 'protocol; a declared length over max-body fails before any body read).
+    // local
+    // !caps: !io
+    fn resp_ex_body(s: Dlsrc, rest: String, method: String, dl: i64, max_body: i64, ver: String, status: i64, hm: Httpheaders, hl: Vec<(String, String)>, hb: i64) -> HttpReadEx {
+        let has_te = hm.contains_key("transfer-encoding");
+        let has_cl = hm.contains_key("content-length");
+        let te0 = (if al_truthy(&(has_te)) { hm.get("transfer-encoding") } else { "" });
+        let te = (if stringp(te0) { te0 } else { "" });
+        let cl0 = (if al_truthy(&(has_cl)) { hm.get("content-length") } else { "" });
+        let cl = (if stringp(cl0) { http_parse_nonneg_int(cl0) } else { -1 });
+        let no_body = (
+            (method == "HEAD") ||
+            (
+                (status == 204) ||
+                ((status == 304) || ((method == "CONNECT") && ((status >= 200) && (status < 300))))
+            )
+        );
+        let br = (if al_truthy(&(no_body)) { make_dlres(sym("ok"), "", rest, s) } else { (if (al_truthy(&(has_te)) && al_truthy(&(has_cl))) { make_dlres(sym("bad"), "transfer-encoding with content-length", "", s) } else { (if al_truthy(&(has_te)) { if (http_ascii_lower(http_trim_ows(te)) == "chunked") {
+            read_chunked_loop_dl(s, rest, max_body, dl, 0, None)
+        } else {
+            make_dlres(sym("bad"), "unsupported transfer encoding", "", s)
+        } } else { (if (al_truthy(&(has_cl)) && (cl < 0)) { make_dlres(sym("bad"), "invalid content length", "", s) } else { (if (al_truthy(&(has_cl)) && (cl > max_body)) { make_dlres(sym("too-large"), "body too large", "", s) } else { (if al_truthy(&(has_cl)) { read_exact_loop_dl(s, rest, cl, dl) } else { read_until_eof_dl(s, (if (rest == "") { None } else { vec![rest] }), rest.len(), max_body, dl) }) }) }) }) }) });
+        if (!(al_eq(dlres_tag(br), sym("ok")))) {
+            ex_fail(br, None, sym("body-too-large"))
+        } else {
+            make_httpreadex(
+                sym("ok"),
+                "",
+                make_httprespex(
+                    status,
+                    ver,
+                    hl,
+                    hb,
+                    dlres_data(br),
+                    if (!al_truthy(&(no_body))) {
+                        if (!(method == "CONNECT")) {
+                            if al_truthy(&((if al_truthy(&(has_te)) { has_te } else { has_cl }))) {
+                                if (dlres_rest(br).len() == 0) {
+                                    if (!(al_truthy(&(has_te)) && (ver == "HTTP/1.0"))) {
+                                        if al_truthy(&({
+                                                let __xar_m = dlres_src(br);
+                                                if false {
+                                                    (tls::acr_tls_read_ahead(c).len() == 0)
+                                                } else {
+                                                    true
+                                                }
+                                            })) {
+                                            http_should_keep_alive_p(ver, hm)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                ),
+                dlres_rest(br),
+                dlres_src(br)
+            )
         }
     }
 

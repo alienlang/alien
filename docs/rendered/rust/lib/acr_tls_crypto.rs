@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 74 fns, 2 structs | 0 effectful]
+// [Alien pure view (rust) | 69 fns, 2 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -154,19 +154,21 @@ pub mod acr_tls_crypto {
         }
     }
 
-    /// XOR equal-length byte strings from end to front to produce a forward byte list.
+    /// XOR equal-length byte strings into sb without secret-indexed table lookups.
     // local
-    fn bytes_xor_loop(a: String, b: String, i: i64, acc: Vec<String>) -> String {
-        if (i < 0) {
-            bytes_concat(acc)
+    // !unique: sb: !strbuf
+    fn bytes_xor_loop(a: String, b: String, i: i64, n: i64, sb: Strbuf) -> String {
+        if (i >= n) {
+            strbuf_to_str(sb)
         } else {
-            bytes_xor_loop(a, b, al_wrap((i - 1)), cons(bytes_byte((al_at(a, i) ^ al_at(b, i))), acc))
+            bytes_xor_loop(a, b, al_wrap((i + 1)), n, strbuf_push_byte_bang(sb, (al_at(a, i) ^ al_at(b, i))))
         }
     }
 
     /// XOR equal-length byte strings for the per-record nonce.
     pub fn bytes_xor(a: String, b: String) -> String {
-        bytes_xor_loop(a, b, al_wrap((a.len() - 1)), None)
+        let n = a.len();
+        bytes_xor_loop(a, b, 0, n, strbuf_new(n))
     }
 
     /// Encode 16-bit big-endian.
@@ -447,13 +449,14 @@ pub mod acr_tls_crypto {
         bytes_sha384(msg)
     }
 
-    /// XOR every byte of s with the constant c.
+    /// XOR every byte of s[0..n) with the constant c without secret-indexed table lookups.
     // local
-    fn xor_const_bytes(s: String, c: i64, i: i64, acc: Vec<String>) -> String {
-        if (i < 0) {
-            bytes_concat(acc)
+    // !unique: sb: !strbuf
+    fn xor_const_bytes(s: String, c: i64, i: i64, n: i64, sb: Strbuf) -> String {
+        if (i >= n) {
+            strbuf_to_str(sb)
         } else {
-            xor_const_bytes(s, c, al_wrap((i - 1)), cons(bytes_byte((al_at(s, i) ^ c)), acc))
+            xor_const_bytes(s, c, al_wrap((i + 1)), n, strbuf_push_byte_bang(sb, (al_at(s, i) ^ c)))
         }
     }
 
@@ -461,7 +464,7 @@ pub mod acr_tls_crypto {
     pub fn hmac_sha384_impl(key: String, msg: String) -> String {
         let k = (if (key.len() > 128) { sha384_impl(key) } else { key });
         let kb = concat(k, zero_bytes(al_wrap((128 - k.len()))));
-        sha384_impl(concat(xor_const_bytes(kb, 92, 127, None), sha384_impl(concat(xor_const_bytes(kb, 54, 127, None), msg))))
+        sha384_impl(concat(xor_const_bytes(kb, 92, 0, 128, strbuf_new(128)), sha384_impl(concat(xor_const_bytes(kb, 54, 0, 128, strbuf_new(128)), msg))))
     }
 
     /// Expand Ed25519 secret: returns (cons scalar prefix).
@@ -478,68 +481,6 @@ pub mod acr_tls_crypto {
     /// crypto_scalar25519 reduction (no BigInt or decimal-string conversion of secret nonces).
     pub fn ed_hash_to_scalar(h: String) -> String {
         ed_reduce64_ct(h)
-    }
-
-    /// Multiply a nonnegative decimal string by 256 and add one byte using fixnum digits.
-    // local
-    fn decimal_mul_byte_loop(s: String, i: i64, carry: i64, acc: String) -> String {
-        if (i < 0) {
-            if (carry == 0) {
-                acc
-            } else {
-                concat(carry.to_string(), acc)
-            }
-        } else {
-            let v = al_wrap((al_wrap((al_wrap((al_at(s, i) - 48)) * 256)) + carry));
-            let digit = al_mod(v, 10);
-            decimal_mul_byte_loop(s, al_wrap((i - 1)), al_wrap(al_div(v, 10)), concat(bytes_byte(al_wrap((48 + digit))), acc))
-        }
-    }
-
-    /// Decode bytes to a decimal string so arbitrary integers never cross a typed boundary.
-    // local
-    fn be_to_decimal_loop(s: String, i: i64, v: String) -> String {
-        if (i >= s.len()) {
-            v
-        } else {
-            be_to_decimal_loop(s, al_wrap((i + 1)), decimal_mul_byte_loop(v, al_wrap((v.len() - 1)), al_at(s, i), ""))
-        }
-    }
-
-    /// Emit fixed-width bytes while carrying the exact value as a decimal string.
-    // local
-    fn int_string_to_be_loop(v: String, n: i64, acc: Vec<String>) -> String {
-        if (n == 0) {
-            bytes_concat(acc)
-        } else {
-            let number = (v as i64);
-            int_string_to_be_loop((al_div(number, 256)).to_string(), al_wrap((n - 1)), cons(bytes_byte(((al_mod(number, 256)) as i64)), acc))
-        }
-    }
-
-    /// Count significant bits while carrying the exact value as decimal text.
-    // local
-    fn int_bit_length(v: String, n: i64) -> i64 {
-        let number = (v as i64);
-        if (number == 0) {
-            n
-        } else {
-            int_bit_length((al_div(number, 2)).to_string(), al_wrap((n + 1)))
-        }
-    }
-
-    /// Binary modular exponentiation with exact state serialized across recursive calls.
-    // local
-    fn mod_pow_loop(base_str: String, exp_str: String, m_str: String, acc_str: String) -> String {
-        let base = (base_str as i64);
-        let exp = (exp_str as i64);
-        let m = (m_str as i64);
-        let acc = (acc_str as i64);
-        if (exp == 0) {
-            acc_str
-        } else {
-            mod_pow_loop((al_mod((base * base), m)).to_string(), (al_div(exp, 2)).to_string(), m_str, (if (al_mod(exp, 2) == 1) { al_mod((acc * base), m) } else { acc }).to_string())
-        }
     }
 
     /// Jacobian P-256 point. Decimal coordinates keep BigInts out of typed fields: each function parses the coordinates
@@ -634,7 +575,7 @@ pub mod acr_tls_crypto {
     // local
     fn p256_affine_x(p: P256Point) -> String {
         let pp = compile_error!("Alien integer literal 115792089210356248762697446949407573530086143415290314195533631308867097853951 exceeds the Rust view's i128 range");
-        let zi = ((mod_pow_loop((al_mod((p256point_z(p) as i64), pp)).to_string(), (pp - 2).to_string(), pp.to_string(), "1")) as i64);
+        let zi = x509c::mod_pow(al_mod((p256point_z(p) as i64), pp), (pp - 2), pp);
         let zi2 = al_mod((zi * zi), pp);
         (al_mod(((p256point_x(p) as i64) * zi2), pp)).to_string()
     }
@@ -645,8 +586,8 @@ pub mod acr_tls_crypto {
             None
         } else {
             let pp = compile_error!("Alien integer literal 115792089210356248762697446949407573530086143415290314195533631308867097853951 exceeds the Rust view's i128 range");
-            let x = ((be_to_decimal_loop((&wire[1..33] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, "0")) as i64);
-            let y = ((be_to_decimal_loop((&wire[33..65] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, "0")) as i64);
+            let x = x509c::bytes_to_uint((&wire[1..33] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+            let y = x509c::bytes_to_uint((&wire[33..65] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
             if ((x >= pp) ||
                 (y >= pp) ||
                 (!(al_mod((y * y), pp) == al_mod(((((x * x) * x) - (3 * x)) + compile_error!("Alien integer literal 41058363725152142129326129780047268409114441015993725554835256314039467401291 exceeds the Rust view's i128 range")), pp)))) {
@@ -674,7 +615,7 @@ pub mod acr_tls_crypto {
                 None
             } else {
                 cons(
-                    ((be_to_decimal_loop((&s[start..next] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, "0")) as i64).to_string(),
+                    (x509c::bytes_to_uint((&s[start..next] /* approximate: byte-string sub, panics off a UTF-8 boundary */))).to_string(),
                     next
                 )
             }
@@ -717,8 +658,8 @@ pub mod acr_tls_crypto {
             if ((r_2 <= 0) || (r_2 >= pn) || (s <= 0) || (s >= pn)) {
                 None
             } else {
-                let w = ((mod_pow_loop((al_mod(s, pn)).to_string(), (pn - 2).to_string(), pn.to_string(), "1")) as i64);
-                let z = ((be_to_decimal_loop(sha256(msg), 0, "0")) as i64);
+                let w = x509c::mod_pow(al_mod(s, pn), (pn - 2), pn);
+                let z = x509c::bytes_to_uint(sha256(msg));
                 let u1 = al_mod((z * w), pn);
                 let u2 = al_mod((r_2 * w), pn);
                 let g = make_p256point(
@@ -804,24 +745,33 @@ pub mod acr_tls_crypto {
         }
     }
 
-    /// Recover a fixed-width RSA encoded message after checking signature range.
+    /// Recover a fixed-width RSA encoded message using binary BigInt arithmetic after checking lengths up front.
     // local
     fn rsa_recover(modulus: String, exponent: i64, signature: String) -> Option<String> {
-        let n = ((be_to_decimal_loop(modulus, 0, "0")) as i64);
-        let s = ((be_to_decimal_loop(signature, 0, "0")) as i64);
         let k = modulus.len();
         if ((k < 256) ||
             (k > 512) ||
             (!(signature.len() == k)) ||
             (exponent <= 1) ||
             ((exponent & 1) == 0) ||
-            (s >= n) ||
-            (n == 0) ||
-            (al_mod(n, 2) == 0) ||
-            (!((al_at(modulus, 0) & 128) == 128))) {
+            (!((al_at(modulus, 0) & 128) == 128)) ||
+            ((al_at(modulus, al_wrap((k - 1))) & 1) == 0)) {
             None
         } else {
-            int_string_to_be_loop(mod_pow_loop((al_mod(s, n)).to_string(), exponent.to_string(), n.to_string(), "1"), k, None)
+            let n = x509c::bytes_to_uint(modulus);
+            let s = x509c::bytes_to_uint(signature);
+            if ((s >= n) || (n == 0)) {
+                None
+            } else {
+                let __xar_m = x509c::uint_to_bytes_be(x509c::mod_pow(s, exponent, n), k);
+                if false {
+                    b
+                } else if false {
+                    None
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -832,7 +782,7 @@ pub mod acr_tls_crypto {
             None
         } else {
             let em_len = em.len();
-            let em_bits = al_wrap((int_bit_length(be_to_decimal_loop(modulus, 0, "0"), 0) - 1));
+            let em_bits = al_wrap((al_wrap((em_len * 8)) - 1));
             let unused = al_wrap((al_wrap((em_len * 8)) - em_bits));
             let db_len = al_wrap((em_len - 33));
             if ((db_len <= 32) || (unused < 1) || (unused > 8) || (!(al_at(em, al_wrap((em_len - 1))) == 188))) {

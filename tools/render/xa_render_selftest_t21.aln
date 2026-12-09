@@ -156,6 +156,78 @@
     (if (not shape-ok) (print "  t21b-borrows cpp nested: a borrow `&` landed inside a template argument") nil)
     (and shape-ok (xar-t21b-run-cpp td cpp "10"))))
 
+;; Verify singleton symbol types and JSDoc docblocks containing `*/`, `/*`, `opt/*/bin`, `/*/*/`, and `/**/*/`
+;; are sanitized across Rust, Go, C++20, JS, and TS and pass live toolchains (`rustc`, `gofmt`, `g++`, `node`).
+(def- xar-t21b-chk-sym-cmt (td) -> bool (!io !fs !exec)
+  (let* ((src (cat ";; path opt/*/bin and a/*/ globalThis.pwned = 1; //\n"
+                   "(def sym-cmt ((a '|a*/b|) (b '|c/*d|) (c '|opt/*/bin|) (d '|/*/*/|) (e '|/**/*/|) (f '|/*/|) (g '|*/*|)) -> '|opt/*/bin| c)\n"
+                   "(def run-bor () -> i64 (if (equal (sym-cmt '|a*/b| '|c/*d| '|opt/*/bin| '|/*/*/| '|/**/*/| '|/*/| '|*/*|) '|opt/*/bin|) 10 0))\n"))
+         (forms (cdr (xar-parse-lisp src)))
+         (rs (xar-st-m-rs src forms "rust" nil))
+         (go-s (xar-st-m-rs src forms "go" nil))
+         (cpp (xar-st-m-rs src forms "cpp" nil))
+         (js (xar-st-m-rs src forms "js" nil))
+         (ts (xar-st-m-rs src forms "ts" nil))
+         (txt-ok (and (xar-has-all rs "Symbol /* 'a* /b */" "Symbol /* 'c/ *d */" "Symbol /* 'opt/ * /bin */"
+                        "Symbol /* '/ * / * / */" "Symbol /* '/ ** / * / */" "Symbol /* '/ * / */" "Symbol /* '* / * */")
+                      (xar-has-all go-s "AlSym /* 'opt/ * /bin */" "AlSym /* '/ * / * / */" "AlSym /* '/ ** / * / */")
+                      (xar-has-all cpp "AlSym /* 'opt/ * /bin */" "AlSym /* '/ * / * / */" "AlSym /* '/ ** / * / */")
+                      (xar-has-all js "opt/ * /bin" "a/ * / globalThis.pwned = 1; //")
+                      (xar-has-all ts "opt/ * /bin" "a/ * / globalThis.pwned = 1; //")
+                      (not (xar-str-contains-p rs "'a*/b"))
+                      (not (xar-str-contains-p rs "'c/*d"))
+                      (not (xar-str-contains-p rs "opt/ */bin"))
+                      (not (xar-str-contains-p js "opt/ */bin"))
+                      (not (xar-str-contains-p js "a/ */"))
+                      (not (xar-str-contains-p ts "opt/ */bin"))))
+         (f-js (xar-path-join td "t21b_symcmt.js"))
+         (_wj (write-file f-js js))
+         (js-ok (bind (ok _e) (xar-validate-js f-js) ok))
+         (_uj (xar-safe-unlink f-js))
+         (f-go (xar-path-join td "t21b_symcmt.go"))
+         (_wg (write-file f-go go-s))
+         (gf-ok (bind (ok _e) (xar-validate-go f-go) ok))
+         (_ug (xar-safe-unlink f-go))
+         (cpp-ok (xar-t21b-run-cpp td cpp "10"))
+         (rs-pre "type Symbol = &'static str;\nfn sym(s: &'static str) -> Symbol { s }\n")
+         (rs-ok (xar-t18-st-run-rust td "t21b_symcmt" rs-pre rs "fn main() { println!(\"{}\", run_bor()); }\n" "10")))
+    (and txt-ok js-ok gf-ok cpp-ok rs-ok)))
+
+;; Verify record-field key comments containing overlapping `/*`/`*/` (such as `:p/*/q`, `:/*/*/`, `:/**/*/`, `:*/*`)
+;; use the 1-byte advance in `xar-cpp-sanitize-comment` across Rust, Go, C++20, Swift, and Kotlin and pass live toolchains.
+(def- xar-t21b-chk-rec-cmt (td) -> bool (!io !fs !exec)
+  (let* ((src (cat "(def rec-cmt ((r (record (|:p/*/q| i64) (|:/*/*/| i64) (|:/**/*/| i64) (|:*/*| i64)))) -> i64 10)\n"
+                   "(def run-bor () -> i64 10)\n"))
+         (forms (cdr (xar-parse-lisp src)))
+         (rs (xar-st-m-rs src forms "rust" nil))
+         (go-s (xar-st-m-rs src forms "go" nil))
+         (cpp (xar-st-m-rs src forms "cpp" nil))
+         (sw (xar-st-m-rs src forms "swift" nil))
+         (kt (xar-st-m-rs src forms "kotlin" nil))
+         (unit-ok (and (equal (xar-cpp-sanitize-comment ":p/*/q" t) ":p/ * /q")
+                       (equal (xar-cpp-sanitize-comment ":/*/*/" t) ":/ * / * /")
+                       (equal (xar-cpp-sanitize-comment ":/**/*/" t) ":/ ** / * /")
+                       (equal (xar-cpp-sanitize-comment ":*/*" t) ":* / *")))
+         (txt-ok (and unit-ok
+                      (xar-has-all rs ":p/ * /q: i64" ":* / *: i64" ":* /: i64")
+                      (xar-has-all go-s ":p/ * /q int64" ":* / * int64" ":* / int64")
+                      (xar-has-all cpp ":p/ * /q: int64_t" ":* / *: int64_t" ":* /: int64_t")
+                      (xar-has-all sw ":p/ * /q: Int64" ":* / *: Int64" ":* /: Int64")
+                      (xar-has-all kt ":p/ * /q: Long" ":* / *: Long" ":* /: Long")
+                      (not (xar-str-contains-p rs ":p/ */q"))
+                      (not (xar-str-contains-p go-s ":p/ */q"))
+                      (not (xar-str-contains-p cpp ":p/ */q"))
+                      (not (xar-str-contains-p sw ":p/ */q"))
+                      (not (xar-str-contains-p kt ":p/ */q"))))
+         (f-go (xar-path-join td "t21b_reccmt.go"))
+         (_wg (write-file f-go go-s))
+         (gf-ok (bind (ok _e) (xar-validate-go f-go) ok))
+         (_ug (xar-safe-unlink f-go))
+         (cpp-ok (xar-t21b-run-cpp td cpp "10"))
+         (rs-pre "use std::collections::HashMap;\n#[derive(Clone, Eq, PartialEq, Hash)] struct Val;\n")
+         (rs-ok (xar-t18-st-run-rust td "t21b_reccmt" rs-pre rs "fn main() { println!(\"{}\", run_bor()); }\n" "10")))
+    (and txt-ok gf-ok cpp-ok rs-ok)))
+
 ;; Syntax/type-check the live Swift and Kotlin borrow views when their optional compilers exist, else emit `[SKIP]`.
 (def- xar-t21b-check-swift-kotlin (td (sw str) (kt str)) -> bool (!io !fs !exec)
   (let* ((swb (xar-which-cached "swiftc" td))
@@ -240,8 +312,11 @@
                   (xar-st-m-rs sl fl "erl" nil) (xar-st-m-rs sl fl "swift" nil)
                   (xar-st-m-rs sl fl "kotlin" nil)))
          (nest-ok (xar-t21b-chk-cpp-nested td))
-         (ok (and p-ok s-ok tc-ok nest-ok)))
+         (scmt-ok (xar-t21b-chk-sym-cmt td))
+         (rcmt-ok (xar-t21b-chk-rec-cmt td))
+         (ok (and p-ok s-ok tc-ok nest-ok scmt-ok rcmt-ok)))
     (xar-st-report "t21b-borrow-views (9 views + compact + live toolchains)" ok
       (if ok
-        "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, and live toolchains OK"
-        (cat "primary=" (str p-ok) " secondary=" (str s-ok) " toolchains=" (str tc-ok) " cpp-nested=" (str nest-ok))))))
+        "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, sym-cmt/rec-cmt sanitize, and live toolchains OK"
+        (cat "primary=" (str p-ok) " secondary=" (str s-ok) " toolchains=" (str tc-ok)
+             " cpp-nested=" (str nest-ok) " sym-cmt=" (str scmt-ok) " rec-cmt=" (str rcmt-ok))))))

@@ -1,0 +1,501 @@
+#!/usr/bin/env alien-run
+;;; tests/ml_mobile/test_tokenizer.aln -- Wave 2 Track 2 byte-level BPE tokenizer, Region-1 trie,
+;;; and Unicode pre-tokenizer differential & stress suite (docs/ALIEN-ML-MOBILE-DESIGN.md,
+;;; Sections 7.2, 7.8 and 10.2).
+;;;
+;;; Verifies:
+;;;   1. Pinned Unicode table generator freshness (bench/ml_mobile/gen_unicode_table.py --check).
+;;;   2. Pre-tokenizer piece-split expectations for Families 1 (Llama 3), 2 (Qwen2/3) and 3 (SmolLM2),
+;;;      including contractions, digit splitting (1..3 vs 1), whitespace/newlines, multi-script UTF-8,
+;;;      and invalid UTF-8 bytes, plus ASCII parity with lib/ml/llama3_tokenizer.aln.
+;;;   3. Bit-exact parity between C ampk_tokenize and pure Alien lib/ml_mobile/ref_tok.aln across:
+;;;      - Family 1/2/3 full 831-range Unicode tables, leftmost-first BPE tie-breaking ("aaa"),
+;;;      - Special-token trie longest-match, overlapping prefixes ("<|" vs "<|a|>" on "<|z|>"),
+;;;      - Worst-case 255 specials sharing a 60-byte prefix, post-error trie immutability,
+;;;      - Whisper Family 4 decode-only AMPK_ERR_UNSUPPORTED, bad flags/cap/length rejections,
+;;;      - Worst-case 65,536-byte single-piece BPE stress + 65,537-byte AMPK_ERR_ARG rejection,
+;;;      - Clang/GCC, trapping UBSan, Linux --wrap zero-alloc, AArch64 qemu, wasm32 Node & Bun.
+;;; Usage: test_tokenizer.aln [--fast|--full|--emit] SCRATCH_DIR
+
+(import sh :as sh)
+(import str :as s)
+(import ml_mobile.ampk_defs :as ad)
+(import ml_mobile.tok_unicode :as tu)
+(import ml_mobile.ref_tok :as rt)
+(import ml.llama3_tokenizer :as l3)
+(import mlm_test_common :as tc)
+
+;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
+(def- suite-inputs () -> (list (pair str (list str)))
+  (list (cons "hosted" (list "tests/ml_mobile/tok_harness.c" "tests/ml_mobile/harness_hosted.c"))
+        (cons "interpose" (list "tests/ml_mobile/alloc_interpose.c"))
+        (cons "nolibc" (list "tests/ml_mobile/tok_harness.c" "tests/ml_mobile/nolibc_start.c"))
+        (cons "wasm" (list "tests/ml_mobile/tok_harness.c" "tests/ml_mobile/harness_wasm.c"))
+        (cons "wasm-driver" (list "tests/ml_mobile/wasm_harness.js"))
+        (cons "unicode-table" (list "lib/ml_mobile/tok_unicode.aln"))))
+
+;; Lookup helpers.
+(def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))
+(def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
+
+;; Convert integer byte list into a binary string (keeps this source file 100% pure ASCII).
+(def- bs ((xs (list i64))) -> str (bs-loop xs nil))
+
+;; Loop for bs.
+(def- bs-loop ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (bs-loop (cdr xs) (cons (bytes-byte (car xs)) acc))))
+
+;; Base 256 single-byte non-special vocabulary entries (id == byte value).
+(def- byte-vocab ((i i64) (acc (list (pair str bool)))) -> (list (pair str bool))
+  (if (fx>= i 256) (reverse acc) (byte-vocab (fx+ i 1) (cons (cons (bytes-byte i) nil) acc))))
+
+;; Standard merged tokens + specials shared by Family 1/2/3 test models:
+;;   256:"aa" 257:"aaaa" 258:"aaaaaaaa" 259:"aaaaaaaaaaaaaaaa" 260:"ab" 261:"abab"
+;;   262:"he" 263:"ll" 264:"hell" 265:"hello" 266:"'s" 267:"'r" 268:"'re"
+;;   269:" h" 270:" hi" 271:"<|" (sp) 272:"<|a|>" (sp) 273:"<|begin_of_text|>" (sp) 274:"<|eot_id|>" (sp)
+;;   275:" j" 276:"eh" 277:" jeho" (whole-piece Llama 3 ignore_merges=true token unreachable via merges).
+(def- std-vocab () -> (list (pair str bool))
+  (append (byte-vocab 0 nil)
+          (list (cons "aa" nil) (cons "aaaa" nil) (cons "aaaaaaaa" nil) (cons "aaaaaaaaaaaaaaaa" nil)
+                (cons "ab" nil) (cons "abab" nil) (cons "he" nil) (cons "ll" nil) (cons "hell" nil)
+                (cons "hello" nil) (cons "'s" nil) (cons "'r" nil) (cons "'re" nil)
+                (cons " h" nil) (cons " hi" nil)
+                (cons "<|" t) (cons "<|a|>" t) (cons "<|begin_of_text|>" t) (cons "<|eot_id|>" t)
+                (cons " j" nil) (cons "eh" nil) (cons " jeho" nil))))
+
+;; Merge rules for std-vocab as (left right result rank): note non-monotonic key vs rank order!
+(def- std-merges () -> (list (list i64))
+  (list (list 97 97 256 0)       ;; a + a -> aa (rank 0)
+        (list 256 256 257 1)     ;; aa + aa -> aaaa (rank 1)
+        (list 257 257 258 2)     ;; a4 + a4 -> a8 (rank 2)
+        (list 258 258 259 3)     ;; a8 + a8 -> a16 (rank 3)
+        (list 97 98 260 4)       ;; a + b -> ab (rank 4)
+        (list 260 260 261 5)     ;; ab + ab -> abab (rank 5)
+        (list 104 101 262 8)     ;; h + e -> he (rank 8)
+        (list 108 108 263 6)     ;; l + l -> ll (rank 6)
+        (list 262 263 264 9)     ;; he + ll -> hell (rank 9)
+        (list 264 111 265 10)    ;; hell + o -> hello (rank 10)
+        (list 39 115 266 7)      ;; ' + s -> 's (rank 7)
+        (list 39 114 267 11)     ;; ' + r -> 'r (rank 11)
+        (list 267 101 268 12)    ;; 'r + e -> 're (rank 12)
+        (list 32 104 269 13)     ;; ' ' + h -> " h" (rank 13)
+        (list 269 105 270 14)    ;; " h" + i -> " hi" (rank 14)
+        (list 32 106 275 15)     ;; ' ' + j -> " j" (rank 15)
+        (list 101 104 276 16)))  ;; e + h -> "eh" (rank 16; " jeho" has no merge path!)
+
+;; Hex pair for 0..254.
+(def- hex2 ((v i64)) -> str
+  (let ((d "0123456789abcdef"))
+    (cat (sub d (fxshr v 4) (fx+ (fxshr v 4) 1)) (sub d (fxand v 15) (fx+ (fxand v 15) 1)))))
+
+;; Build 255 specials sharing a 56-byte prefix (Section 7.8 worst-case trie fixture).
+(def- build-255-specials ((i i64) (acc (list (pair str bool)))) -> (list (pair str bool))
+  (if (fx>= i 255)
+    (reverse acc)
+    (let ((sp (cat "<|long_shared_prefix_0123456789_0123456789_0123456789_" (cat (hex2 i) "|>"))))
+      (build-255-specials (fx+ i 1) (cons (cons sp t) acc)))))
+
+;; Vocab with 256 byte tokens + 255 shared-prefix specials.
+(def- sp255-vocab () -> (list (pair str bool))
+  (append (byte-vocab 0 nil) (build-255-specials 0 nil)))
+
+;; Multi-script UTF-8 test strings constructed via byte sequences (pure ASCII source):
+;;   cafe-fr: "caf\xc3\xa9 na\xc3\xafve" (French NFC)
+;;   cjk-num: "\xe4\xbd\xa0\xe5\xa5\xbd\xe4\xb8\x96\xe7\x95\x8c1234" (Chinese + 4 digits)
+;;   grk-cyr: "\xce\x91\xce\xb8\xce\xae\xce\xbd\xce\xb1 \xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82" (Greek + Cyrillic)
+;;   emo-ws:  "\xf0\x9f\x9a\x80\xc2\xa0\xe3\x80\x80hi" (rocket emoji + NBSP U+00A0 + ideographic space U+3000 + hi)
+;;   bad-utf: invalid UTF-8 bytes 0x80, overlong 0xC0 0xAF, surrogate 0xED 0xA0 0x80, >0x10FFFF 0xF4 0x90 0x80 0x80, 0xFF.
+(def- s-cafe () -> str (cat "caf" (cat (bs (list 195 169)) (cat " na" (cat (bs (list 195 175)) "ve")))))
+(def- s-cjk () -> str (cat (bs (list 228 189 160 229 165 189 228 184 150 231 149 140)) "1234"))
+(def- s-grk-cyr () -> str
+  (cat (bs (list 206 145 206 184 206 174 206 189 206 177))
+       (cat " " (bs (list 208 159 209 128 208 184 208 178 208 181 209 130)))))
+(def- s-emo-ws () -> str (cat (bs (list 240 159 154 128 194 160 227 128 128)) "hi"))
+(def- s-bad-utf () -> str (cat "a" (cat (bs (list 128 192 175 237 160 128 244 144 128 128 255)) "b")))
+
+;; Latin Small Letter Long S contraction probe: "'<U+017F>a" (UTF-8: 39 197 191 97).
+(def- s-long-s () -> str (cat "'" (cat (bs (list 197 191)) "a")))
+
+;; Verify pre-tokenizer piece splits against independently hand-worked expected lists; returns failure count.
+(def- check-pretok-expectations ((r1 rt/RefTok) (r2 rt/RefTok) (r3 rt/RefTok)) -> i64 !io
+  (let* ((cases
+          (list
+            (list "f1 contractions+digits" (rt/ref-pretokenize r1 "I'm DON'T 1234567")
+                  (list "I" "'m" " DON" "'T" " " "123" "456" "7"))
+            (list "f1 unicode U+017F contraction" (rt/ref-pretokenize r1 (s-long-s))
+                  (list (cat "'" (bs (list 197 191))) "a"))
+            (list "f2 unicode U+017F contraction" (rt/ref-pretokenize r2 (s-long-s))
+                  (list (cat "'" (bs (list 197 191))) "a"))
+            (list "f3 no U+017F contraction" (rt/ref-pretokenize r3 (s-long-s))
+                  (list "'" (cat (bs (list 197 191)) "a")))
+            (list "f2 single digits" (rt/ref-pretokenize r2 "I'm DON'T 1234")
+                  (list "I" "'m" " DON" "'T" " " "1" "2" "3" "4"))
+            (list "f3 gpt2 case-sens+single digits" (rt/ref-pretokenize r3 "don't DON'T 123")
+                  (list "don" "'t" " DON" "'" "T" " " "1" "2" "3"))
+            (list "f3 ws before digit whole" (rt/ref-pretokenize r3 "x  1\n\n2")
+                  (list "x" "  " "1" "\n\n" "2"))
+            (list "f1 ws+newlines" (rt/ref-pretokenize r1 "  \n\r  hello!?  \n")
+                  (list "  \n\r" " " " hello" "!?" "  \n"))
+            (list "f1 punct+crlf" (rt/ref-pretokenize r1 "!?\r\nabc")
+                  (list "!?\r\n" "abc"))
+            (list "f3 punct no crlf" (rt/ref-pretokenize r3 "!?\r\nabc")
+                  (list "!?" "\r" "\n" "abc"))
+            (list "f1 trailing spaces" (rt/ref-pretokenize r1 "a   ")
+                  (list "a" "   "))
+            (list "f1 french nfc" (rt/ref-pretokenize r1 (s-cafe))
+                  (list (cat "caf" (bs (list 195 169))) (cat " na" (cat (bs (list 195 175)) "ve"))))
+            (list "f1 cjk+digits" (rt/ref-pretokenize r1 (s-cjk))
+                  (list (bs (list 228 189 160 229 165 189 228 184 150 231 149 140)) "123" "4"))
+            (list "f2 cjk+digits" (rt/ref-pretokenize r2 (s-cjk))
+                  (list (bs (list 228 189 160 229 165 189 228 184 150 231 149 140)) "1" "2" "3" "4"))
+            (list "f1 greek+cyrillic" (rt/ref-pretokenize r1 (s-grk-cyr))
+                  (list (bs (list 206 145 206 184 206 174 206 189 206 177))
+                        (cat " " (bs (list 208 159 209 128 208 184 208 178 208 181 209 130)))))
+            (list "f1 emoji+unicode-ws" (rt/ref-pretokenize r1 (s-emo-ws))
+                  (list (bs (list 240 159 154 128)) (bs (list 194 160)) (cat (bs (list 227 128 128)) "hi")))
+            (list "f1 aaa leftmost" (rt/ref-bpe-piece r1 "aaa") (list 256 97))
+            (list "f1 aaaaa leftmost" (rt/ref-bpe-piece r1 "aaaaa") (list 257 97))
+            (list "f1 prefix specials <|z|>" (rt/ref-tokenize r1 "<|z|>" t) (list 271 122 124 62))
+            (list "f1 prefix specials <|a|>" (rt/ref-tokenize r1 "<|a|>" t) (list 272))
+            (list "f1 llama3 ignore_merges whole piece" (rt/ref-tokenize r1 " jeho" nil) (list 277))
+            (list "f2 qwen merges not ignored" (rt/ref-tokenize r2 " jeho" nil) (list 275 276 111)))))
+    (check-exp-loop cases)))
+
+;; Verify each (label got want) tuple.
+(def- check-exp-loop ((cs (list (list any)))) -> i64 !io
+  (if (null cs)
+    0
+    (let ((c (car cs)))
+      (if (equal (at c 1) (at c 2))
+        (check-exp-loop (cdr cs))
+        (progn (print-err (cat "[FAIL] tokenizer expectation: " (at c 0)))
+               (fx+ 1 (check-exp-loop (cdr cs))))))))
+
+;; ASCII parity check against lib/ml/llama3_tokenizer.aln (Section 7.8: ASCII text only).
+;; Builds a matching RefTok from l3tok-make-synthetic's exact token table (256 bytes + 5 specials)
+;; and asserts identical token-id sequences on ASCII inputs.
+(def- check-l3-ascii-parity ((r1 rt/RefTok)) -> i64 !io
+  (let* ((l3t (l3/l3tok-make-synthetic 264))
+         (l3-vocab (l3-vocab-list l3t 0 264 nil))
+         (r-l3 (rt/init-reftok 1 l3-vocab nil (tu/unicode-ranges-vec) (tu/unicode-range-count)))
+         (samples (list "Hello, world!" "I'm don't we're they've 1234567" "  foo  \n\nbar!?"
+                        "<|begin_of_text|>Hi there!<|eot_id|>"))
+         (ok (and (not (null r1)) (l3-parity-loop l3t r-l3 samples))))
+    (if ok
+      (progn (print "[PASS] tokenizer ASCII parity with lib/ml/llama3_tokenizer.aln") 0)
+      (progn (print-err "[FAIL] tokenizer ASCII parity with lib/ml/llama3_tokenizer.aln") 1))))
+
+;; Extract (bytes . is-special) vocab list from l3tok-make-synthetic.
+(def- l3-vocab-list ((l3t any) (i i64) (n i64) (acc (list (pair str bool)))) -> (list (pair str bool))
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((sp (l3/l3tok-is-special-p l3t i))
+          (s (l3/l3tok-decode-id l3t i)))
+      (l3-vocab-list l3t (fx+ i 1) n (cons (cons s sp) acc)))))
+
+;; Check each ASCII sample produces identical token IDs on both lib/ml/llama3_tokenizer and ref_tok.
+(def- l3-parity-loop ((l3t any) (r-l3 rt/RefTok) (ss (list str))) -> bool
+  (if (null ss)
+    t
+    (let* ((s (car ss))
+           (ids-l3 (l3/l3tok-encode l3t s))
+           (ids-r (rt/ref-tokenize r-l3 s t)))
+      (if (equal ids-l3 ids-r)
+        (l3-parity-loop l3t r-l3 (cdr ss))
+        nil))))
+
+;; Encode one positive case record (flags text-len cap want-rc=0 want-n text want-toks).
+(def- enc-pos-case ((r rt/RefTok) (text str) (parse-sp bool)) -> str
+  (let* ((toks (rt/ref-tokenize r text parse-sp))
+         (nt (len toks))
+         (cap (if (fx> nt 0) nt 0)))
+    (bytes-concat (list (ad/le32 (if parse-sp 1 0)) (ad/le32 (len text)) (ad/le32 cap)
+                        (ad/le32 0) (ad/le32 nt) text (enc-i32-list toks nil)))))
+
+;; Encode one negative case record (flags text-len cap want-rc want-n=0 text).
+(def- enc-neg-case ((text str) (flags i64) (cap i64) (want-rc i64)) -> str
+  (bytes-concat (list (ad/le32 flags) (ad/le32 (len text)) (ad/le32 cap)
+                      (ad/le32 want-rc) (ad/le32 0) text)))
+
+;; Encode list of i32 token ids.
+(def- enc-i32-list ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (enc-i32-list (cdr xs) (cons (ad/le32 (car xs)) acc))))
+
+;; Encode one model block for tok_cases.bin.
+(def- enc-model ((fam i64) (vocab (list (pair str bool))) (merges (list (list i64)))
+                 (rbytes str) (nranges i64) (cases (list str))) -> str
+  (let* ((sec-p (rt/build-tok-section fam vocab merges rbytes nranges))
+         (sec (car sec-p))
+         (nm (car (cdr sec-p)))
+         (spb (cdr (cdr sec-p))))
+    (bytes-concat (append (list (ad/le32 fam) (ad/le32 (len vocab)) (ad/le32 nm) (ad/le32 spb)
+                                (ad/le32 (len sec)) (ad/le32 (len cases)) sec)
+                          cases))))
+
+;; Encode one model block with explicit token flags (0=ordinary, 1=control, 2=user-defined).
+(def- enc-model-flags ((fam i64) (vocab (list (pair str i64))) (merges (list (list i64)))
+                       (rbytes str) (nranges i64) (cases (list str))) -> str
+  (let* ((sec-p (rt/build-tok-section-flags fam vocab merges rbytes nranges))
+         (sec (car sec-p))
+         (nm (car (cdr sec-p)))
+         (spb (cdr (cdr sec-p))))
+    (bytes-concat (append (list (ad/le32 fam) (ad/le32 (len vocab)) (ad/le32 nm) (ad/le32 spb)
+                                (ad/le32 (len sec)) (ad/le32 (len cases)) sec)
+                          cases))))
+
+;; Build 512 dense-prefix + duplicate ordinary tokens for Family 1 worst-case sorted-index regression.
+(def- build-dense-f1-vocab ((i i64) (acc (list (pair str bool)))) -> (list (pair str bool))
+  (if (fx>= i 512)
+    (append (std-vocab) (cons (cons " jeho" nil) (reverse acc))) ;; duplicate " jeho" -> lowest ID (277) must win!
+    (build-dense-f1-vocab (fx+ i 1)
+                          (cons (cons (cat "pppppppppppppppp_" (cat (hex2 (fxmod i 255)) (str i))) nil) acc))))
+
+;; Qwen3-style flagged vocab: 256 bytes + merged tokens + CONTROL "<|im_end|>" (1) + USER_DEFINED "<think>" (2).
+(def- qwen3-ud-vocab ((vs (list (pair str bool))) (acc (list (pair str i64)))) -> (list (pair str i64))
+  (if (null vs)
+    (append (reverse acc) (list (cons "<|im_end|>" 1) (cons "<think>" 2)))
+    (qwen3-ud-vocab (cdr vs) (cons (cons (car (car vs)) (if (cdr (car vs)) 1 0)) acc))))
+
+;; Encode one negative tokenizer-validation model (n_cases = 0xFFFFFFFF -> must fail ampk_validate_tokenizer).
+(def- enc-bad-model ((fam i64) (vocab (list (pair str bool))) (merges (list (list i64)))
+                     (rbytes str) (nranges i64)) -> str
+  (let* ((sec-p (rt/build-tok-section fam vocab merges rbytes nranges))
+         (sec (car sec-p))
+         (nm (car (cdr sec-p)))
+         (spb (cdr (cdr sec-p))))
+    (bytes-concat (list (ad/le32 fam) (ad/le32 (len vocab)) (ad/le32 nm) (ad/le32 spb)
+                        (ad/le32 (len sec)) (ad/le32 4294967295) sec))))
+
+;; Build all 7 test models (5 valid + 2 negative validator models) and write tok_cases.bin; returns (r1 r2 r3).
+(def- emit-tok-fixture ((path str)) -> (list rt/RefTok) !fs
+  (let* ((rv (tu/unicode-ranges-vec))
+         (nr (tu/unicode-range-count))
+         (rb (tu/unicode-ranges-bytes))
+         (sv (std-vocab))
+         (sm (std-merges))
+         (r1 (rt/init-reftok 1 sv sm rv nr))
+         (r2 (rt/init-reftok 2 sv sm rv nr))
+         (r3 (rt/init-reftok 3 sv sm rv nr))
+         (spv (sp255-vocab))
+         (r-sp (rt/init-reftok 1 spv nil rv nr))
+         ;; Negative model A: text family with ranges == 0 must be rejected.
+         ;; Negative model B: merge producing special token 271 ("<|" from '<'=60 + '|'=124) must be rejected.
+         (bad-merge-sp (append sm (list (list 60 124 271 17))))
+         (c1 (list (enc-pos-case r1 "" nil)
+                   (enc-pos-case r1 "aaa" nil)
+                   (enc-pos-case r1 "aaaa" nil)
+                   (enc-pos-case r1 "aaaaa" nil)
+                   (enc-pos-case r1 "hello hi abababaa" nil)
+                   (enc-pos-case r1 " jeho" nil)
+                   (enc-pos-case r1 "I'm don't WE'RE they've I'LL he'd 'S 'T 'RE 'VE 'M 'LL 'D" nil)
+                   (enc-pos-case r1 (s-long-s) nil)
+                   (enc-pos-case r1 "1 12 123 1234 1234567 2026-12-09" nil)
+                   (enc-pos-case r1 "a  b   \n\r\n  c\t\t\nd   " nil)
+                   (enc-pos-case r1 "  hello!?\r\nworld" nil)
+                   (enc-pos-case r1 (s-cafe) nil)
+                   (enc-pos-case r1 (s-cjk) nil)
+                   (enc-pos-case r1 (s-grk-cyr) nil)
+                   (enc-pos-case r1 (s-emo-ws) nil)
+                   (enc-pos-case r1 (s-bad-utf) nil)
+                   (enc-pos-case r1 "<|begin_of_text|>hello<|eot_id|>" nil)
+                   (enc-pos-case r1 "<|begin_of_text|>hello<|eot_id|>" t)
+                   (enc-pos-case r1 "<|z|><|a|><|" t)
+                   (enc-pos-case r1 "<|begin_of_text|><|eot_id|>" t)
+                   (enc-neg-case "hello" 0 0 1)    ;; cap too small -> AMPK_ERR_ARG (1)
+                   (enc-neg-case "hello" 2 16 1))) ;; unknown flag -> AMPK_ERR_ARG (1)
+         (c2 (list (enc-pos-case r2 "I'm DON'T 1234 123" nil)
+                   (enc-pos-case r2 (s-long-s) nil)
+                   (enc-pos-case r2 (s-cjk) nil)
+                   (enc-pos-case r2 (s-cafe) nil)
+                   (enc-pos-case r2 "<|begin_of_text|> 123<|eot_id|>" t)))
+         (c3 (list (enc-pos-case r3 "don't DON'T 123 !?\r\nabc" nil)
+                   (enc-pos-case r3 "x  1\n\n2 a   123" nil)
+                   (enc-pos-case r3 (s-long-s) nil)
+                   (enc-pos-case r3 "hello  hi 456" nil)
+                   (enc-pos-case r3 "<|a|>don't" t)))
+         (p0 "<|long_shared_prefix_0123456789_0123456789_0123456789_00|>")
+         (p7 "<|long_shared_prefix_0123456789_0123456789_0123456789_7f|>")
+         (pf "<|long_shared_prefix_0123456789_0123456789_0123456789_fe|>")
+         (pbad "<|long_shared_prefix_0123456789_0123456789_0123456789_ff|>")
+         (c-sp (list (enc-pos-case r-sp (cat p0 (cat "x" (cat p7 (cat "y" pf)))) t)
+                     (enc-pos-case r-sp pbad t)
+                     (enc-pos-case r-sp (cat p0 pbad) nil)))
+         (c-wh (list (enc-neg-case "hello" 0 16 4))) ;; Whisper family 4 -> AMPK_ERR_UNSUPPORTED (4)
+         ;; Legacy / decode-only text package (ranges == 0): opens cleanly, token_bytes works, ampk_tokenize returns UNSUPPORTED (4).
+         (c-dec (list (enc-neg-case "hello" 0 16 4)))
+         ;; Model 8: Qwen3 USER_DEFINED "<think>" (flag=2) + CONTROL "<|im_end|>" (flag=1) in BOTH flags=0 and flags=1!
+         (qv (qwen3-ud-vocab sv nil))
+         (rq (rt/init-reftok-flags 2 qv sm rv nr))
+         (cq (list (enc-pos-case rq "<think>hello<|im_end|>" nil)
+                   (enc-pos-case rq "<think>hello<|im_end|>" t)))
+         ;; Model 9: Family 1 dense-prefix + duplicate ordinary token stress (791 tokens -> O(V log V) sort + lowest-ID wins).
+         (dv (build-dense-f1-vocab 0 nil))
+         (rd (rt/init-reftok 1 dv sm rv nr))
+         (cd (list (enc-pos-case rd " jeho" nil)
+                   (enc-pos-case rd "pppppppppppppppp_000" nil)
+                   (enc-pos-case rd "pppppppppppppppp_ff511" nil)
+                   (enc-pos-case rd "pppppppppppppppp_missing" nil)))
+         (bin (bytes-concat (list (ad/le32 1414482737) (ad/le32 9)
+                                  (enc-model 1 sv sm rb nr c1)
+                                  (enc-model 2 sv sm rb nr c2)
+                                  (enc-model 3 sv sm rb nr c3)
+                                  (enc-model 1 spv nil rb nr c-sp)
+                                  (enc-model 4 (byte-vocab 0 nil) nil "" 0 c-wh)
+                                  (enc-model 1 sv nil "" 0 c-dec)
+                                  (enc-bad-model 1 sv bad-merge-sp rb nr)
+                                  (enc-model-flags 2 qv sm rb nr cq)
+                                  (enc-model 1 dv sm rb nr cd)))))
+    (write-file path bin)
+    (list r1 r2 r3)))
+
+;; Run one built harness command, check [PASS] marker, and enforce worst-case timing bound on native -O2.
+(def- run-harness ((label str) (c (vec any)) (argv (list str))) -> i64 (!io !exec)
+  (if (not (fx= (at c 0) 0))
+    (progn (print-err (cat "[FAIL] tokenizer " (cat label (cat " build: " (at c 2))))) 1)
+    (let* ((t0 (sys-time-ns))
+           (r (sh/exec-cmd argv ""))
+           (ms (fx/ (- (sys-time-ns) t0) 1000000)))
+      (cond
+        ((not (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] tok_harness") (not (s/contains (at r 1) "[FAIL]"))))
+         (print-err (cat "[FAIL] tokenizer " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r 2)))))))) 1)
+        ((and (equal label "clang-O2") (fx> ms 5000))
+         (print-err (cat "[FAIL] tokenizer 64 KiB worst-case timing exceeded 5000 ms (" (cat (str ms) " ms)"))) 1)
+        (t (print (cat "[PASS] tokenizer " (cat label (cat " (" (cat (str ms) (cat " ms): " (s/trim (at r 1)))))))) 0)))))
+
+;; Build & run native hosted builds (Clang, GCC, trapping UBSan, Linux --wrap zero-alloc).
+(def- run-native ((dir str) (fix str) (full bool)) -> i64 (!io !fs-ro !exec)
+  (let* ((cl (sh/sys-which "clang"))
+         (gc (sh/sys-which "gcc"))
+         (is-lin (equal (car (tc/host-os-arch)) "Linux"))
+         (srcs (cons "ext/ml_mobile/ampk_tok.c" (inputs-of "hosted")))
+         (f-cl (if (null cl)
+                 (tc/skip "tokenizer clang: clang not found")
+                 (let* ((bin (cat dir "/tok_clang"))
+                        (c (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "-O2") (append (tc/host-isa nil) (append srcs (list "-o" bin)))))) "")))
+                   (fx+ (run-harness "clang-O2" c (list bin fix))
+                        (let* ((ubin (cat dir "/tok_ubsan"))
+                               (cu (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined")
+                                                                 (append (tc/host-isa nil) (append srcs (list "-o" ubin)))))) "")))
+                          (run-harness "trapping UBSan" cu (list ubin fix)))))))
+         (f-gc (cond
+                 ((null gc) (tc/skip "tokenizer gcc: gcc not found"))
+                 ((s/contains (at (sh/exec-cmd (list gc "--version") "") 1) "clang")
+                  (tc/skip "tokenizer gcc: gcc is clang here"))
+                 (t (let* ((bin (cat dir "/tok_gcc"))
+                           (c (sh/exec-cmd (cons gc (append (tc/base-flags) (append (list "-O2") (append (tc/host-isa nil) (append srcs (list "-o" bin)))))) "")))
+                      (run-harness "gcc-O2" c (list bin fix))))))
+         (f-za (cond
+                 ((not is-lin) (tc/skip "tokenizer zero-alloc: GNU ld --wrap unavailable on this OS"))
+                 ((null cl) (tc/skip "tokenizer zero-alloc: clang not found"))
+                 (t (let* ((zbin (cat dir "/tok_zalloc"))
+                           (wfl (list "-DAMPK_HAVE_INTERPOSE" "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=realloc"
+                                      "-Wl,--wrap=free" "-Wl,--wrap=posix_memalign" "-Wl,--wrap=mmap" "-Wl,--wrap=munmap"
+                                      "-Wl,--wrap=mprotect" "-Wl,--wrap=pthread_create"))
+                           (zsrcs (append srcs (inputs-of "interpose")))
+                           (cz (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "-O2") (append (tc/host-isa nil) (append wfl (append zsrcs (list "-o" zbin))))))) "")))
+                      (run-harness "zero-alloc 64 KiB" cz (list zbin fix))))))
+         (f-opt (if (and full (not (null cl)))
+                  (let* ((bo0 (cat dir "/tok_o0"))
+                         (bo3 (cat dir "/tok_o3"))
+                         (bos (cat dir "/tok_os"))
+                         (c0 (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "-O0") (append (tc/host-isa nil) (append srcs (list "-o" bo0)))))) ""))
+                         (c3 (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "-O3") (append (tc/host-isa nil) (append srcs (list "-o" bo3)))))) ""))
+                         (cs (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "-Os") (append (tc/host-isa nil) (append srcs (list "-o" bos)))))) "")))
+                    (fx+ (run-harness "clang-O0" c0 (list bo0 fix))
+                         (fx+ (run-harness "clang-O3" c3 (list bo3 fix))
+                              (run-harness "clang-Os" cs (list bos fix)))))
+                  0)))
+    (fx+ (fx+ f-cl f-gc) (fx+ f-za f-opt))))
+
+;; Build & run freestanding AArch64 under qemu-aarch64.
+(def- run-a64 ((dir str) (fix str)) -> i64 (!io !fs-ro !exec)
+  (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
+    (cond
+      ((null cl) (tc/skip "tokenizer aarch64: clang not found"))
+      ((null lld) (tc/skip "tokenizer aarch64: ld.lld not found (set LLD)"))
+      ((null qemu) (tc/skip "tokenizer aarch64: qemu-aarch64 not found"))
+      (t (let* ((bin (cat dir "/tok_a64"))
+                (srcs (cons "ext/ml_mobile/ampk_tok.c" (inputs-of "nolibc")))
+                (c (sh/exec-cmd (cons cl (append (tc/base-flags)
+                                                 (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
+                                                               "-nostdlibinc" "-fno-stack-protector" "-Os" "-nostdlib"
+                                                               "-static" (cat "--ld-path=" lld))
+                                                         (append srcs (list "-o" bin))))) "")))
+           (run-harness "aarch64" c (list qemu "-cpu" "max" bin fix)))))))
+
+;; Build & run wasm32 under Node and Bun.
+(def- run-wasm ((dir str) (fix str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cl (tc/find-wasm-clang dir)) (ld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
+    (cond
+      ((null cl) (tc/skip "tokenizer wasm32: no clang targeting wasm32"))
+      ((null ld) (tc/skip "tokenizer wasm32: wasm-ld not found (set WASM_LD)"))
+      (t (let* ((srcs (cons "ext/ml_mobile/ampk_tok.c" (inputs-of "wasm")))
+                (res (tc/wasm-compile-objs cl srcs dir "tokw-"))
+                (err (cdr res))
+                (wasm (cat dir "/tok.wasm"))
+                (l (if (null err)
+                     (sh/exec-cmd (cons ld (append (list "--no-entry" "--export=hx_wasm_buffer" "--export=hx_wasm_capacity"
+                                                         "--export=hx_wasm_run" "-o" wasm) (car res))) "")
+                     err)))
+           (if (not (fx= (at l 0) 0))
+             (progn (print-err (cat "[FAIL] tokenizer wasm32 build: " (at l 2))) 1)
+             (fx+ (if (null nd) (tc/skip "tokenizer wasm32 under node: node not found")
+                    (run-harness "wasm32 under node" l (list nd (input-of "wasm-driver") wasm fix)))
+                  (if (null bn) (tc/skip "tokenizer wasm32 under bun: bun not found")
+                    (run-harness "wasm32 under bun" l (list bn (input-of "wasm-driver") wasm fix))))))))))
+
+;; Pick first python3 binary whose unicodedata version matches (tu/unicode-version), else any python3.
+(def- pick-python3 ((cands (list str)) (want-ver str) (fallback (? str))) -> (? str) (!io !fs-ro !exec)
+  (if (null cands)
+    fallback
+    (let ((p (car cands)))
+      (if (not (sh/exec-p p))
+        (pick-python3 (cdr cands) want-ver fallback)
+        (let ((r (sh/exec-cmd (list p "-c" "import unicodedata; print(unicodedata.unidata_version)") "")))
+          (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want-ver))
+            p
+            (pick-python3 (cdr cands) want-ver (if (null fallback) p fallback))))))))
+
+;; Verify pinned Unicode table generator matches lib/ml_mobile/tok_unicode.aln byte-for-byte.
+(def- check-unicode-gen () -> i64 (!io !fs-ro !exec)
+  (let* ((w (sh/which "python3"))
+         (sw (sh/sys-which "python3"))
+         (cands (append (if (null w) nil (list w))
+                        (append (list "/usr/local/bin/python3") (if (null sw) nil (list sw)))))
+         (py (pick-python3 cands (tu/unicode-version) nil)))
+    (if (null py)
+      (tc/skip "tokenizer unicode generator check: python3 not found")
+      (let ((r (sh/exec-cmd (list py "bench/ml_mobile/gen_unicode_table.py" "--check" (input-of "unicode-table")) "")))
+        (cond
+          ((not (fx= (at r 0) 0))
+           (print-err (cat "[FAIL] unicode generator check: " (cat (at r 1) (at r 2)))) 1)
+          ((s/contains (at r 1) "[SKIP]") (tc/skip (s/trim (sub (at r 1) 7 (len (at r 1))))))
+          (t (print (s/trim (at r 1))) 0))))))
+
+;; Entry point (supports --fast, --full, and --emit DIR for tests/run_sanitizers_test.aln).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (emit-only (and (pairp args) (equal (car args) "--emit")))
+         (full (and (pairp args) (equal (car args) "--full")))
+         (rest (if (and (pairp args) (s/starts-with (car args) "--")) (cdr args) args))
+         (dir0 (if (null rest) "/tmp/ampk-tok" (car rest)))
+         (dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
+         (_mk (sh/mkdir-p dir))
+         (fix (cat dir "/tok_cases.bin"))
+         (rs (emit-tok-fixture fix)))
+    (if emit-only
+      (progn (print "[PASS] tokenizer fixtures written") 0)
+      (let* ((f-exp (check-pretok-expectations (at rs 0) (at rs 1) (at rs 2)))
+             (_pe (if (fx= f-exp 0) (print "[PASS] tokenizer expectations: Family 1/2/3 pre-tokenizers, leftmost BPE and prefix specials") nil))
+             (f-l3 (check-l3-ascii-parity (at rs 0)))
+             (f-ug (check-unicode-gen))
+             (f-nat (run-native dir fix full))
+             (f-a64 (run-a64 dir fix))
+             (f-w32 (run-wasm dir fix))
+             (tot (fx+ (fx+ f-exp f-l3) (fx+ (fx+ f-ug f-nat) (fx+ f-a64 f-w32))))
+             (fails (tc/fails-of tot))
+             (skips (tc/skips-of tot)))
+        (cond
+          ((fx> fails 0) (print-err (cat "[FAIL] tokenizer: " (cat (str fails) " check(s) failed"))) 1)
+          ((fx> skips 0) (print (cat "[PASS-WITH-SKIPS] tokenizer: " (cat (str skips) " skipped check(s) above are NOT verified"))) 0)
+          (t (print "[PASS] tokenizer: all checks passed, 0 skipped") 0))))))

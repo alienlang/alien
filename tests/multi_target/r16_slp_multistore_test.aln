@@ -5,7 +5,8 @@
 ;;;      same-vector rejection, the dispatch NaN test of a commuted `f64` broadcast, an `i64` commute, and a two-latch
 ;;;      two-group loop whose writability-probing dispatch ACR revocation removes).
 ;;;   2. `alien -O2 --emit-air-l` on tests/regress/slp_multistore_bcast_bits.aln: the two-, three- and four-store
-;;;      kernels, the unrolled two-group kernel and the neighbor-read kernel store 2/3/4/2/2 vectors, the recurrence and
+;;;      kernels, the unrolled two-group kernel and the neighbor-read kernel store 2/3/4/2/2 vectors (in each arm of a
+;;;      dual-width `lv-avx2` loop), the recurrence and
 ;;;      read-after-store kernels keep no vector store, and every kernel with a commuted `f64` invariant tests it with
 ;;;      an ordered self-comparison in its dispatch.
 ;;;   3. The x86-64 `--acr` -O2 build prints the checked-in expected output of that regress case.
@@ -49,14 +50,16 @@
   (let ((j (string-find txt pat i)))
     (if (fx< j 0) acc (count-of txt pat (fx+ j 1) (fx+ acc 1)))))
 
-;; Checks the vector-store count of kernel `name` and, when `nan` holds, that its dispatch has a NaN self-test.
+;; Checks the vector-store count of kernel `name` per vector arm (a dual-width `lv-avx2` loop stores its vectors once in
+;; its 128-bit arm and once in its x86-64 256-bit arm) and, when `nan` holds, that its dispatch has a NaN self-test.
 (def- check-fn ((air str) (name str) (stores i64) (nan bool)) -> i64 !io
   (let* ((ft (func-text air name))
          (vs (count-of ft "(v.store " 0 0))
+         (sel (count-of ft "lv-avx2" 0 0))
          (nn (count-of ft "(l.fcmp (sym oeq) " 0 0)))
-    (report (and (fx> (len ft) 0) (fx= vs stores) (or (not nan) (fx> nn 0)))
+    (report (and (fx> (len ft) 0) (fx= vs (fx* stores (fx+ 1 sel))) (or (not nan) (fx> nn 0)))
             (cat "ir: " (cat name (cat " stores " (cat (str stores) (if nan " vectors, NaN-tested broadcast" " vectors")))))
-            (cat "v.store x" (cat (str vs) (cat ", oeq tests x" (str nn)))))))
+            (cat "v.store x" (cat (str vs) (cat ", dual-width selects x" (cat (str sel) (cat ", oeq tests x" (str nn)))))))))
 
 ;; Emits the regress case's AIR-L at -O2 and checks every kernel's shape.
 (def- check-ir ((alien str) (src str) (work str)) -> i64 (!io !fs !exec)

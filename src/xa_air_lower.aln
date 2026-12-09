@@ -500,7 +500,8 @@
 ;; Emit an immediate `h.const` for 61-bit fixnums, or intern wider integers as `bigint` module data.
 (def xa-air-l-emit-int (n st)
   (if (xa-air-l-fixnum-fits n)
-    (xa-air-l-emit1 "v" "val" "h.const" (list (list 'imm-i n)) st)
+    (let ((r (xa-air-l-emit1 "v" "val" "h.const" (list (list 'imm-i n)) st)))
+      (cons (car r) (xa-vlin-sv-put-ci (car r) n (cdr r))))
     (let ((dr (xa-air-l-intern-data "bi_" "bigint" (cat "B:" (number-to-string n)) n st)))
       (xa-air-l-emit1-facts "v" "val" "h.const" (list (list 'imm-data (car dr))) (list (list "kind" "bigint")) (cdr dr)))))
 
@@ -606,8 +607,9 @@
 ;; `eq`, while copies sharing one source datum share its label) with `(kind vec)` fact.
 (def xa-air-l-emit-vec-data-src (src v0 st)
   (let* ((v (xa-air-l-materialize-vec-lits v0))
-         (dr (xa-air-l-ident-data "vec_" "vec" src v st)))
-    (xa-air-l-emit1-facts "v" "val" "h.const" (list (list 'imm-data (car dr))) (list (list "kind" "vec")) (cdr dr))))
+         (dr (xa-air-l-ident-data "vec_" "vec" src v st))
+         (r (xa-air-l-emit1-facts "v" "val" "h.const" (list (list 'imm-data (car dr))) (list (list "kind" "vec")) (cdr dr))))
+    (cons (car r) (xa-vlin-sv-put-vs (car r) 104 (vec-len v) (cdr r)))))
 
 ;; Emit a constant vector literal keyed by `v0`'s own object identity.
 (def xa-air-l-emit-vec-data (v0 st)
@@ -1838,6 +1840,15 @@
     ((equal hn "map-put") "h.map.put")
     (t nil)))
 
+;; Map explicit fused arithmetic and binary16 conversions to their pure boxed entry points.
+(def xa-air-l-w13-fp-builtin (hn)
+  (cond
+    ((equal hn "f64-fma")       (list 3 3 "rt_b_f64_fma" nil))
+    ((equal hn "f32-fma")       (list 3 3 "rt_b_f32_fma" nil))
+    ((equal hn "f16-bits->f32") (list 1 1 "rt_b_f16_bits_to_f32" nil))
+    ((equal hn "f32->f16-bits") (list 1 1 "rt_b_f32_to_f16_bits" nil))
+    (t nil)))
+
 ;; Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte `< 109` (`_`..`l`), else nil.
 (def xa-air-l-rt-builtin-lo (hn)
   (cond
@@ -1930,6 +1941,10 @@
     ((equal hn "fd-pwrite-u8-slice") (list 5 5  "rt_b_fd_pwrite_u8" "fs-rw"))
     ((equal hn "crc32c-u8-vec")    (list 4 4  "rt_b_crc32c_u8_vec" nil))
     ((equal hn "crc32c-str")       (list 4 4  "rt_b_crc32c_str" nil))
+    ((equal hn "crc32-ieee-u8-vec") (list 4 4 "rt_b_crc32_ieee_u8_vec" nil))
+    ((equal hn "crc32-ieee-str")    (list 4 4 "rt_b_crc32_ieee_str" nil))
+    ((equal hn "adler32-update")    (list 4 4 "rt_b_adler32_update" nil))
+    ((equal hn "adler32-combine")   (list 3 3 "rt_b_adler32_combine" nil))
     ((equal hn "fd-fdatasync")     (list 1 1  "rt_b_fd_fdatasync" "fs-rw"))
     ((equal hn "fd-ftruncate")     (list 2 2  "rt_b_fd_ftruncate" "fs-rw"))
     ((equal hn "fd-fallocate")     (list 3 3  "rt_b_fd_fallocate" "fs-rw"))
@@ -1972,7 +1987,7 @@
     ((equal hn "__xa_str_range_to_sym")  (list 3 3 "rt_str_range_to_sym" nil))
     ((equal hn "__xa_map_get_str_range") (list 4 4 "rt_map_get_str_range" nil))
     ((equal hn "__xa_str_range_eq")      (list 4 4 "rt_str_range_eq" nil))
-    (t nil)))
+    (t (xa-air-l-w13-fp-builtin hn))))
 
 ;; Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte in `109..114` (`m`..`r`), else nil.
 (def xa-air-l-rt-builtin-mid (hn)
@@ -2021,6 +2036,7 @@
     ((equal hn "sys-time-ns")      (list 0 0  "rt_b_sys_time_ns" "io"))
     ((equal hn "sys-wall-seconds") (list 0 0  "rt_b_sys_wall_seconds" "io"))
     ((equal hn "sys-random-bytes") (list 1 1  "rt_b_sys_random_bytes" "fs-ro"))
+    ((equal hn "secret-slot-random") (list 1 1 "rt_b_secret_slot_random" "fs-ro"))
     ((equal hn "sys-fd-read-ptr")  (list 3 3  "rt_b_sys_fd_read_ptr" "io+ffi"))
     ((equal hn "sys-fd-read-exact-ptr") (list 3 3 "rt_b_sys_fd_read_exact_ptr" "io+ffi"))
     ((equal hn "sys-fd-write-ptr") (list 3 3  "rt_b_sys_fd_write_ptr" "io+ffi"))

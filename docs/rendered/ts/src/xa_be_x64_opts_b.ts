@@ -677,6 +677,7 @@ export function xaBeX64InsRbpBelowP(ins: unknown, limit: unknown): unknown {
       case 187n:
       case 196n:
       case 197n:
+      case 210n:
       case 120n:
       {
         return (al_equal(nth(2n, ins), 5n) || al_equal(nth(3n, ins), 5n));
@@ -686,6 +687,7 @@ export function xaBeX64InsRbpBelowP(ins: unknown, limit: unknown): unknown {
       case 45n:
       case 188n:
       case 190n:
+      case 211n:
       {
         return (al_equal(nth(1n, ins), 5n) || al_equal(nth(2n, ins), 5n));
       }
@@ -739,6 +741,7 @@ export function xaBeX64TrimFrame(irList: unknown, fr: unknown): unknown {
   const topUsed = xaBeX64FrTopUsed(fr);
   if ((al_truthy(xaBeX64FrFramelessP(fr)) ||
     (xaBeX64FrAllocaBase(fr) < 0n) ||
+    (xaBeX64FrTier2OutBytes(fr) > 0n) ||
     (posProf === null) ||
     (topUsed === null))) {
     return irList;
@@ -783,6 +786,17 @@ export function xaBeX64RcsCheck(xs: unknown, csOffM: unknown, hasCall: unknown):
       case 60n:
       case 103n:
       case 104n:
+      case 227n:
+      case 228n:
+      case 229n:
+      case 230n:
+      case 231n:
+      case 232n:
+      case 233n:
+      case 234n:
+      case 235n:
+      case 236n:
+      case 237n:
       {
         return cons(null, null);
       }
@@ -869,6 +883,22 @@ export function xaBeX64RcsCheck(xs: unknown, csOffM: unknown, hasCall: unknown):
       case 74n:
       {
         if ((nth(1n, ins) === 5n)) {
+          return cons(null, null);
+        } else {
+          return xaBeX64RcsCheck(tail(xs), csOffM, hasCall);
+        }
+      }
+      case 210n:
+      {
+        if (((nth(2n, ins) === 5n) || (nth(3n, ins) === 5n))) {
+          return cons(null, null);
+        } else {
+          return xaBeX64RcsCheck(tail(xs), csOffM, hasCall);
+        }
+      }
+      case 211n:
+      {
+        if (((nth(1n, ins) === 5n) || (nth(2n, ins) === 5n))) {
           return cons(null, null);
         } else {
           return xaBeX64RcsCheck(tail(xs), csOffM, hasCall);
@@ -1028,6 +1058,23 @@ export function xaBeX64RcsDefMask(ins: unknown, lblToBid: unknown): unknown {
     case 206n:
     case 208n:
     case 209n:
+    case 210n:
+    case 211n:
+    case 212n:
+    case 213n:
+    case 214n:
+    case 215n:
+    case 216n:
+    case 217n:
+    case 218n:
+    case 219n:
+    case 220n:
+    case 221n:
+    case 222n:
+    case 223n:
+    case 224n:
+    case 225n:
+    case 226n:
     {
       return 0n;
     }
@@ -1133,6 +1180,7 @@ export function xaBeX64RcsDefMask(ins: unknown, lblToBid: unknown): unknown {
     case 64n:
     case 65n:
     case 66n:
+    case 238n:
     case 68n:
     {
       return 5n;
@@ -1337,6 +1385,21 @@ export function xaBeX64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case 206n:
     case 208n:
     case 209n:
+    case 212n:
+    case 213n:
+    case 214n:
+    case 215n:
+    case 216n:
+    case 217n:
+    case 218n:
+    case 219n:
+    case 220n:
+    case 221n:
+    case 222n:
+    case 223n:
+    case 224n:
+    case 225n:
+    case 226n:
     {
       return ins;
     }
@@ -1362,6 +1425,7 @@ export function xaBeX64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case 64n:
     case 65n:
     case 66n:
+    case 238n:
     case 67n:
     case 138n:
     case 207n:
@@ -1537,6 +1601,30 @@ export function xaBeX64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
         nth(5n, ins)
       ];
     }
+    case 210n:
+    {
+      return [
+        op,
+        nth(1n, ins),
+        xaBeX64RcsR(nth(2n, ins), remapM),
+        xaBeX64RcsR(nth(3n, ins), remapM),
+        nth(4n, ins),
+        nth(5n, ins),
+        nth(6n, ins)
+      ];
+    }
+    case 211n:
+    {
+      return [
+        op,
+        xaBeX64RcsR(nth(1n, ins), remapM),
+        xaBeX64RcsR(nth(2n, ins), remapM),
+        nth(3n, ins),
+        nth(4n, ins),
+        nth(5n, ins),
+        nth(6n, ins)
+      ];
+    }
     case 96n:
     case 98n:
     case 107n:
@@ -1592,7 +1680,9 @@ export function xaBeX64RcsCanStripFrameP(xs: unknown, seenPro: unknown): unknown
   } else {
     const ins = head(xs);
     const op = head(ins);
-    if (al_equal(ins, [22n, 4n, 11n])) {
+    if (((!al_truthy(seenPro)) && al_truthy(xaBeX64Tier2InP(xs)))) {
+      return null;
+    } else if (al_equal(ins, [22n, 4n, 11n])) {
       return xaBeX64RcsCanStripFrameP(tail(xs), seenPro);
     } else if (((!al_truthy(seenPro)) &&
       al_equal(ins, [18n, 5n]) &&
@@ -1658,7 +1748,8 @@ export function xaBeX64RcsCanStripFrameP(xs: unknown, seenPro: unknown): unknown
         (op === 195n) ||
         ((op >= 198n) && (op <= 206n)) ||
         (op === 208n) ||
-        (op === 209n))) {
+        (op === 209n) ||
+        ((op >= 212n) && (op <= 226n)))) {
         return xaBeX64RcsCanStripFrameP(tail(xs), seenPro);
       } else if (((op === 57n) ||
         (op === 58n) ||
@@ -1666,6 +1757,7 @@ export function xaBeX64RcsCanStripFrameP(xs: unknown, seenPro: unknown): unknown
         (op === 64n) ||
         (op === 65n) ||
         (op === 66n) ||
+        (op === 238n) ||
         (op === 67n) ||
         (op === 80n) ||
         (op === 84n) ||
@@ -4297,6 +4389,7 @@ function xaBeX64CrfAnySpbpP(args: unknown, op: unknown, p: unknown): unknown {
             case 64n:
             case 65n:
             case 66n:
+            case 238n:
             case 67n:
             case 137n:
             case 138n:
@@ -4480,6 +4573,7 @@ function xaBeX64CrfArgsCsMask(args: unknown, op: unknown, p: unknown, mask: unkn
         case 64n:
         case 65n:
         case 66n:
+        case 238n:
         case 67n:
         case 137n:
         case 138n:
@@ -5448,6 +5542,8 @@ export function xaBeX64CompactRawFrame(ir: unknown, airFn: unknown, fr: unknown,
   if (((ir1 === null) ||
     (!al_truthy(noguardP)) ||
     al_truthy(hasFpGetP) ||
+    (xaBeX64FrTier2OutBytes(fr) > 0n) ||
+    al_truthy(xaBeX64Tier2InP(airFn)) ||
     al_truthy(xaBeX64FrCountedP(fr)) ||
     al_truthy(xaBeX64FrFramelessP(fr)) ||
     (!al_truthy(noTcP)))) {
@@ -6000,6 +6096,7 @@ export function xaBeX64XsFrameWrite(ins: unknown): unknown {
     case 45n:
     case 188n:
     case 190n:
+    case 211n:
     {
       if (((nth(1n, ins) === 5n) || (nth(2n, ins) === 5n))) {
         return sym("all");

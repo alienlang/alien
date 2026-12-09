@@ -843,7 +843,7 @@ pub fn xa_be_x64_peep_flag_sink_p(op: Val) -> Val {
 /// Allow straight-line copies and address calculations between a zero and its flag overwrite.
 pub fn xa_be_x64_peep_flag_transp_p(op: Val) -> Val {
     match op {
-        0 | 1 | 2 | 3 | 4 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 34 | 35 | 36 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 187 | 45 | 188 | 51 | 191 | 56 | 70 | 71 | 79 | 80 | 81 | 92 | 93 | 94 | 95 | 96 | 97 | 98 | 114 | 115 | 120 | 135 | 136 | 141 | 142 | 143 | 144 | 145 | 148 | 150 | 151 | 152 | 168 | 180 | 181 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 => {
+        0 | 1 | 2 | 3 | 4 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 34 | 35 | 36 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 187 | 45 | 188 | 51 | 191 | 56 | 70 | 71 | 79 | 80 | 81 | 92 | 93 | 94 | 95 | 96 | 97 | 98 | 114 | 115 | 120 | 135 | 136 | 141 | 142 | 143 | 144 | 145 | 148 | 150 | 151 | 152 | 168 | 180 | 181 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 210 | 211 | 212 | 213 | 214 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
             true
         }
         _ => {
@@ -1153,12 +1153,15 @@ pub fn xa_be_x64_peep_rt_sv_p(lbl: Val) -> Val {
                                                     (
                                                         (lbl == "rt_b_bytes_skip_ws") ||
                                                         (
-                                                            (lbl == "rt_b_bytes_scan_atom") ||
+                                                            (lbl == "rt_b_bytes_find_html_special") ||
                                                             (
-                                                                (lbl == "rt_b_bytes_find_byte") ||
+                                                                (lbl == "rt_b_bytes_scan_atom") ||
                                                                 (
-                                                                    (lbl == "rt_b_map_get") ||
-                                                                    ((lbl == "rt_b_map_put") || ((lbl == "rt_b_reverse") || (lbl == "rt_b_substring")))
+                                                                    (lbl == "rt_b_bytes_find_byte") ||
+                                                                    (
+                                                                        (lbl == "rt_b_map_get") ||
+                                                                        ((lbl == "rt_b_map_put") || ((lbl == "rt_b_reverse") || (lbl == "rt_b_substring")))
+                                                                    )
                                                                 )
                                                             )
                                                         )
@@ -2058,10 +2061,10 @@ pub fn xa_be_x64_peep_run_ex_tail_b(ins: Val, op: Val, r1: Val, ref_m: Val, safe
             let lf1 = xa_be_x64_peep_flags_on_def(last_flags, 11);
             xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, cm1, am1, sm1, km1, lf1, back_m, edge_cm, cons(ins, acc))
         }
-        79 | 94 | 95 | 97 | 114 | 168 | 196 | 197 => {
+        79 | 94 | 95 | 97 | 114 | 168 | 196 | 197 | 210 => {
             xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, cons(ins, acc))
         }
-        41 | 43 | 45 | 188 => {
+        41 | 43 | 45 | 188 | 211 => {
             let km1 = (if const_m.is_none() { None } else { xa_be_x64_peep_al_del_const(-1, const_m, None) });
             if ((head(tail(ins)) == 5) || (nth(2, ins) == 5)) {
                 xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, None, km1, last_flags, back_m, edge_cm, cons(ins, acc))
@@ -3238,7 +3241,7 @@ fn xa_be_x64_ext_u16_pair_loop(xs: Val, lt_m: Val, acc: Val) -> Val {
 fn xa_be_x64_ext_def_mask(ins: Val) -> Val {
     let op = head(ins);
     match op {
-        0 | 3 | 5 | 6 | 7 | 8 | 10 | 13 | 17 | 18 | 20 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 50 | 51 | 71 | 75 | 136 | 142 | 144 | 186 | 188 | 190 | 191 => {
+        0 | 3 | 5 | 6 | 7 | 8 | 10 | 13 | 17 | 18 | 20 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 50 | 51 | 71 | 75 | 136 | 142 | 144 | 186 | 188 | 190 | 191 | 210 | 211 => {
             0
         }
         1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 19 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 207 | 139 | 141 | 143 | 148 | 163 | 183 | 187 | 189 => {
@@ -3250,7 +3253,7 @@ fn xa_be_x64_ext_def_mask(ins: Val) -> Val {
         52 => {
             4
         }
-        63 | 64 | 65 | 66 => {
+        63 | 64 | 65 | 66 | 238 => {
             5
         }
         _ => {
@@ -3804,6 +3807,7 @@ fn xa_be_x64_sp_mentions_reg_p(ins: Val, r: Val) -> Val {
         (op == 64) ||
         (op == 65) ||
         (op == 66) ||
+        (op == 238) ||
         (op == 67) ||
         (op == 70) ||
         (op == 137) ||

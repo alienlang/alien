@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 51 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 82 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2009,7 +2009,7 @@ func xavPolNegV2PolicyCases() []any {
 					[]any{60, 11},
 				},
 			),
-			"h.catch-ret unwind tail while r12/r13 borrowed",
+			"xfn_v2n22@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function",
 		},
 		[]any{
 			"v2-neg-user-call-tc-launder",
@@ -3178,6 +3178,7 @@ func xavFuzzGenSymNeg(i int64, s int64) struct{ Head bool; Tail []any } {
 		"rt_pal_mprotect",
 		"rt_gc_run",
 		"rt_sha256_blocks_shani",
+		"rt_sha1_blocks_shani",
 		"rt_crc32c_hw",
 		"rt_cstr_to_num",
 		"rt_acr_tcp_read_core",
@@ -4163,6 +4164,36 @@ func xavPolPosCloCases() []any {
 			),
 		},
 		[]any{"clo-pos-label-fallthrough-only", true, xavPolCloCross("xfn_clop5", nil, 7102)},
+		[]any{
+			"clo-pos-slot-prespill-reg-guard",
+			true,
+			xavPolCloFixtureArgs(
+				"xfn_clop6",
+				1,
+				[]any{[]any{4, 7, 7}, []any{4, 6, 7}},
+				[]any{
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 1},
+					[]any{12, 4, 8},
+					[]any{3, 5, -16, 7},
+					[]any{14, 11, 7, -4},
+					[]any{13, 11, 7},
+					[]any{5, "ne", "rt_type_err"},
+					[]any{2, 11, 7, 12},
+					[]any{10, 11, 1},
+					[]any{5, "ne", "rt_type_err"},
+					[]any{1, 7, 6},
+					[]any{2, 10, 5, -16},
+					[]any{2, 0, 10, 4},
+					[]any{59, 0},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
 	}
 }
 
@@ -4426,6 +4457,69 @@ func xavPolNegCloCases() []any {
 			),
 			"call-clobbered register passed in rcx to xfn_clon12f",
 		},
+		[]any{
+			"clo-neg-slot-prespill-reg-clobber",
+			nil,
+			xavPolCloFixtureArgs(
+				"xfn_clon16",
+				1,
+				[]any{[]any{4, 7, 7}, []any{4, 6, 7}},
+				[]any{
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 1},
+					[]any{12, 4, 8},
+					[]any{14, 11, 7, -4},
+					[]any{13, 11, 7},
+					[]any{5, "ne", "rt_type_err"},
+					[]any{3, 5, -16, 7},
+					[]any{1, 7, 6},
+					[]any{2, 11, 7, 12},
+					[]any{10, 11, 1},
+					[]any{5, "ne", "rt_type_err"},
+					[]any{2, 10, 5, -16},
+					[]any{2, 0, 10, 4},
+					[]any{59, 0},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"call-clobbered register passed in rcx to xfn_clon16f",
+		},
+		[]any{
+			"clo-neg-slot-prespill-slot-overwrite",
+			nil,
+			xavPolCloFixtureArgs(
+				"xfn_clon17",
+				1,
+				[]any{[]any{4, 7, 7}, []any{4, 6, 7}},
+				[]any{
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 1},
+					[]any{12, 4, 8},
+					[]any{3, 5, -16, 7},
+					[]any{14, 11, 6, -4},
+					[]any{13, 11, 6},
+					[]any{5, "ne", "rt_type_err"},
+					[]any{2, 11, 7, 12},
+					[]any{10, 11, 1},
+					[]any{5, "ne", "rt_type_err"},
+					[]any{3, 5, -16, 6},
+					[]any{1, 7, 6},
+					[]any{2, 10, 5, -16},
+					[]any{2, 0, 10, 4},
+					[]any{59, 0},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"call-clobbered register passed in rcx to xfn_clon17f",
+		},
 	}
 }
 
@@ -4574,6 +4668,141 @@ func xavPolPosS1Cases() []any {
 							[]any{1, 12, 7},
 							[]any{1, 0, 12},
 							[]any{19, 12},
+							[]any{21},
+						},
+					},
+				},
+			),
+		},
+		[]any{
+			"s1-pos-guarded-framed-nhr-calls-guarded-framed-nhr",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_s1p4b",
+						0,
+						112,
+						nil,
+						[]any{
+							[]any{0, "xfn_s1p4b"},
+							[]any{70, 11, 504},
+							[]any{22, 4, 11},
+							[]any{5, "be", "rt_sb_stack_err"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 1515870752},
+							[]any{12, 4, 24},
+							[]any{3, 5, -16, 12},
+							[]any{4, 12, 40},
+							[]any{9, "xfn_s1p4b_sub"},
+							[]any{23, 0, 12},
+							[]any{2, 12, 5, -16},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_s1p4b_sub",
+						0,
+						112,
+						nil,
+						[]any{
+							[]any{0, "xfn_s1p4b_sub"},
+							[]any{70, 11, 504},
+							[]any{22, 4, 11},
+							[]any{5, "be", "rt_sb_stack_err"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 1515870755},
+							[]any{12, 4, 24},
+							[]any{3, 5, -16, 12},
+							[]any{3, 5, -24, 13},
+							[]any{4, 12, 1},
+							[]any{4, 13, 2},
+							[]any{1, 0, 12},
+							[]any{23, 0, 13},
+							[]any{2, 12, 5, -16},
+							[]any{2, 13, 5, -24},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+				},
+			),
+		},
+		[]any{
+			"s1-pos-guarded-framed-nhr-setcc-zext",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_s1p4c",
+						0,
+						112,
+						nil,
+						[]any{
+							[]any{0, "xfn_s1p4c"},
+							[]any{70, 11, 504},
+							[]any{22, 4, 11},
+							[]any{5, "be", "rt_sb_stack_err"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 1515870755},
+							[]any{12, 4, 24},
+							[]any{3, 5, -16, 12},
+							[]any{3, 5, -24, 13},
+							[]any{28, 7, 7},
+							[]any{140, "e", 13},
+							[]any{141, 13},
+							[]any{1, 0, 13},
+							[]any{2, 12, 5, -16},
+							[]any{2, 13, 5, -24},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+				},
+			),
+		},
+		[]any{
+			"s1-pos-guarded-framed-nhr-join-both-write",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_s1p4d",
+						0,
+						112,
+						nil,
+						[]any{
+							[]any{0, "xfn_s1p4d"},
+							[]any{70, 11, 504},
+							[]any{22, 4, 11},
+							[]any{5, "be", "rt_sb_stack_err"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 1515870755},
+							[]any{12, 4, 24},
+							[]any{3, 5, -16, 12},
+							[]any{3, 5, -24, 13},
+							[]any{28, 7, 7},
+							[]any{5, "e", 91},
+							[]any{140, "ne", 13},
+							[]any{141, 13},
+							[]any{7, 92},
+							[]any{0, 91},
+							[]any{4, 13, 2},
+							[]any{7, 92},
+							[]any{0, 92},
+							[]any{1, 0, 13},
+							[]any{2, 12, 5, -16},
+							[]any{2, 13, 5, -24},
+							[]any{1, 4, 5},
+							[]any{19, 5},
 							[]any{21},
 						},
 					},
@@ -4839,7 +5068,7 @@ func xavPolNegS1FrameCases() []any {
 					[]any{21},
 				},
 			),
-			"R4 violation: heap-register-clobbering call rt_alloc while r12/r13 borrowed",
+			"xfn_s1n10b@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function",
 		},
 		[]any{
 			"s1-neg-compact-r12-nursery-bump-before-save",
@@ -4954,330 +5183,6 @@ func xavPolNegS1FrameCases() []any {
 				},
 			),
 			"R4 violation: GC-capable call xfn_s1n15_alloc without counted frame header",
-		},
-	}
-}
-
-// Negative security regressions attacking NHR r12/r13 dominance, fake mid-stream headers, trap/unwind calls while
-// r12/r13 borrowed, offset-0 saves, indirect rsp-aliased slot overwrites, and symbol shadowing.
-// local
-func xavPolNegS1NhrCases() []any {
-	return []any{
-		[]any{
-			"s1-neg-nhr-unordered-write-after-pop",
-			true,
-			xavPolDump(
-				"xfn_s1n23",
-				0,
-				[]any{[]any{0, "xfn_s1n23"}, []any{18, 12}, []any{19, 12}, []any{4, 12, 42}, []any{21}},
-			),
-			"unauthorized write to nursery pointer r12",
-		},
-		[]any{
-			"s1-neg-nhr-dead-block-live-read-r12",
-			true,
-			xavPolDump(
-				"xfn_s1n24",
-				0,
-				[]any{
-					[]any{0, "xfn_s1n24"},
-					[]any{1, 0, 12},
-					[]any{21},
-					[]any{0, 90},
-					[]any{18, 12},
-					[]any{19, 12},
-					[]any{21},
-				},
-			),
-			"R4 violation: read of unsaved/uninitialized heap reg r12",
-		},
-		[]any{
-			"s1-neg-nhr-pre-init-read-r12",
-			true,
-			xavPolDump(
-				"xfn_s1n25",
-				0,
-				[]any{[]any{0, "xfn_s1n25"}, []any{18, 12}, []any{1, 0, 12}, []any{19, 12}, []any{21}},
-			),
-			"R4 violation: read of unsaved/uninitialized heap reg r12",
-		},
-		[]any{
-			"s1-neg-nhr-branch-skipped-restore",
-			true,
-			xavPolDump(
-				"xfn_s1n26",
-				0,
-				[]any{
-					[]any{0, "xfn_s1n26"},
-					[]any{18, 12},
-					[]any{4, 12, 1},
-					[]any{28, 7, 7},
-					[]any{5, "e", 80},
-					[]any{19, 12},
-					[]any{21},
-					[]any{0, 80},
-					[]any{21},
-				},
-			),
-			"R3 violation: ret with non-zero rsp=-8",
-		},
-		[]any{
-			"s1-neg-nhr-push-rax-pop-r12",
-			true,
-			xavPolDump(
-				"xfn_s1n27",
-				0,
-				[]any{
-					[]any{0, "xfn_s1n27"},
-					[]any{18, 0},
-					[]any{19, 12},
-					[]any{18, 12},
-					[]any{19, 12},
-					[]any{21},
-				},
-			),
-			"unauthorized write to nursery pointer r12",
-		},
-		[]any{
-			"s1-neg-nhr-midstream-fake-header",
-			true,
-			xavPolDump(
-				"xfn_s1n28",
-				0,
-				[]any{
-					[]any{0, "xfn_s1n28"},
-					[]any{18, 5},
-					[]any{1, 5, 4},
-					[]any{20, 0},
-					[]any{12, 4, 16},
-					[]any{20, 1515870755},
-					[]any{3, 5, -16, 12},
-					[]any{4, 12, 1},
-					[]any{2, 12, 5, -16},
-					[]any{1, 4, 5},
-					[]any{19, 5},
-					[]any{21},
-				},
-			),
-			"unauthorized write to nursery pointer r12",
-		},
-		[]any{
-			"s1-neg-soffs-framed-offset0-save",
-			true,
-			xavPolDump(
-				"xfn_s1n29",
-				0,
-				[]any{
-					[]any{0, "xfn_s1n29"},
-					[]any{18, 5},
-					[]any{1, 5, 4},
-					[]any{20, 0},
-					[]any{3, 5, 0, 3},
-					[]any{1, 4, 5},
-					[]any{19, 5},
-					[]any{21},
-				},
-			),
-			"R3/R4 write overlaps protected frame header/retaddr",
-		},
-		[]any{
-			"s1-neg-soffs-unframed-offset0-save",
-			true,
-			xavPolDump("xfn_s1n30", 0, []any{[]any{0, "xfn_s1n30"}, []any{3, 4, 0, 3}, []any{21}}),
-			"unframed write overlaps saved rbp/caller frame",
-		},
-		[]any{
-			"s1-neg-compact-r12-calls-unwind-sibling",
-			true,
-			xavPolFnsDump(
-				[]any{
-					[]any{
-						"xfn_s1n31",
-						0,
-						80,
-						true,
-						[]any{
-							[]any{0, "xfn_s1n31"},
-							[]any{18, 12},
-							[]any{4, 12, 9},
-							[]any{9, "xfn_s1n31_uw"},
-							[]any{19, 12},
-							[]any{21},
-						},
-					},
-					[]any{
-						"xfn_s1n31_uw",
-						0,
-						80,
-						true,
-						[]any{[]any{0, "xfn_s1n31_uw"}, []any{4, 7, 7}, []any{7, "rt_unwind_return"}},
-					},
-				},
-			),
-			"R4 violation: unframed push of heap register r12 outside no-heap-regs function",
-		},
-		[]any{
-			"s1-neg-framed-nhr-calls-b-error-sibling",
-			true,
-			xavPolFnsDump(
-				[]any{
-					[]any{
-						"xfn_s1n32",
-						0,
-						80,
-						true,
-						[]any{
-							[]any{0, "xfn_s1n32"},
-							[]any{18, 5},
-							[]any{1, 5, 4},
-							[]any{20, 1515870755},
-							[]any{12, 4, 24},
-							[]any{3, 5, -16, 12},
-							[]any{3, 5, -24, 13},
-							[]any{4, 12, 9},
-							[]any{9, "xfn_s1n32_err"},
-							[]any{2, 12, 5, -16},
-							[]any{2, 13, 5, -24},
-							[]any{1, 4, 5},
-							[]any{19, 5},
-							[]any{21},
-						},
-					},
-					[]any{
-						"xfn_s1n32_err",
-						0,
-						80,
-						true,
-						[]any{[]any{0, "xfn_s1n32_err"}, []any{4, 7, 0}, []any{4, 6, 0}, []any{7, "rt_b_error"}},
-					},
-				},
-			),
-			"R4 violation: heap-register-clobbering call xfn_s1n32_err while r12/r13 borrowed",
-		},
-		[]any{
-			"s1-neg-compact-r12-tierA-calls-prim-oob",
-			nil,
-			xavPolFnsDump(
-				[]any{
-					[]any{
-						"xfn_s1n33",
-						0,
-						80,
-						true,
-						[]any{
-							[]any{0, "xfn_s1n33"},
-							[]any{18, 12},
-							[]any{4, 12, 9},
-							[]any{9, "xfn_s1n33_oob"},
-							[]any{19, 12},
-							[]any{21},
-						},
-					},
-					[]any{
-						"xfn_s1n33_oob",
-						0,
-						80,
-						true,
-						[]any{
-							[]any{0, "xfn_s1n33_oob"},
-							[]any{12, 4, 8},
-							[]any{9, "rt_prim_oob"},
-							[]any{11, 4, 8},
-							[]any{21},
-						},
-					},
-				},
-			),
-			"R4 violation: trap-reaching call xfn_s1n33_oob while r12/r13 compact-saved",
-		},
-		[]any{
-			"s1-neg-compact-r12-direct-unwind-return",
-			true,
-			xavPolDump(
-				"xfn_s1n34",
-				0,
-				[]any{
-					[]any{0, "xfn_s1n34"},
-					[]any{18, 12},
-					[]any{4, 12, 9},
-					[]any{4, 7, 7},
-					[]any{9, "rt_unwind_return"},
-					[]any{19, 12},
-					[]any{21},
-				},
-			),
-			"R4 violation: unframed push of heap register r12 outside no-heap-regs function",
-		},
-		[]any{
-			"s1-neg-compact-merge-r12-vs-rax",
-			true,
-			xavPolDump(
-				"xfn_s1n35",
-				0,
-				[]any{
-					[]any{0, "xfn_s1n35"},
-					[]any{28, 7, 7},
-					[]any{5, "e", 80},
-					[]any{18, 12},
-					[]any{7, 81},
-					[]any{0, 80},
-					[]any{18, 0},
-					[]any{0, 81},
-					[]any{19, 0},
-					[]any{21},
-					[]any{0, 90},
-					[]any{19, 12},
-					[]any{21},
-				},
-			),
-			"MIR saved-root slot offsets mismatch at merge",
-		},
-		[]any{
-			"s1-neg-compact-lea-rsp-overwrite-r12",
-			true,
-			xavPolDump(
-				"xfn_s1n36",
-				0,
-				[]any{
-					[]any{0, "xfn_s1n36"},
-					[]any{18, 12},
-					[]any{14, 0, 4, 0},
-					[]any{3, 0, 0, 1},
-					[]any{19, 12},
-					[]any{21},
-				},
-			),
-			"R3/R4 write overwrites saved callee-saved register slot",
-		},
-		[]any{
-			"s1-neg-nhr-shadow-rt-symbol",
-			true,
-			xavPolDump("rt_alloc", 0, []any{[]any{0, "rt_alloc"}, []any{4, 0, 1}, []any{21}}),
-			"forbidden rt_* label definition in user/std IR: rt_alloc",
-		},
-		[]any{
-			"s1-neg-nhr-jtbl-skipped-restore",
-			true,
-			xavPolJtblDump(
-				"xfn_s1n38",
-				0,
-				[]any{
-					[]any{0, "xfn_s1n38"},
-					[]any{18, 12},
-					[]any{4, 12, 1},
-					[]any{31, 7, 1},
-					[]any{15, 11, "xjtbl_s1n38"},
-					[]any{44, 11, 11, 7},
-					[]any{60, 11},
-					[]any{0, "xjta_s1n38"},
-					[]any{19, 12},
-					[]any{21},
-					[]any{0, "xjtd_s1n38"},
-					[]any{21},
-				},
-				[]any{[]any{"xjtbl_s1n38", "xjta_s1n38", "xjtd_s1n38"}},
-			),
-			"R3 violation: ret with non-zero rsp=-8",
 		},
 	}
 }
@@ -5711,7 +5616,7 @@ func xavPolNegS1R2Cases() []any {
 					},
 				},
 			),
-			"R4 violation: heap-register-clobbering call xfn_s1n42c_mid while r12/r13 borrowed",
+			"xfn_s1n42c_top@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function",
 		},
 		[]any{
 			"s1-neg-r2-compact-push-pop-push-r12",
@@ -5861,6 +5766,3541 @@ func xavPolNegS1R2Cases() []any {
 	}
 }
 
+// Positive ISR callee-save exemption regressions: saving/reloading caller-saved GPRs (never rax, zero gs: ops) in
+// entry block / epilogue tail does not mark those registers live-on-entry for callers.
+// local
+func xavPolPosIsrCases() []any {
+	return []any{
+		[]any{
+			"isr-pos-save-reload-caller-saved",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_isrp1a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_isrp1a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{4, 7, 7},
+							[]any{4, 6, 7},
+							[]any{9, "rt_b_cons"},
+							[]any{4, 7, 8},
+							[]any{9, "xfn_isrp1b"},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_isrp1b",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_isrp1b"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 24},
+							[]any{3, 5, -16, 1},
+							[]any{3, 5, -24, 2},
+							[]any{3, 5, -32, 10},
+							[]any{1, 0, 7},
+							[]any{2, 1, 5, -16},
+							[]any{2, 2, 5, -24},
+							[]any{2, 10, 5, -32},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+				},
+			),
+		},
+	}
+}
+
+// Build one x86-64 negative case where caller passes `rsp` in exempt GPR `(reg . rname)` and callee tries to launder
+// the saved slot via `pop rcx` before epilogue reload.
+// local
+func xavPolNegIsrPopFpCases(regs []any) []any {
+	if (regs == nil) {
+		return nil
+	} else {
+		r := alHead(alHead(regs))
+		rn := alTail(alHead(regs))
+		fa := alCat("xfn_isrfpa_", rn)
+		fb := alCat("xfn_isrfpb_", rn)
+		popR := func() any { if (r == 1) { return 2 }; return 1 }()
+		return alCons([]any{
+			alCat("isr-neg-pop-fp-", rn),
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						fa,
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, fa},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 8},
+							[]any{1, r, 4},
+							[]any{9, fb},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						fb,
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, fb},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 16},
+							[]any{3, 5, -16, r},
+							[]any{19, popR},
+							[]any{4, 6, 4919},
+							[]any{3, popR, 16, 6},
+							[]any{4, 0, 7},
+							[]any{2, r, 5, -16},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+				},
+			),
+			func() any { if (r == 10) { return alCat("function ", fb, " reads r10 as its closure environment") }; return alCat("frame pointer passed in ", rn, " to ", fb) }(),
+		}, xavPolNegIsrPopFpCases(alTail(regs)))
+	}
+}
+
+// Negative ISR callee-save exemption regressions: rax, multi-value (gs:[216]), and pop laundering of r10 and frame
+// pointers across all 8 exempt GPRs must never bypass liveness checks.
+// local
+func xavPolNegIsrCases() []any {
+	return append(
+		[]any{
+			[]any{
+				"isr-neg-save-reload-rax",
+				true,
+				xavPolFnsDump(
+					[]any{
+						[]any{
+							"xfn_isrn1a",
+							0,
+							80,
+							true,
+							[]any{
+								[]any{0, "xfn_isrn1a"},
+								[]any{18, 5},
+								[]any{1, 5, 4},
+								[]any{20, 0},
+								[]any{12, 4, 8},
+								[]any{1, 0, 4},
+								[]any{9, "xfn_isrn1b"},
+								[]any{1, 7, 0},
+								[]any{1, 6, 0},
+								[]any{9, "rt_b_cons"},
+								[]any{1, 4, 5},
+								[]any{19, 5},
+								[]any{21},
+							},
+						},
+						[]any{
+							"xfn_isrn1b",
+							0,
+							80,
+							true,
+							[]any{
+								[]any{0, "xfn_isrn1b"},
+								[]any{18, 5},
+								[]any{1, 5, 4},
+								[]any{20, 0},
+								[]any{12, 4, 8},
+								[]any{3, 5, -16, 0},
+								[]any{2, 0, 5, -16},
+								[]any{1, 4, 5},
+								[]any{19, 5},
+								[]any{21},
+							},
+						},
+					},
+				),
+				"frame pointer passed in rax to xfn_isrn1b",
+			},
+			[]any{
+				"isr-neg-save-reload-mv-rdx",
+				true,
+				xavPolFnsDump(
+					[]any{
+						[]any{
+							"xfn_isrn2a",
+							0,
+							80,
+							true,
+							[]any{
+								[]any{0, "xfn_isrn2a"},
+								[]any{18, 5},
+								[]any{1, 5, 4},
+								[]any{20, 0},
+								[]any{12, 4, 8},
+								[]any{1, 2, 4},
+								[]any{9, "xfn_isrn2b"},
+								[]any{1, 7, 0},
+								[]any{1, 6, 2},
+								[]any{9, "rt_b_cons"},
+								[]any{1, 4, 5},
+								[]any{19, 5},
+								[]any{21},
+							},
+						},
+						[]any{
+							"xfn_isrn2b",
+							0,
+							80,
+							true,
+							[]any{
+								[]any{0, "xfn_isrn2b"},
+								[]any{18, 5},
+								[]any{1, 5, 4},
+								[]any{20, 0},
+								[]any{12, 4, 8},
+								[]any{3, 5, -16, 2},
+								[]any{4, 2, 8},
+								[]any{4, 0, 8},
+								[]any{4, 11, 2},
+								[]any{71, 216, 11},
+								[]any{14, 11, 5, 16},
+								[]any{71, 224, 11},
+								[]any{2, 2, 5, -16},
+								[]any{1, 4, 5},
+								[]any{19, 5},
+								[]any{21},
+							},
+						},
+					},
+				),
+				"frame pointer passed in rdx to xfn_isrn2b",
+			},
+			[]any{
+				"isr-neg-pop-r10-clo",
+				true,
+				xavPolFnsDump(
+					[]any{
+						[]any{
+							"xfn_isrn3a",
+							0,
+							80,
+							true,
+							[]any{
+								[]any{0, "xfn_isrn3a"},
+								[]any{18, 5},
+								[]any{1, 5, 4},
+								[]any{20, 0},
+								[]any{4, 10, 4096},
+								[]any{9, "xfn_isrn3b"},
+								[]any{4, 0, 7},
+								[]any{1, 4, 5},
+								[]any{19, 5},
+								[]any{21},
+							},
+						},
+						[]any{
+							"xfn_isrn3b",
+							0,
+							80,
+							true,
+							[]any{
+								[]any{0, "xfn_isrn3b"},
+								[]any{18, 5},
+								[]any{1, 5, 4},
+								[]any{20, 0},
+								[]any{12, 4, 16},
+								[]any{3, 5, -16, 10},
+								[]any{19, 1},
+								[]any{2, 2, 1, 36},
+								[]any{4, 0, 7},
+								[]any{2, 10, 5, -16},
+								[]any{1, 4, 5},
+								[]any{19, 5},
+								[]any{21},
+							},
+						},
+					},
+				),
+				"reads r10",
+			},
+		},
+		xavPolNegIsrPopFpCases(
+			[]any{
+				alCons(1, "rcx"),
+				alCons(2, "rdx"),
+				alCons(6, "rsi"),
+				alCons(7, "rdi"),
+				alCons(8, "r8"),
+				alCons(9, "r9"),
+				alCons(10, "r10"),
+				alCons(11, "r11"),
+			},
+		),
+	)
+}
+
+// Positive regressions for the three sound IR-verifier refinements: (a) `and r, imm; je` zero-equality refinement,
+// (b) aligned 8-byte `movsd` store overwriting a `'clob` spill slot, and (c) signed `cmp r, imm; jcc` proving `r != 7`
+// clearing nil-only `nfx` (when `cd.ptr60` is clear).
+// local
+func xavPolPosFp3Cases() []any {
+	return []any{
+		[]any{
+			"fp3-pos-and-ri-je-zero",
+			true,
+			xavPolDump(
+				"xfn_fp3p1",
+				2,
+				[]any{
+					[]any{0, "xfn_fp3p1"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 2},
+					[]any{18, 3},
+					[]any{20, 7},
+					[]any{12, 4, 64},
+					[]any{1, 6, 7},
+					[]any{31, 6, 7},
+					[]any{5, "e", 9},
+					[]any{4, 0, 7},
+					[]any{2, 3, 5, -16},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, 9},
+					[]any{3, 5, -24, 6},
+					[]any{9, "rt_b_cons"},
+					[]any{2, 3, 5, -16},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+		[]any{
+			"fp3-pos-movsd-overwrite-clob",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_fp3p2a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_fp3p2a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 32},
+							[]any{9, "xfn_fp3p2b"},
+							[]any{3, 5, -16, 6},
+							[]any{96, 5, -16, 0},
+							[]any{95, 1, 5, -16},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_fp3p2b",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_fp3p2b"}, []any{70, 6, 0}, []any{4, 0, 7}, []any{21}},
+					},
+				},
+			),
+		},
+		[]any{
+			"fp3-pos-nonnil-cmp-lea-extra-arg",
+			true,
+			xavPolDump(
+				"xfn_fp3p3",
+				0,
+				[]any{
+					[]any{0, "xfn_fp3p3"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 16},
+					[]any{4, 1, 16},
+					[]any{10, 7, 0},
+					[]any{5, "e", 8},
+					[]any{4, 1, 7},
+					[]any{0, 8},
+					[]any{10, 1, 8},
+					[]any{5, "l", 9},
+					[]any{14, 0, 1, -8},
+					[]any{71, 512, 0},
+					[]any{150, 200, 1},
+					[]any{0, 9},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+		[]any{
+			"fp3-pos-nonnil-je7-fall",
+			true,
+			xavPolDump(
+				"xfn_fp3p4",
+				0,
+				[]any{
+					[]any{0, "xfn_fp3p4"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 16},
+					[]any{4, 1, 16},
+					[]any{10, 7, 0},
+					[]any{5, "e", 8},
+					[]any{4, 1, 7},
+					[]any{0, 8},
+					[]any{10, 1, 7},
+					[]any{5, "e", 10},
+					[]any{14, 0, 1, -8},
+					[]any{71, 512, 0},
+					[]any{150, 200, 1},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, 10},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+		[]any{
+			"fp3-pos-nonnil-jg6-fall",
+			true,
+			xavPolDump(
+				"xfn_fp3p5",
+				0,
+				[]any{
+					[]any{0, "xfn_fp3p5"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 16},
+					[]any{4, 1, 16},
+					[]any{10, 7, 0},
+					[]any{5, "e", 8},
+					[]any{4, 1, 7},
+					[]any{0, 8},
+					[]any{10, 1, 6},
+					[]any{5, "g", 10},
+					[]any{14, 0, 1, -8},
+					[]any{71, 512, 0},
+					[]any{150, 200, 1},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, 10},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+		[]any{
+			"fp3-pos-nonnil-je7-trap-target",
+			true,
+			xavPolDump(
+				"xfn_fp3p6",
+				0,
+				[]any{
+					[]any{0, "xfn_fp3p6"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 16},
+					[]any{4, 1, 16},
+					[]any{10, 7, 0},
+					[]any{5, "e", 8},
+					[]any{4, 1, 7},
+					[]any{0, 8},
+					[]any{10, 1, 7},
+					[]any{5, "e", "rt_fx_ovf"},
+					[]any{14, 0, 1, -8},
+					[]any{71, 512, 0},
+					[]any{150, 200, 1},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+		[]any{
+			"fp3-pos-and-ri-jne-fall",
+			true,
+			xavPolDump(
+				"xfn_fp3p7",
+				2,
+				[]any{
+					[]any{0, "xfn_fp3p7"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 2},
+					[]any{18, 3},
+					[]any{20, 7},
+					[]any{12, 4, 64},
+					[]any{1, 6, 7},
+					[]any{31, 6, 7},
+					[]any{5, "ne", 9},
+					[]any{3, 5, -24, 6},
+					[]any{9, "rt_b_cons"},
+					[]any{4, 0, 7},
+					[]any{2, 3, 5, -16},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, 9},
+					[]any{4, 0, 7},
+					[]any{2, 3, 5, -16},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+	}
+}
+
+// Crafted adversarial negatives ensuring none of the three IR-verifier refinements (a/b/c) can be bypassed.
+// local
+func xavPolNegFp3Cases() []any {
+	return []any{
+		[]any{
+			"fp3-neg-and-ri-wrong-polarity",
+			true,
+			xavPolDump(
+				"xfn_fp3n1",
+				2,
+				[]any{
+					[]any{0, "xfn_fp3n1"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 2},
+					[]any{18, 3},
+					[]any{20, 7},
+					[]any{12, 4, 64},
+					[]any{1, 6, 7},
+					[]any{31, 6, 7},
+					[]any{5, "e", 9},
+					[]any{3, 5, -24, 6},
+					[]any{9, "rt_b_cons"},
+					[]any{0, 9},
+					[]any{4, 0, 7},
+					[]any{2, 3, 5, -16},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"R1 violation",
+		},
+		[]any{
+			"fp3-neg-and-ri-copy-not-refined",
+			true,
+			xavPolDump(
+				"xfn_fp3n2",
+				2,
+				[]any{
+					[]any{0, "xfn_fp3n2"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 2},
+					[]any{18, 3},
+					[]any{20, 7},
+					[]any{12, 4, 64},
+					[]any{4, 2, 8},
+					[]any{31, 2, 1},
+					[]any{1, 6, 2},
+					[]any{31, 6, 7},
+					[]any{5, "e", 9},
+					[]any{4, 0, 7},
+					[]any{2, 3, 5, -16},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, 9},
+					[]any{3, 5, -24, 2},
+					[]any{9, "rt_b_cons"},
+					[]any{2, 3, 5, -16},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"R1 violation",
+		},
+		[]any{
+			"fp3-neg-and-ri-retaddr-adr",
+			true,
+			xavPolDump(
+				"xfn_fp3n3",
+				2,
+				[]any{
+					[]any{0, "xfn_fp3n3"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 2},
+					[]any{18, 3},
+					[]any{20, 7},
+					[]any{12, 4, 64},
+					[]any{2, 0, 5, 8},
+					[]any{31, 0, -8},
+					[]any{5, "e", 9},
+					[]any{4, 0, 7},
+					[]any{2, 3, 5, -16},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, 9},
+					[]any{3, 5, -24, 0},
+					[]any{9, "rt_b_cons"},
+					[]any{2, 3, 5, -16},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"R1 violation",
+		},
+		[]any{
+			"fp3-neg-clob-movsd-load",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_fp3n4a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_fp3n4a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 32},
+							[]any{9, "xfn_fp3n4b"},
+							[]any{3, 5, -16, 6},
+							[]any{95, 0, 5, -16},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_fp3n4b",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_fp3n4b"}, []any{70, 6, 0}, []any{4, 0, 7}, []any{21}},
+					},
+				},
+			),
+			"partial, vector or atomic access to a call-clobbered spill slot",
+		},
+		[]any{
+			"fp3-neg-clob-movsd-unaligned",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_fp3n5a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_fp3n5a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 32},
+							[]any{9, "xfn_fp3n5b"},
+							[]any{3, 5, -24, 6},
+							[]any{96, 5, -20, 0},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_fp3n5b",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_fp3n5b"}, []any{70, 6, 0}, []any{4, 0, 7}, []any{21}},
+					},
+				},
+			),
+			"partial, vector or atomic access to a call-clobbered spill slot",
+		},
+		[]any{
+			"fp3-neg-clob-movsd-reload-gpr-root",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_fp3n6a",
+						2,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_fp3n6a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 2},
+							[]any{18, 3},
+							[]any{20, 7},
+							[]any{12, 4, 64},
+							[]any{9, "xfn_fp3n6b"},
+							[]any{3, 5, -40, 6},
+							[]any{96, 5, -40, 0},
+							[]any{2, 0, 5, -40},
+							[]any{3, 5, -24, 0},
+							[]any{9, "rt_b_cons"},
+							[]any{2, 3, 5, -16},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_fp3n6b",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_fp3n6b"}, []any{70, 6, 0}, []any{4, 0, 7}, []any{21}},
+					},
+				},
+			),
+			"R1 violation",
+		},
+		[]any{
+			"fp3-neg-clob-movsd-k57-adr",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_fp3n7a",
+						2,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_fp3n7a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 2},
+							[]any{18, 3},
+							[]any{20, 7},
+							[]any{12, 4, 64},
+							[]any{9, "xfn_fp3n7b"},
+							[]any{3, 5, -40, 6},
+							[]any{2, 1, 5, 8},
+							[]any{79, 0, 1},
+							[]any{96, 5, -40, 0},
+							[]any{2, 0, 5, -40},
+							[]any{35, 0, 3},
+							[]any{34, 0, 3},
+							[]any{3, 5, -24, 0},
+							[]any{9, "rt_b_cons"},
+							[]any{2, 3, 5, -16},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_fp3n7b",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_fp3n7b"}, []any{70, 6, 0}, []any{4, 0, 7}, []any{21}},
+					},
+				},
+			),
+			"R1 violation",
+		},
+		[]any{
+			"fp3-neg-nonnil-heap-ptr-cmp8",
+			true,
+			xavPolDump(
+				"xfn_fp3n8",
+				0,
+				[]any{
+					[]any{0, "xfn_fp3n8"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 16},
+					[]any{9, "rt_b_cons"},
+					[]any{10, 0, 8},
+					[]any{5, "l", 9},
+					[]any{14, 1, 0, -8},
+					[]any{71, 512, 1},
+					[]any{150, 200, 1},
+					[]any{0, 9},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"raw word stored into the GC-scanned extra-args gs:[512..8704)",
+		},
+		[]any{
+			"fp3-neg-nonnil-sym-ptr-cmp8",
+			true,
+			xavPolDump(
+				"xfn_fp3n9",
+				0,
+				[]any{
+					[]any{0, "xfn_fp3n9"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 16},
+					[]any{16, 0, "xsym_1"},
+					[]any{10, 0, 8},
+					[]any{5, "l", 9},
+					[]any{14, 1, 0, -8},
+					[]any{71, 512, 1},
+					[]any{150, 200, 1},
+					[]any{0, 9},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"raw word stored into the GC-scanned extra-args gs:[512..8704)",
+		},
+		[]any{
+			"fp3-neg-nonnil-wrong-bound-cmp7",
+			true,
+			xavPolDump(
+				"xfn_fp3n10",
+				0,
+				[]any{
+					[]any{0, "xfn_fp3n10"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 16},
+					[]any{4, 0, 7},
+					[]any{10, 0, 7},
+					[]any{5, "l", 9},
+					[]any{14, 1, 0, -8},
+					[]any{71, 512, 1},
+					[]any{150, 200, 1},
+					[]any{0, 9},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"raw word stored into the GC-scanned extra-args gs:[512..8704)",
+		},
+		[]any{
+			"fp3-neg-nonnil-wrong-polarity-jge",
+			true,
+			xavPolDump(
+				"xfn_fp3n11",
+				0,
+				[]any{
+					[]any{0, "xfn_fp3n11"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 16},
+					[]any{4, 0, 7},
+					[]any{10, 0, 8},
+					[]any{5, "ge", 9},
+					[]any{14, 1, 0, -8},
+					[]any{71, 512, 1},
+					[]any{150, 200, 1},
+					[]any{0, 9},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"raw word stored into the GC-scanned extra-args gs:[512..8704)",
+		},
+		[]any{
+			"fp3-neg-nonnil-je7-target",
+			true,
+			xavPolDump(
+				"xfn_fp3n12",
+				0,
+				[]any{
+					[]any{0, "xfn_fp3n12"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 16},
+					[]any{4, 1, 16},
+					[]any{10, 7, 0},
+					[]any{5, "e", 8},
+					[]any{4, 1, 7},
+					[]any{0, 8},
+					[]any{10, 1, 7},
+					[]any{5, "e", 10},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, 10},
+					[]any{14, 0, 1, -8},
+					[]any{71, 512, 0},
+					[]any{150, 200, 1},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"raw word stored into the GC-scanned extra-args gs:[512..8704)",
+		},
+		[]any{
+			"fp3-neg-nonnil-jle7-target",
+			true,
+			xavPolDump(
+				"xfn_fp3n13",
+				0,
+				[]any{
+					[]any{0, "xfn_fp3n13"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 16},
+					[]any{4, 1, 16},
+					[]any{10, 7, 0},
+					[]any{5, "e", 8},
+					[]any{4, 1, 7},
+					[]any{0, 8},
+					[]any{10, 1, 7},
+					[]any{5, "le", 10},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, 10},
+					[]any{14, 0, 1, -8},
+					[]any{71, 512, 0},
+					[]any{150, 200, 1},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"raw word stored into the GC-scanned extra-args gs:[512..8704)",
+		},
+		[]any{
+			"fp3-neg-nonnil-jg7-fall",
+			true,
+			xavPolDump(
+				"xfn_fp3n14",
+				0,
+				[]any{
+					[]any{0, "xfn_fp3n14"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 16},
+					[]any{4, 1, 16},
+					[]any{10, 7, 0},
+					[]any{5, "e", 8},
+					[]any{4, 1, 7},
+					[]any{0, 8},
+					[]any{10, 1, 7},
+					[]any{5, "g", 10},
+					[]any{14, 0, 1, -8},
+					[]any{71, 512, 0},
+					[]any{150, 200, 1},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, 10},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"raw word stored into the GC-scanned extra-args gs:[512..8704)",
+		},
+		[]any{
+			"fp3-neg-nonnil-jge7-target",
+			true,
+			xavPolDump(
+				"xfn_fp3n15",
+				0,
+				[]any{
+					[]any{0, "xfn_fp3n15"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 16},
+					[]any{4, 1, 16},
+					[]any{10, 7, 0},
+					[]any{5, "e", 8},
+					[]any{4, 1, 7},
+					[]any{0, 8},
+					[]any{10, 1, 7},
+					[]any{5, "ge", 10},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, 10},
+					[]any{14, 0, 1, -8},
+					[]any{71, 512, 0},
+					[]any{150, 200, 1},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"raw word stored into the GC-scanned extra-args gs:[512..8704)",
+		},
+		[]any{
+			"fp3-neg-and-ri-jne-target",
+			true,
+			xavPolDump(
+				"xfn_fp3n16",
+				2,
+				[]any{
+					[]any{0, "xfn_fp3n16"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 2},
+					[]any{18, 3},
+					[]any{20, 7},
+					[]any{12, 4, 64},
+					[]any{1, 6, 7},
+					[]any{31, 6, 7},
+					[]any{5, "ne", 9},
+					[]any{4, 0, 7},
+					[]any{2, 3, 5, -16},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, 9},
+					[]any{3, 5, -24, 6},
+					[]any{9, "rt_b_cons"},
+					[]any{4, 0, 7},
+					[]any{2, 3, 5, -16},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"R1 violation",
+		},
+	}
+}
+
+// A caller passing `rdi` = fixnum 1 (and `pre`, extra setup before it) and directly calling `callee`, whose leaf body
+// `pair` computes a clz-style value into `d` from rdi (r11 = 127) and returns it tagged.
+// local
+func xavPolBsxDump(caller string, callee string, pre []any, pair []any, d int64) []any {
+	return xavPolFnsDump(
+		[]any{
+			[]any{
+				caller,
+				0,
+				80,
+				true,
+				append(
+					[]any{[]any{0, caller}, []any{18, 5}, []any{1, 5, 4}, []any{20, 0}, []any{12, 4, 16}},
+					append(pre, []any{[]any{4, 7, 8}, []any{9, callee}, []any{1, 4, 5}, []any{19, 5}, []any{21}}),
+				),
+			},
+			[]any{
+				callee,
+				0,
+				80,
+				true,
+				append(
+					[]any{[]any{0, callee}, []any{4, 11, 127}},
+					append(pair, []any{[]any{33, d, 63}, []any{1, 0, d}, []any{35, 0, 3}, []any{21}}),
+				),
+			},
+		},
+	)
+}
+
+// Positives: `bsf`/`bsr d, s` + `cmove d, t` (the x86-64 clz/ctz lowering) fully defines `d`, so a destination r10 does
+// not make its function a closure-environment reader and a destination argument register is not passed by its callers.
+// local
+func xavPolPosBsxCases() []any {
+	return []any{
+		[]any{
+			"bsx-pos-bsr-cmove-r10-direct-call",
+			true,
+			xavPolBsxDump(
+				"xfn_bsxp1a",
+				"xfn_bsxp1b",
+				nil,
+				[]any{[]any{139, 10, 7}, []any{76, "e", 10, 11}},
+				10,
+			),
+		},
+		[]any{
+			"bsx-pos-bsf-cmove-r10-direct-call",
+			true,
+			xavPolBsxDump(
+				"xfn_bsxp2a",
+				"xfn_bsxp2b",
+				nil,
+				[]any{[]any{78, 10, 7}, []any{76, "e", 10, 11}},
+				10,
+			),
+		},
+		[]any{
+			"bsx-pos-bsr-cmove-rsi-frame-ptr-not-passed",
+			true,
+			xavPolBsxDump(
+				"xfn_bsxp3a",
+				"xfn_bsxp3b",
+				[]any{[]any{1, 6, 5}},
+				[]any{[]any{139, 6, 7}, []any{76, "e", 6, 11}},
+				6,
+			),
+		},
+	}
+}
+
+// Negatives: every variant of the pair that lets the old destination survive (or reads it) still reads it on entry.
+// local
+func xavPolNegBsxCases() []any {
+	return []any{
+		[]any{
+			"bsx-neg-cmovne-keeps-r10",
+			true,
+			xavPolBsxDump(
+				"xfn_bsxn1a",
+				"xfn_bsxn1b",
+				nil,
+				[]any{[]any{139, 10, 7}, []any{76, "ne", 10, 11}},
+				10,
+			),
+			"xfn_bsxn1a@6: function xfn_bsxn1b reads r10 as its closure environment",
+		},
+		[]any{
+			"bsx-neg-src-is-dst",
+			true,
+			xavPolBsxDump(
+				"xfn_bsxn2a",
+				"xfn_bsxn2b",
+				nil,
+				[]any{[]any{139, 10, 10}, []any{76, "e", 10, 11}},
+				10,
+			),
+			"xfn_bsxn2a@6: function xfn_bsxn2b reads r10 as its closure environment",
+		},
+		[]any{
+			"bsx-neg-cmove-src-is-dst",
+			true,
+			xavPolBsxDump(
+				"xfn_bsxn3a",
+				"xfn_bsxn3b",
+				nil,
+				[]any{[]any{78, 10, 7}, []any{76, "e", 10, 10}},
+				10,
+			),
+			"xfn_bsxn3a@6: function xfn_bsxn3b reads r10 as its closure environment",
+		},
+		[]any{
+			"bsx-neg-flags-rewritten-between",
+			true,
+			xavPolBsxDump(
+				"xfn_bsxn4a",
+				"xfn_bsxn4b",
+				nil,
+				[]any{[]any{139, 10, 7}, []any{10, 6, 0}, []any{76, "e", 10, 11}},
+				10,
+			),
+			"xfn_bsxn4a@6: function xfn_bsxn4b reads r10 as its closure environment",
+		},
+		[]any{
+			"bsx-neg-cmove-first",
+			true,
+			xavPolBsxDump(
+				"xfn_bsxn5a",
+				"xfn_bsxn5b",
+				nil,
+				[]any{[]any{76, "e", 10, 11}, []any{139, 10, 7}},
+				10,
+			),
+			"xfn_bsxn5a@6: function xfn_bsxn5b reads r10 as its closure environment",
+		},
+		[]any{
+			"bsx-neg-cmove-other-dst",
+			true,
+			xavPolBsxDump(
+				"xfn_bsxn6a",
+				"xfn_bsxn6b",
+				nil,
+				[]any{[]any{78, 10, 7}, []any{76, "e", 6, 11}},
+				10,
+			),
+			"xfn_bsxn6a@6: function xfn_bsxn6b reads r10 as its closure environment",
+		},
+		[]any{
+			"bsx-neg-cmovne-frame-ptr-passed",
+			true,
+			xavPolBsxDump(
+				"xfn_bsxn7a",
+				"xfn_bsxn7b",
+				[]any{[]any{1, 6, 5}},
+				[]any{[]any{139, 6, 7}, []any{76, "ne", 6, 11}},
+				6,
+			),
+			"xfn_bsxn7a@7: frame pointer passed in rsi to xfn_bsxn7b",
+		},
+		[]any{
+			"bsx-neg-src-reads-frame-ptr",
+			true,
+			xavPolBsxDump(
+				"xfn_bsxn8a",
+				"xfn_bsxn8b",
+				[]any{[]any{1, 6, 5}},
+				[]any{[]any{139, 0, 6}, []any{76, "e", 0, 11}},
+				0,
+			),
+			"xfn_bsxn8a@7: frame pointer passed in rsi to xfn_bsxn8b",
+		},
+		[]any{
+			"bsx-neg-cmove-src-reads-frame-ptr",
+			true,
+			xavPolBsxDump(
+				"xfn_bsxn9a",
+				"xfn_bsxn9b",
+				[]any{[]any{1, 6, 5}},
+				[]any{[]any{78, 0, 7}, []any{76, "e", 0, 6}},
+				0,
+			),
+			"xfn_bsxn9a@7: frame pointer passed in rsi to xfn_bsxn9b",
+		},
+	}
+}
+
+// Caller passing a dead rcx, clobbered by its call to the TC-reading (so not IPRA-clean) `xfn_tsv_clob`, to callee
+// `cb`, whose body `insts` runs inside a `push rbp; mov rbp, rsp; push 0; sub rsp, 24` frame after it parks rcx in
+// [rbp-16]; `xfn_tsv_leaf` reads no argument.
+// local
+func xavPolTsvPair(ca string, cb string, insts []any) []any {
+	return xavPolFnsDump(
+		[]any{
+			[]any{
+				ca,
+				0,
+				80,
+				true,
+				[]any{
+					[]any{0, ca},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 8},
+					[]any{4, 7, 7},
+					[]any{9, "xfn_tsv_clob"},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{4, 2, 7},
+					[]any{9, cb},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			},
+			[]any{
+				cb,
+				0,
+				80,
+				true,
+				append(
+					[]any{
+						[]any{0, cb},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{12, 4, 24},
+						[]any{3, 5, -16, 1},
+					},
+					append(insts, []any{[]any{4, 0, 7}, []any{1, 4, 5}, []any{19, 5}, []any{21}}),
+				),
+			},
+			[]any{
+				"xfn_tsv_clob",
+				0,
+				80,
+				true,
+				[]any{[]any{0, "xfn_tsv_clob"}, []any{70, 6, 0}, []any{4, 0, 7}, []any{21}},
+			},
+			[]any{"xfn_tsv_leaf", 0, 80, true, []any{[]any{0, "xfn_tsv_leaf"}, []any{4, 0, 7}, []any{21}}},
+		},
+	)
+}
+
+// Positive temporary-save regressions (xav-amir-tsv-save-p): a spill of a caller-saved register whose every reload
+// leaves it dead reads no argument, so a caller may pass that register dead, clobbered, or holding a frame pointer.
+// local
+func xavPolPosTsvCases() []any {
+	return []any{
+		[]any{
+			"tsv-pos-park-around-temp",
+			true,
+			xavPolTsvPair(
+				"xfn_tsvp1a",
+				"xfn_tsvp1b",
+				[]any{[]any{1, 1, 7}, []any{37, 1, 7}, []any{3, 5, -24, 1}, []any{2, 1, 5, -16}},
+			),
+		},
+		[]any{
+			"tsv-pos-guarded-loop-preheader",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_tsvp2a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_tsvp2a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 8},
+							[]any{4, 7, 7},
+							[]any{9, "xfn_tsv_clob"},
+							[]any{4, 7, 7},
+							[]any{4, 6, 8},
+							[]any{4, 2, 16},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{7, "xfn_tsvp2b"},
+						},
+					},
+					[]any{
+						"xfn_tsv_clob",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_tsv_clob"}, []any{70, 6, 0}, []any{4, 0, 7}, []any{21}},
+					},
+					[]any{
+						"xfn_tsvp2b",
+						1,
+						80,
+						nil,
+						[]any{
+							[]any{0, "xfn_tsvp2b"},
+							[]any{70, 11, 504},
+							[]any{22, 4, 11},
+							[]any{5, "be", "rt_sb_stack_err"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 1},
+							[]any{12, 4, 40},
+							[]any{3, 5, -16, 7},
+							[]any{3, 5, -48, 1},
+							[]any{1, 1, 6},
+							[]any{37, 1, 6},
+							[]any{3, 5, -40, 1},
+							[]any{2, 1, 5, -48},
+							[]any{4, 2, 16},
+							[]any{7, 9201},
+							[]any{0, 9200},
+							[]any{2, 1, 5, -40},
+							[]any{11, 1, 8},
+							[]any{3, 5, -40, 1},
+							[]any{11, 2, -8},
+							[]any{0, 9201},
+							[]any{10, 2, 8},
+							[]any{5, "g", 9200},
+							[]any{4, 7, 7},
+							[]any{4, 6, 7},
+							[]any{9, "rt_b_cons"},
+							[]any{2, 0, 5, -16},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+				},
+			),
+		},
+		[]any{
+			"tsv-pos-post-save-sub-rsp",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_isrn4a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_isrn4a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 8},
+							[]any{1, 2, 4},
+							[]any{9, "xfn_isrn4b"},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_isrn4b",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_isrn4b"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 16},
+							[]any{3, 5, -16, 2},
+							[]any{12, 4, 8},
+							[]any{4, 0, 7},
+							[]any{2, 2, 5, -16},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+				},
+			),
+		},
+		[]any{"nhr-pos-calls-guarded-framed-nhr", nil, xavPolNhrGuardPair("xfn_nhrgp", nil, nil)},
+		[]any{
+			"nhr-pos-calls-shrink-wrapped-nhr",
+			nil,
+			xavPolNhrShrinkPair("xfn_nhrsp", []any{[]any{22, 6, 2}}),
+		},
+		[]any{
+			"nhr-pos-guard-not-before-frame",
+			nil,
+			xavPolNhrGuardPair("xfn_nhrgp2", []any{[]any{4, 0, 7}}, nil),
+		},
+		[]any{
+			"nhr-pos-shrink-prefix-moves-rsp",
+			nil,
+			xavPolNhrShrinkPair("xfn_nhrsp2", []any{[]any{12, 4, 8}, []any{11, 4, 8}, []any{22, 6, 2}}),
+		},
+	}
+}
+
+// Framed no-heap-regs caller borrowing r12 across a call to a callee that runs `pre`, then `jge` to a frameless
+// return, then the sunk stack guard and the frame of xav-pol-nhr-guard-pair's callee.
+// local
+func xavPolNhrShrinkPair(nm string, pre []any) []any {
+	ca := alCat(nm, "_a")
+	cb := alCat(nm, "_b")
+	return xavPolFnsDump(
+		[]any{
+			[]any{
+				ca,
+				0,
+				80,
+				true,
+				[]any{
+					[]any{0, ca},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 1515870752},
+					[]any{12, 4, 24},
+					[]any{3, 5, -16, 12},
+					[]any{4, 12, 40},
+					[]any{4, 7, 8},
+					[]any{4, 6, 16},
+					[]any{9, cb},
+					[]any{23, 0, 12},
+					[]any{2, 12, 5, -16},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			},
+			[]any{
+				cb,
+				0,
+				80,
+				nil,
+				append(
+					alCons([]any{0, cb}, pre),
+					[]any{
+						[]any{5, "ge", 9400},
+						[]any{70, 11, 504},
+						[]any{22, 4, 11},
+						[]any{5, "be", "rt_sb_stack_err"},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 1515870752},
+						[]any{12, 4, 24},
+						[]any{3, 5, -16, 12},
+						[]any{22, 7, 6},
+						[]any{140, "l", 12},
+						[]any{141, 12},
+						[]any{4, 0, 7},
+						[]any{2, 12, 5, -16},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+						[]any{0, 9400},
+						[]any{4, 0, 7},
+						[]any{21},
+					},
+				),
+			},
+		},
+	)
+}
+
+// Framed no-heap-regs caller borrowing r12 across a call to a guarded framed no-heap-regs callee that parks r12 in
+// [rbp-16] (header 0x5A5A5A20) and computes `rdi < rsi` into r12; the instructions `pre` go between the guard and the
+// frame push, and `nozx` replaces the zero-extension with a full read of r12.
+// local
+func xavPolNhrGuardPair(nm string, pre []any, nozx bool) []any {
+	ca := alCat(nm, "_a")
+	cb := alCat(nm, "_b")
+	return xavPolFnsDump(
+		[]any{
+			[]any{
+				ca,
+				0,
+				80,
+				true,
+				[]any{
+					[]any{0, ca},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 1515870752},
+					[]any{12, 4, 24},
+					[]any{3, 5, -16, 12},
+					[]any{4, 12, 40},
+					[]any{4, 7, 8},
+					[]any{4, 6, 16},
+					[]any{9, cb},
+					[]any{23, 0, 12},
+					[]any{2, 12, 5, -16},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			},
+			[]any{
+				cb,
+				0,
+				80,
+				nil,
+				append(
+					[]any{[]any{0, cb}, []any{70, 11, 504}, []any{22, 4, 11}, []any{5, "be", "rt_sb_stack_err"}},
+					append(
+						pre,
+						[]any{
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 1515870752},
+							[]any{12, 4, 24},
+							[]any{3, 5, -16, 12},
+							[]any{22, 7, 6},
+							[]any{140, "l", 12},
+							func() any { if alTruthy(nozx) { return []any{1, 0, 12} }; return []any{141, 12} }(),
+							[]any{4, 0, 7},
+							[]any{2, 12, 5, -16},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					),
+				),
+			},
+		},
+	)
+}
+
+// Negative temporary-save regressions: each lets the parked rcx reach a use or the slot reach another reader, so the
+// spill reads rcx and the caller's clobbered rcx is rejected; plus guarded no-heap-regs prologue bypasses.
+// local
+func xavPolNegTsvCases() []any {
+	want := "call-clobbered register passed in rcx to xfn_tsvn"
+	return []any{
+		[]any{
+			"tsv-neg-reload-read",
+			nil,
+			xavPolTsvPair(
+				"xfn_tsvn1a",
+				"xfn_tsvn1b",
+				[]any{[]any{4, 1, 7}, []any{2, 1, 5, -16}, []any{1, 0, 1}},
+			),
+			alCat(want, "1b"),
+		},
+		[]any{
+			"tsv-neg-slot-other-reg",
+			nil,
+			xavPolTsvPair(
+				"xfn_tsvn2a",
+				"xfn_tsvn2b",
+				[]any{[]any{4, 1, 7}, []any{2, 1, 5, -16}, []any{2, 0, 5, -16}},
+			),
+			alCat(want, "2b"),
+		},
+		[]any{
+			"tsv-neg-slot-lea-escape",
+			nil,
+			xavPolTsvPair(
+				"xfn_tsvn3a",
+				"xfn_tsvn3b",
+				[]any{[]any{4, 1, 7}, []any{2, 1, 5, -16}, []any{14, 6, 5, -16}, []any{4, 6, 7}},
+			),
+			alCat(want, "3b"),
+		},
+		[]any{
+			"tsv-neg-pop-in-body",
+			nil,
+			xavPolTsvPair(
+				"xfn_tsvn4a",
+				"xfn_tsvn4b",
+				[]any{[]any{4, 1, 7}, []any{18, 2}, []any{19, 2}, []any{2, 1, 5, -16}},
+			),
+			alCat(want, "4b"),
+		},
+		[]any{
+			"tsv-neg-rsp-based-load",
+			nil,
+			xavPolTsvPair(
+				"xfn_tsvn5a",
+				"xfn_tsvn5b",
+				[]any{[]any{4, 1, 7}, []any{3, 4, 0, 7}, []any{2, 6, 4, 0}, []any{2, 1, 5, -16}},
+			),
+			alCat(want, "5b"),
+		},
+		[]any{
+			"tsv-neg-mv-count-reads-rcx",
+			nil,
+			xavPolTsvPair(
+				"xfn_tsvn6a",
+				"xfn_tsvn6b",
+				[]any{[]any{4, 1, 7}, []any{2, 1, 5, -16}, []any{150, 216, 3}},
+			),
+			alCat(want, "6b"),
+		},
+		[]any{
+			"tsv-neg-user-call-after-reload",
+			nil,
+			xavPolTsvPair(
+				"xfn_tsvn7a",
+				"xfn_tsvn7b",
+				[]any{[]any{4, 1, 7}, []any{2, 1, 5, -16}, []any{9, "xfn_tsv_leaf"}},
+			),
+			alCat(want, "7b"),
+		},
+		[]any{
+			"tsv-neg-loop-reads-after-reload",
+			nil,
+			xavPolTsvPair(
+				"xfn_tsvn8a",
+				"xfn_tsvn8b",
+				[]any{
+					[]any{4, 1, 7},
+					[]any{2, 1, 5, -16},
+					[]any{4, 2, 0},
+					[]any{7, 9301},
+					[]any{0, 9300},
+					[]any{1, 0, 1},
+					[]any{11, 2, 8},
+					[]any{0, 9301},
+					[]any{10, 2, 24},
+					[]any{5, "l", 9300},
+				},
+			),
+			alCat(want, "8b"),
+		},
+		[]any{
+			"tsv-neg-second-store",
+			nil,
+			xavPolTsvPair(
+				"xfn_tsvn9a",
+				"xfn_tsvn9b",
+				[]any{[]any{4, 1, 7}, []any{2, 1, 5, -16}, []any{3, 5, -16, 2}},
+			),
+			alCat(want, "9b"),
+		},
+		[]any{
+			"nhr-neg-setcc-without-zext",
+			nil,
+			xavPolNhrGuardPair("xfn_nhrgn2", nil, true),
+			"xfn_nhrgn2_b@11: R4 violation: read of unsaved/uninitialized heap reg r12",
+		},
+		[]any{
+			"nhr-neg-shrink-prefix-reads-r12",
+			nil,
+			xavPolNhrShrinkPair("xfn_nhrsn1", []any{[]any{22, 6, 12}}),
+			"xfn_nhrsn1_b@1: R4 violation: read of unsaved/uninitialized heap reg r12",
+		},
+		[]any{
+			"nhr-neg-guard-pre-reads-r12",
+			nil,
+			xavPolNhrGuardPair("xfn_nhrgn3", []any{[]any{22, 6, 12}}, nil),
+			"xfn_nhrgn3_b@4: R4 violation: read of unsaved/uninitialized heap reg r12",
+		},
+	}
+}
+
+// Caller passing the thread-context base in rcx to callee `cb`, whose frame (`ngc` declared GC slots, push-i `hdr`,
+// `sub rsp, 40`) parks rcx in `[rbp + off]` and then runs `insts` and `tail` (nil: return nil).
+// local
+func xavPolTsvTcPair(nm string, ngc int64, hdr int64, off int64, insts []any, tail []any) []any {
+	return xavPolTsvTcPro(nm, ngc, []any{[]any{20, hdr}, []any{12, 4, 40}}, off, insts, tail)
+}
+
+// xav-pol-tsv-tc-pair with the callee prologue after `push rbp; mov rbp, rsp` given as `pro`.
+// local
+func xavPolTsvTcPro(nm string, ngc int64, pro []any, off int64, insts []any, tail []any) []any {
+	ca := alCat(nm, "a")
+	cb := alCat(nm, "b")
+	return xavPolFnsDump(
+		[]any{
+			[]any{
+				ca,
+				0,
+				80,
+				true,
+				[]any{
+					[]any{0, ca},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 8},
+					[]any{70, 1, 0},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{4, 2, 7},
+					[]any{9, cb},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			},
+			[]any{
+				cb,
+				ngc,
+				80,
+				true,
+				append(
+					append([]any{[]any{0, cb}, []any{18, 5}, []any{1, 5, 4}}, pro),
+					alCons([]any{3, 5, off, 1}, append(
+						insts,
+						func() any { if (tail == nil) { return []any{[]any{4, 0, 7}, []any{1, 4, 5}, []any{19, 5}, []any{21}} }; return tail }(),
+					)),
+				),
+			},
+		},
+	)
+}
+
+// Caller passing its frame pointer in r10 to callee `cb`, which parks r10 in [rbp-16], reloads it and tail-calls
+// itself through rt_tail_guard (guard code 1) with the reloaded r10 as the closure environment.
+// local
+func xavPolTsvTgPair(nm string) []any {
+	ca := alCat(nm, "a")
+	cb := alCat(nm, "b")
+	return xavPolFnsDump(
+		[]any{
+			[]any{
+				ca,
+				0,
+				80,
+				true,
+				[]any{
+					[]any{0, ca},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 8},
+					[]any{1, 10, 4},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{4, 2, 7},
+					[]any{9, cb},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			},
+			[]any{
+				cb,
+				0,
+				80,
+				true,
+				[]any{
+					[]any{0, cb},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 8},
+					[]any{3, 5, -16, 10},
+					[]any{4, 10, 7},
+					[]any{2, 10, 5, -16},
+					[]any{15, 11, cb},
+					[]any{4, 0, 1},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{7, "rt_tail_guard"},
+				},
+			},
+		},
+	)
+}
+
+// Positive temporary-save bounds: a park in the first frame word below the GC slots a collection scans, across that
+// collection, and a multi-value return whose count store follows a rewrite of the parked register.
+// local
+func xavPolPosTsvR2Cases() []any {
+	return []any{
+		[]any{
+			"tsv-pos-slot-below-gc-window",
+			true,
+			xavPolTsvTcPair(
+				"xfn_tsvq1",
+				1,
+				1,
+				-24,
+				[]any{
+					[]any{142, 5, -16, 7},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{9, "rt_b_cons"},
+					[]any{2, 1, 5, -24},
+				},
+				nil,
+			),
+		},
+		[]any{
+			"tsv-pos-mv-count-after-rewrite",
+			true,
+			xavPolTsvTcPair(
+				"xfn_tsvq2",
+				0,
+				0,
+				-16,
+				[]any{[]any{4, 1, 7}, []any{2, 1, 5, -16}, []any{4, 1, 7}, []any{4, 2, 7}, []any{150, 216, 3}},
+				nil,
+			),
+		},
+		[]any{
+			"tsv-pos-nil-init-push-no-header",
+			true,
+			xavPolTsvTcPro(
+				"xfn_tsvq3",
+				1,
+				[]any{[]any{20, 1}, []any{20, 7}, []any{12, 4, 24}},
+				-24,
+				[]any{[]any{4, 7, 7}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 1, 5, -24}},
+				nil,
+			),
+		},
+	}
+}
+
+// Negative temporary-save regressions found by the R131 review, each passing before the fix: a park in a GC root slot
+// across a collection (reloaded, never reloaded, or covered by a later running-count store), a park with no reload, a
+// reload a multi-value `ret` or rt_unwind_return delivers to the caller, and an r10 park rt_tail_guard forwards.
+// local
+func xavPolNegTsvR2Cases() []any {
+	want := "thread-context pointer passed in rcx to xfn_tsvg"
+	return []any{
+		[]any{
+			"tsv-neg-gc-root-slot",
+			nil,
+			xavPolTsvTcPair(
+				"xfn_tsvg1",
+				1,
+				1,
+				-16,
+				[]any{[]any{4, 7, 7}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 1, 5, -16}},
+				nil,
+			),
+			alCat("xfn_tsvg1a@9: ", want, "1b"),
+		},
+		[]any{
+			"tsv-neg-gc-root-slot-no-reload",
+			nil,
+			xavPolTsvTcPair(
+				"xfn_tsvg2",
+				1,
+				1,
+				-16,
+				[]any{[]any{4, 7, 7}, []any{4, 6, 7}, []any{9, "rt_b_cons"}},
+				nil,
+			),
+			alCat("xfn_tsvg2a@9: ", want, "2b"),
+		},
+		[]any{
+			"tsv-neg-running-count-window",
+			nil,
+			xavPolTsvTcPair(
+				"xfn_tsvg3",
+				1,
+				0,
+				-32,
+				[]any{
+					[]any{142, 5, -16, 7},
+					[]any{142, 5, -24, 7},
+					[]any{142, 5, -8, 3},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{9, "rt_b_cons"},
+					[]any{2, 1, 5, -32},
+				},
+				nil,
+			),
+			alCat("xfn_tsvg3a@9: ", want, "3b"),
+		},
+		[]any{
+			"tsv-neg-no-reload",
+			nil,
+			xavPolTsvTcPair("xfn_tsvg4", 0, 0, -16, []any{[]any{4, 1, 7}}, nil),
+			alCat("xfn_tsvg4a@9: ", want, "4b"),
+		},
+		[]any{
+			"tsv-neg-mv-ret-after-reload",
+			nil,
+			xavPolTsvTcPair(
+				"xfn_tsvg5",
+				0,
+				0,
+				-16,
+				[]any{[]any{4, 1, 7}, []any{4, 2, 7}, []any{150, 216, 3}, []any{2, 1, 5, -16}},
+				nil,
+			),
+			alCat("xfn_tsvg5a@9: ", want, "5b"),
+		},
+		[]any{
+			"tsv-neg-mv-unwind-return",
+			nil,
+			xavPolTsvTcPair(
+				"xfn_tsvg6",
+				0,
+				0,
+				-16,
+				[]any{[]any{4, 1, 7}, []any{4, 2, 7}, []any{150, 216, 3}, []any{2, 1, 5, -16}, []any{4, 7, 7}},
+				[]any{[]any{1, 4, 5}, []any{19, 5}, []any{7, "rt_unwind_return"}},
+			),
+			alCat("xfn_tsvg6a@9: ", want, "6b"),
+		},
+		[]any{
+			"tsv-neg-late-header-window",
+			nil,
+			xavPolTsvTcPro(
+				"xfn_tsvg8",
+				0,
+				[]any{[]any{4, 0, 0}, []any{20, 3}, []any{12, 4, 40}},
+				-32,
+				[]any{
+					[]any{142, 5, -16, 7},
+					[]any{142, 5, -24, 7},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{9, "rt_b_cons"},
+					[]any{2, 1, 5, -32},
+				},
+				nil,
+			),
+			alCat("xfn_tsvg8a@9: ", want, "8b"),
+		},
+		[]any{
+			"tsv-neg-tail-guard-r10",
+			nil,
+			xavPolTsvTgPair("xfn_tsvg7"),
+			"xfn_tsvg7a@9: function xfn_tsvg7b reads r10 as its closure environment but is entered with an r10 that is not a guarded closure",
+		},
+	}
+}
+
+// Caller passing the thread-context base in `reg` to callee `cb`, whose `push 0; sub rsp, 40` frame parks `reg` in
+// [rbp-16] and then runs `insts` and `tail` (nil: return nil).
+// local
+func xavPolTsvTcrPair(nm string, reg int64, insts []any, tail []any) []any {
+	ca := alCat(nm, "a")
+	cb := alCat(nm, "b")
+	return xavPolFnsDump(
+		[]any{
+			[]any{
+				ca,
+				0,
+				80,
+				true,
+				[]any{
+					[]any{0, ca},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 8},
+					[]any{70, reg, 0},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{4, 2, 7},
+					[]any{9, cb},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			},
+			[]any{
+				cb,
+				0,
+				80,
+				true,
+				append(
+					[]any{
+						[]any{0, cb},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{12, 4, 40},
+						[]any{3, 5, -16, reg},
+					},
+					append(
+						insts,
+						func() any { if (tail == nil) { return []any{[]any{4, 0, 7}, []any{1, 4, 5}, []any{19, 5}, []any{21}} }; return tail }(),
+					),
+				),
+			},
+		},
+	)
+}
+
+// The R174 end-to-end launder: caller `a` calls 2-value callee `c` (count 2, marker = a's rsp), passes the TC base in
+// rcx to `b`, which parks rcx, raises the count to 3 through `[tcb+216]` and reloads rcx, then reads rcx through the
+// standard multi-value clamp (`cmp r11, 2; cmovle rcx, r9`) and returns it as a value.
+// local
+func xavPolTsvLaunder(nm string) []any {
+	ca := alCat(nm, "a")
+	cb := alCat(nm, "b")
+	cc := alCat(nm, "c")
+	return xavPolFnsDump(
+		[]any{
+			[]any{
+				ca,
+				0,
+				80,
+				true,
+				[]any{
+					[]any{0, ca},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 8},
+					[]any{9, cc},
+					[]any{70, 1, 0},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{4, 2, 7},
+					[]any{9, cb},
+					[]any{4, 0, 7},
+					[]any{70, 10, 224},
+					[]any{22, 10, 4},
+					[]any{5, "ne", 9600},
+					[]any{70, 11, 216},
+					[]any{4, 9, 7},
+					[]any{10, 11, 2},
+					[]any{76, "le", 1, 9},
+					[]any{1, 0, 1},
+					[]any{0, 9600},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			},
+			[]any{
+				cc,
+				0,
+				80,
+				true,
+				[]any{
+					[]any{0, cc},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 8},
+					[]any{4, 0, 7},
+					[]any{4, 2, 7},
+					[]any{4, 11, 2},
+					[]any{71, 216, 11},
+					[]any{14, 11, 5, 16},
+					[]any{71, 224, 11},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			},
+			[]any{
+				cb,
+				0,
+				80,
+				true,
+				[]any{
+					[]any{0, cb},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 40},
+					[]any{3, 5, -16, 1},
+					[]any{70, 9, 0},
+					[]any{142, 9, 216, 3},
+					[]any{2, 1, 5, -16},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			},
+		},
+	)
+}
+
+// Negative temporary-save regressions found by the R174 review, each passing before the fix: a multi-value count or
+// marker store through the TC base gs:[0] (immediate, register, XMM, offset-folded base or a base copy; before or after
+// the reload; rcx or r8) or at an unaligned direct gs:[220], the end-to-end launder through a stale multi-value
+// marker, and a reload that reads the caller's frame after the epilogue (directly or through a local jump) or on a path
+// that skips the frame setup.
+// local
+func xavPolNegTsvR3Cases() []any {
+	want := "thread-context pointer passed in rcx to xfn_tsvh"
+	return []any{
+		[]any{
+			"tsv-neg-tcb-count-before-reload",
+			nil,
+			xavPolTsvTcrPair(
+				"xfn_tsvh1",
+				1,
+				[]any{[]any{70, 9, 0}, []any{142, 9, 216, 3}, []any{2, 1, 5, -16}},
+				nil,
+			),
+			alCat(want, "1b"),
+		},
+		[]any{
+			"tsv-neg-tcb-count-after-reload",
+			nil,
+			xavPolTsvTcrPair(
+				"xfn_tsvh2",
+				1,
+				[]any{[]any{2, 1, 5, -16}, []any{70, 9, 0}, []any{142, 9, 216, 3}},
+				nil,
+			),
+			alCat(want, "2b"),
+		},
+		[]any{
+			"tsv-neg-tcb-count-before-rt-tail",
+			nil,
+			xavPolTsvTcrPair(
+				"xfn_tsvh12",
+				1,
+				[]any{
+					[]any{2, 1, 5, -16},
+					[]any{70, 9, 0},
+					[]any{142, 9, 216, 3},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+				},
+				[]any{[]any{1, 4, 5}, []any{19, 5}, []any{7, "rt_b_cons"}},
+			),
+			alCat(want, "12b"),
+		},
+		[]any{
+			"tsv-neg-tcb-count-reg-store",
+			nil,
+			xavPolTsvTcrPair(
+				"xfn_tsvh3",
+				1,
+				[]any{[]any{70, 9, 0}, []any{4, 11, 3}, []any{3, 9, 216, 11}, []any{2, 1, 5, -16}},
+				nil,
+			),
+			alCat(want, "3b"),
+		},
+		[]any{
+			"tsv-neg-tcb-count-xmm-store",
+			nil,
+			xavPolTsvTcrPair(
+				"xfn_tsvh4",
+				1,
+				[]any{[]any{70, 9, 0}, []any{96, 9, 216, 0}, []any{2, 1, 5, -16}},
+				nil,
+			),
+			alCat(want, "4b"),
+		},
+		[]any{
+			"tsv-neg-tcb-offset-folded-store",
+			nil,
+			xavPolTsvTcrPair(
+				"xfn_tsvh5",
+				1,
+				[]any{[]any{70, 9, 0}, []any{11, 9, 216}, []any{142, 9, 0, 3}, []any{2, 1, 5, -16}},
+				nil,
+			),
+			alCat(want, "5b"),
+		},
+		[]any{
+			"tsv-neg-tcb-r8-marker-via-copy",
+			nil,
+			xavPolTsvTcrPair(
+				"xfn_tsvh6",
+				8,
+				[]any{[]any{2, 8, 5, -16}, []any{70, 9, 0}, []any{1, 10, 9}, []any{142, 10, 224, 0}},
+				nil,
+			),
+			"xfn_tsvh6a@9: thread-context pointer passed in r8 to xfn_tsvh6b",
+		},
+		[]any{
+			"tsv-neg-tcb-launder-e2e",
+			nil,
+			xavPolTsvLaunder("xfn_tsvh7"),
+			"xfn_tsvh7a@10: thread-context pointer passed in rcx to xfn_tsvh7b",
+		},
+		[]any{
+			"tsv-neg-gs-unaligned-count",
+			nil,
+			xavPolTsvTcrPair(
+				"xfn_tsvh8",
+				1,
+				[]any{[]any{2, 1, 5, -16}, []any{4, 11, 1}, []any{71, 220, 11}},
+				nil,
+			),
+			alCat(want, "8b"),
+		},
+		[]any{
+			"tsv-neg-post-epilogue-reload",
+			nil,
+			xavPolTsvTcrPair(
+				"xfn_tsvh9",
+				1,
+				[]any{[]any{4, 1, 7}},
+				[]any{[]any{1, 4, 5}, []any{19, 5}, []any{2, 1, 5, -16}, []any{4, 0, 7}, []any{21}},
+			),
+			alCat(want, "9b"),
+		},
+		[]any{
+			"tsv-neg-epilogue-local-jump",
+			nil,
+			xavPolTsvTcrPair(
+				"xfn_tsvh10",
+				1,
+				[]any{[]any{4, 1, 7}},
+				[]any{
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{7, 9601},
+					[]any{0, 9601},
+					[]any{2, 1, 5, -16},
+					[]any{4, 0, 7},
+					[]any{21},
+				},
+			),
+			alCat(want, "10b"),
+		},
+		[]any{
+			"tsv-neg-unframed-path-reload",
+			nil,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_tsvh11a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_tsvh11a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 8},
+							[]any{70, 1, 0},
+							[]any{4, 7, 7},
+							[]any{4, 6, 7},
+							[]any{4, 2, 7},
+							[]any{9, "xfn_tsvh11b"},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_tsvh11b",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_tsvh11b"},
+							[]any{28, 7, 7},
+							[]any{5, "e", 9602},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 40},
+							[]any{3, 5, -16, 1},
+							[]any{4, 1, 7},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+							[]any{0, 9602},
+							[]any{2, 1, 5, -16},
+							[]any{4, 1, 7},
+							[]any{4, 0, 7},
+							[]any{21},
+						},
+					},
+				},
+			),
+			alCat(want, "11b"),
+		},
+	}
+}
+
+// Positive R174 temporary-save bounds: a function that loads the TC base keeps the exemption when the parked register
+// is rewritten before every exit, and an epilogue may end in a runtime tail transfer that ignores the register.
+// local
+func xavPolPosTsvR3Cases() []any {
+	return []any{
+		[]any{
+			"tsv-pos-tcb-load-reg-rewritten",
+			true,
+			xavPolTsvTcrPair(
+				"xfn_tsvq4",
+				1,
+				[]any{[]any{70, 9, 0}, []any{2, 1, 5, -16}, []any{4, 1, 7}},
+				nil,
+			),
+		},
+		[]any{
+			"tsv-pos-epilogue-rt-tail",
+			true,
+			xavPolTsvTcrPair(
+				"xfn_tsvq5",
+				1,
+				[]any{[]any{2, 1, 5, -16}, []any{4, 7, 7}, []any{4, 6, 7}},
+				[]any{[]any{1, 4, 5}, []any{19, 5}, []any{7, "rt_b_cons"}},
+			),
+		},
+	}
+}
+
+// Every positive temporary-save fixture group: the R131 shapes, the R154 bounds and the R174 bounds.
+// local
+func xavPolPosTsvAll() []any {
+	return append(xavPolPosTsvCases(), append(xavPolPosTsvR2Cases(), xavPolPosTsvR3Cases()))
+}
+
+// Every negative temporary-save fixture group: the R131 shapes, the R154 bypasses and the R174 bypasses.
+// local
+func xavPolNegTsvAll() []any {
+	return append(xavPolNegTsvCases(), append(xavPolNegTsvR2Cases(), xavPolNegTsvR3Cases()))
+}
+
+// Framed GC-capable fixture of the frame-link cases: `push rbp; mov rbp, rsp; push-i 1; push-i nil` (one counted GC slot,
+// rsp = -24, `body` from index 5), then a `rt_b_cons` safepoint and the epilogue.
+// local
+func xavPolLinkGcDump(fname string, body []any) []any {
+	return xavPolDump(
+		fname,
+		1,
+		append(
+			[]any{[]any{0, fname}, []any{18, 5}, []any{1, 5, 4}, []any{20, 1}, []any{20, 7}},
+			append(
+				body,
+				[]any{
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{9, "rt_b_cons"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		),
+	)
+}
+
+// Frame-link taint, first half: a load that may read the saved rbp (through rbp, its rsp alias, any width, partial or
+// misaligned), a SIB frame base or index, or a caller-frame word through XMM is a frame address of unknown offset, so the
+// store through it into the caller's frame (its return address included) is refused, and its XMM load is refused outright.
+// local
+func xavPolNegLinkCasesA() []any {
+	st := "store through frame-derived address of unknown offset"
+	xm := "saved frame link escapes into an XMM register"
+	return []any{
+		[]any{
+			"link-neg-saved-rbp-store-retaddr",
+			true,
+			xavPolLinkGcDump("xfn_lnk01", []any{[]any{2, 9, 5, 0}, []any{4, 0, 4096}, []any{3, 9, 8, 0}}),
+			alCat("xfn_lnk01@7: ", st),
+		},
+		[]any{
+			"link-neg-saved-rbp-store-caller-slot",
+			true,
+			xavPolLinkGcDump("xfn_lnk02", []any{[]any{2, 9, 5, 0}, []any{3, 9, -16, 7}}),
+			alCat("xfn_lnk02@6: ", st),
+		},
+		[]any{
+			"link-neg-saved-rbp-rsp-alias",
+			true,
+			xavPolLinkGcDump(
+				"xfn_lnk03",
+				[]any{[]any{12, 4, 16}, []any{2, 9, 4, 32}, []any{3, 9, 8, 7}, []any{11, 4, 16}},
+			),
+			alCat("xfn_lnk03@7: ", st),
+		},
+		[]any{
+			"link-neg-saved-rbp-partial-halves",
+			true,
+			xavPolLinkGcDump(
+				"xfn_lnk04",
+				[]any{
+					[]any{135, 9, 5, 0},
+					[]any{135, 10, 5, 4},
+					[]any{34, 10, 32},
+					[]any{25, 10, 9},
+					[]any{3, 10, 8, 7},
+				},
+			),
+			alCat("xfn_lnk04@9: ", st),
+		},
+		[]any{
+			"link-neg-saved-rbp-movzx8",
+			true,
+			xavPolLinkGcDump("xfn_lnk05", []any{[]any{38, 9, 5, 0}, []any{3, 9, 8, 7}}),
+			alCat("xfn_lnk05@6: ", st),
+		},
+		[]any{
+			"link-neg-saved-rbp-movsx16",
+			true,
+			xavPolLinkGcDump("xfn_lnk06", []any{[]any{143, 9, 5, 0}, []any{3, 9, 8, 7}}),
+			alCat("xfn_lnk06@6: ", st),
+		},
+		[]any{
+			"link-neg-saved-rbp-misaligned",
+			true,
+			xavPolLinkGcDump("xfn_lnk07", []any{[]any{2, 9, 5, -4}, []any{3, 9, 8, 7}}),
+			alCat("xfn_lnk07@6: ", st),
+		},
+		[]any{
+			"link-neg-sib-frame-base",
+			true,
+			xavPolLinkGcDump("xfn_lnk08", []any{[]any{4, 10, 0}, []any{44, 9, 5, 10}, []any{3, 9, 8, 7}}),
+			alCat("xfn_lnk08@7: ", st),
+		},
+		[]any{
+			"link-neg-sib-frame-index",
+			true,
+			xavPolLinkGcDump(
+				"xfn_lnk09",
+				[]any{[]any{14, 11, 5, 0}, []any{4, 10, 0}, []any{44, 9, 10, 11}, []any{3, 9, 8, 7}},
+			),
+			alCat("xfn_lnk09@8: ", st),
+		},
+		[]any{
+			"link-neg-sib32-frame-base",
+			true,
+			xavPolLinkGcDump("xfn_lnk10", []any{[]any{4, 10, 0}, []any{42, 9, 5, 10}, []any{3, 9, 8, 7}}),
+			alCat("xfn_lnk10@7: ", st),
+		},
+		[]any{
+			"link-neg-xmm-saved-rbp",
+			true,
+			xavPolLinkGcDump("xfn_lnk11", []any{[]any{95, 0, 5, 0}, []any{80, 9, 0}, []any{3, 9, 8, 7}}),
+			alCat("xfn_lnk11@5: ", xm),
+		},
+		[]any{
+			"link-neg-ymm-span-saved-rbp",
+			true,
+			xavPolLinkGcDump("xfn_lnk12", []any{[]any{106, 0, 5, -8}}),
+			alCat("xfn_lnk12@5: ", xm),
+		},
+		[]any{
+			"link-neg-xmm16-retaddr-caller-word",
+			true,
+			xavPolLinkGcDump("xfn_lnk13", []any{[]any{97, 0, 5, 8}}),
+			alCat("xfn_lnk13@5: ", xm),
+		},
+		[]any{
+			"link-neg-xmm-caller-word",
+			true,
+			xavPolLinkGcDump("xfn_lnk14", []any{[]any{95, 0, 5, 16}}),
+			alCat("xfn_lnk14@5: ", xm),
+		},
+	}
+}
+
+// Frame-link taint, second half: caller-frame words read by an unframed function (through rsp or the caller's rbp,
+// directly or through a copy) or deep in the frame, two-hop, copy, lea and cmov chains stay frame addresses of unknown
+// offset, and the loaded link can be neither stored (xchg), returned, passed, pushed, moved into an XMM register nor used
+// by rep movs. The unframed cases tail-call rt_b_cons, so none is a no-heap-regs leaf with stack-read rules of its own.
+// local
+func xavPolNegLinkCasesB() []any {
+	st := "store through frame-derived address of unknown offset"
+	return []any{
+		[]any{
+			"link-neg-unframed-caller-word",
+			true,
+			xavPolDump(
+				"xfn_lnk15",
+				0,
+				[]any{
+					[]any{0, "xfn_lnk15"},
+					[]any{2, 9, 4, 8},
+					[]any{3, 9, 8, 7},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{7, "rt_b_cons"},
+				},
+			),
+			alCat("xfn_lnk15@2: ", st),
+		},
+		[]any{
+			"link-neg-unframed-caller-rbp",
+			true,
+			xavPolDump(
+				"xfn_lnk16",
+				0,
+				[]any{
+					[]any{0, "xfn_lnk16"},
+					[]any{2, 9, 5, 0},
+					[]any{3, 9, 8, 7},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{7, "rt_b_cons"},
+				},
+			),
+			alCat("xfn_lnk16@2: ", st),
+		},
+		[]any{
+			"link-neg-unframed-rbp-copy",
+			true,
+			xavPolDump(
+				"xfn_lnk17",
+				0,
+				[]any{
+					[]any{0, "xfn_lnk17"},
+					[]any{1, 9, 5},
+					[]any{2, 10, 9, 16},
+					[]any{3, 10, 0, 7},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{7, "rt_b_cons"},
+				},
+			),
+			alCat("xfn_lnk17@3: ", st),
+		},
+		[]any{
+			"link-neg-caller-frame-deep",
+			true,
+			xavPolLinkGcDump("xfn_lnk18", []any{[]any{2, 9, 5, 64}, []any{3, 9, 0, 7}}),
+			alCat("xfn_lnk18@6: ", st),
+		},
+		[]any{
+			"link-neg-two-hop",
+			true,
+			xavPolLinkGcDump("xfn_lnk19", []any{[]any{2, 9, 5, 0}, []any{2, 10, 9, 0}, []any{3, 10, 8, 7}}),
+			alCat("xfn_lnk19@7: ", st),
+		},
+		[]any{
+			"link-neg-copy-add",
+			true,
+			xavPolLinkGcDump(
+				"xfn_lnk20",
+				[]any{[]any{2, 9, 5, 0}, []any{1, 10, 9}, []any{11, 10, 8}, []any{3, 10, 0, 7}},
+			),
+			alCat("xfn_lnk20@8: ", st),
+		},
+		[]any{
+			"link-neg-lea-copy",
+			true,
+			xavPolLinkGcDump(
+				"xfn_lnk21",
+				[]any{[]any{14, 11, 5, 8}, []any{2, 9, 11, -8}, []any{3, 9, 8, 7}},
+			),
+			alCat("xfn_lnk21@7: ", st),
+		},
+		[]any{
+			"link-neg-cmov-join",
+			true,
+			xavPolLinkGcDump(
+				"xfn_lnk22",
+				[]any{[]any{2, 9, 5, 0}, []any{4, 10, 0}, []any{76, "e", 10, 9}, []any{3, 10, 8, 7}},
+			),
+			alCat("xfn_lnk22@8: ", st),
+		},
+		[]any{
+			"link-neg-xchg-escape",
+			true,
+			xavPolLinkGcDump("xfn_lnk23", []any{[]any{2, 9, 5, 0}, []any{2, 10, 7, 0}, []any{73, 7, 0, 9}}),
+			"xfn_lnk23@7: frame-derived address escapes through a memory store",
+		},
+		[]any{
+			"link-neg-return-saved-rbp",
+			true,
+			xavPolDump(
+				"xfn_lnk24",
+				1,
+				[]any{
+					[]any{0, "xfn_lnk24"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 1},
+					[]any{20, 7},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{9, "rt_b_cons"},
+					[]any{2, 0, 5, 0},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"xfn_lnk24@11: frame pointer passed in rax to <return>",
+		},
+		[]any{
+			"link-neg-arg-saved-rbp",
+			true,
+			xavPolLinkGcDump("xfn_lnk25", []any{[]any{2, 7, 5, 0}, []any{4, 6, 7}, []any{9, "rt_b_cons"}}),
+			"xfn_lnk25@7: frame pointer passed in rdi to rt_b_cons",
+		},
+		[]any{
+			"link-neg-push-saved-rbp",
+			true,
+			xavPolLinkGcDump("xfn_lnk26", []any{[]any{2, 9, 5, 0}, []any{18, 9}, []any{19, 9}}),
+			"xfn_lnk26@6: frame-derived address escapes through push",
+		},
+		[]any{
+			"link-neg-movq-saved-rbp",
+			true,
+			xavPolLinkGcDump("xfn_lnk27", []any{[]any{2, 9, 5, 0}, []any{79, 0, 9}}),
+			"xfn_lnk27@6: frame-derived address escapes into an XMM register",
+		},
+		[]any{
+			"link-neg-rep-movs-saved-rbp",
+			true,
+			xavPolLinkGcDump(
+				"xfn_lnk28",
+				[]any{[]any{2, 6, 5, 0}, []any{1, 7, 12}, []any{4, 1, 1}, []any{54}},
+			),
+			"xfn_lnk28@8: rep movs through a frame-derived rsi/rdi",
+		},
+	}
+}
+
+// R2-03 fixture of the frame-link companions (the rbx-saving frame of the R2-03 negatives: push-i 2, push rbx, push-i nil,
+// sub rsp 64; `body` from index 7), then a `rt_b_cons` safepoint (followed by the label 9 for the register-root cases,
+// `reg-p`) and the epilogue reloading rbx.
+// local
+func xavPolLinkR2Dump(fname string, regP bool, body []any) []any {
+	return xavPolDump(
+		fname,
+		2,
+		append(
+			[]any{
+				[]any{0, fname},
+				[]any{18, 5},
+				[]any{1, 5, 4},
+				[]any{20, 2},
+				[]any{18, 3},
+				[]any{20, 7},
+				[]any{12, 4, 64},
+			},
+			append(
+				body,
+				append(
+					func() any { if alTruthy(regP) { return []any{[]any{9, "rt_b_cons"}, []any{0, 9}} }; return []any{[]any{9, "rt_b_cons"}} }(),
+					[]any{[]any{2, 3, 5, -16}, []any{1, 4, 5}, []any{19, 5}, []any{21}},
+				),
+			),
+		),
+	)
+}
+
+// R2-03 twins of the 20 address-provenance negatives that the frame-link taint now refuses before their R1 check (the
+// saved rbp, a caller word, a SIB frame load and any load through a frame address of unknown offset are frame links):
+// each repeats its laundering route from a raw frame word that is no link (the return address, own frame bytes or the
+// push-i header), so the R1 slot and register-root rules stay covered.
+// local
+func xavPolNegLinkAdrCases() []any {
+	sl := "R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+	rg := "R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"
+	return []any{
+		[]any{
+			"link-adr-hdr-mask-frame-bytes",
+			true,
+			xavPolLinkR2Dump(
+				"xfn_lnac28",
+				nil,
+				[]any{[]any{2, 0, 5, -17}, []any{35, 0, 8}, []any{12, 0, 8}, []any{3, 5, -24, 0}},
+			),
+			alCat("xfn_lnac28@11: ", sl),
+		},
+		[]any{
+			"link-adr-untag-frame-bytes",
+			true,
+			xavPolLinkR2Dump(
+				"xfn_lnac55",
+				nil,
+				[]any{
+					[]any{14, 11, 5, -17},
+					[]any{2, 0, 11, 0},
+					[]any{35, 0, 8},
+					[]any{12, 0, 8},
+					[]any{3, 5, -24, 0},
+				},
+			),
+			alCat("xfn_lnac55@12: ", sl),
+		},
+		[]any{
+			"link-adr-untag-frame-copy",
+			true,
+			xavPolLinkR2Dump(
+				"xfn_lnac58",
+				nil,
+				[]any{
+					[]any{1, 11, 5},
+					[]any{14, 11, 11, -17},
+					[]any{2, 0, 11, 0},
+					[]any{35, 0, 8},
+					[]any{12, 0, 8},
+					[]any{3, 5, -24, 0},
+				},
+			),
+			alCat("xfn_lnac58@13: ", sl),
+		},
+		[]any{
+			"link-adr-retaddr-header-launder",
+			true,
+			xavPolLinkR2Dump(
+				"xfn_lnac76",
+				nil,
+				[]any{
+					[]any{2, 11, 5, 8},
+					[]any{14, 11, 11, -1},
+					[]any{2, 0, 11, 0},
+					[]any{35, 0, 8},
+					[]any{12, 0, 8},
+					[]any{3, 5, -24, 0},
+				},
+			),
+			alCat("xfn_lnac76@13: ", sl),
+		},
+		[]any{
+			"link-adr-chain-retaddr",
+			true,
+			xavPolLinkR2Dump(
+				"xfn_lnac105",
+				nil,
+				[]any{[]any{1, 0, 5}, []any{1, 1, 0}, []any{2, 0, 1, 8}, []any{3, 5, -24, 0}},
+			),
+			alCat("xfn_lnac105@11: ", sl),
+		},
+		[]any{
+			"link-adr-sib-frame-retaddr-reg",
+			true,
+			xavPolLinkR2Dump("xfn_lnac81", true, []any{[]any{4, 1, 1}, []any{44, 0, 5, 1}, []any{1, 3, 0}}),
+			alCat("xfn_lnac81@10: ", rg),
+		},
+		[]any{
+			"link-adr-cmov-copy-reg",
+			true,
+			xavPolLinkR2Dump(
+				"xfn_lnac106",
+				true,
+				[]any{[]any{13, 7, 7}, []any{76, "e", 0, 5}, []any{2, 0, 0, 8}, []any{1, 3, 0}},
+			),
+			alCat("xfn_lnac106@11: ", rg),
+		},
+		[]any{
+			"link-adr-add-rr-reg",
+			true,
+			xavPolLinkR2Dump(
+				"xfn_lnac107",
+				true,
+				[]any{[]any{1, 0, 5}, []any{23, 0, 7}, []any{2, 0, 0, 0}, []any{1, 3, 0}},
+			),
+			alCat("xfn_lnac107@11: ", rg),
+		},
+		[]any{
+			"link-adr-and-raw-reg",
+			true,
+			xavPolLinkR2Dump(
+				"xfn_lnac108",
+				true,
+				[]any{[]any{1, 0, 5}, []any{31, 0, -8}, []any{2, 0, 0, 0}, []any{1, 3, 0}},
+			),
+			alCat("xfn_lnac108@11: ", rg),
+		},
+		[]any{
+			"link-adr-lea-sib-reg",
+			true,
+			xavPolLinkR2Dump(
+				"xfn_lnac109",
+				true,
+				[]any{[]any{148, 0, 5, 7, 3, 0}, []any{2, 0, 0, 0}, []any{1, 3, 0}},
+			),
+			alCat("xfn_lnac109@10: ", rg),
+		},
+		[]any{
+			"link-adr-sib-fp-idx-reg",
+			true,
+			xavPolLinkR2Dump(
+				"xfn_lnac440",
+				true,
+				[]any{[]any{4, 1, 0}, []any{1, 2, 5}, []any{44, 0, 1, 2}, []any{1, 3, 0}},
+			),
+			alCat("xfn_lnac440@11: ", rg),
+		},
+		[]any{
+			"link-adr-unframed-retaddr-launder",
+			true,
+			xavPolDump(
+				"xfn_lnac126",
+				2,
+				[]any{
+					[]any{0, "xfn_lnac126"},
+					[]any{18, 5},
+					[]any{2, 10, 4, 8},
+					[]any{1, 5, 4},
+					[]any{20, 2},
+					[]any{18, 3},
+					[]any{20, 7},
+					[]any{12, 4, 64},
+					[]any{3, 5, -24, 10},
+					[]any{9, "rt_b_cons"},
+					[]any{2, 3, 5, -16},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			alCat("xfn_lnac126@9: ", sl),
+		},
+		[]any{
+			"link-adr-unframed-caller-word-reg",
+			true,
+			xavPolDump(
+				"xfn_lnac135",
+				2,
+				[]any{
+					[]any{0, "xfn_lnac135"},
+					[]any{2, 10, 4, 8},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 2},
+					[]any{18, 3},
+					[]any{20, 7},
+					[]any{12, 4, 64},
+					[]any{1, 3, 10},
+					[]any{9, "rt_b_cons"},
+					[]any{0, 9},
+					[]any{2, 3, 5, -16},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			alCat("xfn_lnac135@9: ", rg),
+		},
+		[]any{
+			"link-adr-xmm95-retaddr-andrr",
+			true,
+			xavPolLinkR2Dump(
+				"xfn_lnac698",
+				true,
+				[]any{[]any{95, 0, 5, 8}, []any{80, 0, 0}, []any{4, 2, -8}, []any{26, 0, 2}, []any{1, 3, 0}},
+			),
+			alCat("xfn_lnac698@12: ", rg),
+		},
+		[]any{
+			"link-adr-xmm97-header-andrr",
+			true,
+			xavPolLinkR2Dump(
+				"xfn_lnac709",
+				true,
+				[]any{[]any{97, 0, 5, -16}, []any{80, 0, 0}, []any{4, 2, -8}, []any{26, 0, 2}, []any{1, 3, 0}},
+			),
+			alCat("xfn_lnac709@12: ", rg),
+		},
+		[]any{
+			"link-adr-xmm114-retaddr-shl3",
+			true,
+			xavPolLinkR2Dump(
+				"xfn_lnac710",
+				true,
+				[]any{[]any{114, 0, 5, 8}, []any{80, 0, 0}, []any{34, 0, 3}, []any{1, 3, 0}},
+			),
+			alCat("xfn_lnac710@11: ", rg),
+		},
+		[]any{
+			"link-adr-cvt92-93-retaddr-andri",
+			true,
+			xavPolLinkR2Dump(
+				"xfn_lnac715",
+				true,
+				[]any{[]any{2, 0, 5, 8}, []any{92, 1, 0}, []any{93, 0, 1}, []any{31, 0, -8}, []any{1, 3, 0}},
+			),
+			alCat("xfn_lnac715@12: ", rg),
+		},
+		[]any{
+			"link-adr-ymm127-header-span-hi",
+			true,
+			xavPolLinkR2Dump(
+				"xfn_lnac721",
+				true,
+				[]any{
+					[]any{127, 0, 5, -32},
+					[]any{112, 1, 0, 1},
+					[]any{80, 2, 1},
+					[]any{35, 2, 3},
+					[]any{34, 2, 3},
+					[]any{1, 3, 2},
+				},
+			),
+			alCat("xfn_lnac721@13: ", rg),
+		},
+		[]any{
+			"link-adr-ymm106-header-lane3",
+			true,
+			xavPolLinkR2Dump(
+				"xfn_lnac722",
+				true,
+				[]any{
+					[]any{106, 0, 5, -32},
+					[]any{112, 1, 0, 1},
+					[]any{153, 1, 1},
+					[]any{80, 2, 1},
+					[]any{35, 2, 3},
+					[]any{34, 2, 3},
+					[]any{1, 3, 2},
+				},
+			),
+			alCat("xfn_lnac722@14: ", rg),
+		},
+	}
+}
+
+// Positive twins of the frame-link negatives: the own return address word and push-i header, own slots (GPR and XMM),
+// heap loads (plain and SIB) and a saved rbp only compared with rbp (no store, pass, return or escape) still verify.
+// local
+func xavPolPosLinkCases() []any {
+	return []any{
+		[]any{
+			"link-pos-own-retaddr-load",
+			true,
+			xavPolLinkGcDump("xfn_lnkp1", []any{[]any{2, 9, 5, 8}, []any{10, 9, 0}}),
+		},
+		[]any{
+			"link-pos-own-slot-reload",
+			true,
+			xavPolLinkGcDump("xfn_lnkp2", []any{[]any{3, 5, -16, 7}, []any{2, 9, 5, -16}, []any{1, 7, 9}}),
+		},
+		[]any{
+			"link-pos-heap-load-store",
+			true,
+			xavPolLinkGcDump("xfn_lnkp3", []any{[]any{2, 9, 7, 0}, []any{3, 9, 8, 7}}),
+		},
+		[]any{
+			"link-pos-saved-rbp-compare-only",
+			true,
+			xavPolLinkGcDump("xfn_lnkp4", []any{[]any{2, 9, 5, 0}, []any{22, 9, 5}, []any{4, 9, 0}}),
+		},
+		[]any{
+			"link-pos-header-word-load",
+			true,
+			xavPolLinkGcDump("xfn_lnkp5", []any{[]any{2, 9, 5, -8}, []any{10, 9, 0}}),
+		},
+		[]any{
+			"link-pos-unframed-retaddr-load",
+			true,
+			xavPolDump(
+				"xfn_lnkp6",
+				0,
+				[]any{[]any{0, "xfn_lnkp6"}, []any{2, 9, 4, 0}, []any{10, 9, 0}, []any{4, 0, 7}, []any{21}},
+			),
+		},
+		[]any{
+			"link-pos-sib-heap-load",
+			true,
+			xavPolLinkGcDump("xfn_lnkp7", []any{[]any{4, 10, 2}, []any{44, 9, 7, 10}, []any{1, 7, 9}}),
+		},
+		[]any{
+			"link-pos-xmm-own-slot",
+			true,
+			xavPolLinkGcDump("xfn_lnkp8", []any{[]any{3, 5, -16, 7}, []any{95, 0, 5, -16}}),
+		},
+	}
+}
+
+// Positive cases for raw-pointer vector software helpers (`rt_fma_soft_v2f64`, `rt_fma_soft_v4f32`, `rt_f16_narrow_v`,
+// `rt_f16_widen_v`) and exact boxed FMA/FP16 arities (`rt_b_f32_to_f16_bits`, `rt_b_f16_bits_to_f32`).
+// local
+func xavPolPosVscrCases() []any {
+	return []any{
+		[]any{
+			"vscr-pos-fma-v2f64",
+			true,
+			xavPolDump(
+				"xfn_vscrp1",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrp1"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 64},
+					[]any{14, 7, 5, -64},
+					[]any{98, 7, 0, 0},
+					[]any{98, 7, 16, 0},
+					[]any{98, 7, 32, 0},
+					[]any{9, "rt_fma_soft_v2f64"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+		[]any{
+			"vscr-pos-fma-v4f32",
+			true,
+			xavPolDump(
+				"xfn_vscrp2",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrp2"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 64},
+					[]any{14, 7, 5, -64},
+					[]any{98, 7, 0, 0},
+					[]any{98, 7, 16, 0},
+					[]any{98, 7, 32, 0},
+					[]any{9, "rt_fma_soft_v4f32"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+		[]any{
+			"vscr-pos-f16-narrow",
+			true,
+			xavPolDump(
+				"xfn_vscrp3",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrp3"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 48},
+					[]any{14, 7, 5, -48},
+					[]any{98, 7, 0, 0},
+					[]any{98, 7, 16, 0},
+					[]any{9, "rt_f16_narrow_v"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+		[]any{
+			"vscr-pos-f16-widen-01",
+			true,
+			xavPolDump(
+				"xfn_vscrp4",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrp4"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 32},
+					[]any{14, 7, 5, -32},
+					[]any{98, 7, 0, 0},
+					[]any{163, 6, 6},
+					[]any{9, "rt_f16_widen_v"},
+					[]any{14, 7, 5, -32},
+					[]any{98, 7, 0, 0},
+					[]any{4, 8, 1},
+					[]any{1, 6, 8},
+					[]any{9, "rt_f16_widen_v"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+		[]any{
+			"vscr-pos-rsp-base-fma",
+			true,
+			xavPolDump(
+				"xfn_vscrp5",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrp5"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 48},
+					[]any{14, 7, 4, 0},
+					[]any{98, 7, 0, 0},
+					[]any{98, 7, 16, 0},
+					[]any{98, 7, 32, 0},
+					[]any{9, "rt_fma_soft_v2f64"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+		[]any{
+			"vscr-pos-f32-to-f16-dead-rsi",
+			true,
+			xavPolDump(
+				"xfn_vscrp6",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrp6"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 7, 7},
+					[]any{14, 6, 5, -16},
+					[]any{9, "rt_b_f32_to_f16_bits"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+	}
+}
+
+// Negative cases for raw-pointer vector helpers (forged ptr, retaddr/GC/soffs/rsp overlap, uninit/fx output, OOB/TC
+// half selector, unframed CFI taint), returning pseudo-trap `rt_err_i64_msg`, and 3-arg `rt_b_f64_fma`/`rt_b_f32_fma`.
+// local
+func xavPolNegVscrCases() []any {
+	return []any{
+		[]any{
+			"vscr-neg-fma-forged-int",
+			true,
+			xavPolDump(
+				"xfn_vscrn1",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn1"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 7, 4096},
+					[]any{9, "rt_fma_soft_v2f64"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"is not a known-offset frame pointer for rt_fma_soft_v2f64",
+		},
+		[]any{
+			"vscr-neg-fma-retaddr",
+			true,
+			xavPolDump(
+				"xfn_vscrn2",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn2"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{14, 7, 5, 8},
+					[]any{9, "rt_fma_soft_v4f32"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"overlaps protected frame header for rt_fma_soft_v4f32",
+		},
+		[]any{
+			"vscr-neg-f16n-tc",
+			true,
+			xavPolDump(
+				"xfn_vscrn3",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn3"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{70, 7, 0},
+					[]any{9, "rt_f16_narrow_v"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"thread-context pointer passed in rdi to rt_f16_narrow_v",
+		},
+		[]any{
+			"vscr-neg-f16w-half-oob",
+			true,
+			xavPolDump(
+				"xfn_vscrn4",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn4"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 32},
+					[]any{14, 7, 5, -32},
+					[]any{98, 7, 0, 0},
+					[]any{4, 6, 2},
+					[]any{9, "rt_f16_widen_v"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"rt_f16_widen_v half selector in rsi is not proven in {0, 1}",
+		},
+		[]any{
+			"vscr-neg-f16w-half-neg",
+			true,
+			xavPolDump(
+				"xfn_vscrn5",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn5"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 32},
+					[]any{14, 7, 5, -32},
+					[]any{98, 7, 0, 0},
+					[]any{4, 6, -1},
+					[]any{9, "rt_f16_widen_v"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"rt_f16_widen_v half selector in rsi is not proven in {0, 1}",
+		},
+		[]any{
+			"vscr-neg-f16w-half-tc",
+			true,
+			xavPolDump(
+				"xfn_vscrn6",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn6"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 32},
+					[]any{14, 7, 5, -32},
+					[]any{98, 7, 0, 0},
+					[]any{70, 6, 0},
+					[]any{9, "rt_f16_widen_v"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"rt_f16_widen_v half selector in rsi is not proven in {0, 1}",
+		},
+		[]any{
+			"vscr-neg-fma-below-rsp",
+			true,
+			xavPolDump(
+				"xfn_vscrn7",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn7"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 32},
+					[]any{14, 7, 5, -64},
+					[]any{9, "rt_fma_soft_v2f64"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"below allocated stack rsp for rt_fma_soft_v2f64",
+		},
+		[]any{
+			"vscr-neg-fma-gc-overlap",
+			true,
+			xavPolDump(
+				"xfn_vscrn8",
+				1,
+				[]any{
+					[]any{0, "xfn_vscrn8"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 1},
+					[]any{20, 7},
+					[]any{12, 4, 48},
+					[]any{14, 7, 5, -56},
+					[]any{98, 7, 0, 0},
+					[]any{9, "rt_fma_soft_v2f64"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"overlaps GC-root slots for rt_fma_soft_v2f64",
+		},
+		[]any{
+			"vscr-neg-fma-soffs-overlap",
+			true,
+			xavPolDump(
+				"xfn_vscrn9",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn9"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 56},
+					[]any{3, 5, -16, 3},
+					[]any{14, 7, 5, -56},
+					[]any{98, 7, 0, 0},
+					[]any{9, "rt_fma_soft_v2f64"},
+					[]any{2, 3, 5, -16},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"overlaps saved callee-saved register slot for rt_fma_soft_v2f64",
+		},
+		[]any{
+			"vscr-neg-fma-uninit-out",
+			true,
+			xavPolDump(
+				"xfn_vscrn10",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn10"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 64},
+					[]any{14, 7, 5, -64},
+					[]any{9, "rt_fma_soft_v2f64"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"is not pre-initialized raw scratch for rt_fma_soft_v2f64",
+		},
+		[]any{
+			"vscr-neg-fma-fx-out",
+			true,
+			xavPolDump(
+				"xfn_vscrn11",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn11"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 64},
+					[]any{142, 5, -64, 8},
+					[]any{142, 5, -56, 8},
+					[]any{14, 7, 5, -64},
+					[]any{9, "rt_fma_soft_v2f64"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"is not pre-initialized raw scratch for rt_fma_soft_v2f64",
+		},
+		[]any{
+			"vscr-neg-fma-cfi-reload",
+			true,
+			xavPolDump(
+				"xfn_vscrn12",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn12"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 64},
+					[]any{14, 7, 5, -64},
+					[]any{98, 7, 0, 0},
+					[]any{98, 7, 16, 0},
+					[]any{98, 7, 32, 0},
+					[]any{9, "rt_fma_soft_v2f64"},
+					[]any{2, 10, 5, -64},
+					[]any{14, 11, 10, -4},
+					[]any{13, 11, 7},
+					[]any{5, "ne", "rt_err_notfn"},
+					[]any{2, 11, 10, 4},
+					[]any{59, 11},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"unverified call-r target r11",
+		},
+		[]any{
+			"vscr-neg-err-i64-msg",
+			true,
+			xavPolDump(
+				"xfn_vscrn13",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn13"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 7, 0},
+					[]any{9, "rt_err_i64_msg"},
+					[]any{70, 11, 0},
+					[]any{4, 0, 999999999},
+					[]any{3, 11, 328, 0},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"non-user-callable runtime routine: rt_err_i64_msg",
+		},
+		[]any{
+			"vscr-neg-f64-fma-rdx-tc",
+			true,
+			xavPolDump(
+				"xfn_vscrn14",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn14"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{70, 2, 0},
+					[]any{9, "rt_b_f64_fma"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"thread-context pointer passed in rdx to rt_b_f64_fma",
+		},
+		[]any{
+			"vscr-neg-f32-fma-rdx-fp",
+			true,
+			xavPolDump(
+				"xfn_vscrn15",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn15"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{14, 2, 5, -16},
+					[]any{9, "rt_b_f32_fma"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"frame pointer passed in rdx to rt_b_f32_fma",
+		},
+	}
+}
+
 // Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 // the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
 func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
@@ -5875,7 +9315,34 @@ func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
 					xavPolPosV3Cases(),
 					append(
 						xavPolPosArityCases(),
-						append(xavPolPosCloCases(), append(xavPolPosS1Cases(), xavPolPosJtblCopyCases())),
+						append(
+							xavPolPosCloCases(),
+							append(
+								append(
+									xavPolPosS1Cases(),
+									append(
+										xavPolPosS1NhrSlotCases(),
+										append(
+											xavPolPosS1NhrDeadCases(),
+											append(xavPolPosS1NhrScopeCases(), xavPolPosS1NhrFphdrCases()),
+										),
+									),
+								),
+								append(
+									xavPolPosJtblCopyCases(),
+									append(
+										xavPolPosIsrCases(),
+										append(
+											append(xavPolPosTsvAll(), xavPolPosFp3Cases()),
+											append(
+												append(xavPolPosBsxCases(), xavPolPosLinkCases()),
+												append(xavPolPosVscrCases(), xavPolPosVscrExtCases()),
+											),
+										),
+									),
+								),
+							),
+						),
 					),
 				),
 			),
@@ -5899,7 +9366,52 @@ func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
 									xavPolNegCloCases(),
 									append(
 										xavPolNegS1FrameCases(),
-										append(xavPolNegS1NhrCases(), append(xavPolNegS1IpraCases(), xavPolNegS1R2Cases())),
+										append(
+											append(
+												xavPolNegS1NhrCases(),
+												append(
+													xavPolNegS1NhrJoinCases(),
+													append(
+														xavPolNegS1NhrSlotCases(),
+														append(
+															xavPolNegS1NhrSlot2Cases(),
+															append(
+																xavPolNegS1NhrDeadCases(),
+																append(
+																	xavPolNegS1NhrDead2Cases(),
+																	append(
+																		xavPolNegS1NhrScopeCases(),
+																		append(
+																			xavPolNegS1NhrLaneSlotCases(),
+																			append(xavPolNegS1NhrFphdrCases(), xavPolNegS1NhrCmpCases()),
+																		),
+																	),
+																),
+															),
+														),
+													),
+												),
+											),
+											append(
+												xavPolNegS1IpraCases(),
+												append(
+													xavPolNegS1R2Cases(),
+													append(
+														xavPolNegIsrCases(),
+														append(
+															append(xavPolNegTsvAll(), xavPolNegFp3Cases()),
+															append(
+																xavPolNegBsxCases(),
+																append(
+																	append(xavPolNegLinkCasesA(), xavPolNegLinkCasesB()),
+																	append(xavPolNegLinkAdrCases(), append(xavPolNegVscrCases(), xavPolNegVscrExtCases())),
+																),
+															),
+														),
+													),
+												),
+											),
+										),
 									),
 								),
 							),
@@ -5913,19 +9425,24 @@ func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
 	if (oku == nil) {
 		return nil, 0, 0, erru
 	} else {
-		okp, np, errp := xavRunPolPosLoop(poss, rtA, rtB, 0)
-		if (okp == nil) {
-			return nil, 0, 0, errp
+		okv, errv := xavRunVscrUnitTests()
+		if (okv == nil) {
+			return nil, 0, 0, errv
 		} else {
-			okn, nn, errn := xavRunPolNegLoop(negs, rtA, rtB, 0)
-			if (okn == nil) {
-				return nil, np, nn, errn
+			okp, np, errp := xavRunPolPosLoop(poss, rtA, rtB, 0)
+			if (okp == nil) {
+				return nil, 0, 0, errp
 			} else {
-				okf, nf, errf := xavPolFuzzLoop(0, 20261206, rtA, rtB)
-				if (okf == nil) {
-					return nil, np, alWrap((nn + nf)), errf
+				okn, nn, errn := xavRunPolNegLoop(negs, rtA, rtB, 0)
+				if (okn == nil) {
+					return nil, np, nn, errn
 				} else {
-					return true, np, alWrap((nn + nf)), nil
+					okf, nf, errf := xavPolFuzzLoop(0, 20261206, rtA, rtB)
+					if (okf == nil) {
+						return nil, np, alWrap((nn + nf)), errf
+					} else {
+						return true, np, alWrap((nn + nf)), nil
+					}
 				}
 			}
 		}

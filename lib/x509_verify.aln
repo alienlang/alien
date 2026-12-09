@@ -121,9 +121,26 @@
                       (or (eq (xext/pssparams-hash-alg pp) 'sha1) (eq (xext/pssparams-mgf-hash pp) 'sha1)))
                  (r/Err "x509: SHA-1 RSA-PSS signature rejected"))
                 (t
-                 (xcrypto/rsa-verify-pss-min n e (xext/pssparams-hash-alg pp)
+                 (xcrypto/rsa-verify-pss n e (xext/pssparams-hash-alg pp)
                    (xext/pssparams-mgf-hash pp) (xext/pssparams-salt-len pp) tbs-der sig-bytes min-rsa-bits)))))
            (t (r/Err "x509: RSA key does not match signature algorithm"))))
+        ((xext/PkRsaPss n e _bits key-pp)
+         (if (not (eq kind 'rsa-pss))
+           (r/Err "x509: id-RSASSA-PSS key forbids non-PSS signature algorithm")
+           (let ((pp (xext/sigalg-pss sig-alg)))
+             (cond
+               ((null pp) (r/Err "x509: missing RSA-PSS parameters"))
+               ((and (not allow-sha1)
+                     (or (eq (xext/pssparams-hash-alg pp) 'sha1) (eq (xext/pssparams-mgf-hash pp) 'sha1)))
+                (r/Err "x509: SHA-1 RSA-PSS signature rejected"))
+               ((and (not (null key-pp))
+                     (or (not (eq (xext/pssparams-hash-alg pp) (xext/pssparams-hash-alg key-pp)))
+                         (not (eq (xext/pssparams-mgf-hash pp) (xext/pssparams-mgf-hash key-pp)))
+                         (fx< (xext/pssparams-salt-len pp) (xext/pssparams-salt-len key-pp))))
+                (r/Err "x509: RSA-PSS signature parameters violate id-RSASSA-PSS key constraints"))
+               (t
+                (xcrypto/rsa-verify-pss n e (xext/pssparams-hash-alg pp)
+                  (xext/pssparams-mgf-hash pp) (xext/pssparams-salt-len pp) tbs-der sig-bytes min-rsa-bits))))))
         ((xext/PkMldsa lvl pk)
          (if (fx= (pqc/mldsa-kind->level kind) lvl)
            (pqc/mldsa-verify-tbs lvl pk tbs-der sig-bytes)
@@ -193,27 +210,18 @@
         (check-mldsa-ku cert role)
         (r/Err (cat "x509: " role " has unsupported critical extension: " (car unk))))))
 
-  ;; Check leaf KeyUsage compatibility when verifying serverAuth or clientAuth.
+  ;; Check leaf KeyUsage compatibility when verifying serverAuth or clientAuth (TLS 1.3 requires digitalSignature).
   (def- check-leaf-ku ((leaf xext/X509Cert) (req-eku (? str))) -> (r/Result bool str)
     (let ((exts (xext/x509cert-extensions leaf)))
       (if (or (null req-eku) (not (xext/x509extensions-has-key-usage? exts)))
         (r/Ok t)
         (let ((ku (xext/x509extensions-key-usage-bits exts)))
           (cond
-            ((or (equal req-eku (xext/oid-eku-server-auth)) (equal req-eku (xext/oid-eku-client-auth)))
-             (match (xext/x509cert-spki leaf)
-               ((xext/PkRsa _n _e _b)
-                (if (not (fx= (fxand ku (fxor (xext/ku-digital-signature) (xext/ku-key-encipherment))) 0))
-                  (r/Ok t)
-                  (r/Err "x509: leaf KeyUsage forbids TLS authentication/key encipherment")))
-               (_
-                (if (not (fx= (fxand ku (xext/ku-digital-signature)) 0))
-                  (r/Ok t)
-                  (r/Err "x509: leaf KeyUsage missing digitalSignature")))))
-            ((equal req-eku (xext/oid-eku-code-signing))
+            ((or (equal req-eku (xext/oid-eku-server-auth)) (equal req-eku (xext/oid-eku-client-auth))
+                 (equal req-eku (xext/oid-eku-code-signing)))
              (if (not (fx= (fxand ku (xext/ku-digital-signature)) 0))
                (r/Ok t)
-               (r/Err "x509: leaf KeyUsage missing digitalSignature for codeSigning")))
+               (r/Err "x509: leaf KeyUsage missing digitalSignature")))
             (t (r/Ok t)))))))
 
   ;; Check that AKI keyIdentifier matches issuer's SKI when both are present (quick pre-filter).
@@ -222,8 +230,19 @@
           (ski (xext/x509extensions-ski (xext/x509cert-extensions issuer))))
       (or (null aki-kid) (null ski) (equal aki-kid ski))))
 
+  ;; Enforce one CA's NameConstraints against the leaf and every non-self-issued subordinate cert in chain-rev.
+  (def- check-nc-chain ((nc xext/NameConstraints) (certs (list xext/X509Cert)) (is-leaf? bool)) -> (r/Result bool str)
+    (if (null certs)
+      (r/Ok t)
+      (let ((c (car certs)))
+        (if (and (not is-leaf?) (self-issued? c))
+          (check-nc-chain nc (cdr certs) nil)
+          (match (xext/x509-check-name-constraints nc c)
+            ((r/Err e) (r/Err e))
+            ((r/Ok _) (check-nc-chain nc (cdr certs) nil)))))))
+
   ;; Check CA constraints on an intermediate or trusted root anchor (is-root? allows v1 roots without BasicConstraints).
-  (def- check-ca-constraints ((ca xext/X509Cert) (leaf xext/X509Cert) (inter-count i64)
+  (def- check-ca-constraints ((ca xext/X509Cert) (chain-rev (list xext/X509Cert)) (inter-count i64)
                               (opts VerifyOpts) (is-root? bool)) -> (r/Result bool str)
     (let* ((role (if is-root? "root" "intermediate"))
            (exts (xext/x509cert-extensions ca))
@@ -253,7 +272,7 @@
                     (if (and (xext/nameconstraints-present? nc)
                              (xext/nameconstraints-has-unsupported-subtree? nc))
                       (r/Err (cat "x509: " role " NameConstraints contains unsupported subtree type"))
-                      (xext/x509-check-name-constraints nc leaf)))))))))))))
+                      (check-nc-chain nc (reverse chain-rev) t)))))))))))))
 
   ;; Check whether target cert is directly in the trusted root store (exact raw DER match).
   (def- find-exact-root ((target xext/X509Cert) (roots (list xext/X509Cert))) -> (? xext/X509Cert)
@@ -272,6 +291,7 @@
   (def- sig-work-cost ((pub xext/X509PublicKey)) -> i64
     (match pub
       ((xext/PkRsa _n e bits) (xcrypto/rsa-verify-work-units bits e))
+      ((xext/PkRsaPss _n e bits _p) (xcrypto/rsa-verify-work-units bits e))
       ((xext/PkEcdsa _o curve _p) (cond ((eq curve 'p256) 80) ((eq curve 'p384) 768) (t 1536)))
       ((xext/PkMldsa lvl _k) (fx* lvl 5))
       (_ 64)))
@@ -282,7 +302,48 @@
   ;; DFS state carrying the remaining candidate-step budget and signature work (work < 0 means exhausted, stop).
   (struct DfsOutcome (res (r/Result VerifyResult str)) (budget i64) (work i64))
 
-  ;; Try verifying cur directly under any candidate trusted root in roots, charging signature work.
+  ;; Count total candidate NameConstraints comparisons (names * subtrees) across chain-rev in work units (8 cmps/unit).
+  (def- nc-chain-name-count ((certs (list xext/X509Cert)) (is-leaf? bool) (acc i64)) -> i64
+    (if (null certs)
+      acc
+      (let ((c (car certs)))
+        (if (and (not is-leaf?) (self-issued? c))
+          (nc-chain-name-count (cdr certs) nil acc)
+          (let* ((san (xext/x509extensions-san (xext/x509cert-extensions c)))
+                 (dn-n (len (xext/x509name-attrs (xext/x509cert-subject c))))
+                 (n (fx+ (fx+ (len (xext/subjectaltname-dns-names san)) (len (xext/subjectaltname-ip-bytes san)))
+                         (fx+ (len (xext/subjectaltname-emails san)) (fx+ (len (xext/subjectaltname-uris san)) (fx+ dn-n 1))))))
+            (nc-chain-name-count (cdr certs) nil (fx+ acc n)))))))
+
+  (def- nc-work-cost ((ca xext/X509Cert) (chain-rev (list xext/X509Cert))) -> i64
+    (let ((nc (xext/x509extensions-name-constraints (xext/x509cert-extensions ca))))
+      (if (not (xext/nameconstraints-present? nc))
+        0
+        (let* ((subs (fx+ (fx+ (len (xext/nameconstraints-permitted-dns nc))
+                               (len (xext/nameconstraints-excluded-dns nc)))
+                          (fx+ (fx+ (len (xext/nameconstraints-permitted-ips nc))
+                                    (len (xext/nameconstraints-excluded-ips nc)))
+                               (fx+ (fx+ (len (xext/nameconstraints-permitted-emails nc))
+                                         (len (xext/nameconstraints-excluded-emails nc)))
+                                    (fx+ (len (xext/nameconstraints-permitted-uris nc))
+                                         (len (xext/nameconstraints-excluded-uris nc)))))))
+               (names (nc-chain-name-count (reverse chain-rev) t 0)))
+          (fx/ (fx+ (fx* names subs) 7) 8)))))
+
+  ;; Check that leaf RSA public keys satisfy opts.min-rsa-bits before chain search or exact-anchor shortcut.
+  (def- check-leaf-key-strength ((leaf xext/X509Cert) (min-rsa-bits i64)) -> (r/Result bool str)
+    (match (xext/x509cert-spki leaf)
+      ((xext/PkRsa _n _e bits)
+       (if (fx< bits min-rsa-bits)
+         (r/Err "x509: leaf RSA key modulus below min-rsa-bits")
+         (r/Ok t)))
+      ((xext/PkRsaPss _n _e bits _pp)
+       (if (fx< bits min-rsa-bits)
+         (r/Err "x509: leaf RSA-PSS key modulus below min-rsa-bits")
+         (r/Ok t)))
+      (_ (r/Ok t))))
+
+  ;; Try verifying cur directly under any candidate trusted root in roots, charging signature and NC work.
   (def- try-roots ((cur xext/X509Cert) (leaf xext/X509Cert) (roots (list xext/X509Cert))
                    (inter-count i64) (chain-rev (list xext/X509Cert)) (opts VerifyOpts)
                    (budget i64) (work i64) (best-err str)) -> DfsOutcome
@@ -292,21 +353,22 @@
              (dn-match (equal (xext/x509name-raw-der (xext/x509cert-issuer cur))
                               (xext/x509name-raw-der (xext/x509cert-subject rt))))
              (cost (sig-work-cost (xext/x509cert-spki rt))))
-        (cond
-          ((not (and dn-match (aki-ski-compatible? cur rt)))
-           (try-roots cur leaf (cdr roots) inter-count chain-rev opts budget work best-err))
-          ((fx< work cost) (make-dfsoutcome (r/Err (work-exhausted-err)) budget -1))
-          (t
-           (match (check-ca-constraints rt leaf inter-count opts t)
-             ((r/Err e) (try-roots cur leaf (cdr roots) inter-count chain-rev opts budget work e))
-             ((r/Ok _)
-              (match (x509-verify-cert-by cur rt (verifyopts-min-rsa-bits opts) (verifyopts-allow-sha1-leaf opts))
-                ((r/Err e) (try-roots cur leaf (cdr roots) inter-count chain-rev opts budget (fx- work cost) e))
-                ((r/Ok ok)
-                 (if ok
-                   (make-dfsoutcome (r/Ok (make-verifyresult (reverse (cons rt chain-rev)) rt)) budget (fx- work cost))
-                   (try-roots cur leaf (cdr roots) inter-count chain-rev opts budget (fx- work cost)
-                     "x509: certificate signature verification failed against root")))))))))))
+        (if (not (and dn-match (aki-ski-compatible? cur rt)))
+          (try-roots cur leaf (cdr roots) inter-count chain-rev opts budget work best-err)
+          (let ((ncc (nc-work-cost rt chain-rev)))
+            (if (fx< work (fx+ cost ncc))
+              (make-dfsoutcome (r/Err (work-exhausted-err)) budget -1)
+              (match (check-ca-constraints rt chain-rev inter-count opts t)
+                ((r/Err e) (try-roots cur leaf (cdr roots) inter-count chain-rev opts budget (fx- work ncc) e))
+                ((r/Ok _)
+                 (match (x509-verify-cert-by cur rt (verifyopts-min-rsa-bits opts) (verifyopts-allow-sha1-leaf opts))
+                   ((r/Err e) (try-roots cur leaf (cdr roots) inter-count chain-rev opts budget (fx- work (fx+ cost ncc)) e))
+                   ((r/Ok ok)
+                    (if ok
+                      (make-dfsoutcome (r/Ok (make-verifyresult (reverse (cons rt chain-rev)) rt))
+                        budget (fx- work (fx+ cost ncc)))
+                      (try-roots cur leaf (cdr roots) inter-count chain-rev opts budget (fx- work (fx+ cost ncc))
+                        "x509: certificate signature verification failed against root"))))))))))))
 
   ;; Recurse above a verified intermediate im, falling back to the remaining candidates when that branch fails.
   (def- descend-intermediate ((cur xext/X509Cert) (im xext/X509Cert) (fp str) (leaf xext/X509Cert)
@@ -336,35 +398,36 @@
       ((fx<= budget 0) (make-dfsoutcome (r/Err "x509: chain building work budget exceeded") 0 work))
       (t
        (let* ((im (car cands))
-              (fp (x509-cert-fingerprint-sha256 im))
               (dn-match (equal (xext/x509name-raw-der (xext/x509cert-issuer cur))
-                               (xext/x509name-raw-der (xext/x509cert-subject im))))
-              (cost (sig-work-cost (xext/x509cert-spki im))))
-         (cond
-           ((not (and dn-match (aki-ski-compatible? cur im)))
-            (try-intermediates cur leaf (cdr cands) all-inters roots visited depth inter-count chain-rev opts
-              budget work best-err))
-           ((has visited fp)
-            (try-intermediates cur leaf (cdr cands) all-inters roots visited depth inter-count chain-rev opts
-              (fx- budget 1) work "x509: certificate chain contains a cycle"))
-           ((fx< work cost) (make-dfsoutcome (r/Err (work-exhausted-err)) budget -1))
-           (t
-            (match (check-ca-constraints im leaf inter-count opts nil)
-              ((r/Err e)
-               (try-intermediates cur leaf (cdr cands) all-inters roots visited depth inter-count chain-rev opts
-                 (fx- budget 1) work e))
-              ((r/Ok _)
-               (match (x509-verify-cert-by cur im (verifyopts-min-rsa-bits opts) (verifyopts-allow-sha1-leaf opts))
-                 ((r/Err e)
-                  (try-intermediates cur leaf (cdr cands) all-inters roots visited depth inter-count chain-rev opts
-                    (fx- budget 1) (fx- work cost) e))
-                 ((r/Ok ok)
-                  (if ok
-                    (descend-intermediate cur im fp leaf (cdr cands) all-inters roots visited depth inter-count
-                      chain-rev opts budget (fx- work cost))
-                    (try-intermediates cur leaf (cdr cands) all-inters roots visited depth inter-count chain-rev opts
-                      (fx- budget 1) (fx- work cost)
-                      "x509: certificate signature verification failed against intermediate"))))))))))))
+                               (xext/x509name-raw-der (xext/x509cert-subject im)))))
+         (if (not (and dn-match (aki-ski-compatible? cur im)))
+           (try-intermediates cur leaf (cdr cands) all-inters roots visited depth inter-count chain-rev opts
+             budget work best-err)
+           (let ((fp (x509-cert-fingerprint-sha256 im))
+                 (cost (sig-work-cost (xext/x509cert-spki im)))
+                 (ncc (nc-work-cost im chain-rev)))
+             (cond
+               ((has visited fp)
+                (try-intermediates cur leaf (cdr cands) all-inters roots visited depth inter-count chain-rev opts
+                  (fx- budget 1) work "x509: certificate chain contains a cycle"))
+               ((fx< work (fx+ cost ncc)) (make-dfsoutcome (r/Err (work-exhausted-err)) budget -1))
+               (t
+                (match (check-ca-constraints im chain-rev inter-count opts nil)
+                  ((r/Err e)
+                   (try-intermediates cur leaf (cdr cands) all-inters roots visited depth inter-count chain-rev opts
+                     (fx- budget 1) (fx- work ncc) e))
+                  ((r/Ok _)
+                   (match (x509-verify-cert-by cur im (verifyopts-min-rsa-bits opts) (verifyopts-allow-sha1-leaf opts))
+                     ((r/Err e)
+                      (try-intermediates cur leaf (cdr cands) all-inters roots visited depth inter-count chain-rev opts
+                        (fx- budget 1) (fx- work (fx+ cost ncc)) e))
+                     ((r/Ok ok)
+                      (if ok
+                        (descend-intermediate cur im fp leaf (cdr cands) all-inters roots visited depth inter-count
+                          chain-rev opts budget (fx- work (fx+ cost ncc)))
+                        (try-intermediates cur leaf (cdr cands) all-inters roots visited depth inter-count chain-rev opts
+                          (fx- budget 1) (fx- work (fx+ cost ncc))
+                          "x509: certificate signature verification failed against intermediate"))))))))))))))
 
   ;; Search from cur upward to a trusted root within max-chain-depth and the remaining step and work budgets.
   (def- dfs-chain ((cur xext/X509Cert) (leaf xext/X509Cert) (inters (list xext/X509Cert))
@@ -392,6 +455,8 @@
        (r/Err "x509: invalid max-chain-depth"))
       ((fx< (verifyopts-min-rsa-bits opts) 1024)
        (r/Err "x509: min-rsa-bits must be at least 1024"))
+      ((fx> (len intermediates) 4096)
+       (r/Err "x509: intermediate certificate count exceeds limit"))
       (t
        (match (check-no-unknown-crit leaf "leaf")
          ((r/Err e) (r/Err e))
@@ -405,19 +470,22 @@
                 (match (check-leaf-ku leaf (verifyopts-required-eku opts))
                   ((r/Err e) (r/Err e))
                   ((r/Ok _)
-                   (let* ((host (verifyopts-hostname opts))
-                          (host-res (if (null host)
-                                      (r/Ok t)
-                                      (xext/x509-verify-host leaf host (verifyopts-strict-san-only opts)))))
-                     (match host-res
-                       ((r/Err e) (r/Err e))
-                       ((r/Ok host-ok)
-                        (if (not host-ok)
-                          (r/Err (cat "x509: certificate does not match host: " (if (null host) "" host)))
-                          (let ((exact (find-exact-root leaf roots)))
-                            (if (not (null exact))
-                              (r/Ok (make-verifyresult (list leaf) exact))
-                              (let* ((fp (x509-cert-fingerprint-sha256 leaf))
-                                     (vis (put (map) fp t))
-                                     (out (dfs-chain leaf leaf intermediates roots vis 0 0 (list leaf) opts 256 (chain-work-budget))))
-                                (dfsoutcome-res out))))))))))))))))))))
+                   (match (check-leaf-key-strength leaf (verifyopts-min-rsa-bits opts))
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok _)
+                      (let* ((host (verifyopts-hostname opts))
+                             (host-res (if (null host)
+                                         (r/Ok t)
+                                         (xext/x509-verify-host leaf host (verifyopts-strict-san-only opts)))))
+                        (match host-res
+                          ((r/Err e) (r/Err e))
+                          ((r/Ok host-ok)
+                           (if (not host-ok)
+                             (r/Err (cat "x509: certificate does not match host: " (if (null host) "" host)))
+                             (let ((exact (find-exact-root leaf roots)))
+                               (if (not (null exact))
+                                 (r/Ok (make-verifyresult (list leaf) exact))
+                                 (let* ((fp (x509-cert-fingerprint-sha256 leaf))
+                                        (vis (put (map) fp t))
+                                        (out (dfs-chain leaf leaf intermediates roots vis 0 0 (list leaf) opts 256 (chain-work-budget))))
+                                   (dfsoutcome-res out))))))))))))))))))))))

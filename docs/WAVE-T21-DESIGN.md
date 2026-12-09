@@ -42,31 +42,75 @@ file family this wave must not edit.
 
 ## 0. Decision Summary
 
-| # | Question | Decision |
-|---|---|---|
-| A1 | Surface | `(newtype Name Base [field])`, `(newtype (Name a ...) Base [field])`, `(newtype (Name !e ...) Base [field])` and the refined `(newtype Name (Base x pred ...) [field])`, at top level **and inside `(module ...)`**, with no `(import macros)`. Generated names are exactly today's: `make-<n>`, `<n>-<field>` (default field `val`), `<n>-with-<field>`, `<n>-p`. Length parameters in a newtype header are rejected in this wave. |
-| A2 | Transition | `newtype` becomes a compiler declaration. A front-end desugar (`xa-nt-desugar-forms`) rewrites it into a one-field `struct` whose field type is wrapped in the internal marker `(__xa_ntbase Base)`, so module qualification, privacy, exports and impl targets handle it unchanged; every site that reads struct field types strips the marker (Section 2.2). `lib/macros.aln` drops its `defmacro newtype`; `newtype` joins `xa-umac-reserved-p`. Every existing diagnostic is reproduced byte for byte. |
-| A3 | Static identity | Nominal in both checkers: code `"nt:<n>:<rk>"` (`rk` one of `i`, `f`, `o`: the erased representation class, so layout predicates stay context-free) in the mono checker, the same string or the parameterized-nominal term headed `nt:<n>:<rk>` in the generic checker. Compatible only with itself and `any`. |
-| A4 | Representation | Erased to the exact base representation by one erasure stage (`xa-nte-stage`, shared by every front end) that runs after the last nominal check and before the first representation consumer, at `-O1`, at `-O2` (before the `-O2` transforms, with the `-O2` table rebuilt) and under `--no-typecheck`; `xa-nte-assert-done` fails the build if any `nt:` code, cast or helper call survives. Struct layouts read the representation class. Acceptance gate: identical `--emit-air-l` against a hand-written twin using base types. |
-| A5 | `<n>-p` | Kept, as the **base representation test only** (never the refinement), admissible only when every other member of the argument's static type is representation-disjoint from the base (Wave-T18 admissibility). `any`, the base type, overlapping newtypes and first-class use are rejected. Under `--no-typecheck` it is the plain representation test. |
-| A6 | Type patterns, unions, equality | `(: x UserId)` follows the same admissibility (never against `any`, never against `(or UserId OrderId)`); unions over one representation are legal types. `equal` / `eq` between different known nominal identities involving a newtype are rejected. |
-| A7 | Affine and borrowed | `!N` / `&N` for newtypes over FBIP bases, rewritten after newtype collection into internal raw forms `(__xa_ntu RawNominal BaseBang)` / `(__xa_ntb RawNominal BaseAmp)`, intercepted by the nominal readers before the uniqueness readers. Casts propagate uniqueness; field accessors on `!N` / `&N` are **borrow-projecting** in borrow position; erased affine helper calls keep their FBIP owner shape. |
-| A8 | Refined newtypes | Every refined-newtype parameter, return and field carries an implicit `requires` / `ensures` obligation in both proof tools (typed Lean included); the compiler statically rejects any flow from `any` into a refined newtype, so the only way in is `make-<n>`. |
-| B1 | Why `par-let` rejects borrows | Each branch becomes a `(lambda () e)` thunk inside `(__xa_par_run (__xa_par_vec ...))`, and the affine checker rejects outer `!T` / `&T` reads inside a lambda body as captures. |
-| B2 | New rule | The internal shape is recognized; each branch is checked with the outer lambda floor from the same pre-`par-let` consumption state; branches may only read outer `!T` / `&T` values in borrow positions (including the borrow-projecting accessors); consuming, updating, storing, returning, assigning (local or global) or capturing them is rejected. Lexically nested `par-let`, `lambda`, `future`, `spawn`, `pmap-vec`, `pfold` keep today's rule. |
-| B3 | Runtime soundness | Stock runtime: the caller's heap is quiescent during the job (`rt_w2p_pool_enter_steal` / `exit_steal`), thunks are passed by pointer, results are packed, FBIP re-checks regions. Dynamically nested `par-let` (a branch calling a function that runs `par-let`) takes the L1 path, which preserves the same invariants. Under `--acr` the rule is disabled (B4 diagnostic from every ACR front half) pending an audit of `rt_acr_copy_capture`. |
-| B4 | Render views | Idiomatic read-only views per target (Rust `&[i64]`, C++20 `const std::vector<int64_t>&`, TypeScript `readonly` / `Readonly<TypedArray>`, Python `Sequence` / `Mapping`); `compact` byte-exact. |
-| C1 | Length grammar | `len ::= nat \| N \| (+ len len ...) \| (- len len) \| (* k len) \| (* len k)`, `k` a non-negative literal. Canonical form `c0 + sum(ci * vi)` with an unambiguous descriptor tag `#L:` (uppercase, which no lowercased name suffix can contain). Separate parser, normalization and runtime budgets; overflow rejects declarations and widens inferred results. |
-| C2 | Non-negativity | Negative constant lengths are static errors; other signature lengths get runtime `L >= 0` guards; body entailment is one-fact linear entailment; builtin results that cannot be entailed widen to unindexed. |
-| C3 | Unification | Transactional per call: every length constraint of the call (arguments, tuple counts, return) is collected, solved to a fixed point by one-variable elimination, checked (zero residue, divisibility, non-negativity), and committed or rolled back as a unit; order-independent. Gradual and known-unindexed arguments are absorbed and supply no anchor; an expected return type never binds a length (dependent results widen instead); an underdetermined system among fully indexed arguments is an error. |
-| C4 | Builtins | `vec-append`, `vec-push`, `vec-sub` plus `vec-take`, `vec-drop`, `vec-tail` over all six families, registered through `xa-builtin-info-v`, typed in both checkers, `alien-eval` and `alien-air-eval`, with a GC-safe runtime and a fixed error precedence. Vector operands are read-only borrows; the element of `vec-push` is a storing position. Element types unify nominally. |
-| C5 | Guards and BCE | Kinds and presence are checked first, then anchors are bound, then relations are checked. Length relations are learned **only on the success edges of those guards**, inside the H2L bounds-check pass, kept across loops only for unchanged SSA values, and never published as entry facts or AIR facts. No edit to `src/xa_air_opt_{airh,airl_a,airl_b,loop,ipa}.aln`. The inter-procedural `lins` relation is deferred. |
-| C6 | Proof tools | Linear facts discharged by Lean `omega` (Lean 4.36.0, `0 sorry`) and the certifying Fourier-Motzkin kernel; builtin definedness obligations; float lanes fail closed as in Wave-T12. |
-| D1 | Closed-world `dyn` | For a pure, typechecked target reaching `(dyn T)`: collect every pack site of `T` in the whole verification input (lexically resolved, all bodies, impls, defaults, laws, top level), add every impl for packs at a type parameter, model `(dyn T)` as a finite tagged sum (one symbolic tag and receiver per `dyn` value), dispatch as a total `match`, with call-graph edges from each `dyn` call to every packed impl method for termination. |
-| D2 | Fail closed | `T` is closed only when no precompiled unit in the transitive build imports `T`'s module or publishes an impl record for `T`, and the input is a whole program whenever `T` is exported. Undetermined pack types, empty pack sets, impure methods, recursion through `dyn` without a termination measure, `fn` / `any` / `dyn` fields in packed types, exceeded budgets and `--no-typecheck` all fail with exact messages. No axiom is ever assumed. |
-| D3 | Inline refinement types | `(x (T b pred ...))` / `-> (T r pred ...)` desugar to the binder form with capture-avoiding substitution; predicates may mention the binder, every parameter and (in returns) `result`. |
-| D4 | `let` / `lambda` predicates | Scope-aware closedness, alpha-renaming of predicate-local names to fresh names checked against the whole definition, and beta-reduction of `(funcall (lambda ...) ...)` that preserves typed-parameter guards; everything else impure or unmodelled fails closed. |
-| M | Modules | Four new Stage-0 modules (`xa_comp_newtype`, `xa_comp_nt_erase`, `xa_comp_vecn_lin`, `xa_air_lower_h2l_lin`), each at or under 1,400 LOC; the `par-let` rules extend `src/xa_comp_borrow.aln` (381 to about 680). `COMPILER_MODULES` grows from 182 to 186 (166 core + 20 ACR). Zero `tools/size_ratchet.sexp` edits. |
+- **A1:**
+  - **Question:** Surface
+  - **Decision:** `(newtype Name Base [field])`, `(newtype (Name a ...) Base [field])`, `(newtype (Name !e ...) Base [field])` and the refined `(newtype Name (Base x pred ...) [field])`, at top level **and inside `(module ...)`**, with no `(import macros)`. Generated names are exactly today's: `make-<n>`, `<n>-<field>` (default field `val`), `<n>-with-<field>`, `<n>-p`. Length parameters in a newtype header are rejected in this wave.
+- **A2:**
+  - **Question:** Transition
+  - **Decision:** `newtype` becomes a compiler declaration. A front-end desugar (`xa-nt-desugar-forms`) rewrites it into a one-field `struct` whose field type is wrapped in the internal marker `(__xa_ntbase Base)`, so module qualification, privacy, exports and impl targets handle it unchanged; every site that reads struct field types strips the marker (Section 2.2). `lib/macros.aln` drops its `defmacro newtype`; `newtype` joins `xa-umac-reserved-p`. Every existing diagnostic is reproduced byte for byte.
+- **A3:**
+  - **Question:** Static identity
+  - **Decision:** Nominal in both checkers: code `"nt:<n>:<rk>"` (`rk` one of `i`, `f`, `o`: the erased representation class, so layout predicates stay context-free) in the mono checker, the same string or the parameterized-nominal term headed `nt:<n>:<rk>` in the generic checker. Compatible only with itself and `any`.
+- **A4:**
+  - **Question:** Representation
+  - **Decision:** Erased to the exact base representation by one erasure stage (`xa-nte-stage`, shared by every front end) that runs after the last nominal check and before the first representation consumer, at `-O1`, at `-O2` (before the `-O2` transforms, with the `-O2` table rebuilt) and under `--no-typecheck`; `xa-nte-assert-done` fails the build if any `nt:` code, cast or helper call survives. Struct layouts read the representation class. Acceptance gate: identical `--emit-air-l` against a hand-written twin using base types.
+- **A5:**
+  - **Question:** `<n>-p`
+  - **Decision:** Kept, as the **base representation test only** (never the refinement), admissible only when every other member of the argument's static type is representation-disjoint from the base (Wave-T18 admissibility). `any`, the base type, overlapping newtypes and first-class use are rejected. Under `--no-typecheck` it is the plain representation test.
+- **A6:**
+  - **Question:** Type patterns, unions, equality
+  - **Decision:** `(: x UserId)` follows the same admissibility (never against `any`, never against `(or UserId OrderId)`); unions over one representation are legal types. `equal` / `eq` between different known nominal identities involving a newtype are rejected.
+- **A7:**
+  - **Question:** Affine and borrowed
+  - **Decision:** `!N` for newtypes over FBIP bases and `&N` for newtypes over any base with a borrowed form (FBIP or plain `vec`, `map`, `record`, `strbuf`, packed vectors), rewritten after newtype collection into internal raw forms `(__xa_ntu RawNominal BaseBang)` / `(__xa_ntb RawNominal BaseAmp)`, intercepted by the nominal readers before the uniqueness readers. Casts propagate uniqueness; field accessors on `!N` / `&N` are **borrow-projecting** in borrow position; erased affine helper calls keep their FBIP owner shape.
+- **A8:**
+  - **Question:** Refined newtypes
+  - **Decision:** Every refined-newtype parameter, return and field carries an implicit `requires` / `ensures` obligation in both proof tools (typed Lean included); the compiler statically rejects any flow from `any` into a refined newtype, so the only way in is `make-<n>`.
+- **B1:**
+  - **Question:** Why `par-let` rejects borrows
+  - **Decision:** Each branch becomes a `(lambda () e)` thunk inside `(__xa_par_run (__xa_par_vec ...))`, and the affine checker rejects outer `!T` / `&T` reads inside a lambda body as captures.
+- **B2:**
+  - **Question:** New rule
+  - **Decision:** The internal shape is recognized; each branch is checked with the outer lambda floor from the same pre-`par-let` consumption state; branches may only read outer `!T` / `&T` values in borrow positions (including the borrow-projecting accessors); consuming, updating, storing, returning, assigning (local or global) or capturing them is rejected. Lexically nested `par-let`, `lambda`, `future`, `spawn`, `pmap-vec`, `pfold` keep today's rule.
+- **B3:**
+  - **Question:** Runtime soundness
+  - **Decision:** Stock runtime: the caller's heap is quiescent during the job (`rt_w2p_pool_enter_steal` / `exit_steal`), thunks are passed by pointer, results are packed, FBIP re-checks regions. Dynamically nested `par-let` (a branch calling a function that runs `par-let`) takes the L1 path, which preserves the same invariants. Under `--acr` (enabled in Wave-T24 after the `rt_acr_copy_capture` audit) spawned branches read private deep copies taken before branch 1 runs inline (Section 3.4).
+- **B4:**
+  - **Question:** Render views
+  - **Decision:** Idiomatic read-only views per target (Rust `&[i64]`, C++20 `const std::vector<int64_t>&`, TypeScript `readonly` / `Readonly<TypedArray>`, Python `Sequence` / `Mapping`); `compact` byte-exact.
+- **C1:**
+  - **Question:** Length grammar
+  - **Decision:** `len ::= nat | N | (+ len len ...) | (- len len) | (* k len) | (* len k)`, `k` a non-negative literal. Canonical form `c0 + sum(ci * vi)` with an unambiguous descriptor tag `#L:` (uppercase, which no lowercased name suffix can contain). Separate parser, normalization and runtime budgets; overflow rejects declarations and widens inferred results.
+- **C2:**
+  - **Question:** Non-negativity
+  - **Decision:** Negative constant lengths are static errors; other signature lengths get runtime `L >= 0` guards; body entailment is one-fact linear entailment; builtin results that cannot be entailed widen to unindexed.
+- **C3:**
+  - **Question:** Unification
+  - **Decision:** Transactional per call: every length constraint of the call (arguments, tuple counts, return) is collected, solved to a fixed point by one-variable elimination, checked (zero residue, divisibility, non-negativity), and committed or rolled back as a unit; order-independent. Gradual and known-unindexed arguments are absorbed and supply no anchor; an expected return type never binds a length (dependent results widen instead); an underdetermined system among fully indexed arguments is an error.
+- **C4:**
+  - **Question:** Builtins
+  - **Decision:** `vec-append`, `vec-push`, `vec-sub` plus `vec-take`, `vec-drop`, `vec-tail` over all six families, registered through `xa-builtin-info-v`, typed in both checkers, `alien-eval` and `alien-air-eval`, with a GC-safe runtime and a fixed error precedence. Vector operands are read-only borrows; the element of `vec-push` is a storing position. Element types unify nominally.
+- **C5:**
+  - **Question:** Guards and BCE
+  - **Decision:** Kinds and presence are checked first, then anchors are bound, then relations are checked. Length relations are learned **only on the success edges of those guards**, inside the H2L bounds-check pass, kept across loops only for unchanged SSA values, and never published as entry facts or AIR facts. No edit to `src/xa_air_opt_{airh,airl_a,airl_b,loop,ipa}.aln`. The inter-procedural `lins` relation is deferred.
+- **C6:**
+  - **Question:** Proof tools
+  - **Decision:** Linear facts discharged by Lean `omega` (Lean 4.36.0, `0 sorry`) and the certifying Fourier-Motzkin kernel; builtin definedness obligations; float lanes fail closed as in Wave-T12.
+- **D1:**
+  - **Question:** Closed-world `dyn`
+  - **Decision:** For a pure, typechecked target reaching `(dyn T)`: collect every pack site of `T` in the whole verification input (lexically resolved, all bodies, impls, defaults, laws, top level), add every impl for packs at a type parameter, model `(dyn T)` as a finite tagged sum (one symbolic tag and receiver per `dyn` value), dispatch as a total `match`, with call-graph edges from each `dyn` call to every packed impl method for termination.
+- **D2:**
+  - **Question:** Fail closed
+  - **Decision:** `T` is closed only when no precompiled unit in the transitive build imports `T`'s module or publishes an impl record for `T`, and the input is a whole program whenever `T` is exported. Undetermined pack types, empty pack sets, impure methods, recursion through `dyn` without a termination measure, `fn` / `any` / `dyn` fields in packed types, exceeded budgets and `--no-typecheck` all fail with exact messages. No axiom is ever assumed.
+- **D3:**
+  - **Question:** Inline refinement types
+  - **Decision:** `(x (T b pred ...))` / `-> (T r pred ...)` desugar to the binder form with capture-avoiding substitution; predicates may mention the binder, every parameter and (in returns) `result`.
+- **D4:**
+  - **Question:** `let` / `lambda` predicates
+  - **Decision:** Scope-aware closedness, alpha-renaming of predicate-local names to fresh names checked against the whole definition, and beta-reduction of `(funcall (lambda ...) ...)` that preserves typed-parameter guards; everything else impure or unmodelled fails closed.
+- **M:**
+  - **Question:** Modules
+  - **Decision:** Four new Stage-0 modules (`xa_comp_newtype`, `xa_comp_nt_erase`, `xa_comp_vecn_lin`, `xa_air_lower_h2l_lin`), each at or under 1,400 LOC; the `par-let` rules extend `src/xa_comp_borrow.aln` (381 to about 680). `COMPILER_MODULES` grows from 182 to 186 (166 core + 20 ACR). Zero `tools/size_ratchet.sexp` edits.
 
 ## 1. Ground Truth: What Exists Today
 
@@ -384,20 +428,20 @@ field        ::= any binder symbol except p and _ ; default val
 <details>
 <summary>Static typing rules (click to expand)</summary>
 
-| Concern | Rule |
-|---|---|
-| Codes | `xa-norm-type-in` returns `"nt:<n>:<rk>"` for a declared newtype (symbol or application), from the ` ?ntmeta:<n>` entry seeded by `xa-nt-collect-bases`, before the `struct:` fallback. `rk` is `f` when the erased base is `f64`, `i` when it is `i64`, `o` otherwise. `xa-typ-name` prints `nt:userid:i` as `userid`. |
-| Mono compatibility | No new arm in `xa-typ-compat-core-p`: an `nt:` code equals only itself or `0`; no `struct:` rule fires. |
-| Generic terms | `xa-gtyp-sym-type` returns the same string; a parameterized newtype goes through the ` ?typmeta:` arm of `xa-gtyp-raw-eval` with that head, so arity, kinds and effect variance apply and `(Id User)` never unifies with `(Id Order)`. A module declaring a parameterized newtype sets ` ?has_gen`. |
-| Internal raw forms | `xa-norm-type-in` and `xa-gtyp-raw-eval` intercept `__xa_ntu` / `__xa_ntb` **before** `xa-type-is-unique-p` / `xa-bor-type-p`, recursing on the nominal raw slot (N-C2). |
-| Casts | `__xa_ntwrap` / `__xa_ntunwrap` arms in `xa-typ-eval-call` (default inference, N-M3), `xa-typ-chk-call` (mono check) and `xa-gtyp-apcv-bi` (generic check, beside `__xa_raw_f64_ref`). |
-| `<n>-p` calls | `xa-nt-chk-pred-call` is called from `xa-typ-chk-call` and from `xa-gtyp-apcv-user` (beside `xa-gtyp-gen-pred-call-p`). |
-| First-class `<n>-p` | Refused (message 12) in the bare-symbol and `function` arms of `xa-typ-chk-loop` and of `xa-gtyp-eval`. |
-| Equality | `xa-nt-chk-eq-call` beside `xa-trdyn-eq-chk` in both `xa-gtyp-apcv-fast-bi` and `xa-gtyp-apcv-bi-slow`, and in `xa-typ-chk-call` for the mono checker. |
-| `any` into a refined newtype | Rejected in both checkers (message 18): an argument, return or binding of static type `any` (or an `any`-containing union) where a refined newtype is expected. Unrefined newtypes keep gradual `any` flow. |
-| Builtins on newtypes | None apply implicitly; a newtype is unwrapped with its accessor or given behavior through `impl`. `print`, `str`, `format-sexp` and map keys take `any` and observe the base value. |
-| Variance | Invariant in type parameters; an effect parameter is covariant exactly when every base occurrence is positive (`xa-gtyp-effvar-tbl`). |
-| Negative effect claims | `xa-gtyp-eff-claim-pol-p` pushes a newtype's base term with the current polarity. |
+- **Codes:** `xa-norm-type-in` returns `"nt:<n>:<rk>"` for a declared newtype (symbol or application), from the ` ?ntmeta:<n>` entry seeded by `xa-nt-collect-bases`, before the `struct:` fallback. `rk` is `f` when the erased base is `f64`, `i` when it is `i64`, `o` otherwise. `xa-typ-name` prints `nt:userid:i` as `userid`.
+- **Mono compatibility:** No new arm in `xa-typ-compat-core-p`: an `nt:` code equals only itself or `0`; no `struct:` rule fires.
+- **Generic terms:** `xa-gtyp-sym-type` returns the same string; a parameterized newtype goes through the ` ?typmeta:` arm of `xa-gtyp-raw-eval` with that head, so arity, kinds and effect variance apply and `(Id User)` never unifies with `(Id Order)`. A module declaring a parameterized newtype sets ` ?has_gen`.
+- **Internal raw forms:** `xa-norm-type-in` and `xa-gtyp-raw-eval` intercept `__xa_ntu` / `__xa_ntb` **before** `xa-type-is-unique-p` / `xa-bor-type-p`, recursing on the nominal raw slot (N-C2).
+- **Casts:** `__xa_ntwrap` / `__xa_ntunwrap` arms in `xa-typ-eval-call` (default inference, N-M3), `xa-typ-chk-call` (mono check) and `xa-gtyp-apcv-bi` (generic check, beside `__xa_raw_f64_ref`).
+- **`<n>-p` calls:** `xa-nt-chk-pred-call` is called from `xa-typ-chk-call` and from `xa-gtyp-apcv-user` (beside `xa-gtyp-gen-pred-call-p`).
+- **First-class `<n>-p`:** Refused (message 12) in the bare-symbol and `function` arms of `xa-typ-chk-loop` and of `xa-gtyp-eval`.
+- **Equality:** `xa-nt-chk-eq-call` beside `xa-trdyn-eq-chk` in both `xa-gtyp-apcv-fast-bi` and `xa-gtyp-apcv-bi-slow`, and in `xa-typ-chk-call` for the mono checker.
+- **`any` into a refined newtype:** Rejected in both checkers (message 18): an argument, return or binding of static type `any` (or an `any`-containing union) where a refined newtype is expected; the generic checker also refuses an unknown value at any position the flow shares with one (elements, record fields, union members, options, function results) and a function taking one widened to `any`, a bare `fn` or an `(fn (any) R)` slot (a type pattern binder such as `(: g fn)`, an `xa-try` result, a `catch-return` result and a fold result joined with an unknown side included), checks the parameters of a function `apply` or `spawn` calls in every mode, refuses a join with `any` that would read the unknown side as one (or that keeps a type also making an effect claim, `xa-gtyp-join-any-keep`), and re-checks a generic instantiated with one (whose predicate-refined parameter is then neither called, read as `any` nor widened to a bare `fn` or container). Unrefined newtypes keep gradual `any` flow.
+- **Builtin predicates:** `fixnump`, `integerp`, `f64p`, `functionp`, `pairp` and the other builtin predicates read a newtype through its erased base (`xa-gtyp-narrow-nt-pred`, `xa-typ-pred-refine-nt`; a record base is a map and a tuple a vector, `xa-mty-nt-base-str`): the holding branch keeps the newtype and is dead only when no base value passes.
+- **Record patterns:** A field binder reads the field type of every record, typed or inferred map and `any` member, both sides of a fold union included (`xa-mty-member-field`); a type parameter gives `any`, refused when its instance owes an effect obligation (an opaque element under `--strict-types`), and a newtype erased to a map or record is refused at the field and, at the top level, by `xa-mty-chk-nom-adm`. A key an open record (an anonymous tail or a row variable) does not declare is refused in every mode (`xa-mty-open-field`), as `get` refuses it.
+- **Builtins on newtypes:** None apply implicitly; a newtype is unwrapped with its accessor or given behavior through `impl`. `print`, `str`, `format-sexp` and map keys take `any` and observe the base value.
+- **Variance:** Invariant in type parameters; an effect parameter is covariant exactly when every base occurrence is positive (`xa-gtyp-effvar-tbl`).
+- **Negative effect claims:** `xa-gtyp-eff-claim-pol-p` pushes a newtype's base term with the current polarity.
 
 </details>
 
@@ -409,14 +453,46 @@ identity of a runtime value is decided statically or rejected:
 1. **`<n>-p` calls.** With `S` the argument's static type and `B` the erased base, the call is admissible when every
    member of `S` other than `n` is representation-disjoint from `B` (Wave-T18 admissibility with the newtype's atoms
    taken from its base). Admitted: `UserId`, `(? UserId)`, `(or UserId str)`. Rejected (message 11): `any`, `i64`,
-   `OrderId`, `(or UserId OrderId)`, `(or UserId i64)`. The rule runs in both checkers.
+   `OrderId`, `(or UserId OrderId)`, `(or UserId i64)`. The rule runs in both checkers. A base without a runtime test
+   of its own (`xa-mty-nt-test-all-p`: a record, tuple, length-indexed vector, `bool`, nullable, union or parametric
+   base) makes `<n>-p` the constant `t`, so it overlaps every member and is admitted only against `n` itself; a
+   `sym` class overlaps a singleton symbol (`xa-nt-cls-overlap-p`), and a nullable member code overlaps every class.
 2. **`<n>-p` as a value**: rejected (message 12).
 3. **`--no-typecheck`**: `<n>-p` is the plain representation test (`(userid-p 42)` is `t`).
 4. **Type patterns.** `src/xa_comp_mty.aln` gains `nt:` arms in all five places that classify members (N-C2):
-   `xa-mty-base-classes` and `xa-mty-classes` (for `("g" "nt:..." ...)` terms) return the base's classes;
+   `xa-mty-base-classes` and `xa-mty-classes` (for `("g" "nt:..." ...)` terms) return the base's classes (member by
+   member, a record base a map and a tuple a vector, `xa-mty-nt-classes`);
    `xa-mty-exact-loop` returns nil for any `nt:` string or term, so neither `UserId` nor `(? UserId)` is ever exact and
    `(: x UserId)` is never admissible against `any`; `xa-mty-str-may-p` and `xa-mty-tm-may-p` delegate to the base's
-   predicate inclusion. `xa-mpat-type-test` emits the base representation test only.
+   predicate inclusion, which passes every value for a base without a runtime test (`xa-mty-nt-test-all-p`: a record,
+   tuple, `bool`, nullable, union or parametric base). `xa-mpat-type-test` emits the base representation test only.
+   A struct, variant or type pattern of a nominal reads a newtype member through its erased base with every nullable
+   or union member spread (`xa-mty-rt-nom-p`), so newtypes over `(? Pt)` and `(or Pt str)` pass it like `Pt`; a
+   newtype member whose base is unknown (a parametric base erases to the universal representation) refuses every
+   struct or variant arm (`xa-mty-nom-nt-atom`). So does a forgery of the nominal (`xa-mty-forge-p`, for a type pattern
+   of an exact nominal too): a plain, tuple or heterogeneous vector member whose slot 0 may hold the header
+   (`xa-mty-vec-sym-p` reads the slot's classes, an erased newtype such as `Tag0` over `i64` through its base; an ADT's
+   header is an integer and a struct's its tag symbol, `xa-mty-hdr-kind`) when the nominal is inexact or the member's
+   slots do not fill the declared fields of a variant of that length (`xa-mty-vec-forge-bad-p`; the header test checks
+   the tag and the length, never a field, so `(tuple i64 UserId)` forges `(MkO OrderId)` while `(vec i64)` only ever
+   forges a genuine `(H3 i64)`, and no plain vector passes the test of a raw unboxed struct, `xa-mty-raw-struct-p`), a
+   type parameter or length-indexed vector member (`xa-mty-rigid-p`: it may hold any representation), and an unknown
+   member when no unknown value may be cast to the nominal (under `--strict-types`, whenever the pattern binds a
+   declared field, `xa-mty-payload-p`). An exact record type pattern checks each field type under
+   the same rules against the type the member gives that key (`xa-mty-rec-fld-bad-p`; a key an open or row record does
+   not declare holds an unknown value). The arm's binders would read a
+   forged value's fields (a `Port` or `OrderId` field) as declared. A nested
+   variant or struct pattern carries its nominal and priors in its narrowing marker and is checked by the same rule
+   (`xa-mty-chk-var-at`; a struct's fields then read the narrowed value); under `--strict-types` a plain `match` over
+   a non-ADT scrutinee binds variant fields opaque (`xa-gtyp-eval-mfld`). A binder the checker types by joining
+   members (a final binder arm, the value `(: p vec)`, `(: p map)` or `(: p any)` narrows for `p`, a record field
+   binder, a binder of `or` alternatives holding record or type patterns) keeps the gradual join only when it loses no
+   member's type; when the join would be `any` (at any step of the join when no member is `any`, so a later
+   negative-obligation member cannot wash `any` into itself), or would give an `any` slot or field, a bare container or
+   an open record tail to a member without one, or would give a bare vector kind another member's element type and length
+   (an inferred length-indexed vector, at any step of the join), the binder takes the closed union of the members
+   (`xa-mty-join-lossy-p`), so `(or (tuple i64 UserId) DO)`, `(or UserId i64)` or `(or (vec OrderId 2) vec)` reaches
+   the nested pattern or the call instead of `any` or a forged `(vec OrderId 2)`.
 5. **Unions** over one representation are legal types; they erase to the base and guard as the base.
 6. **Equality.** `equal` / `eq` (and the `__xa_b_` aliases, including those `match` and `case` literal arms expand to)
    between two known, different nominal identities with at least one newtype are rejected (message 13). Through `any`
@@ -435,14 +511,12 @@ its constructor alike.
 parameter (phantom) erases to that base; one whose base mentions a parameter erases to the universal boxed
 representation, because codes carry no type arguments (the reason `(Box f64)` is boxed today):
 
-| Declaration | Erased representation |
-|---|---|
-| `(newtype UserId i64)` | fixnum; unboxed `i64` wherever `i64` is |
-| `(newtype Meters f64)` | `f64`; raw `f64` in the internal unboxed calling convention, raw structs and AIR-L loops |
-| `(newtype Name str)`, `(newtype Scores (vec i64))`, `(newtype Buf (!vec i64))` | the value itself |
-| `(newtype (Id a) i64)` | fixnum for every `a` |
-| `(newtype (Tagged a) a)` | the universal boxed value |
-| `(struct Pt (x Meters) (y Meters))` | a `RAW_F64_STRUCT` |
+- **`(newtype UserId i64)`:** fixnum; unboxed `i64` wherever `i64` is
+- **`(newtype Meters f64)`:** `f64`; raw `f64` in the internal unboxed calling convention, raw structs and AIR-L loops
+- **`(newtype Name str)`, `(newtype Scores (vec i64))`, `(newtype Buf (!vec i64))`:** the value itself
+- **`(newtype (Id a) i64)`:** fixnum for every `a`
+- **`(newtype (Tagged a) a)`:** the universal boxed value
+- **`(struct Pt (x Meters) (y Meters))`:** a `RAW_F64_STRUCT`
 
 **Raw structs with newtype fields** (N-C3, N2-C2). The raw constructors stay nominal: `make-<struct>` passes its
 nominal arguments directly to `__xa_raw_f64_struct` / `__xa_raw_i64_struct`, whose generic typing
@@ -523,15 +597,24 @@ for the base; `equal` through `any` compares base values; a struct with newtype 
   that is not a borrow head, so a borrow of an unknown type name cannot slip past.
 - **Casts and uniqueness** (N-C4). `xa-uq-eval-call` gains arms for the casts: a `uvar` or `ufresh` operand yields a
   consumed `ufresh` of the same base, a `ubor` operand yields `ubor`, anything else `'shared`.
-- **Borrow-projecting accessors** (N-C4, O-M5). For a newtype over an FBIP base, `(<n>-<field> b)` with `b` a `&N`
-  parameter (`ubor`) or a `!N` owner (`uvar`) in a borrow position reads `b` in borrow mode and yields `(ubor Base ...)`:
-  the base value may be read, re-lent or passed to read-only builtins, and every Wave-T18 escape rule applies to it.
-  Outside a borrow position the accessor keeps consuming semantics (`buf-val` moves the vector out). This is what makes
-  `&Buf` parameters and `par-let` over a `Buf` usable.
+- **Borrow-projecting accessors** (N-C4, O-M5). For a newtype whose base has a borrowed form, `(<n>-<field> b)` (or a
+  chain of such accessors over one variable) with `b` a `&N` parameter (`ubor`) or a `!N` owner (`uvar`) in a borrow
+  position reads `b` in borrow mode and yields `(ubor Base ...)`: the base value may be read, re-lent or passed to
+  read-only builtins, and every Wave-T18 escape rule applies to it. Outside a borrow position the accessor keeps
+  consuming semantics (`buf-val` moves the vector out), so a projection of a `&N` parameter there is a borrow error.
+  This is what makes `&Buf` parameters and `par-let` over a `Buf` usable.
+- **Plain-base borrows** (Wave-T24). `&N` also applies to a non-affine newtype whose erased base `B` is a plain
+  container with a borrowed form (`xa-nt-amp-base`: `!B` is a well-formed unique type), for example
+  `(newtype Scores f64-vec)` as `(__xa_ntb Scores &f64-vec)`; `!N` there stays message 14. The borrow slot, the
+  projection rules above, `par-let`, XIF1 signature text and the proof and render views are the same as for an affine
+  base. In the XAO linker, a unit whose isolated interface names a sibling newtype gains its `t21` marker only from
+  its own phase-2 re-derivation, so phase-2 items (only) count such pending producers as marked
+  (`xal-xif-meta-text-refine`, `xal-t21a-relax-pending`); mutually dependent units then refine in one round, and the
+  strict producer check still guards the final interfaces and every object compile.
 - **Affine newtypes.** `make-buf : (!vec i64) -> Buf` consumes, `buf-val : Buf -> (!vec i64)` consumes in a consuming
   position, `buf-with-val` consumes both; a `Buf` may appear only where a `!` type may.
 - `__xa_ntu`, `__xa_ntb`, `__xa_ntbase`, `__xa_ntwrap`, `__xa_ntunwrap` and `__xa_newtype_meta` are internal heads.
-- `!UserId` and `&UserId` (base `i64`) are rejected (messages 14 and 15).
+- `!UserId` and `&UserId` (base `i64`) are rejected (messages 14 and 15); `!Scores` (plain `f64-vec` base) is message 14.
 
 ### 2.8 Traits, `dyn`, Effects and Claims
 
@@ -625,7 +708,7 @@ All logic lives in `src/xa_comp_borrow.aln` under the prefix `xa-borp-`, reached
   3. continues with the next body from `pre-dead`, and after the last continues the enclosing frame with `'shared` and
      `pre-dead`, so a borrowed `!T` stays owned and live after the `par-let`.
   The affine checker is pure (it may run in `pmap-vec` workers), so it records nothing in the module for `--acr`; the
-  ACR rejection is a separate pure scan (Section 3.4).
+  same checks govern `--acr` builds (Section 3.4).
 - **Assignment** (N-C6). `xa-uq-eval-setq` (`src/xa_comp_caps_check.aln`, 25 lines) calls
   `(xa-borp-chk-setq vn hit kstk)` first: inside a `par-branch` frame, a `setq` of a global (`hit` nil) or of a local
   whose uid is below `floor` is rejected with B3, independently of the purity check.
@@ -647,43 +730,59 @@ Diagnostics (exact text; branches numbered from 1):
 - B1 `Borrow error: par-let branch <i> cannot return the borrowed variable <v>`
 - B2 `Borrow error: par-let branch <i> cannot consume or update the outer unique variable <v>; par-let branches may only read it`
 - B3 `Borrow error: par-let branch <i> cannot assign the outer variable <v>`
-- B4 `Borrow error: par-let in <f> reads the outer unique variable <v>, which is not yet supported under --acr`
 
-Lexically nested constructs keep the existing capture messages.
+Wave-T24 retired the former `--acr` rejection B4, so these three apply to every runtime. Lexically nested constructs keep the existing capture messages.
 
 ### 3.4 Runtime and GC Invariants
 
 No runtime routine changes. The design relies on these invariants of the stock runtime, written into `docs/AIR.md` and
 `docs/concurrency-guide.md` as a contract and each pinned by a regression:
 
-| # | Invariant | Where it holds |
-|---|---|---|
-| I1 | **Caller-heap quiescence.** From `rt_w2p_pool_enter_steal` to `rt_w2p_pool_exit_steal` the caller allocates only on its steal scratch heap and runs no collection of its own heap; workers allocate on their own scratch heaps. A worker's collection copies only its own spaces and leaves pointers into the caller's heap untouched, as for every shared capture today. | `rt_w2p_pool_enter_steal`, `rt_w2p_pool_run_l0`, the L1 branch of `rt_b_par_run` |
-| I2 | **Join completeness.** Every task finishes, and on L1 every helper leaves, before `exit_steal` returns. | `rt_pool_l0_done`, `rt_pool_l1_done`, `rt_pool_l1_helpers` |
-| I3 | **Happens-before.** Release publication and acquire completion order every caller update before the job and every worker read before the caller's next update. | `store-rel` / `load-acq` on the job and done words |
-| I4 | **No copy, freeze or pin of inputs.** Thunks are passed by pointer (`kind 1`); only outputs are packed. `rt_w2p_enter_multicore` freezes symbols and JIT constants only; its first-entry major GC may promote a young borrowed `!T`, updating roots. | `rt_pool_exec_task`, `rt_w2p_enter_multicore` |
-| I5 | **FBIP after the join.** The in-place routine re-checks the region (nursery or arena: in place; non-permanent old space without an arena: in place with the barrier; otherwise copy). | `rt_fbip_vec_set` and the other `rt_fbip_*` routines |
-| I6 | **Sequential path.** On the caller's heap; a collection updates the caller's binding and the closure environment, both roots. | the fallback loop of `rt_b_par_run` |
-| I7 | **No reordering across the join.** `rt_b_par_run` is a `call.rt` with `read write alloc` effects. | AIR effect attributes |
+- **I1:**
+  - **Invariant:** **Caller-heap quiescence.** From `rt_w2p_pool_enter_steal` to `rt_w2p_pool_exit_steal` the caller allocates only on its steal scratch heap and runs no collection of its own heap; workers allocate on their own scratch heaps. A worker's collection copies only its own spaces and leaves pointers into the caller's heap untouched, as for every shared capture today.
+  - **Where it holds:** `rt_w2p_pool_enter_steal`, `rt_w2p_pool_run_l0`, the L1 branch of `rt_b_par_run`
+- **I2:**
+  - **Invariant:** **Join completeness.** Every task finishes, and on L1 every helper leaves, before `exit_steal` returns.
+  - **Where it holds:** `rt_pool_l0_done`, `rt_pool_l1_done`, `rt_pool_l1_helpers`
+- **I3:**
+  - **Invariant:** **Happens-before.** Release publication and acquire completion order every caller update before the job and every worker read before the caller's next update.
+  - **Where it holds:** `store-rel` / `load-acq` on the job and done words
+- **I4:**
+  - **Invariant:** **No copy, freeze or pin of inputs.** Thunks are passed by pointer (`kind 1`); only outputs are packed. `rt_w2p_enter_multicore` freezes symbols and JIT constants only; its first-entry major GC may promote a young borrowed `!T`, updating roots.
+  - **Where it holds:** `rt_pool_exec_task`, `rt_w2p_enter_multicore`
+- **I5:**
+  - **Invariant:** **FBIP after the join.** The in-place routine re-checks the region (nursery or arena: in place; non-permanent old space without an arena: in place with the barrier; otherwise copy).
+  - **Where it holds:** `rt_fbip_vec_set` and the other `rt_fbip_*` routines
+- **I6:**
+  - **Invariant:** **Sequential path.** On the caller's heap; a collection updates the caller's binding and the closure environment, both roots.
+  - **Where it holds:** the fallback loop of `rt_b_par_run`
+- **I7:**
+  - **Invariant:** **No reordering across the join.** `rt_b_par_run` is a `call.rt` with `read write alloc` effects.
+  - **Where it holds:** AIR effect attributes
 
 Regressions, each at `-O1`, `-O2`, GC64K and AArch64: `t21b_par_borrow_fbip_after_ok`, `t21b_par_borrow_gc64k_ok`,
 `t21b_par_borrow_seq_sandbox_ok`, `t21b_par_borrow_first_multicore_ok`, `t21b_par_borrow_air_order` and
 `t21b_par_borrow_dyn_nested_l1_ok` (a branch calls a helper that runs its own `par-let` over a borrowed vector, so the
 inner job runs on L1; values equal to the sequential build).
 
-**`--acr` stays fail-closed** (N-C6, N-M4). Under `--acr`, `rt_acr_par_spawn_green` copies each spawned thunk's
-captures with `rt_acr_copy_capture` and branch 1 runs inline on the caller's heap. Capture copying would make borrowed
-reads safe for spawned branches, but this design has not audited its failure modes (soft out-of-memory during the copy,
-lazily packed captures, the chunked large-vector path), so every ACR front half rejects accepted `par-let` borrows:
-`xa-acr-front` (`src/xa_acr_pass.aln`), `xa-acr-front-opts` (`src/xa_acr_compile.aln`, also used by
-`src/xa_acr_compile_a64.aln`) and the fused front path in `src/xa_acr_driver.aln` call `xa-borp-acr-reject` on the
-prepared module (N2-H3). It is a small pure scan: it returns at once when the uniqueness table has no `!` or `&` slot
-(the existing module fast-skip test, `xa-uq-scan-funs-uses-p`); otherwise it walks each function body with an explicit
-stack, tracking the function's `!T` / `&T` parameters and unique binders, finds the first
-`(__xa_par_run (__xa_par_vec (lambda () ...) ...))` whose thunk bodies reference one of them, and raises B4 naming the
-function and variable. It mutates nothing and needs no change to `xa-check-unique-mod` or `xa-uq-check-funs-par`. A
-post-preparation scan is used because `cflags` slot 10 is set only after preparation (Section 1.1). Workstream B2 owns
-the audit and `t21b_par_borrow_acr_rej`.
+**`--acr` (Wave-T24 audit).** Wave-T21 first shipped `--acr` fail-closed (N-C6, N-M4): every ACR front half ran a
+pure post-preparation scan, `xa-borp-acr-reject`, that rejected accepted `par-let` borrows with B4. Wave-T24 audited
+`rt_acr_par_run`, `rt_acr_future`, `rt_acr_par_spawn_green`, `rt_acr_copy_capture`, `rt_w2p_copy_capture` and
+`rt_acr_force` for every borrowable family and memory region and removed the scan:
+
+- Each spawned thunk's capture graph is deep-copied on the caller's thread before branch 1 runs. The copy covers the
+  caller's nursery `[nursery-start, hp)`, where every `with-arena` frame lives, and old space `[old-start, old-bump)`,
+  where `rt_w2s_alloc_old_large` blocks and a green actor's own capture block live, with the GC's pointer-field rules;
+  `strbuf` (subtag 208) and packed vectors are pointer-free and copied whole. Spawned branches never read the caller's
+  heap, so branch 1's collections, an arena reset and an error unwind past `with-arena` (branch 1 raising before the
+  others finish) cannot reach them.
+- The copy never writes the caller's objects, so the borrowed owner keeps its region and updates in place after the
+  join; a nested `par-let` in a branch copies from that branch's heap.
+- Soft out-of-memory during the copy (the copy space or a registration table cannot be mapped) makes the branch a lazy future evaluated on
+  the caller's heap at the join instead of aborting with the mutable-cell message.
+
+The invariants are written in `docs/AIR.md` (A1 to A4) and pinned by `t24_acr_par_borrows_ok`,
+`t24_acr_par_borrows_acr_live` and `t21b_par_borrow_acr_scan_ok`.
 
 ### 3.5 Idiomatic `&T` Views in `alien-render`
 
@@ -695,17 +794,96 @@ does) (N-H4):
 <details>
 <summary>Borrow view per target (click to expand)</summary>
 
-| Alien parameter type | Python | TypeScript | Rust | C++20 | Go | Swift | Kotlin | Erlang | compact |
-|---|---|---|---|---|---|---|---|---|---|
-| `(&vec i64)` | `Sequence[int]` | `readonly bigint[]` | `&[i64]` | `const std::vector<int64_t>&` | `[]int64` | `[Int64]` | `List<Long>` | `list(integer())` | verbatim |
-| `(&vec Pt)` | `Sequence[Pt]` | `readonly Pt[]` | `&[Pt]` | `const std::vector<Pt>&` | `[]Pt` | `[Pt]` | `List<Pt>` | `list(pt())` | verbatim |
-| `(&map str i64)` | `Mapping[str, int]` | `ReadonlyMap<string, bigint>` | `&HashMap<Val, Val>` | `const std::unordered_map<std::string, int64_t>&` | `map[any]any` | `[String: Int64]` | `Map<String, Long>` | `#{string() => integer()}` | verbatim |
-| `&i64-vec` | `Sequence[int]` | `readonly bigint[]` | `&[i64]` | `const std::vector<int64_t>&` | `[]int64` | `[Int64]` | `LongArray` | `list(integer())` | verbatim |
-| `&u8-vec`, `&i32-vec` | `Sequence[int]` | `Readonly<Uint8Array>`, `Readonly<Int32Array>` | `&[u8]`, `&[i32]` | `const std::vector<uint8_t>&`, `const std::vector<int32_t>&` | `[]uint8`, `[]int32` | `[UInt8]`, `[Int32]` | `ByteArray`, `IntArray` | `list(integer())` | verbatim |
-| `&f64-vec`, `&f32-vec` | `Sequence[float]` | `Readonly<Float64Array>`, `Readonly<Float32Array>` | `&[f64]`, `&[f32]` | `const std::vector<double>&`, `const std::vector<float>&` | `[]float64`, `[]float32` | `[Double]`, `[Float]` | `DoubleArray`, `FloatArray` | `list(float())` | verbatim |
-| `&strbuf` | `Strbuf` | `Readonly<Strbuf>` | `&Strbuf` | `const Strbuf&` | `Strbuf` | `Strbuf` | `Strbuf` | `strbuf()` | verbatim |
-| `(&record (:k T) ...)` | the record's `TypedDict` | `Readonly<Rec>` | `&HashMap<Val, Val>` (the record comment as in `tools/render/xa_render_t15.aln`) | `const Rec&` | `map[any]any` | `Rec` | `Rec` | the map spec | verbatim |
-| `&Buf` (newtype) | `Buf` | `Readonly<Buf>` | `&Buf` | `const Buf&` | `Buf` | `Buf` | `Buf` | `buf()` | verbatim |
+- **`(&vec i64)`:**
+  - **Python:** `Sequence[int]`
+  - **TypeScript:** `readonly bigint[]`
+  - **Rust:** `&[i64]`
+  - **C++20:** `const std::vector<int64_t>&`
+  - **Go:** `[]int64`
+  - **Swift:** `[Int64]`
+  - **Kotlin:** `List<Long>`
+  - **Erlang:** `list(integer())`
+  - **compact:** verbatim
+- **`(&vec Pt)`:**
+  - **Python:** `Sequence[Pt]`
+  - **TypeScript:** `readonly Pt[]`
+  - **Rust:** `&[Pt]`
+  - **C++20:** `const std::vector<Pt>&`
+  - **Go:** `[]Pt`
+  - **Swift:** `[Pt]`
+  - **Kotlin:** `List<Pt>`
+  - **Erlang:** `list(pt())`
+  - **compact:** verbatim
+- **`(&map str i64)`:**
+  - **Python:** `Mapping[str, int]`
+  - **TypeScript:** `ReadonlyMap<string, bigint>`
+  - **Rust:** `&HashMap<Val, Val>`
+  - **C++20:** `const std::unordered_map<std::string, int64_t>&`
+  - **Go:** `map[any]any`
+  - **Swift:** `[String: Int64]`
+  - **Kotlin:** `Map<String, Long>`
+  - **Erlang:** `#{string() => integer()}`
+  - **compact:** verbatim
+- **`&i64-vec`:**
+  - **Python:** `Sequence[int]`
+  - **TypeScript:** `readonly bigint[]`
+  - **Rust:** `&[i64]`
+  - **C++20:** `const std::vector<int64_t>&`
+  - **Go:** `[]int64`
+  - **Swift:** `[Int64]`
+  - **Kotlin:** `LongArray`
+  - **Erlang:** `list(integer())`
+  - **compact:** verbatim
+- **`&u8-vec`, `&i32-vec`:**
+  - **Python:** `Sequence[int]`
+  - **TypeScript:** `Readonly<Uint8Array>`, `Readonly<Int32Array>`
+  - **Rust:** `&[u8]`, `&[i32]`
+  - **C++20:** `const std::vector<uint8_t>&`, `const std::vector<int32_t>&`
+  - **Go:** `[]uint8`, `[]int32`
+  - **Swift:** `[UInt8]`, `[Int32]`
+  - **Kotlin:** `ByteArray`, `IntArray`
+  - **Erlang:** `list(integer())`
+  - **compact:** verbatim
+- **`&f64-vec`, `&f32-vec`:**
+  - **Python:** `Sequence[float]`
+  - **TypeScript:** `Readonly<Float64Array>`, `Readonly<Float32Array>`
+  - **Rust:** `&[f64]`, `&[f32]`
+  - **C++20:** `const std::vector<double>&`, `const std::vector<float>&`
+  - **Go:** `[]float64`, `[]float32`
+  - **Swift:** `[Double]`, `[Float]`
+  - **Kotlin:** `DoubleArray`, `FloatArray`
+  - **Erlang:** `list(float())`
+  - **compact:** verbatim
+- **`&strbuf`:**
+  - **Python:** `Strbuf`
+  - **TypeScript:** `Readonly<Strbuf>`
+  - **Rust:** `&Strbuf`
+  - **C++20:** `const Strbuf&`
+  - **Go:** `Strbuf`
+  - **Swift:** `Strbuf`
+  - **Kotlin:** `Strbuf`
+  - **Erlang:** `strbuf()`
+  - **compact:** verbatim
+- **`(&record (:k T) ...)`:**
+  - **Python:** the record's `TypedDict`
+  - **TypeScript:** `Readonly<Rec>`
+  - **Rust:** `&HashMap<Val, Val>` (the record comment as in `tools/render/xa_render_t15.aln`)
+  - **C++20:** `const Rec&`
+  - **Go:** `map[any]any`
+  - **Swift:** `Rec`
+  - **Kotlin:** `Rec`
+  - **Erlang:** the map spec
+  - **compact:** verbatim
+- **`&Buf` (newtype):**
+  - **Python:** `Buf`
+  - **TypeScript:** `Readonly<Buf>`
+  - **Rust:** `&Buf`
+  - **C++20:** `const Buf&`
+  - **Go:** `Buf`
+  - **Swift:** `Buf`
+  - **Kotlin:** `Buf`
+  - **Erlang:** `buf()`
+  - **compact:** verbatim
 
 </details>
 
@@ -769,12 +947,22 @@ len ::= n                      ; integer literal, 0 <= n <= 1048576
 
 ### 4.2 Budgets and Overflow
 
-| Budget | Limit | Exceeded at a declaration | Exceeded while inferring |
-|---|---|---|---|
-| Parse | at most 32 nodes per length expression, depth at most 8, at most 8 distinct variables, literals and multipliers at most 1048576 | error C7 | not applicable (inferred lengths are built, not parsed) |
-| Normalization and substitution work | intermediates within `[-2^30, 2^30]`; at most 16 terms after substitution; every **final** canonical constant and coefficient within `[-1048576, 1048576]` | error C7 | the result widens to the unindexed family type |
-| Static index | a constant length must be at most 1048576 (`xa-vecn-max-len`) to be a static index | error C7 | widens to unindexed |
-| Runtime | guards compute with the generic integer operations, which promote to BigInt instead of wrapping; allocation sizes are bounded by each builtin's own size check (Section 4.6) | runtime trap with the builtin's error | same |
+- **Parse:**
+  - **Limit:** at most 32 nodes per length expression, depth at most 8, at most 8 distinct variables, literals and multipliers at most 1048576
+  - **Exceeded at a declaration:** error C7
+  - **Exceeded while inferring:** not applicable (inferred lengths are built, not parsed)
+- **Normalization and substitution work:**
+  - **Limit:** intermediates within `[-2^30, 2^30]`; at most 16 terms after substitution; every **final** canonical constant and coefficient within `[-1048576, 1048576]`
+  - **Exceeded at a declaration:** error C7
+  - **Exceeded while inferring:** the result widens to the unindexed family type
+- **Static index:**
+  - **Limit:** a constant length must be at most 1048576 (`xa-vecn-max-len`) to be a static index
+  - **Exceeded at a declaration:** error C7
+  - **Exceeded while inferring:** widens to unindexed
+- **Runtime:**
+  - **Limit:** guards compute with the generic integer operations, which promote to BigInt instead of wrapping; allocation sizes are bounded by each builtin's own size check (Section 4.6)
+  - **Exceeded at a declaration:** runtime trap with the builtin's error
+  - **Exceeded while inferring:** same
 
 ### 4.3 Non-Negativity
 
@@ -900,14 +1088,24 @@ built only from literals, `len` / `vec-len` / `<k>-len` of a variable with an in
 and
 never-assigned `let`-bound variables initialized by a length expression.
 
-| Builtin (all six families) | Arguments | Result type |
-|---|---|---|
-| `len`, `vec-len`, `<k>-len` | `v : (fam L)` | `i64`; a length expression of term `L` |
-| `vec-make n x`, `<k>-make n x` | `n` a length expression of term `L` | `(fam L)` |
-| **`vec-append a b`** | `a : (fam L1)`, `b : (fam L2)`, one family, element types unified **nominally** (invariant; `(vec UserId M)` with `(vec OrderId N)` is rejected) | `(fam (+ L1 L2))`; unindexed if either is |
-| **`vec-push v x`** | `v : (fam L)`, `x` the element type | `(fam (+ L 1))` |
-| **`vec-sub v lo hi`** | `lo`, `hi` length expressions | `(fam (- hi lo))` when `0 <= lo`, `lo <= hi`, `hi <= L` are entailed, else unindexed |
-| **`vec-take v k`**, **`vec-drop v k`**, **`vec-tail v`** | as `(vec-sub v 0 k)`, `(vec-sub v k (len v))`, `(vec-sub v 1 (len v))` | `(fam k)`, `(fam (- L k))`, `(fam (- L 1))` under the same entailment |
+- **`len`, `vec-len`, `<k>-len`:**
+  - **Arguments:** `v : (fam L)`
+  - **Result type:** `i64`; a length expression of term `L`
+- **`vec-make n x`, `<k>-make n x`:**
+  - **Arguments:** `n` a length expression of term `L`
+  - **Result type:** `(fam L)`
+- **`vec-append a b`:**
+  - **Arguments:** `a : (fam L1)`, `b : (fam L2)`, one family, element types unified **nominally** (invariant; `(vec UserId M)` with `(vec OrderId N)` is rejected)
+  - **Result type:** `(fam (+ L1 L2))`; unindexed if either is
+- **`vec-push v x`:**
+  - **Arguments:** `v : (fam L)`, `x` the element type
+  - **Result type:** `(fam (+ L 1))`
+- **`vec-sub v lo hi`:**
+  - **Arguments:** `lo`, `hi` length expressions
+  - **Result type:** `(fam (- hi lo))` when `0 <= lo`, `lo <= hi`, `hi <= L` are entailed, else unindexed
+- **`vec-take v k`**, **`vec-drop v k`**, **`vec-tail v`**:
+  - **Arguments:** as `(vec-sub v 0 k)`, `(vec-sub v k (len v))`, `(vec-sub v 1 (len v))`
+  - **Result type:** `(fam k)`, `(fam (- L k))`, `(fam (- L 1))` under the same entailment
 
 **Wiring** (S-H5).
 
@@ -931,7 +1129,7 @@ never-assigned `let`-bound variables initialized by a length expression.
 - Shadowing: a user definition of any of these names shadows the builtin in checking and lowering (the existing
   user-std mechanism), at top level and in modules.
 
-**Runtime routines** (`src/xa_air_rt_w1_data_poly.aln`, Alien-S v2): `rt_b_vecx_append`, `rt_b_vecx_push`,
+**Runtime routines** (`src/xa_air_rt_w1_data_str.aln`, Alien-S v2): `rt_b_vecx_append`, `rt_b_vecx_push`,
 `rt_b_vecx_sub`, and thin `rt_b_vecx_take`, `rt_b_vecx_drop`, `rt_b_vecx_tail` tail-calling `rt_b_vecx_sub`.
 
 - **Layout.** Per family, exactly the payload layout the existing `<k>-ref` / `<k>-set` routines read: tagged `val`
@@ -945,10 +1143,14 @@ never-assigned `let`-bound variables initialized by a length expression.
   (`rt_prim_oob`); (5) result size above the family's maximum vector size (`rt_prim_oob`).
 - **Fresh results.** Every result, including an empty one, is a newly allocated object; no shared empty constant.
 - **GC safety.** Operands are kept as tagged `val` values live across the allocation (register-allocator roots, rules
-  R1 to R4); raw payload pointers are re-derived after the allocation. A packed payload is copied with one bulk copy. A
-  `vec` result that the allocator places outside the nursery (large-object old space) records its pointer slots with
-  `rt_rem_slot`, the discipline `rt_b_vec` already follows; inside `with-arena` the result is allocated in the arena as
-  every other allocation.
+  R1 to R4); raw payload pointers are re-derived after the allocation. A payload is copied exactly with one bulk copy,
+  except that a 256..447-byte segment (where `rep movs` start-up dominates) is tail-called into `rt_w1d_vecx_fin`, a
+  32-byte-per-iteration lane loop with 16/8/4/2/1-byte tails (Wave-T23: 256-byte appends 40% faster). A `vec` result
+  that the allocator places outside the nursery is a large old-space block that already carries a whole-object
+  remembered-set entry (`rt_w2s_alloc_old_large`), so it needs no per-slot barrier; inside `with-arena` a result in the
+  nursery above the innermost arena base needs none either (every `rt_rem_slot` would be a no-op), and any other arena
+  result runs `rt_rem_slot` on each pointer slot (Wave-T23: GC64K 64 KiB pointer-vector appends 3.5x faster, arena
+  appends 7x to 10x faster).
 - **Single evaluation.** Ordinary call semantics: each operand is evaluated once, left to right.
 - x86-64 template shards regenerated with `make templates`; AArch64 lowers the routines on each compile.
 
@@ -1140,17 +1342,33 @@ type.
 
 ### 5.2 Fail-Closed Rules (Exact Text)
 
-| # | Condition | Message |
-|---|---|---|
-| D1 | the concrete type at a pack site is not statically determined | `Unmodelled dyn pack site: cannot determine the concrete type packed at (pack-dyn <spec> ...) in <ctx>` |
-| D2 | a pack site's type leaves a type parameter unresolved, or the instantiation cap is exceeded | `Unmodelled dyn pack site: (pack-dyn <spec> ...) in <ctx> leaves type parameter <a> unresolved within the instance budget` |
-| D3 | `Pack(T)` is empty although the target reaches `(dyn T)` | `Unmodelled dyn value: (dyn <t>) has no pack site in the verified program (needed by <ctx>)` |
-| D4 | a packed type's method the target can call is impure | `Unmodelled dyn value: (dyn <t>) packs <type>, whose method <m> is impure` |
-| D5 | a packed type has a field, element or nested type mentioning `dyn`, `fn` or `any` (dispatch could re-enter unmodelled code) (O-H3) | `Unmodelled dyn value: (dyn <t>) packs <type>, which contains a <dyn/fn/any> value` |
-| D6 | `T` is exported and the verified input is not a whole program | `Unmodelled dyn value: (dyn <t>) is exported and the verified input is not a whole program, so its pack sites are not closed` |
-| D7 | a precompiled unit in the transitive build imports `T`'s module or publishes an impl record for `T` | `Unmodelled dyn value: (dyn <t>) may be packed by precompiled unit <u>` |
-| D8 | recursion through a `dyn` dispatcher without a `decreases` clause on every cycle member | `Unmodelled dyn recursion: <f> reaches itself through (dyn <t>) with no termination measure` |
-| D9 | the case-split budget or the polymorphic-recursion instance cap is exceeded | `Unmodelled dyn value: (dyn <t>) in <ctx> exceeds the closed-world budget (<n> cases)` |
+- **D1:**
+  - **Condition:** the concrete type at a pack site is not statically determined
+  - **Message:** `Unmodelled dyn pack site: cannot determine the concrete type packed at (pack-dyn <spec> ...) in <ctx>`
+- **D2:**
+  - **Condition:** a pack site's type leaves a type parameter unresolved, or the instantiation cap is exceeded
+  - **Message:** `Unmodelled dyn pack site: (pack-dyn <spec> ...) in <ctx> leaves type parameter <a> unresolved within the instance budget`
+- **D3:**
+  - **Condition:** `Pack(T)` is empty although the target reaches `(dyn T)`
+  - **Message:** `Unmodelled dyn value: (dyn <t>) has no pack site in the verified program (needed by <ctx>)`
+- **D4:**
+  - **Condition:** a packed type's method the target can call is impure
+  - **Message:** `Unmodelled dyn value: (dyn <t>) packs <type>, whose method <m> is impure`
+- **D5:**
+  - **Condition:** a packed type has a field, element or nested type mentioning `dyn`, `fn` or `any` (dispatch could re-enter unmodelled code) (O-H3)
+  - **Message:** `Unmodelled dyn value: (dyn <t>) packs <type>, which contains a <dyn/fn/any> value`
+- **D6:**
+  - **Condition:** `T` is exported and the verified input is not a whole program
+  - **Message:** `Unmodelled dyn value: (dyn <t>) is exported and the verified input is not a whole program, so its pack sites are not closed`
+- **D7:**
+  - **Condition:** a precompiled unit in the transitive build imports `T`'s module or publishes an impl record for `T`
+  - **Message:** `Unmodelled dyn value: (dyn <t>) may be packed by precompiled unit <u>`
+- **D8:**
+  - **Condition:** recursion through a `dyn` dispatcher without a `decreases` clause on every cycle member
+  - **Message:** `Unmodelled dyn recursion: <f> reaches itself through (dyn <t>) with no termination measure`
+- **D9:**
+  - **Condition:** the case-split budget or the polymorphic-recursion instance cap is exceeded
+  - **Message:** `Unmodelled dyn value: (dyn <t>) in <ctx> exceeds the closed-world budget (<n> cases)`
 
 Decision D2 of Section 0 and rules D6 / D7 state the same closedness rule (O-L1). The Wave-T18 messages remain for every
 shape this section does not model (for example a `law` quantifying over an unconstrained `dyn` variable). No rule ever
@@ -1199,7 +1417,9 @@ error, and a positive twin with the false part removed must verify (O-M3). The a
 2. **Alpha-renaming** (O-L3). Every predicate-local name is renamed to a fresh `__xa_rf<k>` chosen against **every**
    symbol of the enclosing definition (parameters, body, contracts) before substitution. Both tools also reject any user
    binder whose name starts with `__xa_` (`Invalid binder <b>: the __xa_ prefix is reserved`), as the compiler does, so a
-   fresh name cannot collide.
+   fresh name cannot collide. They likewise refuse, as the compiler does, every binder named `quote` (`Invalid binder
+   quote: ...`) and any `quote` in a parameter spec or return type other than a whole `(quote T)` parameter (`Invalid
+   quote in the signature of <f>: ...`), so neither tool certifies a program that never builds.
 3. **`lambda`** (O-L4). Only the form `(funcall (lambda (p ...) body) a ...)` is reduced: matching arity, no `&rest`, a
    body whose free names are its parameters plus names in scope by rule 1 and Section 5.4. It becomes
    `(let ((p a) ...) body)`; a typed parameter `(p T)` keeps its guard by becoming `(and (<kind-test T> a') body')`, with
@@ -1238,7 +1458,7 @@ Diagnostics (exact text):
 11. `xa-nte-stage` (Section 2.6): nominal checks, erasure, rebuilt `-O2` table, `-O2` precheck and transforms, final
     type pass, `xa-nte-assert-done`; `xa-infer-types-mod-core` owns the idempotent erasure call for every front end.
     Modules without newtypes keep today's order byte for byte.
-12. ACR front halves: the pure `xa-borp-acr-reject` scan (B4).
+12. ACR front halves: no extra stage since Wave-T24 (the former B4 scan was removed after the runtime audit).
 13. AIR lowering: guards from erased codes (three-phase length guards); H2L bounds-check pass with
     `xa-air-lin-cmp-fact` (compound arm first) / `xa-air-lin-ub-closure`; parameter guards through
     `xa-vlin-wrap-param-guards` at both guard-wrapping call sites.
@@ -1364,21 +1584,71 @@ their base slots. Units using no Wave-T21 feature keep byte-identical XIF1 and X
 <details>
 <summary>Per-tool contract (click to expand)</summary>
 
-| Tool | Pillar A (newtypes) | Pillar B (`par-let` borrows, `&` views) | Pillar C (linear lengths) | Pillar D (proof tools) |
-|---|---|---|---|---|
-| `alien` | Section 2 | Section 3 | Section 4 | `--verify*` refuses `--no-typecheck` |
-| `alien-eval` | `xae-t21-desugar` in `tools/eval/xa_eval_modules.aln`; erased values; helpers as guarded identities; `<n>-p` as the representation test; declaration messages 1 to 9 and 16 to 17. | Accepts borrowed reads (no affine enforcement, as for `!`). | Compound-length grammar and the entry, return and non-negativity guards (`tools/eval/xa_eval_t12.aln`); the six builtins with the Section 4.6 error precedence (`tools/eval/xa_eval_builtins.aln`). | not applicable |
-| `alien-verify` | Erased untyped model; refined newtypes as implicit obligations on every parameter, return and field (O-C1); `impl` blocks and `pack-dyn` sites on a newtype over a scalar keep its own nominal receiver key; `xan-norm-struct-form` keeps reading the old macro shape. | `&` erased; `par-let` unchanged model. | Linear facts, definedness obligations, C10 (Section 4.8). | Sections 5.1 to 5.5. |
-| `alien-lean` | Untyped path erased; typed `structure <N> where val : <Base>` with obligations instead of proof fields (O-M9). | As `alien-verify`. | Section 4.8, `omega`. | Sections 5.1 to 5.5; live-generated negatives. |
-| `alien-opt` | `newtype` passes through; reserved and `->>` mirrors; helper calls opaque. | No change. | The builtins are pure and allocating. | not applicable |
-| `alien-render` | Section 8.2. | Section 3.5. | Compound lengths as symbolic lengths; builtins per Section 8.2. | not applicable |
-| `alien-fmt` | One line when it fits, else header and base, then field; `->>` mirror. | No change. | One line. | not applicable |
-| `alien-link` | Section 7.1. | No change. | Signature grammar, scanner version. | not applicable |
-| `alien-air-eval` | No change. | No change. | The three runtime routines (`tools/air_eval/xa_air_eval_builtins.aln`), parity cases. | not applicable |
-| `alien-fuzz` | Family `t21a` against erased twins and `alien-eval`. | Family `t21b`. | Family `t21c`, including argument permutations. | not applicable |
-| `alien-ir-verify` | No change. | No change. | New routines verified with privileged ops. | not applicable |
-| Test runners, self-test | Module lists (Section 9.2), regress cases, Phase 0 `xat-phase0-t21-selfcheck`, Phase 21 labels for 15 exports. | Same. | Same. | Same. |
-| `alien-run`, `alien-mvc`, CLI verifier | Compiler only; the CLI verifier already lists `newtype`. | Compiler only. | Compiler only. | not applicable |
+- **`alien`:**
+  - **Pillar A (newtypes):** Section 2
+  - **Pillar B (`par-let` borrows, `&` views):** Section 3
+  - **Pillar C (linear lengths):** Section 4
+  - **Pillar D (proof tools):** `--verify*` refuses `--no-typecheck`
+- **`alien-eval`:**
+  - **Pillar A (newtypes):** `xae-t21-desugar` in `tools/eval/xa_eval_modules.aln`; erased values; helpers as guarded identities; `<n>-p` as the representation test; declaration messages 1 to 9 and 16 to 17.
+  - **Pillar B (`par-let` borrows, `&` views):** Accepts borrowed reads (no affine enforcement, as for `!`).
+  - **Pillar C (linear lengths):** Compound-length grammar and the entry, return and non-negativity guards (`tools/eval/xa_eval_t12.aln`); the six builtins with the Section 4.6 error precedence (`tools/eval/xa_eval_builtins.aln`).
+  - **Pillar D (proof tools):** not applicable
+- **`alien-verify`:**
+  - **Pillar A (newtypes):** Erased untyped model; refined newtypes as implicit obligations on every parameter, return and field (O-C1); `impl` blocks and `pack-dyn` sites on a newtype over a scalar keep its own nominal receiver key; `xan-norm-struct-form` keeps reading the old macro shape.
+  - **Pillar B (`par-let` borrows, `&` views):** `&` erased; `par-let` unchanged model.
+  - **Pillar C (linear lengths):** Linear facts, definedness obligations, C10 (Section 4.8).
+  - **Pillar D (proof tools):** Sections 5.1 to 5.5.
+- **`alien-lean`:**
+  - **Pillar A (newtypes):** Untyped path erased; typed `structure <N> where val : <Base>` with obligations instead of proof fields (O-M9); the typed path compares newtype values with `=` (an `i64` base) or `equal` (an `i64`, `str` or `bool` base) through their field, reads `<n>-p` on a statically known `N` as `true`, and types `(? N)` for an unrefined newtype over `i64`, `str` or `sym` as `Option N` (Wave-T24).
+  - **Pillar B (`par-let` borrows, `&` views):** As `alien-verify`.
+  - **Pillar C (linear lengths):** Section 4.8, `omega`.
+  - **Pillar D (proof tools):** Sections 5.1 to 5.5; live-generated negatives.
+- **`alien-opt`:**
+  - **Pillar A (newtypes):** `newtype` passes through; reserved and `->>` mirrors; helper calls opaque.
+  - **Pillar B (`par-let` borrows, `&` views):** No change.
+  - **Pillar C (linear lengths):** The builtins are pure and allocating.
+  - **Pillar D (proof tools):** not applicable
+- **`alien-render`:**
+  - **Pillar A (newtypes):** Section 8.2.
+  - **Pillar B (`par-let` borrows, `&` views):** Section 3.5.
+  - **Pillar C (linear lengths):** Compound lengths as symbolic lengths; builtins per Section 8.2.
+  - **Pillar D (proof tools):** not applicable
+- **`alien-fmt`:**
+  - **Pillar A (newtypes):** One line when it fits, else header and base, then field; `->>` mirror.
+  - **Pillar B (`par-let` borrows, `&` views):** No change.
+  - **Pillar C (linear lengths):** One line.
+  - **Pillar D (proof tools):** not applicable
+- **`alien-link`:**
+  - **Pillar A (newtypes):** Section 7.1.
+  - **Pillar B (`par-let` borrows, `&` views):** No change.
+  - **Pillar C (linear lengths):** Signature grammar, scanner version.
+  - **Pillar D (proof tools):** not applicable
+- **`alien-air-eval`:**
+  - **Pillar A (newtypes):** No change.
+  - **Pillar B (`par-let` borrows, `&` views):** No change.
+  - **Pillar C (linear lengths):** The three runtime routines (`tools/air_eval/xa_air_eval_builtins.aln`), parity cases.
+  - **Pillar D (proof tools):** not applicable
+- **`alien-fuzz`:**
+  - **Pillar A (newtypes):** Family `t21a` against erased twins and `alien-eval`.
+  - **Pillar B (`par-let` borrows, `&` views):** Family `t21b`.
+  - **Pillar C (linear lengths):** Family `t21c`, including argument permutations.
+  - **Pillar D (proof tools):** not applicable
+- **`alien-ir-verify`:**
+  - **Pillar A (newtypes):** No change.
+  - **Pillar B (`par-let` borrows, `&` views):** No change.
+  - **Pillar C (linear lengths):** New routines verified with privileged ops.
+  - **Pillar D (proof tools):** not applicable
+- **Test runners, self-test:**
+  - **Pillar A (newtypes):** Module lists (Section 9.2), regress cases, Phase 0 `xat-phase0-t21-selfcheck`, Phase 21 labels for 15 exports.
+  - **Pillar B (`par-let` borrows, `&` views):** Same.
+  - **Pillar C (linear lengths):** Same.
+  - **Pillar D (proof tools):** Same.
+- **`alien-run`, `alien-mvc`, CLI verifier:**
+  - **Pillar A (newtypes):** Compiler only; the CLI verifier already lists `newtype`.
+  - **Pillar B (`par-let` borrows, `&` views):** Compiler only.
+  - **Pillar C (linear lengths):** Compiler only.
+  - **Pillar D (proof tools):** not applicable
 
 </details>
 
@@ -1396,14 +1666,66 @@ Derives and helpers depend on the base (N-H4):
 <details>
 <summary>Newtype and builtin rendering per target (click to expand)</summary>
 
-| Alien | Python | TypeScript | Rust | Go | C++20 | Swift | Kotlin | Erlang | compact |
-|---|---|---|---|---|---|---|---|---|---|
-| `(newtype UserId i64)` | `UserId = NewType("UserId", int)` | `type UserId = bigint & { readonly __brand: "UserId" };` | see above | `type UserId int64` | `struct UserId { int64_t val; bool operator==(const UserId&) const = default; };` | `struct UserId: Hashable { var val: Int64 }` (`Equatable` only for float bases) | see above | `-opaque userid() :: integer().` | verbatim |
-| `(make-userid x)` | `UserId(x)` | `(x as UserId)` | `UserId(x)` | `UserId(x)` | `UserId{x}` | `UserId(val: x)` | `UserId(x)` | `X` | verbatim |
-| `(userid-val u)` | `u` | `(u as bigint)` | `u.0` | `int64(u)` (generic: `u.Val`) | `u.val` | `u.val` | ``u.`val` `` | `U` | verbatim |
-| `(vec-append a b)` | `[*a, *b]` | family-preserving `alVecAppend(a, b)` (keeps `Float64Array` and the other typed arrays) | `[&*a, &*b].concat()` | `alVecAppend(a, b)` | `al_vec_append(a, b)` | `a + b` | `a + b` | `A ++ B` | verbatim |
-| `(vec-push v x)` | `[*v, x]` | family-preserving `alVecPush(v, x)` | `[&*v, &[x][..]].concat()` | `alVecPush(v, x)` | `al_vec_push(v, x)` | `v + [x]` | `v + x` | `V ++ [X]` | verbatim |
-| `(vec-sub v lo hi)` | `al_vec_sub(v, lo, hi)` (bounds-checked) | `alVecSub(v, lo, hi)` (typed `subarray` copy) | `al_vec_sub(&v, lo, hi)` (bounds-checked) | `alVecSub(v, lo, hi)` | `al_vec_sub(v, lo, hi)` | `alVecSub(v, lo, hi)` | `alVecSub(v, lo, hi)` | `al_vec_sub(V, Lo, Hi)` | verbatim |
+- **`(newtype UserId i64)`:**
+  - **Python:** `UserId = NewType("UserId", int)`
+  - **TypeScript:** `type UserId = bigint & { readonly __brand: "UserId" };`
+  - **Rust:** see above
+  - **Go:** `type UserId int64`
+  - **C++20:** `struct UserId { int64_t val; bool operator==(const UserId&) const = default; };`
+  - **Swift:** `struct UserId: Hashable { var val: Int64 }` (`Equatable` only for float bases)
+  - **Kotlin:** see above
+  - **Erlang:** `-opaque userid() :: integer().`
+  - **compact:** verbatim
+- **`(make-userid x)`:**
+  - **Python:** `UserId(x)`
+  - **TypeScript:** `(x as UserId)`
+  - **Rust:** `UserId(x)`
+  - **Go:** `UserId(x)`
+  - **C++20:** `UserId{x}`
+  - **Swift:** `UserId(val: x)`
+  - **Kotlin:** `UserId(x)`
+  - **Erlang:** `X`
+  - **compact:** verbatim
+- **`(userid-val u)`:**
+  - **Python:** `u`
+  - **TypeScript:** `(u as bigint)`
+  - **Rust:** `u.0`
+  - **Go:** `int64(u)` (generic: `u.Val`)
+  - **C++20:** `u.val`
+  - **Swift:** `u.val`
+  - **Kotlin:** ``u.`val` ``
+  - **Erlang:** `U`
+  - **compact:** verbatim
+- **`(vec-append a b)`:**
+  - **Python:** `[*a, *b]`
+  - **TypeScript:** family-preserving `alVecAppend(a, b)` (keeps `Float64Array` and the other typed arrays)
+  - **Rust:** `[&*a, &*b].concat()`
+  - **Go:** `alVecAppend(a, b)`
+  - **C++20:** `al_vec_append(a, b)`
+  - **Swift:** `a + b`
+  - **Kotlin:** `a + b`
+  - **Erlang:** `A ++ B`
+  - **compact:** verbatim
+- **`(vec-push v x)`:**
+  - **Python:** `[*v, x]`
+  - **TypeScript:** family-preserving `alVecPush(v, x)`
+  - **Rust:** `[&*v, &[x][..]].concat()`
+  - **Go:** `alVecPush(v, x)`
+  - **C++20:** `al_vec_push(v, x)`
+  - **Swift:** `v + [x]`
+  - **Kotlin:** `v + x`
+  - **Erlang:** `V ++ [X]`
+  - **compact:** verbatim
+- **`(vec-sub v lo hi)`:**
+  - **Python:** `al_vec_sub(v, lo, hi)` (bounds-checked)
+  - **TypeScript:** `alVecSub(v, lo, hi)` (typed `subarray` copy)
+  - **Rust:** `al_vec_sub(&v, lo, hi)` (bounds-checked)
+  - **Go:** `alVecSub(v, lo, hi)`
+  - **C++20:** `al_vec_sub(v, lo, hi)`
+  - **Swift:** `alVecSub(v, lo, hi)`
+  - **Kotlin:** `alVecSub(v, lo, hi)`
+  - **Erlang:** `al_vec_sub(V, Lo, Hi)`
+  - **compact:** verbatim
 
 </details>
 
@@ -1459,18 +1781,32 @@ under 150 LOC (target 80), and add zero ratchet entries.
 <details>
 <summary>New modules, responsibilities and planned functions (click to expand)</summary>
 
-| Module | Prefix | Responsibility | Planned functions (non-exhaustive) | Budget |
-|---|---|---|---|---|
-| `src/xa_comp_newtype.aln` | `xa-nt-` | Desugar and legacy-identical validation, `macros` aliases, carrier detection, base collection with cycle detection and representation classes, helper generation (raw-struct wrapping included), codes and terms, the `!N` / `&N` / affine rewrite, `<n>-p`, equality and `any`-to-refined rules, the pattern-class arms. | `xa-nt-desugar-forms`, `xa-nt-desugar-form`, `xa-nt-macro-aliases`, `xa-nt-chk-hdr`, `xa-nt-chk-tparams`, `xa-nt-chk-base`, `xa-nt-chk-field`, `xa-nt-chk-no-len-param`, `xa-nt-carrier-p`, `xa-nt-carrier-base`, `xa-nt-collect-bases`, `xa-nt-collect-all`, `xa-nt-resolve-chain`, `xa-nt-meta`, `xa-nt-expand-decl`, `xa-nt-mk-fn`, `xa-nt-acc-fn`, `xa-nt-with-fn`, `xa-nt-pred-fn`, `xa-nt-rep-test`, `xa-nt-code`, `xa-nt-code-rk`, `xa-nt-gtyp-term`, `xa-nt-rep-raw`, `xa-nt-rep-codes`, `xa-nt-rw-forms`, `xa-nt-rw-type`, `xa-nt-ntu-p`, `xa-nt-ntb-p`, `xa-nt-chk-pred-call`, `xa-nt-chk-pred-value`, `xa-nt-rep-disjoint-p`, `xa-nt-chk-eq-call`, `xa-nt-chk-refined-flow`, `xa-nt-classes`, `xa-nt-fmt` | 1,400 |
-| `src/xa_comp_nt_erase.aln` | `xa-nte-` | The shared erasure stage, code and metadata erasure (`st0` included), shadow-aware helper-call rewriting with FBIP-preserving affine wrappers, cast removal, the done flag and assertion, XIF records, import seeding and signature printing. | `xa-nte-stage`, `xa-nte-needed-p`, `xa-nte-cmod`, `xa-nte-ftab`, `xa-nte-code`, `xa-nte-or-code`, `xa-nte-metas`, `xa-nte-st0`, `xa-nte-bodies`, `xa-nte-expr`, `xa-nte-bound-p`, `xa-nte-call`, `xa-nte-guard-expr`, `xa-nte-affine-wrap`, `xa-nte-pred-expr`, `xa-nte-casts`, `xa-nte-assert-done`, `xa-nte-valid-meta-p`, `xa-nte-xif-records`, `xa-nte-xif-raw`, `xa-nte-seed-import` | 1,000 |
-| `src/xa_comp_vecn_lin.aln` | `xa-vlin-` | Parsing, canonical form, `#L:` encoding, user-facing printing, budgets, non-negativity, transactions (collect, solve, absorb, commit, rollback), length expressions, builtin typing, three-phase guards, record-field paths. | `xa-vlin-parse`, `xa-vlin-norm`, `xa-vlin-add`, `xa-vlin-scale`, `xa-vlin-sub`, `xa-vlin-p`, `xa-vlin-desc-suffix`, `xa-vlin-desc-parse`, `xa-vlin-fmt-user`, `xa-vlin-chk-budget`, `xa-vlin-nonneg-syn-p`, `xa-vlin-nonneg-p`, `xa-vlin-sig-facts`, `xa-vlin-subst`, `xa-vlin-tx-new`, `xa-vlin-tx-add`, `xa-vlin-tx-solve`, `xa-vlin-solve-one`, `xa-vlin-tx-absorb`, `xa-vlin-tx-commit`, `xa-vlin-len-expr`, `xa-vlin-bi-p`, `xa-vlin-eval-bi`, `xa-vlin-eval-make`, `xa-vlin-elem-unify`, `xa-vlin-anchor-map`, `xa-vlin-self-anchor`, `xa-vlin-chk-anchored`, `xa-vlin-rec-path`, `xa-vlin-wrap-param-guards`, `xa-vlin-guard-expr`, `xa-vlin-param-guards`, `xa-vlin-ret-guard`, `xa-vlin-nonneg-guards` | 1,400 |
-| `src/xa_air_lower_h2l_lin.aln` | `xa-air-lin-` | H2L-local relational facts from guard success edges, operand resolution to linear sums, the upper-bound closure, loop-entry relation handling with the existing induction obligations, AIR fixtures. | `xa-air-lin-cmp-p`, `xa-air-lin-cmp-fact`, `xa-air-lin-resolve`, `xa-air-lin-resolve-step`, `xa-air-lin-record`, `xa-air-lin-derive-ge`, `xa-air-lin-ub-closure`, `xa-air-lin-key`, `xa-air-lin-induct-keep-p`, `xa-air-lin-fixtures` | 600 |
+- **`src/xa_comp_newtype.aln`:**
+  - **Prefix:** `xa-nt-`
+  - **Responsibility:** Desugar and legacy-identical validation, `macros` aliases, carrier detection, base collection with cycle detection and representation classes, helper generation (raw-struct wrapping included), codes and terms, the `!N` / `&N` / affine rewrite, `<n>-p`, equality and `any`-to-refined rules, the pattern-class arms.
+  - **Planned functions (non-exhaustive):** `xa-nt-desugar-forms`, `xa-nt-desugar-form`, `xa-nt-macro-aliases`, `xa-nt-chk-hdr`, `xa-nt-chk-tparams`, `xa-nt-chk-base`, `xa-nt-chk-field`, `xa-nt-chk-no-len-param`, `xa-nt-carrier-p`, `xa-nt-carrier-base`, `xa-nt-collect-bases`, `xa-nt-collect-all`, `xa-nt-resolve-chain`, `xa-nt-meta`, `xa-nt-expand-decl`, `xa-nt-mk-fn`, `xa-nt-acc-fn`, `xa-nt-with-fn`, `xa-nt-pred-fn`, `xa-nt-rep-test`, `xa-nt-code`, `xa-nt-code-rk`, `xa-nt-gtyp-term`, `xa-nt-rep-raw`, `xa-nt-rep-codes`, `xa-nt-rw-forms`, `xa-nt-rw-type`, `xa-nt-ntu-p`, `xa-nt-ntb-p`, `xa-nt-chk-pred-call`, `xa-nt-chk-pred-value`, `xa-nt-rep-disjoint-p`, `xa-nt-chk-eq-call`, `xa-nt-chk-refined-flow`, `xa-nt-classes`, `xa-nt-fmt`
+  - **Budget:** 1,400
+- **`src/xa_comp_nt_erase.aln`:**
+  - **Prefix:** `xa-nte-`
+  - **Responsibility:** The shared erasure stage, code and metadata erasure (`st0` included), shadow-aware helper-call rewriting with FBIP-preserving affine wrappers, cast removal, the done flag and assertion, XIF records, import seeding and signature printing.
+  - **Planned functions (non-exhaustive):** `xa-nte-stage`, `xa-nte-needed-p`, `xa-nte-cmod`, `xa-nte-ftab`, `xa-nte-code`, `xa-nte-or-code`, `xa-nte-metas`, `xa-nte-st0`, `xa-nte-bodies`, `xa-nte-expr`, `xa-nte-bound-p`, `xa-nte-call`, `xa-nte-guard-expr`, `xa-nte-affine-wrap`, `xa-nte-pred-expr`, `xa-nte-casts`, `xa-nte-assert-done`, `xa-nte-valid-meta-p`, `xa-nte-xif-records`, `xa-nte-xif-raw`, `xa-nte-seed-import`
+  - **Budget:** 1,000
+- **`src/xa_comp_vecn_lin.aln`:**
+  - **Prefix:** `xa-vlin-`
+  - **Responsibility:** Parsing, canonical form, `#L:` encoding, user-facing printing, budgets, non-negativity, transactions (collect, solve, absorb, commit, rollback), length expressions, builtin typing, three-phase guards, record-field paths.
+  - **Planned functions (non-exhaustive):** `xa-vlin-parse`, `xa-vlin-norm`, `xa-vlin-add`, `xa-vlin-scale`, `xa-vlin-sub`, `xa-vlin-p`, `xa-vlin-desc-suffix`, `xa-vlin-desc-parse`, `xa-vlin-fmt-user`, `xa-vlin-chk-budget`, `xa-vlin-nonneg-syn-p`, `xa-vlin-nonneg-p`, `xa-vlin-sig-facts`, `xa-vlin-subst`, `xa-vlin-tx-new`, `xa-vlin-tx-add`, `xa-vlin-tx-solve`, `xa-vlin-solve-one`, `xa-vlin-tx-absorb`, `xa-vlin-tx-commit`, `xa-vlin-len-expr`, `xa-vlin-bi-p`, `xa-vlin-eval-bi`, `xa-vlin-eval-make`, `xa-vlin-elem-unify`, `xa-vlin-anchor-map`, `xa-vlin-self-anchor`, `xa-vlin-chk-anchored`, `xa-vlin-rec-path`, `xa-vlin-wrap-param-guards`, `xa-vlin-guard-expr`, `xa-vlin-param-guards`, `xa-vlin-ret-guard`, `xa-vlin-nonneg-guards`
+  - **Budget:** 1,400
+- **`src/xa_air_lower_h2l_lin.aln`:**
+  - **Prefix:** `xa-air-lin-`
+  - **Responsibility:** H2L-local relational facts from guard success edges, operand resolution to linear sums, the upper-bound closure, loop-entry relation handling with the existing induction obligations, AIR fixtures.
+  - **Planned functions (non-exhaustive):** `xa-air-lin-cmp-p`, `xa-air-lin-cmp-fact`, `xa-air-lin-resolve`, `xa-air-lin-resolve-step`, `xa-air-lin-record`, `xa-air-lin-derive-ge`, `xa-air-lin-ub-closure`, `xa-air-lin-key`, `xa-air-lin-induct-keep-p`, `xa-air-lin-fixtures`
+  - **Budget:** 600
 
 </details>
 
 `src/xa_comp_borrow.aln` grows from 381 to about **680** LOC (+299; v2 planned 647, plus the pure ACR scan) with `xa-borp-shape-p`, `xa-borp-in-branch-p`,
 `xa-borp-eval`, `xa-borp-cont`, `xa-borp-outer-dead`, `xa-borp-chk-result`, `xa-borp-chk-setq`,
-`xa-borp-acr-reject`, `xa-borp-acr-scan`, `xa-borp-err`, plus the `__xa_ntb` arms of `xa-bor-type-p`, `xa-bor-base`, `xa-bor-erase` and the
+`xa-borp-acr-reject` and `xa-borp-acr-scan` (both removed in Wave-T24), `xa-borp-err`, plus the `__xa_ntb` arms of `xa-bor-type-p`, `xa-bor-base`, `xa-bor-erase` and the
 `&<ident>` rejection in `xa-bor-tree-has-loop`.
 
 ### 9.2 `COMPILER_MODULES` Insertion (Six Compiler Lists, Identical Order)
@@ -1482,14 +1818,30 @@ under 150 LOC (target 80), and add zero ratchet entries.
 ... comp_sym comp_vecn comp_vecn_lin comp_refine ...
 ```
 
-| # | List | File | Edit |
-|---|---|---|---|
-| 1 | `COMPILER_MODULES` (single line) | `Makefile` | four names |
-| 2 | `xat-compiler-modules` | `tools/self_test/xa_st_core.aln` (1,990) | names inserted into existing lines |
-| 3 | `xac-compiler-modules` | `tools/xa_cli.aln` (840) | +4 |
-| 4 | `xrt-compiler-modules` | `tools/xa_run_tests.aln` (3,000) | names inserted into existing lines, zero added lines |
-| 5 | module list | `tests/run_air_m5b_selftest.aln` | +4 |
-| 6 | module list | `tests/run_alien_s_num_selftest.aln` | +4 |
+- **1:**
+  - **List:** `COMPILER_MODULES` (single line)
+  - **File:** `Makefile`
+  - **Edit:** four names
+- **2:**
+  - **List:** `xat-compiler-modules`
+  - **File:** `tools/self_test/xa_st_core.aln` (1,990)
+  - **Edit:** names inserted into existing lines
+- **3:**
+  - **List:** `xac-compiler-modules`
+  - **File:** `tools/xa_cli.aln` (840)
+  - **Edit:** +4
+- **4:**
+  - **List:** `xrt-compiler-modules`
+  - **File:** `tools/xa_run_tests.aln` (3,000)
+  - **Edit:** names inserted into existing lines, zero added lines
+- **5:**
+  - **List:** module list
+  - **File:** `tests/run_air_m5b_selftest.aln`
+  - **Edit:** +4
+- **6:**
+  - **List:** module list
+  - **File:** `tests/run_alien_s_num_selftest.aln`
+  - **Edit:** +4
 
 Result: **186 entries (166 core + 20 ACR)**; then `make -B assemble`, `make templates`, `make templates-check`, the
 Stage-2 == Stage-3 fixed point and `make compiler-fast`. Tool shard lists that tests mirror move together with their
@@ -1505,50 +1857,174 @@ grows by a 1 to 3 line delegating arm (the largest touched: `xa-norm-type-valida
 <details>
 <summary>Edited compiler files (click to expand)</summary>
 
-| File (LOC, headroom) | Functions edited | Delta | After |
-|---|---|---|---|
-| `src/xa_comp_mac.aln` (2,516, 484) | `xa-norm-type-in`, `xa-type-is-unique-p`, `xa-type-unique-base`, `xa-norm-type-validate-app`, `xa-typ-name`, `xa-typ-all-f64-fields-p`, `xa-typ-all-i64-fields-p`, the fixed-arity table behind `xa-builtin-info-v` | +42 | 2,558 |
-| `src/xa_comp_mac_struct.aln` (1,455, 1,545) | `xa-mac-collect-structs` (calls `xa-nt-collect-bases` between headers and bodies), `xa-mac-collect-bodies`, `xa-mac-expand-defstruct` | +14 | 1,469 |
-| `src/xa_comp_mac_match.aln` (2,275, 725) | raw-struct field binding arm of `xa-mac-pb-compound-sym` (wrapped reads, around lines 400 to 402) | +4 | 2,279 |
-| `src/xa_comp_mac_expand.aln` (2,191, 809) | `xa-internal-op-name-p`, the metadata pass-through, `xa-mac-rw-eval` (message 9), `xa-mac-thread-bad-head-p` | +7 | 2,198 |
-| `src/xa_comp_mac_module.aln` (2,928, 72) | `xa-expand-macros-pre-b` (`xa-nt-rw-forms` wrapped around its existing collection call on the same line), the metadata pass-through list (one name added to an existing line) | +1 | 2,929 |
-| `src/xa_comp_mod_macro.aln` (2,255, 745) | `xa-umac-reserved-p`, `xa-expand-user-macros-pm`, the user-macro metadata pass-through | +9 | 2,264 |
-| `src/xa_comp_mod_mprelude.aln` (2,169, 831) | `xa-air-prep-cmod-head` (`pre-p` desugar), `xa-air-prep-cmod-tail` (calls `xa-nte-stage`) | +4 | 2,173 |
-| `src/xa_comp_mod_obj.aln` (1,364, 1,636) | `xa-air-prep-cmod-mt-stash` (calls `xa-nte-stage`) | +2 | 1,366 |
-| `src/xa_comp_traits.aln` (2,625, 375) | `xa-tr-add-fields` (marker), seeding of imported newtype records | +5 | 2,630 |
-| `src/xa_comp_traits_mp.aln` (2,165, 835) | `xa-trmp-note-fields` (marker) | +2 | 2,167 |
-| `src/xa_comp_traits_mono.aln` (2,736, 264) | the field-type readers of Pass B (marker) | +3 | 2,739 |
-| `src/xa_comp_traits_prepass.aln` (2,283, 717) | `xa-scan-pre-metas-loop` (`__xa_newtype_meta`, ` ?genfn:` under `--strict-types`) | +4 | 2,287 |
-| `src/xa_comp_refine.aln` (2,658, 342) | `xa-ref-param-head-p` | +2 | 2,660 |
-| `src/xa_comp_refine_ctr.aln` (945, 2,055) | constructor contract builder (marker) | +3 | 948 |
-| `src/xa_comp_types.aln` (2,658, 342) | `xa-gtyp-sym-type`, `xa-gtyp-raw-eval` (`__xa_ntu` / `__xa_ntb` first), `xa-typ-eval-call` (casts, builtin results), `xa-typ-chk-call` (casts, `<n>-p`, equality, refined flow), `xa-typ-chk-loop` (first-class `<n>-p`) | +24 | 2,682 |
-| `src/xa_comp_types_chk.aln` (2,151, 849) | `xa-infer-types-mod-core` (fast-exit guard, assertion at both exits), `xa-gtyp-eval` (first-class `<n>-p`) | +6 | 2,157 |
-| `src/xa_comp_types_apply.aln` (1,307, 1,693) | `xa-gtyp-apcv-bi` (casts, builtins), `xa-gtyp-apcv-user` (`<n>-p`), `xa-gtyp-apcv-fast-bi` and `xa-gtyp-apcv-bi-slow` (equality, beside `xa-trdyn-eq-chk`) | +12 | 1,319 |
-| `src/xa_comp_types_unify.aln` (2,474, 526) | `xa-gtyp-eff-claim-pol-p`, `xa-gtyp-effvar-tbl`; `xa-gtyp-unify-loop-n` untouched | +8 | 2,482 |
-| `src/xa_comp_mty.aln` (811, 2,189) | `xa-mty-base-classes`, `xa-mty-classes`, `xa-mty-exact-loop`, `xa-mty-str-may-p`, `xa-mty-tm-may-p` | +20 | 831 |
-| `src/xa_comp_mpat.aln` (1,882, 1,118) | `xa-mpat-type-test` (base test only) | +4 | 1,886 |
-| `src/xa_comp_caps_check.aln` (2,336, 664) | `xa-uq-eval-call` (`par-let`, casts, borrow-projecting accessors), `xa-uq-cont` (`par-branch`), `xa-uq-eval-setq` (B3), the read-only and fresh builtin lists | +14 | 2,350 |
-| `src/xa_comp_borrow.aln` (381, 2,619) | Section 9.1 | +299 | 680 |
-| `src/xa_comp_vecn.aln` (776, 2,224) | `xa-vecn-parse`, `xa-vecn-len-arg-p`, `xa-vecn-norm-len`, `xa-vecn-unify-len`, `xa-vecn-desc-sym-name`, `xa-typ-vecn-len`, `xa-vecn-fmt-len`, `xa-vecn-occs-of`, `xa-vecn-occs-guards`, `xa-vecn-ret-len-guard`, `xa-vecn-roles-push`, `xa-gtyp-eval-vec-make`, the tuple and vector-literal arms of `xa-gtyp-unify-vn` (around lines 403 to 418, recording into the transaction) | +34 | 810 |
-| `src/xa_comp_types_join.aln` (2,783, 217) | `xa-gtyp-arg-pairs-fit` (union retry: one transaction per trial, around lines 975 to 1024); `xa-gtyp-join-eval`, `xa-gtyp-eval-vecref`, `xa-gtyp-eval-vecset`, `xa-gtyp-narrow-env-loop` untouched | +3 | 2,786 |
-| `src/xa_comp_types_strict.aln` (1,021, 1,979) | `xa-gtyp-eval-apply-like` (`apply` transactions) | +3 | 1,024 |
-| `src/xa_comp_types_bipoly.aln` (2,782, 218) | `xa-gtyp-call-fn-type` (`funcall`, local callable and expression-call transactions); `xa-gtyp-eval-bi-poly-cxr` untouched | +3 | 2,785 |
-| `src/xa_comp_traits_at.aln` (1,050, 1,950) | the meta validator (`"t21"`, `__xa_newtype_meta`) | +6 | 1,056 |
-| `src/xa_comp_mod_iface.aln` (1,943, 1,057) | `xa-xao-iface-with` (group-by-group item check before picking metadata); feature marker, record publication, triggers, `xa-xif-sig-line`, `xa-xif-len-index-p`, `xa-xif-lenvec-head-p`; `xa-xao-iface-core` (desugar before its branch dispatch, `xa-nt-collect-all`, `__xa_newtype_meta` pick); import seeding and ownership reconstruction before `xa-xif-pre-mark-gen` and `xa-xif-apply-sig-if` | +30 | 1,973 |
-| `src/xa_comp_mod_xao.aln` (1,703, 1,297) | `xa-xao-chk-ifitems` (group-by-group validation at `xif-unit` boundaries, boundary items dropped before flattening), `xa-xao-unpack-extforms` | +12 | 1,715 |
-| `src/xa_comp_o2_noalloc.aln` (2,618, 382) | `xa-o2-pre-check-call` (cast arm); `xa-o2-pre-loop` untouched | +3 | 2,621 |
-| `src/xa_air_lower_h2l_flow.aln` (2,737, 263) | `xa-air-h2l-bce-cmp-fact` (compound arm inserted first), `xa-air-h2l-bce-add-ub` (closure arm) | +2 | 2,739 |
-| `src/xa_air_lower_dual.aln` (661, 2,339) | `xa-air-l-dual-wrapper` (the rebuilt `sgi` keeps `(nth 4 sgi)`, in place on the same line) | 0 | 661 |
-| `src/xa_air_lower_mod.aln` (2,998, 2) | the two calls of `xa-air-l-cmod-wrap-param-guards-rev` (around lines 551 and 2084) changed in place to `xa-vlin-wrap-param-guards` with the return type (`rtype` and `(nth 4 sgi)`); the `sgi` constructor (around line 592) gains `rtype` as a fifth slot on the same line | 0 | 2,998 |
-| `src/xa_air_rt_link.aln` (1,975, 1,025) | `xa-air-rt-bclo-table` split into `-a` / `-b`, six closures | +16 | 1,991 |
-| `src/xa_air_rt_w1_data_poly.aln` (2,555, 445) | three routines and three thin entries in new part functions | +280 | 2,835 |
-| `src/xa_acr_pass.aln` (1,773, 1,227) | `xa-acr-front` (B4 check) | +1 | 1,774 |
-| `src/xa_acr_compile.aln` (1,457, 1,543) | `xa-acr-front-opts` (B4 check) | +1 | 1,458 |
-| `src/xa_acr_driver.aln` (1,874, 1,126) | the fused front path (B4 check) | +1 | 1,875 |
-| `src/xa_air_rt_x64_tmpl_data.aln` | regenerated (generated, exempt) | n/a | n/a |
-| `lib/macros.aln` (476, 1,524) | macro, helpers and export removed | -75 | about 401 |
-| `tools/bootstrap/stage0_vm.c` | Section 8.3 | +30 (C) | n/a |
-| `Makefile` | module lists, tool lists, `FUZZ_MODULES`, `stage0-smoke` | +10 | n/a |
+- **`src/xa_comp_mac.aln` (2,516, 484):**
+  - **Functions edited:** `xa-norm-type-in`, `xa-type-is-unique-p`, `xa-type-unique-base`, `xa-norm-type-validate-app`, `xa-typ-name`, `xa-typ-all-f64-fields-p`, `xa-typ-all-i64-fields-p`, the fixed-arity table behind `xa-builtin-info-v`
+  - **Delta:** +42
+  - **After:** 2,558
+- **`src/xa_comp_mac_struct.aln` (1,455, 1,545):**
+  - **Functions edited:** `xa-mac-collect-structs` (calls `xa-nt-collect-bases` between headers and bodies), `xa-mac-collect-bodies`, `xa-mac-expand-defstruct`
+  - **Delta:** +14
+  - **After:** 1,469
+- **`src/xa_comp_mac_match.aln` (2,275, 725):**
+  - **Functions edited:** raw-struct field binding arm of `xa-mac-pb-compound-sym` (wrapped reads, around lines 400 to 402)
+  - **Delta:** +4
+  - **After:** 2,279
+- **`src/xa_comp_mac_expand.aln` (2,191, 809):**
+  - **Functions edited:** `xa-internal-op-name-p`, the metadata pass-through, `xa-mac-rw-eval` (message 9), `xa-mac-thread-bad-head-p`
+  - **Delta:** +7
+  - **After:** 2,198
+- **`src/xa_comp_mac_module.aln` (2,928, 72):**
+  - **Functions edited:** `xa-expand-macros-pre-b` (`xa-nt-rw-forms` wrapped around its existing collection call on the same line), the metadata pass-through list (one name added to an existing line)
+  - **Delta:** +1
+  - **After:** 2,929
+- **`src/xa_comp_mod_macro.aln` (2,255, 745):**
+  - **Functions edited:** `xa-umac-reserved-p`, `xa-expand-user-macros-pm`, the user-macro metadata pass-through
+  - **Delta:** +9
+  - **After:** 2,264
+- **`src/xa_comp_mod_mprelude.aln` (2,169, 831):**
+  - **Functions edited:** `xa-air-prep-cmod-head` (`pre-p` desugar), `xa-air-prep-cmod-tail` (calls `xa-nte-stage`)
+  - **Delta:** +4
+  - **After:** 2,173
+- **`src/xa_comp_mod_obj.aln` (1,364, 1,636):**
+  - **Functions edited:** `xa-air-prep-cmod-mt-stash` (calls `xa-nte-stage`)
+  - **Delta:** +2
+  - **After:** 1,366
+- **`src/xa_comp_traits.aln` (2,625, 375):**
+  - **Functions edited:** `xa-tr-add-fields` (marker), seeding of imported newtype records
+  - **Delta:** +5
+  - **After:** 2,630
+- **`src/xa_comp_traits_mp.aln` (2,165, 835):**
+  - **Functions edited:** `xa-trmp-note-fields` (marker)
+  - **Delta:** +2
+  - **After:** 2,167
+- **`src/xa_comp_traits_mono.aln` (2,736, 264):**
+  - **Functions edited:** the field-type readers of Pass B (marker)
+  - **Delta:** +3
+  - **After:** 2,739
+- **`src/xa_comp_traits_prepass.aln` (2,283, 717):**
+  - **Functions edited:** `xa-scan-pre-metas-loop` (`__xa_newtype_meta`, ` ?genfn:` under `--strict-types`)
+  - **Delta:** +4
+  - **After:** 2,287
+- **`src/xa_comp_refine.aln` (2,658, 342):**
+  - **Functions edited:** `xa-ref-param-head-p`
+  - **Delta:** +2
+  - **After:** 2,660
+- **`src/xa_comp_refine_ctr.aln` (945, 2,055):**
+  - **Functions edited:** constructor contract builder (marker)
+  - **Delta:** +3
+  - **After:** 948
+- **`src/xa_comp_types.aln` (2,658, 342):**
+  - **Functions edited:** `xa-gtyp-sym-type`, `xa-gtyp-raw-eval` (`__xa_ntu` / `__xa_ntb` first), `xa-typ-eval-call` (casts, builtin results), `xa-typ-chk-call` (casts, `<n>-p`, equality, refined flow), `xa-typ-chk-loop` (first-class `<n>-p`)
+  - **Delta:** +24
+  - **After:** 2,682
+- **`src/xa_comp_types_chk.aln` (2,151, 849):**
+  - **Functions edited:** `xa-infer-types-mod-core` (fast-exit guard, assertion at both exits), `xa-gtyp-eval` (first-class `<n>-p`)
+  - **Delta:** +6
+  - **After:** 2,157
+- **`src/xa_comp_types_apply.aln` (1,307, 1,693):**
+  - **Functions edited:** `xa-gtyp-apcv-bi` (casts, builtins), `xa-gtyp-apcv-user` (`<n>-p`), `xa-gtyp-apcv-fast-bi` and `xa-gtyp-apcv-bi-slow` (equality, beside `xa-trdyn-eq-chk`)
+  - **Delta:** +12
+  - **After:** 1,319
+- **`src/xa_comp_types_unify.aln` (2,474, 526):**
+  - **Functions edited:** `xa-gtyp-eff-claim-pol-p`, `xa-gtyp-effvar-tbl`; `xa-gtyp-unify-loop-n` untouched
+  - **Delta:** +8
+  - **After:** 2,482
+- **`src/xa_comp_mty.aln` (811, 2,189):**
+  - **Functions edited:** `xa-mty-base-classes`, `xa-mty-classes`, `xa-mty-exact-loop`, `xa-mty-str-may-p`, `xa-mty-tm-may-p`
+  - **Delta:** +20
+  - **After:** 831
+- **`src/xa_comp_mpat.aln` (1,882, 1,118):**
+  - **Functions edited:** `xa-mpat-type-test` (base test only)
+  - **Delta:** +4
+  - **After:** 1,886
+- **`src/xa_comp_caps_check.aln` (2,336, 664):**
+  - **Functions edited:** `xa-uq-eval-call` (`par-let`, casts, borrow-projecting accessors), `xa-uq-cont` (`par-branch`), `xa-uq-eval-setq` (B3), the read-only and fresh builtin lists
+  - **Delta:** +14
+  - **After:** 2,350
+- **`src/xa_comp_borrow.aln` (381, 2,619):**
+  - **Functions edited:** Section 9.1
+  - **Delta:** +299
+  - **After:** 680
+- **`src/xa_comp_vecn.aln` (776, 2,224):**
+  - **Functions edited:** `xa-vecn-parse`, `xa-vecn-len-arg-p`, `xa-vecn-norm-len`, `xa-vecn-unify-len`, `xa-vecn-desc-sym-name`, `xa-typ-vecn-len`, `xa-vecn-fmt-len`, `xa-vecn-occs-of`, `xa-vecn-occs-guards`, `xa-vecn-ret-len-guard`, `xa-vecn-roles-push`, `xa-gtyp-eval-vec-make`, the tuple and vector-literal arms of `xa-gtyp-unify-vn` (around lines 403 to 418, recording into the transaction)
+  - **Delta:** +34
+  - **After:** 810
+- **`src/xa_comp_types_join.aln` (2,783, 217):**
+  - **Functions edited:** `xa-gtyp-arg-pairs-fit` (union retry: one transaction per trial, around lines 975 to 1024); `xa-gtyp-join-eval`, `xa-gtyp-eval-vecref`, `xa-gtyp-eval-vecset`, `xa-gtyp-narrow-env-loop` untouched
+  - **Delta:** +3
+  - **After:** 2,786
+- **`src/xa_comp_types_strict.aln` (1,021, 1,979):**
+  - **Functions edited:** `xa-gtyp-eval-apply-like` (`apply` transactions)
+  - **Delta:** +3
+  - **After:** 1,024
+- **`src/xa_comp_types_bipoly.aln` (2,782, 218):**
+  - **Functions edited:** `xa-gtyp-call-fn-type` (`funcall`, local callable and expression-call transactions); `xa-gtyp-eval-bi-poly-cxr` untouched
+  - **Delta:** +3
+  - **After:** 2,785
+- **`src/xa_comp_traits_at.aln` (1,050, 1,950):**
+  - **Functions edited:** the meta validator (`"t21"`, `__xa_newtype_meta`)
+  - **Delta:** +6
+  - **After:** 1,056
+- **`src/xa_comp_mod_iface.aln` (1,943, 1,057):**
+  - **Functions edited:** `xa-xao-iface-with` (group-by-group item check before picking metadata); feature marker, record publication, triggers, `xa-xif-sig-line`, `xa-xif-len-index-p`, `xa-xif-lenvec-head-p`; `xa-xao-iface-core` (desugar before its branch dispatch, `xa-nt-collect-all`, `__xa_newtype_meta` pick); import seeding and ownership reconstruction before `xa-xif-pre-mark-gen` and `xa-xif-apply-sig-if`
+  - **Delta:** +30
+  - **After:** 1,973
+- **`src/xa_comp_mod_xao.aln` (1,703, 1,297):**
+  - **Functions edited:** `xa-xao-chk-ifitems` (group-by-group validation at `xif-unit` boundaries, boundary items dropped before flattening), `xa-xao-unpack-extforms`
+  - **Delta:** +12
+  - **After:** 1,715
+- **`src/xa_comp_o2_noalloc.aln` (2,618, 382):**
+  - **Functions edited:** `xa-o2-pre-check-call` (cast arm); `xa-o2-pre-loop` untouched
+  - **Delta:** +3
+  - **After:** 2,621
+- **`src/xa_air_lower_h2l_flow.aln` (2,737, 263):**
+  - **Functions edited:** `xa-air-h2l-bce-cmp-fact` (compound arm inserted first), `xa-air-h2l-bce-add-ub` (closure arm)
+  - **Delta:** +2
+  - **After:** 2,739
+- **`src/xa_air_lower_dual.aln` (661, 2,339):**
+  - **Functions edited:** `xa-air-l-dual-wrapper` (the rebuilt `sgi` keeps `(nth 4 sgi)`, in place on the same line)
+  - **Delta:** 0
+  - **After:** 661
+- **`src/xa_air_lower_mod.aln` (2,998, 2):**
+  - **Functions edited:** the two calls of `xa-air-l-cmod-wrap-param-guards-rev` (around lines 551 and 2084) changed in place to `xa-vlin-wrap-param-guards` with the return type (`rtype` and `(nth 4 sgi)`); the `sgi` constructor (around line 592) gains `rtype` as a fifth slot on the same line
+  - **Delta:** 0
+  - **After:** 2,998
+- **`src/xa_air_rt_link.aln` (1,975, 1,025):**
+  - **Functions edited:** `xa-air-rt-bclo-table` split into `-a` / `-b`, six closures
+  - **Delta:** +16
+  - **After:** 1,991
+- **`src/xa_air_rt_w1_data_poly.aln` (2,555, 445):**
+  - **Functions edited:** three routines and three thin entries in new part functions
+  - **Delta:** +280
+  - **After:** 2,835
+- **`src/xa_acr_pass.aln` (1,773, 1,227):**
+  - **Functions edited:** `xa-acr-front` (B4 check, removed in Wave-T24)
+  - **Delta:** +1
+  - **After:** 1,774
+- **`src/xa_acr_compile.aln` (1,457, 1,543):**
+  - **Functions edited:** `xa-acr-front-opts` (B4 check, removed in Wave-T24)
+  - **Delta:** +1
+  - **After:** 1,458
+- **`src/xa_acr_driver.aln` (1,874, 1,126):**
+  - **Functions edited:** the fused front path (B4 check, removed in Wave-T24)
+  - **Delta:** +1
+  - **After:** 1,875
+- **`src/xa_air_rt_x64_tmpl_data.aln`:**
+  - **Functions edited:** regenerated (generated, exempt)
+  - **Delta:** n/a
+  - **After:** n/a
+- **`lib/macros.aln` (476, 1,524):**
+  - **Functions edited:** macro, helpers and export removed
+  - **Delta:** -75
+  - **After:** about 401
+- **`tools/bootstrap/stage0_vm.c`:**
+  - **Functions edited:** Section 8.3
+  - **Delta:** +30 (C)
+  - **After:** n/a
+- **`Makefile`:**
+  - **Functions edited:** module lists, tool lists, `FUZZ_MODULES`, `stage0-smoke`
+  - **Delta:** +10
+  - **After:** n/a
 
 </details>
 
@@ -1562,19 +2038,50 @@ field lengths stay atomic, Section 4.5).
 <details>
 <summary>Tool shards and edits (click to expand)</summary>
 
-| Tool | New shard(s) | Build list insertion | Edited files (LOC, delegation arms only) |
-|---|---|---|---|
-| `alien-eval` | `tools/eval/xa_eval_t21.aln`, `tools/eval/xa_eval_t21_tests.aln` | `EVAL_MODULES` after `xa_eval_t18b.aln` / `xa_eval_t18b_tests.aln`; same in `mh-eval-shards` of `tests/multi_target/macos_host_test.aln` | `xa_eval_modules.aln` (2,805), `xa_eval_t12.aln` (2,852), `xa_eval_builtins.aln` (2,088) |
-| `alien-air-eval` | `tools/air_eval/xa_air_eval_t21.aln` | `AIR_EVAL_MODULES` before `selftest.aln` | `xa_air_eval_exec.aln` (1,538: direct `call.rt` / `tailcall.rt` labels), `xa_air_eval_builtins.aln` (2,779: first-class closures) |
-| `alien-verify` | `tools/verify/xa_verify_t21.aln`, `tools/verify/xa_verify_t21_selftest.aln` | `VERIFY_MODULES` after `t18b.aln` / `t18b_selftest.aln` | `xa_verify_t12.aln` (1,658), `xa_verify_t18b.aln` (2,033), `xa_verify_audit.aln` (2,713: inline refinements, Gabow `dyn` edges), `xa_verify_vc_eval.aln` (2,759) |
-| `alien-lean` | `tools/lean/xa_lean_t21.aln`, `tools/lean/xa_lean_selftest_t21.aln` | `LEAN_MODULES` after `t18b.aln` / `selftest_t18b.aln` | `xa_lean_t12.aln` (962), `xa_lean_t12_pass.aln` (1,507), `xa_lean_t18b.aln` (2,097), `xa_lean_t15.aln` (2,576), `xa_lean_prelude.aln` (2,617: prelude block call, `xal-build-callgraph-loop` `dyn` edges) |
-| shared | none | `T9C_MODULES` unchanged | `tools/t9c/xa_t9c_types.aln` (2,024), `tools/t9c/xa_t9c_audit.aln` (1,985) |
-| `alien-opt` | `tools/opt/xa_opt_t21.aln`, `tools/opt/xa_opt_selftest_t21.aln` | `OPT_MODULES` after `t18b.aln` and its self-test | `xa_opt_core.aln` (1,221), `xa_opt_pure.aln` (2,518) |
-| `alien-render` | `tools/render/xa_render_t21.aln`, `tools/render/xa_render_selftest_t21.aln` | `RENDER_MODULES` after `t18b.aln` / `selftest_t18b.aln` | `xa_render_core_types.aln` (2,736), one arm in each target's declaration emitter, `xa_render_compact.aln` (1,696) |
-| `alien-fmt` | `tools/fmt/xa_fmt_t21.aln` | `FMT_MODULES` after `t18b.aln` | `xa_fmt_core.aln` (2,036) |
-| `alien-link` | `tools/link/xa_xao_t21.aln` | `XAO_LINKER_MODULES` after `xa_xao_t18.aln` | `xa_xao_t15.aln` (366), `xa_xao_elf.aln` (2,660), `xa_xao_interfaces.aln` (2,944, 56 lines of headroom: arms in `xal-iface-hdr-atom`, `xal-xif-trig-idxs`, `xal-xif-valid-meta-p`, `xal-xif-text-of` and `xal-xif-meta-text-for` (per-producer assembly with `xif-unit` boundaries; pins kept outside the groups), `xal-xif-add-sig` and the duplicate walker, at most 20 lines; the logic lives in `tools/link/xa_xao_t21.aln`) |
-| `alien-fuzz` | `tools/fuzz/xa_fuzz_t21.aln` | `FUZZ_MODULES := tools/fuzz/xa_fuzz_t18.aln tools/fuzz/xa_fuzz_t21.aln tools/xa_fuzz.aln` | `tools/xa_fuzz.aln` (2,794) |
-| self-test | none | n/a | `xa_st_phase0.aln` (1,633), `xa_st_phases18plus.aln` (2,779) |
+- **`alien-eval`:**
+  - **New shard(s):** `tools/eval/xa_eval_t21.aln`, `tools/eval/xa_eval_t21_tests.aln`
+  - **Build list insertion:** `EVAL_MODULES` after `xa_eval_t18b.aln` / `xa_eval_t18b_tests.aln`; same in `mh-eval-shards` of `tests/multi_target/macos_host_test.aln`
+  - **Edited files (LOC, delegation arms only):** `xa_eval_modules.aln` (2,805), `xa_eval_t12.aln` (2,852), `xa_eval_builtins.aln` (2,088)
+- **`alien-air-eval`:**
+  - **New shard(s):** `tools/air_eval/xa_air_eval_t21.aln`
+  - **Build list insertion:** `AIR_EVAL_MODULES` before `selftest.aln`
+  - **Edited files (LOC, delegation arms only):** `xa_air_eval_exec.aln` (1,538: direct `call.rt` / `tailcall.rt` labels), `xa_air_eval_builtins.aln` (2,779: first-class closures)
+- **`alien-verify`:**
+  - **New shard(s):** `tools/verify/xa_verify_t21.aln`, `tools/verify/xa_verify_t21_selftest.aln`
+  - **Build list insertion:** `VERIFY_MODULES` after `t18b.aln` / `t18b_selftest.aln`
+  - **Edited files (LOC, delegation arms only):** `xa_verify_t12.aln` (1,658), `xa_verify_t18b.aln` (2,033), `xa_verify_audit.aln` (2,713: inline refinements, Gabow `dyn` edges), `xa_verify_vc_eval.aln` (2,759)
+- **`alien-lean`:**
+  - **New shard(s):** `tools/lean/xa_lean_t21.aln`, `tools/lean/xa_lean_selftest_t21.aln`
+  - **Build list insertion:** `LEAN_MODULES` after `t18b.aln` / `selftest_t18b.aln`
+  - **Edited files (LOC, delegation arms only):** `xa_lean_t12.aln` (962), `xa_lean_t12_pass.aln` (1,507), `xa_lean_t18b.aln` (2,097), `xa_lean_t15.aln` (2,576), `xa_lean_prelude.aln` (2,617: prelude block call, `xal-build-callgraph-loop` `dyn` edges)
+- **shared:**
+  - **New shard(s):** none
+  - **Build list insertion:** `T9C_MODULES` unchanged
+  - **Edited files (LOC, delegation arms only):** `tools/t9c/xa_t9c_types.aln` (2,024), `tools/t9c/xa_t9c_audit.aln` (1,985)
+- **`alien-opt`:**
+  - **New shard(s):** `tools/opt/xa_opt_t21.aln`, `tools/opt/xa_opt_selftest_t21.aln`
+  - **Build list insertion:** `OPT_MODULES` after `t18b.aln` and its self-test
+  - **Edited files (LOC, delegation arms only):** `xa_opt_core.aln` (1,221), `xa_opt_pure.aln` (2,518)
+- **`alien-render`:**
+  - **New shard(s):** `tools/render/xa_render_t21.aln`, `tools/render/xa_render_selftest_t21.aln`
+  - **Build list insertion:** `RENDER_MODULES` after `t18b.aln` / `selftest_t18b.aln`
+  - **Edited files (LOC, delegation arms only):** `xa_render_core_types.aln` (2,736), one arm in each target's declaration emitter, `xa_render_compact.aln` (1,696)
+- **`alien-fmt`:**
+  - **New shard(s):** `tools/fmt/xa_fmt_t21.aln`
+  - **Build list insertion:** `FMT_MODULES` after `t18b.aln`
+  - **Edited files (LOC, delegation arms only):** `xa_fmt_core.aln` (2,036)
+- **`alien-link`:**
+  - **New shard(s):** `tools/link/xa_xao_t21.aln`
+  - **Build list insertion:** `XAO_LINKER_MODULES` after `xa_xao_t18.aln`
+  - **Edited files (LOC, delegation arms only):** `xa_xao_t15.aln` (366), `xa_xao_elf.aln` (2,660), `xa_xao_interfaces.aln` (2,944, 56 lines of headroom: arms in `xal-iface-hdr-atom`, `xal-xif-trig-idxs`, `xal-xif-valid-meta-p`, `xal-xif-text-of` and `xal-xif-meta-text-for` (per-producer assembly with `xif-unit` boundaries; pins kept outside the groups), `xal-xif-add-sig` and the duplicate walker, at most 20 lines; the logic lives in `tools/link/xa_xao_t21.aln`)
+- **`alien-fuzz`:**
+  - **New shard(s):** `tools/fuzz/xa_fuzz_t21.aln`
+  - **Build list insertion:** `FUZZ_MODULES := tools/fuzz/xa_fuzz_t18.aln tools/fuzz/xa_fuzz_t21.aln tools/xa_fuzz.aln`
+  - **Edited files (LOC, delegation arms only):** `tools/xa_fuzz.aln` (2,794)
+- **self-test:**
+  - **New shard(s):** none
+  - **Build list insertion:** n/a
+  - **Edited files (LOC, delegation arms only):** `xa_st_phase0.aln` (1,633), `xa_st_phases18plus.aln` (2,779)
 
 </details>
 
@@ -1589,24 +2096,54 @@ need no guard (Stage-0 enforces no affine rule; the compiler modules that use `p
 
 ### 9.6 Swarm Workstreams (Disjoint Ownership)
 
-| WS | Owner scope | Gates |
-|---|---|---|
-| R0 | reservations and `->>` mirrors, internal heads, the desugar skeleton landed atomically with the `lib/macros.aln` removal, empty modules in all lists, the Phase 0 check | Phase 0, fixed point, legacy newtype self-tests, `make check` |
-| A1 | `xa_comp_newtype.aln` and the typing arms | `t21a_*` typing cases |
-| A2 | `xa_comp_nt_erase.aln`, `xa-nte-stage` call sites, cast arms of the `-O2` precheck | `t21a_air_identity_*`, `t21a_o2_*`, AArch64 |
-| A3 | rewrite forms, uniqueness arms, borrow-projecting accessors, `xa_comp_mty.aln`, `xa_comp_mpat.aln`, raw-struct wrapping | affine, borrow, pattern, layout cases |
-| A4 | XIF and XAO (Section 7) | two- and three-unit builds |
-| B1 | `xa-borp-*`, `xa-uq-*` arms, ACR front checks | `t21b_*` static cases |
-| B2 | runtime invariant regressions, the `--acr` audit, contract text | Section 3.4 cases |
-| B3 | render borrow views | render self-test |
-| C1 | `xa_comp_vecn_lin.aln`, `xa_comp_vecn.aln` arms | `t21c_*` typing, guard, permutation cases |
-| C2 | builtins (runtime, table split, templates, both checkers, eval, air-eval, render) | value, parity and alias cases, `make templates-check`, `alien-ir-verify` |
-| C3 | `xa_air_lower_h2l_lin.aln`, the two H2L arms | `t21c_bce_*` |
-| D1 | `tools/verify/*` | verify self-tests, every fail-closed path |
-| D2 | `tools/lean/*`, live-generated negatives | Lean 4.36.0, `0 sorry`, `0 sorryAx` |
-| T | `tools/eval/*`, `tools/air_eval/*`, `tools/opt/*`, `tools/fmt/*`, `tools/fuzz/*` | tool self-tests |
-| S0 | Stage-0 | cold bootstrap, fixed point, `stage0-smoke`, `compiler-fast` |
-| Doc | `docs/*.md`, `README.md`, `AGENTS.md` | `sync-doc-links.aln --check`, zero prose em dashes |
+- **R0:**
+  - **Owner scope:** reservations and `->>` mirrors, internal heads, the desugar skeleton landed atomically with the `lib/macros.aln` removal, empty modules in all lists, the Phase 0 check
+  - **Gates:** Phase 0, fixed point, legacy newtype self-tests, `make check`
+- **A1:**
+  - **Owner scope:** `xa_comp_newtype.aln` and the typing arms
+  - **Gates:** `t21a_*` typing cases
+- **A2:**
+  - **Owner scope:** `xa_comp_nt_erase.aln`, `xa-nte-stage` call sites, cast arms of the `-O2` precheck
+  - **Gates:** `t21a_air_identity_*`, `t21a_o2_*`, AArch64
+- **A3:**
+  - **Owner scope:** rewrite forms, uniqueness arms, borrow-projecting accessors, `xa_comp_mty.aln`, `xa_comp_mpat.aln`, raw-struct wrapping
+  - **Gates:** affine, borrow, pattern, layout cases
+- **A4:**
+  - **Owner scope:** XIF and XAO (Section 7)
+  - **Gates:** two- and three-unit builds
+- **B1:**
+  - **Owner scope:** `xa-borp-*`, `xa-uq-*` arms, ACR front checks
+  - **Gates:** `t21b_*` static cases
+- **B2:**
+  - **Owner scope:** runtime invariant regressions, the `--acr` audit, contract text
+  - **Gates:** Section 3.4 cases
+- **B3:**
+  - **Owner scope:** render borrow views
+  - **Gates:** render self-test
+- **C1:**
+  - **Owner scope:** `xa_comp_vecn_lin.aln`, `xa_comp_vecn.aln` arms
+  - **Gates:** `t21c_*` typing, guard, permutation cases
+- **C2:**
+  - **Owner scope:** builtins (runtime, table split, templates, both checkers, eval, air-eval, render)
+  - **Gates:** value, parity and alias cases, `make templates-check`, `alien-ir-verify`
+- **C3:**
+  - **Owner scope:** `xa_air_lower_h2l_lin.aln`, the two H2L arms
+  - **Gates:** `t21c_bce_*`
+- **D1:**
+  - **Owner scope:** `tools/verify/*`
+  - **Gates:** verify self-tests, every fail-closed path
+- **D2:**
+  - **Owner scope:** `tools/lean/*`, live-generated negatives
+  - **Gates:** Lean 4.36.0, `0 sorry`, `0 sorryAx`
+- **T:**
+  - **Owner scope:** `tools/eval/*`, `tools/air_eval/*`, `tools/opt/*`, `tools/fmt/*`, `tools/fuzz/*`
+  - **Gates:** tool self-tests
+- **S0:**
+  - **Owner scope:** Stage-0
+  - **Gates:** cold bootstrap, fixed point, `stage0-smoke`, `compiler-fast`
+- **Doc:**
+  - **Owner scope:** `docs/*.md`, `README.md`, `AGENTS.md`
+  - **Gates:** `sync-doc-links.aln --check`, zero prose em dashes
 
 Each worker builds in a session-unique scratch directory, pushes its topic branch with an explicit
 `refs/heads/<topic>:refs/heads/<topic>` refspec (never `main`) and goes through cross-model adversarial review.
@@ -1621,46 +2158,120 @@ Value cases run `o1,o2,gc64k,eval,notc` (AArch64 automatic, `[SKIP]` without `qe
 <details>
 <summary>Regress cases (click to expand)</summary>
 
-| Case | Kind | Checks |
-|---|---|---|
-| `t21a_basic_ok`, `t21a_module_ok`, `t21a_generic_ok`, `t21a_phantom_ok`, `t21a_effparam_ok`, `t21a_chain_ok` | value | Section 2.1 declarations, a newtype over a newtype |
-| `t21a_compat_import_ok`, `t21a_compat_qualified_ok`, `t21a_compat_msgs_rej` (messages 1 to 8), `t21a_defmacro_reserved_rej`, `t21a_cycle_rej`, `t21a_len_param_rej` | value / reject | Section 2.2, messages 16 and 17 |
-| `t21a_nominal_rej`, `t21a_phantom_rej`, `t21a_arith_rej` | reject | nominal identity |
-| `t21a_pred_ok`, `t21a_pred_any_rej`, `t21a_pred_base_rej`, `t21a_pred_overlap_rej`, `t21a_pred_value_rej` (both checkers, `map` and `funcall`), `t21a_pred_notc`, `t21a_pred_refined_base_only` | value / reject | Section 2.5 rules 1 to 3; `<n>-p` ignores the refinement |
-| `t21a_typepat_ok`, `t21a_typepat_overlap_rej`, `t21a_typepat_any_rej`, `t21a_typepat_opt_any_rej`, `t21a_union_ok` | value / reject | rules 4 and 5 (`(? UserId)` never exact) |
-| `t21a_eq_rej` (fast and slow builtin paths, mono checker), `t21a_eq_any_ok`, `t21a_match_literal_rej` | reject / value | rule 6 |
-| `t21a_refined_any_rej`, `t21a_refined_ok`, `t21a_refined_contracts_trap` | reject / value | message 18; contracts |
-| `t21a_air_identity_i64`, `_f64`, `_str`, `_vec`, `_struct_raw`, `_generic`, `_affine` | harness | Section 2.6 gate, `-O1` / `-O2`, x86-64 / AArch64 |
-| `t21a_o2_precheck_ok`, `t21a_o2_notc_ok`, `t21a_mt_object_ok`, `t21a_jit_ok`, `t21a_xao_unit_ok`, `t21a_fastexit_ok` | value / harness | every front end runs the stage; `xa-nte-assert-done` holds |
-| `t21a_zero_alloc`, `t21a_unboxed_cc`, `t21a_struct_raw_layout`, `t21a_struct_raw_match_ok` | harness / value | no helper allocation; unboxed `f64`; raw layout; `match` on a raw struct with newtype fields |
-| `t21a_shadow_helper_ok`, `t21a_with_guard_trap_notc` | value | a shadowed helper name is not rewritten; `(n-with-f u e)` guards `u` |
-| `t21a_affine_ok`, `t21a_affine_fbip_label`, `t21a_affine_field_rej`, `t21a_bang_base_rej`, `t21a_borrow_ok`, `t21a_borrow_project_ok`, `t21a_borrow_project_escape_rej`, `t21a_borrow_base_rej`, `t21a_amp_unknown_rej` | value / harness / reject | Section 2.7 |
-| `t21a_traits_ok`, `t21a_dyn_ok`, `t21a_claim_rej`, `t21a_print_ok`, `t21a_nested_rej`, `t21a_erasure_assert` | value / reject / harness | Sections 2.6 and 2.8 |
-| `t21a_xif_two_unit_ok`, `t21a_xif_three_unit_affine_ok`, `t21a_xif_marker_rej`, `t21a_xif_decl_only_unit_ok` | value / reject | Section 7.1 |
-| `t21b_par_borrow_bang_ok`, `_amp_ok`, `_same_var_ok`, `_relend_ok`, `_strbuf_ok`, `_map_ok`, `_record_ok`, `_packed_ok`, `_newtype_buf_ok` | value | accepted shapes, each followed by an in-place update |
-| `t21b_par_borrow_ret_rej`, `_consume_rej`, `_update_rej`, `_store_rej`, `_setq_local_rej`, `_setq_global_rej`, `_bang_binder_rej`, `_lambda_rej`, `_future_rej`, `_spawn_rej`, `_nested_rej`, `_pmap_rej`, `_acr_rej` | reject | B1 to B4 and the unchanged capture messages |
-| `t21b_par_borrow_fbip_after_ok`, `_gc64k_ok`, `_seq_sandbox_ok`, `_first_multicore_ok`, `_air_order`, `_dyn_nested_l1_ok` | value / harness | Section 3.4 |
-| `t21c_append_ok`, `t21c_push_ok`, `t21c_sub_ok`, `t21c_take_drop_tail_ok`, `t21c_empty_fresh_ok` | value | all six families, equal to `alien-eval` and `alien-air-eval` |
-| `t21c_err_parity_kind`, `_family`, `_index`, `_convert`, `_bounds`, `_size` | value | Section 4.6 precedence in every mode |
-| `t21c_gc_append_gc64k_ok`, `t21c_arena_append_ok`, `t21c_large_vec_append_ok` | value | GC safety, arenas, large-object results |
-| `t21c_elem_nominal_rej` | reject | `(vec UserId M)` with `(vec OrderId N)` |
-| `t21c_sig_plus_ok`, `t21c_unify_comm_ok`, `t21c_solve_ok`, `t21c_len_expr_make_ok`, `t21c_self_anchor_ok`, `t21c_rec_field_ok`, `t21c_tuple_count_ok` | value | Sections 4.1 to 4.5 |
-| `t21c_arg_permutation_*`, `t21c_union_trial_rollback_ok`, `t21c_funcall_ok`, `t21c_gradual_absorb_ok` | value | Section 4.4 |
-| `t21c_funcall_unresolved_widen_ok`, `t21c_apply_unresolved_widen_ok`, `t21c_localvar_call_ok` | value | unresolved lengths through `funcall`, `apply` and a local callable variable widen to unindexed (S3-M1) |
-| `t21c_underdetermined_rej`, `t21c_negative_const_rej`, `t21c_nonlinear_rej`, `t21c_unanchored_rej`, `t21c_nullable_anchor_rej`, `t21c_nonint_rej`, `t21c_neg_solution_rej`, `t21c_budget_rej`, `t21c_op_rej`, `t21c_nested_field_rej`, `t21c_name_collision_ok` (a length parameter written as a bar-quoted symbol whose name begins `L:(`) | reject / value | C1 to C9 and the encoding |
-| `t21c_entry_guard_notc`, `t21c_ret_guard_tail`, `t21c_nonneg_guard_notc`, `t21c_overflow_guard_notc` | value | guards trap under `--no-typecheck`; huge lengths do not wrap |
-| `t21c_bce_read`, `t21c_bce_write`, `t21c_bce_negative_offset`, `t21c_bce_nondominating`, `t21c_bce_escaped`, `t21c_bce_gradual`, `t21c_bce_nullable`, `t21c_bce_notc_o2` | harness | Section 4.7 |
-| `t21c_ro_alias_audit`, `t21c_shadow_ok`, `t21c_xif_two_unit_ok` | value | Section 4.6 and 4.8 |
-| `t21c_push_borrow_store_rej`, `t21c_push_owner_reuse_rej` | reject | the `vec-push` element is a storing position (S2-C1) |
-| `t21c_ret_no_invent_unindexed`, `t21c_ret_no_invent_any`, `t21c_ret_widen_ok` | reject / value | an expected return never binds a length; unindexed and `any` arguments supply no anchor (S2-H4) |
-| `t21c_xif_roundtrip_max_ok`, `t21c_canon_bound_rej` | value / reject | canonical bound and XIF round trip (S2-H3) |
-| `t21c_rec_compound_field_rej`, `t21c_rec_field_anchor_ok` | reject / value | record field lengths stay atomic; a direct field may anchor (S2-H2) |
-| `t21c_bce_changed_backedge`, `t21c_guard_parity_*`, `t21c_len_expr_shadow_ok` | harness / value | unchanged-SSA rule; compound guard parity with `alien-eval`; a shadowed `len` is not a length expression (S2-M9, S2-M12, S2-H5) |
-| `t21a_struct_raw_with_ok`, `t21a_struct_raw_match_bind_ok`, `t21a_erase_idempotent`, `t21a_jit_xao_erase_ok` | value / harness | raw-struct updater and `match` binding wrapping; erasure runs once whatever the front end (N2-C1, N2-C2) |
-| `t21b_par_borrow_acr_scan_rej`, `t21b_par_borrow_acr_pure_ok` | reject / harness | the ACR scan raises B4 and mutates nothing; a module with no unique slots skips it (N2-H3) |
-| `t21c_bce_wrapping_rej`, `t21c_ret_only_guard_trap`, `t21c_xif_roundtrip_9term_ok`, `t21a_xif_extforms_provenance_rej`, `t21a_xif_amp_trigger_ok` | harness / value / reject | Round-3 cases (S3-H1 to S3-H4) |
-| `t21c_ret_only_guard_dual_trap`, `t21a_xif_phase2_newtype_ok`, `t21a_xif_phase2_newtype_rej` | harness / value / reject | Round-5 cases (S5-M1, S5-H1) |
-| `t21c_ret_only_guard_cw_rewrap_trap`, `t21a_xif_sig_only_producer_ok`, `t21a_xif_sig_only_producer_rej`, `t21a_xif_two_producers_ab`, `t21a_xif_two_producers_ba` | harness / value / reject | Round-4 cases (S4-H1, S4-H2) |
+- **`t21a_basic_ok`, `t21a_module_ok`, `t21a_generic_ok`, `t21a_phantom_ok`, `t21a_effparam_ok`, `t21a_chain_ok`:**
+  - **Kind:** value
+  - **Checks:** Section 2.1 declarations, a newtype over a newtype
+- **`t21a_compat_import_ok`, `t21a_compat_qualified_ok`, `t21a_compat_msgs_rej` (messages 1 to 8), `t21a_defmacro_reserved_rej`, `t21a_cycle_rej`, `t21a_len_param_rej`:**
+  - **Kind:** value / reject
+  - **Checks:** Section 2.2, messages 16 and 17
+- **`t21a_nominal_rej`, `t21a_phantom_rej`, `t21a_arith_rej`:**
+  - **Kind:** reject
+  - **Checks:** nominal identity
+- **`t21a_pred_ok`, `t21a_pred_any_rej`, `t21a_pred_base_rej`, `t21a_pred_overlap_rej`, `t21a_pred_value_rej` (both checkers, `map` and `funcall`), `t21a_pred_notc`, `t21a_pred_refined_base_only`:**
+  - **Kind:** value / reject
+  - **Checks:** Section 2.5 rules 1 to 3; `<n>-p` ignores the refinement
+- **`t21a_typepat_ok`, `t21a_typepat_overlap_rej`, `t21a_typepat_any_rej`, `t21a_typepat_opt_any_rej`, `t21a_union_ok`:**
+  - **Kind:** value / reject
+  - **Checks:** rules 4 and 5 (`(? UserId)` never exact)
+- **`t21a_eq_rej` (fast and slow builtin paths, mono checker), `t21a_eq_any_ok`, `t21a_match_literal_rej`:**
+  - **Kind:** reject / value
+  - **Checks:** rule 6
+- **`t21a_refined_any_rej`, `t21a_refined_ok`, `t21a_refined_contracts_trap`:**
+  - **Kind:** reject / value
+  - **Checks:** message 18; contracts
+- **`t21a_air_identity_i64`, `_f64`, `_str`, `_vec`, `_struct_raw`, `_generic`, `_affine`:**
+  - **Kind:** harness
+  - **Checks:** Section 2.6 gate, `-O1` / `-O2`, x86-64 / AArch64
+- **`t21a_o2_precheck_ok`, `t21a_o2_notc_ok`, `t21a_mt_object_ok`, `t21a_jit_ok`, `t21a_xao_unit_ok`, `t21a_fastexit_ok`:**
+  - **Kind:** value / harness
+  - **Checks:** every front end runs the stage; `xa-nte-assert-done` holds
+- **`t21a_zero_alloc`, `t21a_unboxed_cc`, `t21a_struct_raw_layout`, `t21a_struct_raw_match_ok`:**
+  - **Kind:** harness / value
+  - **Checks:** no helper allocation; unboxed `f64`; raw layout; `match` on a raw struct with newtype fields
+- **`t21a_shadow_helper_ok`, `t21a_with_guard_trap_notc`:**
+  - **Kind:** value
+  - **Checks:** a shadowed helper name is not rewritten; `(n-with-f u e)` guards `u`
+- **`t21a_affine_ok`, `t21a_affine_fbip_label`, `t21a_affine_field_rej`, `t21a_bang_base_rej`, `t21a_borrow_ok`, `t21a_borrow_project_ok`, `t21a_borrow_project_escape_rej`, `t21a_borrow_base_rej`, `t21a_amp_unknown_rej`:**
+  - **Kind:** value / harness / reject
+  - **Checks:** Section 2.7
+- **`t21a_traits_ok`, `t21a_dyn_ok`, `t21a_claim_rej`, `t21a_print_ok`, `t21a_nested_rej`, `t21a_erasure_assert`:**
+  - **Kind:** value / reject / harness
+  - **Checks:** Sections 2.6 and 2.8
+- **`t21a_xif_two_unit_ok`, `t21a_xif_three_unit_affine_ok`, `t21a_xif_marker_rej`, `t21a_xif_decl_only_unit_ok`:**
+  - **Kind:** value / reject
+  - **Checks:** Section 7.1
+- **`t21b_par_borrow_bang_ok`, `_amp_ok`, `_same_var_ok`, `_relend_ok`, `_strbuf_ok`, `_map_ok`, `_record_ok`, `_packed_ok`, `_newtype_buf_ok`:**
+  - **Kind:** value
+  - **Checks:** accepted shapes, each followed by an in-place update
+- **`t21b_par_borrow_ret_rej`, `_consume_rej`, `_update_rej`, `_store_rej`, `_setq_local_rej`, `_setq_global_rej`, `_bang_binder_rej`, `_lambda_rej`, `_future_rej`, `_spawn_rej`, `_nested_rej`, `_pmap_rej`:**
+  - **Kind:** reject
+  - **Checks:** B1 to B3 and the unchanged capture messages
+- **`t21b_par_borrow_fbip_after_ok`, `_gc64k_ok`, `_seq_sandbox_ok`, `_first_multicore_ok`, `_air_order`, `_dyn_nested_l1_ok`:**
+  - **Kind:** value / harness
+  - **Checks:** Section 3.4
+- **`t21c_append_ok`, `t21c_push_ok`, `t21c_sub_ok`, `t21c_take_drop_tail_ok`, `t21c_empty_fresh_ok`:**
+  - **Kind:** value
+  - **Checks:** all six families, equal to `alien-eval` and `alien-air-eval`
+- **`t21c_err_parity_kind`, `_family`, `_index`, `_convert`, `_bounds`, `_size`:**
+  - **Kind:** value
+  - **Checks:** Section 4.6 precedence in every mode
+- **`t21c_gc_append_gc64k_ok`, `t21c_arena_append_ok`, `t21c_large_vec_append_ok`:**
+  - **Kind:** value
+  - **Checks:** GC safety, arenas, large-object results
+- **`t21c_elem_nominal_rej`:**
+  - **Kind:** reject
+  - **Checks:** `(vec UserId M)` with `(vec OrderId N)`
+- **`t21c_sig_plus_ok`, `t21c_unify_comm_ok`, `t21c_solve_ok`, `t21c_len_expr_make_ok`, `t21c_self_anchor_ok`, `t21c_rec_field_ok`, `t21c_tuple_count_ok`:**
+  - **Kind:** value
+  - **Checks:** Sections 4.1 to 4.5
+- **`t21c_arg_permutation_*`, `t21c_union_trial_rollback_ok`, `t21c_funcall_ok`, `t21c_gradual_absorb_ok`:**
+  - **Kind:** value
+  - **Checks:** Section 4.4
+- **`t21c_funcall_unresolved_widen_ok`, `t21c_apply_unresolved_widen_ok`, `t21c_localvar_call_ok`:**
+  - **Kind:** value
+  - **Checks:** unresolved lengths through `funcall`, `apply` and a local callable variable widen to unindexed (S3-M1)
+- **`t21c_underdetermined_rej`, `t21c_negative_const_rej`, `t21c_nonlinear_rej`, `t21c_unanchored_rej`, `t21c_nullable_anchor_rej`, `t21c_nonint_rej`, `t21c_neg_solution_rej`, `t21c_budget_rej`, `t21c_op_rej`, `t21c_nested_field_rej`, `t21c_name_collision_ok` (a length parameter written as a bar-quoted symbol whose name begins `L:(`):**
+  - **Kind:** reject / value
+  - **Checks:** C1 to C9 and the encoding
+- **`t21c_entry_guard_notc`, `t21c_ret_guard_tail`, `t21c_nonneg_guard_notc`, `t21c_overflow_guard_notc`:**
+  - **Kind:** value
+  - **Checks:** guards trap under `--no-typecheck`; huge lengths do not wrap
+- **`t21c_bce_read`, `t21c_bce_write`, `t21c_bce_negative_offset`, `t21c_bce_nondominating`, `t21c_bce_escaped`, `t21c_bce_gradual`, `t21c_bce_nullable`, `t21c_bce_notc_o2`:**
+  - **Kind:** harness
+  - **Checks:** Section 4.7
+- **`t21c_ro_alias_audit`, `t21c_shadow_ok`, `t21c_xif_two_unit_ok`:**
+  - **Kind:** value
+  - **Checks:** Section 4.6 and 4.8
+- **`t21c_push_borrow_store_rej`, `t21c_push_owner_reuse_rej`:**
+  - **Kind:** reject
+  - **Checks:** the `vec-push` element is a storing position (S2-C1)
+- **`t21c_ret_no_invent_unindexed`, `t21c_ret_no_invent_any`, `t21c_ret_widen_ok`:**
+  - **Kind:** reject / value
+  - **Checks:** an expected return never binds a length; unindexed and `any` arguments supply no anchor (S2-H4)
+- **`t21c_xif_roundtrip_max_ok`, `t21c_canon_bound_rej`:**
+  - **Kind:** value / reject
+  - **Checks:** canonical bound and XIF round trip (S2-H3)
+- **`t21c_rec_compound_field_rej`, `t21c_rec_field_anchor_ok`:**
+  - **Kind:** reject / value
+  - **Checks:** record field lengths stay atomic; a direct field may anchor (S2-H2)
+- **`t21c_bce_changed_backedge`, `t21c_guard_parity_*`, `t21c_len_expr_shadow_ok`:**
+  - **Kind:** harness / value
+  - **Checks:** unchanged-SSA rule; compound guard parity with `alien-eval`; a shadowed `len` is not a length expression (S2-M9, S2-M12, S2-H5)
+- **`t21a_struct_raw_with_ok`, `t21a_struct_raw_match_bind_ok`, `t21a_erase_idempotent`, `t21a_jit_xao_erase_ok`:**
+  - **Kind:** value / harness
+  - **Checks:** raw-struct updater and `match` binding wrapping; erasure runs once whatever the front end (N2-C1, N2-C2)
+- **`t21b_par_borrow_acr_scan_ok`, `t21b_par_borrow_acr_pure_ok`:**
+  - **Kind:** value / harness
+  - **Checks:** `--acr` builds and runs the shapes the retired B4 scan rejected (Wave-T24); non-borrowing `par-let` alongside `!T`
+- **`t21c_bce_wrapping_rej`, `t21c_ret_only_guard_trap`, `t21c_xif_roundtrip_9term_ok`, `t21a_xif_extforms_provenance_rej`, `t21a_xif_amp_trigger_ok`:**
+  - **Kind:** harness / value / reject
+  - **Checks:** Round-3 cases (S3-H1 to S3-H4)
+- **`t21c_ret_only_guard_dual_trap`, `t21a_xif_phase2_newtype_ok`, `t21a_xif_phase2_newtype_rej`:**
+  - **Kind:** harness / value / reject
+  - **Checks:** Round-5 cases (S5-M1, S5-H1)
+- **`t21c_ret_only_guard_cw_rewrap_trap`, `t21a_xif_sig_only_producer_ok`, `t21a_xif_sig_only_producer_rej`, `t21a_xif_two_producers_ab`, `t21a_xif_two_producers_ba`:**
+  - **Kind:** harness / value / reject
+  - **Checks:** Round-4 cases (S4-H1, S4-H2)
 
 </details>
 
@@ -1697,18 +2308,36 @@ diff, with Before / After compile-time and runtime numbers. Porting rules (O-M10
   internal structs) unless the same diff ports every caller in the repository, which the compat sweep confirms.
 - **Order.** Newtypes, then borrows, then lengths, so each diff touches one feature and keeps `-O1 == -O2 == GC64K`.
 
-| Target | Today (annotations at `cba736c63`) | Port |
-|---|---|---|
-| `lib/acr_raft.aln`, `lib/acr_raft_store.aln` | 27 `(term i64)`, 22 `(node-id i64)`, 11 `(idx i64)`, 5 `(last-index i64)` | private `Term`, `NodeId`, `LogIndex` newtypes inside the modules; exported API unchanged |
-| `lib/acr_h2.aln`, `lib/acr_quic.aln`, `lib/acr_grpc.aln`, `lib/http2.aln` | 42, 34, 51 and 45 id parameters | private `StreamId` / `ConnId` newtypes |
-| `lib/db/store.aln`, `lib/db/acr_shard.aln`, `lib/db/acr_dist_aql.aln` | 38, 48 and 45 id parameters | private `PageId`, `TxnId`, `ShardId`; `(Id a)` where one helper serves several tables |
-| `lib/mvc/model.aln` | 70 id parameters | `(newtype (RowId a) i64)` for internal helpers |
-| `lib/os*.aln` | 24 `(slot str)` capability-slot parameters | private `CapSlot` newtypes |
-| `lib/nlp_ipm.aln` (93 borrow annotations), `lib/nlp_qp.aln` (80), `lib/sdp_core.aln` (70), `lib/sdp_ipm.aln` (64), `lib/fdtd_acoustic.aln` (52), `lib/fdtd_maxwell2d.aln` (50) | independent read-only reductions run sequentially | `par-let` over independent reductions reading shared vectors in place |
-| `lib/robo_dyn.aln` (41 length-indexed annotations), `lib/robo_spatial.aln` (36), `lib/robo_ik.aln` (22) | stacking and splitting through unindexed copies | `vec-append` / `vec-sub` with linear lengths |
-| `lib/ml/*.aln` (5 `(f64-vec N)`, 5 `(f32-vec N)`) | cache concatenation through untyped vectors | `vec-append` with `(+ T 1)`-style lengths; `par-let` reads of shared weights |
-| `examples/macros_demo.aln`, `examples/traits_demo.aln`, `examples/traits_fs_demo.aln`, new `examples/newtype_demo.aln`, `examples/vec_len_demo.aln` | `newtype` via `(import macros)`; unproved `dyn` | newtype without import, newtype `impl` and `pack-dyn`, a linear-length section, a closed-world `dyn` section verified with `--verify`, wired into `make examples` |
-| untyped `append` on vectors (Section 4.6) | returns its last argument | a runtime type error, with `vec-append` as the replacement |
+- **`lib/acr_raft.aln`, `lib/acr_raft_store.aln`:**
+  - **Today (annotations at `cba736c63`):** 27 `(term i64)`, 22 `(node-id i64)`, 11 `(idx i64)`, 5 `(last-index i64)`
+  - **Port:** private `Term`, `NodeId`, `LogIndex` newtypes inside the modules; exported API unchanged
+- **`lib/acr_h2.aln`, `lib/acr_quic.aln`, `lib/acr_grpc.aln`, `lib/http2.aln`:**
+  - **Today (annotations at `cba736c63`):** 42, 34, 51 and 45 id parameters
+  - **Port:** private `StreamId` / `ConnId` newtypes
+- **`lib/db/store.aln` (`acr_shard` and `acr_dist_aql` were removed in the AlienDB Tier-1 pruning):**
+  - **Today (annotations at `cba736c63`):** 38 id parameters
+  - **Port:** private `PageId`, `TxnId`, `ShardId`; `(Id a)` where one helper serves several tables
+- **`lib/mvc/model.aln`:**
+  - **Today (annotations at `cba736c63`):** 70 id parameters
+  - **Port:** `(newtype (RowId a) i64)` for internal helpers
+- **`lib/os*.aln`:**
+  - **Today (annotations at `cba736c63`):** 24 `(slot str)` capability-slot parameters
+  - **Port:** private `CapSlot` newtypes
+- **`lib/nlp_ipm.aln` (93 borrow annotations), `lib/nlp_qp.aln` (80), `lib/sdp_core.aln` (70), `lib/sdp_ipm.aln` (64), `lib/fdtd_acoustic.aln` (52), `lib/fdtd_maxwell2d.aln` (50):**
+  - **Today (annotations at `cba736c63`):** independent read-only reductions run sequentially
+  - **Port:** `par-let` over independent reductions reading shared vectors in place
+- **`lib/robo_dyn.aln` (41 length-indexed annotations), `lib/robo_spatial.aln` (36), `lib/robo_ik.aln` (22):**
+  - **Today (annotations at `cba736c63`):** stacking and splitting through unindexed copies
+  - **Port:** `vec-append` / `vec-sub` with linear lengths
+- **`lib/ml/*.aln` (5 `(f64-vec N)`, 5 `(f32-vec N)`):**
+  - **Today (annotations at `cba736c63`):** cache concatenation through untyped vectors
+  - **Port:** `vec-append` with `(+ T 1)`-style lengths; `par-let` reads of shared weights
+- **`examples/macros_demo.aln`, `examples/traits_demo.aln`, `examples/traits_fs_demo.aln`, new `examples/newtype_demo.aln`, `examples/vec_len_demo.aln`:**
+  - **Today (annotations at `cba736c63`):** `newtype` via `(import macros)`; unproved `dyn`
+  - **Port:** newtype without import, newtype `impl` and `pack-dyn`, a linear-length section, a closed-world `dyn` section verified with `--verify`, wired into `make examples`
+- **untyped `append` on vectors (Section 4.6):**
+  - **Today (annotations at `cba736c63`):** returns its last argument
+  - **Port:** a runtime type error, with `vec-append` as the replacement
 
 ## 12. Wave-T23 Performance Targets
 
@@ -1716,8 +2345,8 @@ diff, with Before / After compile-time and runtime numbers. Porting rules (O-M10
 2. **Raw layouts.** Allocation counts and time for structs that become raw through newtype erasure, Before / After.
 3. **`par-let` small-task overhead.** Profile `rt_b_par_run` for 2 to 8 short branches reading a shared vector; report
    the crossover workload size against the sequential form.
-4. **`--acr` borrows.** Complete the `rt_acr_copy_capture` audit; enable borrowed reads under `--acr`, without copies
-   where the audit allows.
+4. **`--acr` borrows.** Done in Wave-T24: the `rt_acr_copy_capture` audit enabled borrowed reads under `--acr`
+   through private capture copies; a zero-copy path for large read-only inputs remains open.
 5. **Borrows for `pmap-vec` / `pfold`.** A static form for non-escaping inline worker lambdas.
 6. **Bulk builtins.** SIMD or `rep movsb` copy paths and an in-place `vec-push` on a `!vec` with spare capacity,
    measured against hand-written loops and the comparison languages in `bench/`.
@@ -1728,18 +2357,16 @@ diff, with Before / After compile-time and runtime numbers. Porting rules (O-M10
 
 ## 13. Documentation Updates
 
-| Document | Change |
-|---|---|
-| `docs/language-guide.md` | The "Nominal `newtype` & Generic `do-with` Macros" section is split into "Nominal `newtype`" (compiler declaration, modules, zero cost, `<n>-p`, affine and borrowed newtypes, refined newtypes, observable changes) and "Generic `do-with` Macro"; its table-of-contents entry (`#nominal-newtype--generic-do-with-macros`) and every inbound link are updated in the same commit (S-L13). "Read-Only Borrows" gains `par-let`; "Length-Indexed Vectors" gains linear lengths and the builtins. |
-| `docs/api-reference.md` | `lib/macros.aln` table without `newtype` (15 exports); six builtin rows. |
-| `docs/verification-and-security.md` | Closed-world `dyn`, inline refinements, `let` / `lambda` predicates, newtype and length models, `--verify` refusing `--no-typecheck`, new negative jobs. |
-| `docs/internals.md` | 186 modules (166 core + 20 ACR), the four modules, the erasure stage, guard-derived length relations; the anonymous-refinement Known Issue removed; the vector `append` Known Issue added. |
-| `docs/cli-and-tooling.md` | Render views, `alien-fmt` layout, 15 Tier-1 macros, `stage0-smoke` scope. |
-| `docs/AIR.md` | The `par-let` runtime invariants I1 to I7 as a contract. |
-| `docs/concurrency-guide.md` | Borrowed reads in `par-let`; the `--acr` restriction. |
-| `docs/ACR.md` | The `--acr` B4 restriction and the pending `rt_acr_copy_capture` audit (S-L13). |
-| `docs/WAVE-T18-DESIGN.md` | Status note: its Wave-T19 option of a closed-world `dyn` witness is specified here. |
-| `README.md`, `AGENTS.md`, `docs/README.md`, `docs/language-intro.md` | Module count; this document indexed in `docs/README.md`. |
+- **`docs/language-guide.md`:** The "Nominal `newtype` & Generic `do-with` Macros" section is split into "Nominal `newtype`" (compiler declaration, modules, zero cost, `<n>-p`, affine and borrowed newtypes, refined newtypes, observable changes) and "Generic `do-with` Macro"; its table-of-contents entry (`#nominal-newtype--generic-do-with-macros`) and every inbound link are updated in the same commit (S-L13). "Read-Only Borrows" gains `par-let`; "Length-Indexed Vectors" gains linear lengths and the builtins.
+- **`docs/api-reference.md`:** `lib/macros.aln` table without `newtype` (15 exports); six builtin rows.
+- **`docs/verification-and-security.md`:** Closed-world `dyn`, inline refinements, `let` / `lambda` predicates, newtype and length models, `--verify` refusing `--no-typecheck`, new negative jobs.
+- **`docs/internals.md`:** 186 modules (166 core + 20 ACR), the four modules, the erasure stage, guard-derived length relations; the anonymous-refinement Known Issue removed; the vector `append` Known Issue added.
+- **`docs/cli-and-tooling.md`:** Render views, `alien-fmt` layout, 15 Tier-1 macros, `stage0-smoke` scope.
+- **`docs/AIR.md`:** The `par-let` runtime invariants I1 to I7 as a contract.
+- **`docs/concurrency-guide.md`:** Borrowed reads in `par-let`, on stock and (since Wave-T24) `--acr`.
+- **`docs/ACR.md`:** `par-let` borrows on green actors through private capture copies (Wave-T24, S-L13).
+- **`docs/WAVE-T18-DESIGN.md`:** Status note: its Wave-T19 option of a closed-world `dyn` witness is specified here.
+- **`README.md`, `AGENTS.md`, `docs/README.md`, `docs/language-intro.md`:** Module count; this document indexed in `docs/README.md`.
 
 Every change runs `./tools/scripts/sync-doc-links.aln --check` and a prose em dash scan.
 
@@ -1747,7 +2374,7 @@ Every change runs `./tools/scripts/sync-doc-links.aln --check` and a prose em da
 
 **Non-goals:** opaque module exports; derived newtype behavior and implicit conversions; runtime nominal tests; length
 parameters in newtype headers; mutable borrows and borrows shared with `future`, `spawn`, `pmap-vec`, `pfold` or lexically
-nested `par-let`; `par-let` borrows under `--acr`; nonlinear lengths; path-sensitive length entailment; the
+nested `par-let`; nonlinear lengths; path-sensitive length entailment; the
 inter-procedural `lins` relation; open-world `dyn`, impure `dyn` instances and `dyn` across precompiled interfaces in the
 proof tools; upcasting between `dyn` types; recursive or higher-order refinement predicates; fixing vector `append`
 (Wave-T22). Follow-up outside this wave (O2-L3): a quasiquoted pack form such as `` `(pack-dyn Get ,e) `` in a user
@@ -1756,21 +2383,19 @@ expanded bundle and is unaffected by how the form was produced.
 
 **Risks and mitigations:**
 
-| Risk | Mitigation |
-|---|---|
-| A representation consumer sees a nominal code | One shared erasure stage for every front end, a done flag, `xa-nte-assert-done` at the stage and at both exits of `xa-infer-types-mod-core`, and the AIR identity gate. |
-| `-O2` reuses a stale table | The `-O2` table is rebuilt from the erased module; the stale one is never passed on. |
-| The struct carrier leaks struct semantics | Distinct `nt:` codes; every field-type reader strips the marker (Section 2.2); `vecp`, equality and predicate cases. |
-| Refined newtypes forged through `any` | Message 18 in both checkers, implicit obligations in the proof tools, `t21_neg_nt_refine_forge_any`. |
-| Affine newtypes lose FBIP | Casts propagate uniqueness, erased affine calls keep `__xa_uniq` owners, `t21a_affine_fbip_label`. |
-| `par-let` relies on runtime invariants | I1 to I7 written as a contract, each pinned; `--acr` disabled until audited. |
-| A length relation hides a missing check | Relations come only from executed guard success edges, stay inside H2L, and cross loop back edges only through induction obligations; negative fixtures for each way it could go wrong. |
-| Length unification depends on order | Per-call transactions solved to a fixed point and committed atomically; permutation tests and fuzz family `t21c`. |
-| Builtins corrupt the heap | Rooted operands, re-derived pointers, remembered slots for old-space results, GC64K and large-object tests. |
-| Closed-world `dyn` misses a pack site | Whole-input, lexically scoped walk over every body kind; closedness requires no precompiled importer or impl publisher; dedicated negatives. |
-| Recursion through `dyn` breaks termination | Call-graph edges to every packed impl method; `mutual` with measures or D8. |
-| Predicate substitution captures a name | Fresh names checked against the whole definition; `__xa_` binders rejected. |
-| Headroom (`src/xa_comp_mac_module.aln` 72, `tools/xa_run_tests.aln` 0) | In-place, zero-line edits only. |
+- **A representation consumer sees a nominal code:** One shared erasure stage for every front end, a done flag, `xa-nte-assert-done` at the stage and at both exits of `xa-infer-types-mod-core`, and the AIR identity gate.
+- **`-O2` reuses a stale table:** The `-O2` table is rebuilt from the erased module; the stale one is never passed on.
+- **The struct carrier leaks struct semantics:** Distinct `nt:` codes; every field-type reader strips the marker (Section 2.2); `vecp`, equality and predicate cases.
+- **Refined newtypes forged through `any`:** Message 18 in both checkers, implicit obligations in the proof tools, `t21_neg_nt_refine_forge_any`.
+- **Affine newtypes lose FBIP:** Casts propagate uniqueness, erased affine calls keep `__xa_uniq` owners, `t21a_affine_fbip_label`.
+- **`par-let` relies on runtime invariants:** I1 to I7 written as a contract, each pinned; `--acr` audited in Wave-T24 (A1 to A4).
+- **A length relation hides a missing check:** Relations come only from executed guard success edges, stay inside H2L, and cross loop back edges only through induction obligations; negative fixtures for each way it could go wrong.
+- **Length unification depends on order:** Per-call transactions solved to a fixed point and committed atomically; permutation tests and fuzz family `t21c`.
+- **Builtins corrupt the heap:** Rooted operands, re-derived pointers, remembered slots for old-space results, GC64K and large-object tests.
+- **Closed-world `dyn` misses a pack site:** Whole-input, lexically scoped walk over every body kind; closedness requires no precompiled importer or impl publisher; dedicated negatives.
+- **Recursion through `dyn` breaks termination:** Call-graph edges to every packed impl method; `mutual` with measures or D8.
+- **Predicate substitution captures a name:** Fresh names checked against the whole definition; `__xa_` binders rejected.
+- **Headroom (`src/xa_comp_mac_module.aln` 72, `tools/xa_run_tests.aln` 0):** In-place, zero-line edits only.
 
 **Rejected alternatives:**
 
@@ -1825,59 +2450,159 @@ Round 1: three independent reviewers, labelled N, S and O; every finding is sett
 <details>
 <summary>Round-1 findings and where v2 settles them (click to expand)</summary>
 
-| Finding | Severity | Settled in |
-|---|---|---|
-| N-C1 | CRITICAL | 2.6 (erasure stage shared by `xa-air-prep-cmod-tail` and `xa-air-prep-cmod-mt-stash`, rebuilt `-O2` table, `--no-typecheck`, `xa-o2-pre-check-call` arm, fast-exit guard, assertion); 6; 9.3 |
-| N-C2 | CRITICAL | 2.4 (hooks in `xa-gtyp-apcv-user`, `xa-typ-chk-call`, `xa-typ-chk-loop`, `xa-gtyp-eval`, `xa-gtyp-apcv-fast-bi`, `xa-gtyp-apcv-bi-slow`; `__xa_ntu` intercepted first); 2.5 rule 4 (five `xa-mty` arms); 9.3 |
-| N-C3 | CRITICAL | 2.6 (collection between headers and bodies, cycles, `rk` classes, raw-struct casts in makers, accessors and `match`) |
-| N-C4 | CRITICAL | 2.7 (cast uniqueness, `xa-bor-base`, `&<ident>`, borrow-projecting accessors); 2.6 (FBIP-preserving affine calls) |
-| N-C5 | CRITICAL | 2.2 item 3 (every field-type reader and pass-through list); 2.6 (`st0` erasure, pre-erasure copy for deferred checks); 9.3 |
-| N-C6 | CRITICAL | 3.3 (B3 in `xa-uq-eval-setq`, globals included); 3.4 (B4 from every ACR front half) |
-| N-H1 | HIGH | 2.7 (rewrite after collection, imports included, full nominal raw type) |
-| N-H2 | HIGH | 3.2 rule 6; 3.4 (`t21b_par_borrow_dyn_nested_l1_ok`) |
-| N-H3 | HIGH | 2.3, 2.5 rule 4 (base representation test only) |
-| N-H4 | HIGH | 3.5, 8.2 (derives, slice concat, `&HashMap<Val, Val>`, Python spreads, family-preserving TypeScript, `tsc --noEmit`, Go `u.Val`) |
-| N-M1 | MEDIUM | 2.6 (shadow tracking; both operands of `-with-` guarded) |
-| N-M2 | MEDIUM | 2.1, message 17 |
-| N-M3 | MEDIUM | 2.4 (`xa-typ-eval-call` arms) |
-| N-M4 | MEDIUM | 1.4, 3.4 (`rt_acr_copy_capture`, fail-closed pending audit) |
-| N-L1 | LOW | 8.1, 9.1 (and the other wide tables) in `<details>` |
-| S-C1 | CRITICAL | 4.7 (guard-success-edge relations only, H2L-local, loop induction obligations, negative fixtures); 9.3 (AIR fact edits dropped) |
-| S-H2 | HIGH | 4.5 (kinds and presence, then anchors, then relations; guaranteed-present anchors; self-anchors with `k >= 1`, divisibility and quotient; record paths; internal ops); C3, C9 |
-| S-H3 | HIGH | 4.1 (`#L:` encoding, user-facing printing), 4.2 (separate budgets, reject versus widen, generic arithmetic) |
-| S-H4 | HIGH | 4.4 (per-call and per-trial transactions, fixed point, rollback, identity freshening, `funcall` / `apply`, gradual absorption, permutation tests) |
-| S-H5 | HIGH | 4.6 (`xa-builtin-info-v`, table split, both checkers, `alien-eval`, `alien-air-eval`, layout, conversion, precedence, fresh results, GC safety, single evaluation, shadowing, templates) |
-| S-H6 | HIGH | 4.6 (nominal element unification), 4.8 (definedness obligations, C10, intended-obligation negatives) |
-| S-H7 | HIGH | 7.1 (declaration-only discovery, scanner, no `.xme`, cache keys) |
-| S-H8 | HIGH | 7.1 (per-producer marker on `S` and `M` records, seven-element record, visibility, owner, duplicate policy); 2.3 |
-| S-M9 | MEDIUM | 4.7 (honest read-only fixture, separate write and tail-return fixtures, `lins` deferred) |
-| S-M10 | MEDIUM | 7.1 (seeding and wrapper reconstruction before `xa-xif-apply-sig-if`, three-unit test) |
-| S-M11 | MEDIUM | 9.2 (`mh-eval-shards`), 8.3 (narrowed annotation promise, `->>` mirrors, reject fixture, cold fixed point, `compiler-fast`) |
-| S-M12 | MEDIUM | 4.6 (cross-mode parity), 8.2 (family-preserving helpers with matching errors) |
-| S-L13 | LOW | 0 (escaped table pipes), 13 (`docs/ACR.md`, macro heading anchors), 9.1 and 9.3 (`xa_comp_borrow.aln` 647), 15 |
-| O-C1 | CRITICAL | 2.4 (message 18), 2.9 and 8.1 (implicit obligations), 5.3 (`t21_neg_nt_refine_forge_any`) |
-| O-H1 | HIGH | 5.1 step 1, 5.2 D6 and D7, Section 0 D2 |
-| O-H2 | HIGH | 5.1 step 4, D2 |
-| O-H3 | HIGH | 5.1 step 8 (call-graph edges, `mutual`, D8), D5 widened to `fn` and `any` |
-| O-H4 | HIGH | 5.1 step 2 (lexical scoping, every body kind), 5.3 item 4 |
-| O-M1 | MEDIUM | 5.1 step 7 (one tag and receiver per `dyn` value), 5.3 item 5 |
-| O-M2 | MEDIUM | 5.1 step 5 |
-| O-M3 | MEDIUM | 5.3 (live generation, `decide` witnesses, positive twins) |
-| O-M4 | MEDIUM | 5.4 (scope: binder, parameters, `result`, renamed locals) |
-| O-M5 | MEDIUM | 2.7 (borrow-projecting accessors) |
-| O-M6 | MEDIUM | 4.6 (nominal element unification), `t21c_elem_nominal_rej` |
-| O-M7 | MEDIUM | 5.1 step 7 (`AVal` encoding mirroring the runtime layout) |
-| O-M8 | MEDIUM | 5 (introduction), 10.2 |
-| O-M9 | MEDIUM | 2.9, 8.1 (obligations instead of subtype fields) |
-| O-M10 | MEDIUM | 11 (non-colliding targets, signature rule) |
-| O-L1 | LOW | 5.2 (one closedness rule), Section 0 D2 |
-| O-L2 | LOW | 5.1 step 7 (module-qualified z-encoded constructors, topological order) |
-| O-L3 | LOW | 5.5 item 2 |
-| O-L4 | LOW | 5.5 item 3 |
-| O-L5 | LOW | 5.1 steps 7 and 8, D9 |
-| O-L6 | LOW | 5.1 step 6 |
-| O-L7 | LOW | 2.2 item 1, 5 (introduction) |
-| O-L8 | LOW | 5.1 step 10 |
+- **N-C1:**
+  - **Severity:** CRITICAL
+  - **Settled in:** 2.6 (erasure stage shared by `xa-air-prep-cmod-tail` and `xa-air-prep-cmod-mt-stash`, rebuilt `-O2` table, `--no-typecheck`, `xa-o2-pre-check-call` arm, fast-exit guard, assertion); 6; 9.3
+- **N-C2:**
+  - **Severity:** CRITICAL
+  - **Settled in:** 2.4 (hooks in `xa-gtyp-apcv-user`, `xa-typ-chk-call`, `xa-typ-chk-loop`, `xa-gtyp-eval`, `xa-gtyp-apcv-fast-bi`, `xa-gtyp-apcv-bi-slow`; `__xa_ntu` intercepted first); 2.5 rule 4 (five `xa-mty` arms); 9.3
+- **N-C3:**
+  - **Severity:** CRITICAL
+  - **Settled in:** 2.6 (collection between headers and bodies, cycles, `rk` classes, raw-struct casts in makers, accessors and `match`)
+- **N-C4:**
+  - **Severity:** CRITICAL
+  - **Settled in:** 2.7 (cast uniqueness, `xa-bor-base`, `&<ident>`, borrow-projecting accessors); 2.6 (FBIP-preserving affine calls)
+- **N-C5:**
+  - **Severity:** CRITICAL
+  - **Settled in:** 2.2 item 3 (every field-type reader and pass-through list); 2.6 (`st0` erasure, pre-erasure copy for deferred checks); 9.3
+- **N-C6:**
+  - **Severity:** CRITICAL
+  - **Settled in:** 3.3 (B3 in `xa-uq-eval-setq`, globals included); 3.4 (B4 from every ACR front half, retired in Wave-T24)
+- **N-H1:**
+  - **Severity:** HIGH
+  - **Settled in:** 2.7 (rewrite after collection, imports included, full nominal raw type)
+- **N-H2:**
+  - **Severity:** HIGH
+  - **Settled in:** 3.2 rule 6; 3.4 (`t21b_par_borrow_dyn_nested_l1_ok`)
+- **N-H3:**
+  - **Severity:** HIGH
+  - **Settled in:** 2.3, 2.5 rule 4 (base representation test only)
+- **N-H4:**
+  - **Severity:** HIGH
+  - **Settled in:** 3.5, 8.2 (derives, slice concat, `&HashMap<Val, Val>`, Python spreads, family-preserving TypeScript, `tsc --noEmit`, Go `u.Val`)
+- **N-M1:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 2.6 (shadow tracking; both operands of `-with-` guarded)
+- **N-M2:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 2.1, message 17
+- **N-M3:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 2.4 (`xa-typ-eval-call` arms)
+- **N-M4:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 1.4, 3.4 (`rt_acr_copy_capture`, fail-closed in Wave-T21, audited and enabled in Wave-T24)
+- **N-L1:**
+  - **Severity:** LOW
+  - **Settled in:** 8.1, 9.1 (and the other wide tables) in `<details>`
+- **S-C1:**
+  - **Severity:** CRITICAL
+  - **Settled in:** 4.7 (guard-success-edge relations only, H2L-local, loop induction obligations, negative fixtures); 9.3 (AIR fact edits dropped)
+- **S-H2:**
+  - **Severity:** HIGH
+  - **Settled in:** 4.5 (kinds and presence, then anchors, then relations; guaranteed-present anchors; self-anchors with `k >= 1`, divisibility and quotient; record paths; internal ops); C3, C9
+- **S-H3:**
+  - **Severity:** HIGH
+  - **Settled in:** 4.1 (`#L:` encoding, user-facing printing), 4.2 (separate budgets, reject versus widen, generic arithmetic)
+- **S-H4:**
+  - **Severity:** HIGH
+  - **Settled in:** 4.4 (per-call and per-trial transactions, fixed point, rollback, identity freshening, `funcall` / `apply`, gradual absorption, permutation tests)
+- **S-H5:**
+  - **Severity:** HIGH
+  - **Settled in:** 4.6 (`xa-builtin-info-v`, table split, both checkers, `alien-eval`, `alien-air-eval`, layout, conversion, precedence, fresh results, GC safety, single evaluation, shadowing, templates)
+- **S-H6:**
+  - **Severity:** HIGH
+  - **Settled in:** 4.6 (nominal element unification), 4.8 (definedness obligations, C10, intended-obligation negatives)
+- **S-H7:**
+  - **Severity:** HIGH
+  - **Settled in:** 7.1 (declaration-only discovery, scanner, no `.xme`, cache keys)
+- **S-H8:**
+  - **Severity:** HIGH
+  - **Settled in:** 7.1 (per-producer marker on `S` and `M` records, seven-element record, visibility, owner, duplicate policy); 2.3
+- **S-M9:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 4.7 (honest read-only fixture, separate write and tail-return fixtures, `lins` deferred)
+- **S-M10:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 7.1 (seeding and wrapper reconstruction before `xa-xif-apply-sig-if`, three-unit test)
+- **S-M11:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 9.2 (`mh-eval-shards`), 8.3 (narrowed annotation promise, `->>` mirrors, reject fixture, cold fixed point, `compiler-fast`)
+- **S-M12:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 4.6 (cross-mode parity), 8.2 (family-preserving helpers with matching errors)
+- **S-L13:**
+  - **Severity:** LOW
+  - **Settled in:** 0 (escaped table pipes), 13 (`docs/ACR.md`, macro heading anchors), 9.1 and 9.3 (`xa_comp_borrow.aln` 647), 15
+- **O-C1:**
+  - **Severity:** CRITICAL
+  - **Settled in:** 2.4 (message 18), 2.9 and 8.1 (implicit obligations), 5.3 (`t21_neg_nt_refine_forge_any`)
+- **O-H1:**
+  - **Severity:** HIGH
+  - **Settled in:** 5.1 step 1, 5.2 D6 and D7, Section 0 D2
+- **O-H2:**
+  - **Severity:** HIGH
+  - **Settled in:** 5.1 step 4, D2
+- **O-H3:**
+  - **Severity:** HIGH
+  - **Settled in:** 5.1 step 8 (call-graph edges, `mutual`, D8), D5 widened to `fn` and `any`
+- **O-H4:**
+  - **Severity:** HIGH
+  - **Settled in:** 5.1 step 2 (lexical scoping, every body kind), 5.3 item 4
+- **O-M1:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 5.1 step 7 (one tag and receiver per `dyn` value), 5.3 item 5
+- **O-M2:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 5.1 step 5
+- **O-M3:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 5.3 (live generation, `decide` witnesses, positive twins)
+- **O-M4:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 5.4 (scope: binder, parameters, `result`, renamed locals)
+- **O-M5:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 2.7 (borrow-projecting accessors)
+- **O-M6:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 4.6 (nominal element unification), `t21c_elem_nominal_rej`
+- **O-M7:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 5.1 step 7 (`AVal` encoding mirroring the runtime layout)
+- **O-M8:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 5 (introduction), 10.2
+- **O-M9:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 2.9, 8.1 (obligations instead of subtype fields)
+- **O-M10:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 11 (non-colliding targets, signature rule)
+- **O-L1:**
+  - **Severity:** LOW
+  - **Settled in:** 5.2 (one closedness rule), Section 0 D2
+- **O-L2:**
+  - **Severity:** LOW
+  - **Settled in:** 5.1 step 7 (module-qualified z-encoded constructors, topological order)
+- **O-L3:**
+  - **Severity:** LOW
+  - **Settled in:** 5.5 item 2
+- **O-L4:**
+  - **Severity:** LOW
+  - **Settled in:** 5.5 item 3
+- **O-L5:**
+  - **Severity:** LOW
+  - **Settled in:** 5.1 steps 7 and 8, D9
+- **O-L6:**
+  - **Severity:** LOW
+  - **Settled in:** 5.1 step 6
+- **O-L7:**
+  - **Severity:** LOW
+  - **Settled in:** 2.2 item 1, 5 (introduction)
+- **O-L8:**
+  - **Severity:** LOW
+  - **Settled in:** 5.1 step 10
 
 </details>
 
@@ -1887,27 +2612,63 @@ in v3.
 <details>
 <summary>Round-2 findings and where v3 settles them (click to expand)</summary>
 
-| Finding | Severity | Settled in |
-|---|---|---|
-| N2-C1 | CRITICAL | 2.6 (erasure owned by `xa-infer-types-mod-core`: idempotent call guarded by ` ?nt_erased`, on the guarded fast exit too, assertion at every exit; covers JIT and XAO); 6 step 11 |
-| N2-C2 | CRITICAL | 2.6 (raw constructors take nominal arguments directly; reads wrapped in accessors and in copied fields of `-with-`; `match` binding site is `xa-mac-pb-compound-sym`); 9.3 |
-| N2-H3 | HIGH | 3.3, 3.4 (pure `xa-borp-acr-scan` over the prepared module with the fast-skip; no uniqueness-table mutation; no change to `xa-check-unique-mod` or `xa-uq-check-funs-par`); 6 step 12 |
-| N2-L1 | LOW | 3.5 (Rust `(&record ...)` view is `&HashMap<Val, Val>`) |
-| S2-C1 | CRITICAL | 4.6 (only vector operands borrowed; the `vec-push` element is a storing position); 10.1 (borrowed-escape and owner-reuse rejections); Section 0 C4 |
-| S2-H2 | HIGH | 4.5 (`xa-vlin-wrap-param-guards` as the one whole-signature hook at both call sites, line-neutral in `src/xa_air_lower_mod.aln`; record field lengths stay atomic, `src/xa_comp_rec.aln` unchanged); 9.3; 15 |
-| S2-H3 | HIGH | 4.1 (canonical constants and coefficients bounded by the surface bound at declarations, so printed text always re-parses; round-trip and rejection tests), 4.2 |
-| S2-H4 | HIGH | 4.4 (unindexed and `any` arguments supply no anchor; expected return types never bind; widening instead); 9.3 (tuple arms of `xa-gtyp-unify-vn`, `xa-gtyp-arg-pairs-fit`, `xa-gtyp-eval-apply-like`); Section 0 C3 |
-| S2-H5 | HIGH | 4.6 (resolved builtin identity before reading length expressions; `alien-air-eval` direct and first-class wiring); 9.4 |
-| S2-H6 | HIGH | 4.8 (result-size and element-conversion obligations before each length law; intended-obligation negatives) |
-| S2-H7 | HIGH | 7.1 Discovery (`xa-xao-iface-core` desugar before its no-macro branch, `xa-nt-collect-all`, metadata pick; `.xme` restore path and cache key) |
-| S2-H8 | HIGH | 7.1 (per-producer marker check inside `xal-xif-meta-items` and per signature producer, before flattening; compiler import groups in `xa-xao-chk-ifitems`; seven-element validation; payload comparison in the duplicate walker) |
-| S2-M9 | MEDIUM | 4.7 (`vec-ref` fixture; compound arm first; unchanged dominating SSA values only, changed-back-edge negative; `src/xa_air_lower_h2l.aln` and `src/xa_air_lower_h2l_ops.aln` untouched); 15 |
-| S2-M10 | MEDIUM | 7.1 (ownership reconstruction before `xa-xif-pre-mark-gen`, slot extraction and `&` trigger discovery; caller and callee masks asserted in the three-unit test, including a bare affine `Buf`) |
-| S2-M11 | MEDIUM | 8.3 (every `->>` and reserved-name mirror by file; separate negative `stage0-smoke` invocations asserting exit status and text; clean and warm `compiler-fast`) |
-| S2-M12 | MEDIUM | 4.6 (separate runtime-error and static-rejection tests; compound guard parity with `alien-eval`), 8.2 (checked family-preserving helpers or the unsupported diagnostic) |
-| O2-L1 | LOW | 5.1 step 3 (a site with no instance fails closed, D2) |
-| O2-L2 | LOW | 2.9 (models synthesized from the expanded carrier and its refinement) |
-| O2-L3 | LOW | 14 (the quasiquoted `pack-dyn` bug filed as a follow-up) |
+- **N2-C1:**
+  - **Severity:** CRITICAL
+  - **Settled in:** 2.6 (erasure owned by `xa-infer-types-mod-core`: idempotent call guarded by ` ?nt_erased`, on the guarded fast exit too, assertion at every exit; covers JIT and XAO); 6 step 11
+- **N2-C2:**
+  - **Severity:** CRITICAL
+  - **Settled in:** 2.6 (raw constructors take nominal arguments directly; reads wrapped in accessors and in copied fields of `-with-`; `match` binding site is `xa-mac-pb-compound-sym`); 9.3
+- **N2-H3:**
+  - **Severity:** HIGH
+  - **Settled in:** 3.3, 3.4 (pure `xa-borp-acr-scan` over the prepared module with the fast-skip; no uniqueness-table mutation; no change to `xa-check-unique-mod` or `xa-uq-check-funs-par`); 6 step 12
+- **N2-L1:**
+  - **Severity:** LOW
+  - **Settled in:** 3.5 (Rust `(&record ...)` view is `&HashMap<Val, Val>`)
+- **S2-C1:**
+  - **Severity:** CRITICAL
+  - **Settled in:** 4.6 (only vector operands borrowed; the `vec-push` element is a storing position); 10.1 (borrowed-escape and owner-reuse rejections); Section 0 C4
+- **S2-H2:**
+  - **Severity:** HIGH
+  - **Settled in:** 4.5 (`xa-vlin-wrap-param-guards` as the one whole-signature hook at both call sites, line-neutral in `src/xa_air_lower_mod.aln`; record field lengths stay atomic, `src/xa_comp_rec.aln` unchanged); 9.3; 15
+- **S2-H3:**
+  - **Severity:** HIGH
+  - **Settled in:** 4.1 (canonical constants and coefficients bounded by the surface bound at declarations, so printed text always re-parses; round-trip and rejection tests), 4.2
+- **S2-H4:**
+  - **Severity:** HIGH
+  - **Settled in:** 4.4 (unindexed and `any` arguments supply no anchor; expected return types never bind; widening instead); 9.3 (tuple arms of `xa-gtyp-unify-vn`, `xa-gtyp-arg-pairs-fit`, `xa-gtyp-eval-apply-like`); Section 0 C3
+- **S2-H5:**
+  - **Severity:** HIGH
+  - **Settled in:** 4.6 (resolved builtin identity before reading length expressions; `alien-air-eval` direct and first-class wiring); 9.4
+- **S2-H6:**
+  - **Severity:** HIGH
+  - **Settled in:** 4.8 (result-size and element-conversion obligations before each length law; intended-obligation negatives)
+- **S2-H7:**
+  - **Severity:** HIGH
+  - **Settled in:** 7.1 Discovery (`xa-xao-iface-core` desugar before its no-macro branch, `xa-nt-collect-all`, metadata pick; `.xme` restore path and cache key)
+- **S2-H8:**
+  - **Severity:** HIGH
+  - **Settled in:** 7.1 (per-producer marker check inside `xal-xif-meta-items` and per signature producer, before flattening; compiler import groups in `xa-xao-chk-ifitems`; seven-element validation; payload comparison in the duplicate walker)
+- **S2-M9:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 4.7 (`vec-ref` fixture; compound arm first; unchanged dominating SSA values only, changed-back-edge negative; `src/xa_air_lower_h2l.aln` and `src/xa_air_lower_h2l_ops.aln` untouched); 15
+- **S2-M10:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 7.1 (ownership reconstruction before `xa-xif-pre-mark-gen`, slot extraction and `&` trigger discovery; caller and callee masks asserted in the three-unit test, including a bare affine `Buf`)
+- **S2-M11:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 8.3 (every `->>` and reserved-name mirror by file; separate negative `stage0-smoke` invocations asserting exit status and text; clean and warm `compiler-fast`)
+- **S2-M12:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 4.6 (separate runtime-error and static-rejection tests; compound guard parity with `alien-eval`), 8.2 (checked family-preserving helpers or the unsupported diagnostic)
+- **O2-L1:**
+  - **Severity:** LOW
+  - **Settled in:** 5.1 step 3 (a site with no instance fails closed, D2)
+- **O2-L2:**
+  - **Severity:** LOW
+  - **Settled in:** 2.9 (models synthesized from the expanded carrier and its refinement)
+- **O2-L3:**
+  - **Severity:** LOW
+  - **Settled in:** 14 (the quasiquoted `pack-dyn` bug filed as a follow-up)
 
 </details>
 
@@ -1917,14 +2678,24 @@ without changing the approved Pillar A, B and D design.
 <details>
 <summary>Round-3 findings and where v4 settles them (click to expand)</summary>
 
-| Finding | Severity | Settled in |
-|---|---|---|
-| S3-H1 | HIGH | 4.7 (relations only from exact `h.add` / `h.sub` / `h.mul`, `rt_b_add` / `rt_b_sub` / `rt_b_mul` and `h.num.eq`; wrapping `h.fx.*` never accepted; `t21c_bce_wrapping_rej`) |
-| S3-H2 | HIGH | 4.5 (`xa-vlin-wrap-param-guards` takes the return type from `xa-air-l-cmod-build-def` and `xa-air-l-cw-rewrap-body`; Wave-T12 shared-length guards kept in mixed signatures; return-only non-negativity guards at entry; `t21c_ret_only_guard_trap`); 9.3 |
-| S3-H3 | HIGH | 4.1 (deterministic right-associated chunking of more than eight terms within the parse budget; `t21c_xif_roundtrip_9term_ok`) |
-| S3-H4 | HIGH | 7.1 (`xal-iface-hdr-atom` prefilter and `&` trigger lookup; producer validation at selection in `xal-xif-add-sig` for both `xal-xif-scan-cands` and `xal-xif-add-sig-names`; `xif-unit` boundaries validated group by group in `xa-xao-unpack-extforms` / `xa-xao-chk-ifitems`); 9.3, 9.4 |
-| S3-M1 | MEDIUM | 4.4 (finalization in `xa-gtyp-call-fn-type` and `xa-gtyp-eval-apply-like`; `funcall`, `apply` and local-callable tests); 9.3 |
-| S3-M2 | MEDIUM | 4.8 (exact signed 64-bit range `[-2^63, 2^63 - 1]` for `i64-vec` elements); 8.3 (warm `compiler-fast` deletes the binary and touches one module while keeping the XAO cache) |
+- **S3-H1:**
+  - **Severity:** HIGH
+  - **Settled in:** 4.7 (relations only from exact `h.add` / `h.sub` / `h.mul`, `rt_b_add` / `rt_b_sub` / `rt_b_mul` and `h.num.eq`; wrapping `h.fx.*` never accepted; `t21c_bce_wrapping_rej`)
+- **S3-H2:**
+  - **Severity:** HIGH
+  - **Settled in:** 4.5 (`xa-vlin-wrap-param-guards` takes the return type from `xa-air-l-cmod-build-def` and `xa-air-l-cw-rewrap-body`; Wave-T12 shared-length guards kept in mixed signatures; return-only non-negativity guards at entry; `t21c_ret_only_guard_trap`); 9.3
+- **S3-H3:**
+  - **Severity:** HIGH
+  - **Settled in:** 4.1 (deterministic right-associated chunking of more than eight terms within the parse budget; `t21c_xif_roundtrip_9term_ok`)
+- **S3-H4:**
+  - **Severity:** HIGH
+  - **Settled in:** 7.1 (`xal-iface-hdr-atom` prefilter and `&` trigger lookup; producer validation at selection in `xal-xif-add-sig` for both `xal-xif-scan-cands` and `xal-xif-add-sig-names`; `xif-unit` boundaries validated group by group in `xa-xao-unpack-extforms` / `xa-xao-chk-ifitems`); 9.3, 9.4
+- **S3-M1:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 4.4 (finalization in `xa-gtyp-call-fn-type` and `xa-gtyp-eval-apply-like`; `funcall`, `apply` and local-callable tests); 9.3
+- **S3-M2:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 4.8 (exact signed 64-bit range `[-2^63, 2^63 - 1]` for `i64-vec` elements); 8.3 (warm `compiler-fast` deletes the binary and touches one module while keeping the XAO cache)
 
 </details>
 
@@ -1934,11 +2705,15 @@ settled in v5.
 <details>
 <summary>Round-4 findings and where v5 settles them (click to expand)</summary>
 
-| Finding | Severity | Settled in |
-|---|---|---|
-| S4-H1 | HIGH | 4.5 (`sgi` gains `rtype` as a fifth slot in place; the rewrap passes `(nth 4 sgi)`; `t21c_ret_only_guard_trap` covers the initial lowering under `--no-typecheck`, and the typed `-O2` `t21c_ret_only_guard_cw_rewrap_trap` proves the rewrap happened and still traps before the body); 9.3; 15 |
-| S4-H2 | HIGH | 7.1 (`xal-xif-text-of` groups metadata and signatures per producer behind its own `xif-unit` boundary; signature-only producer and two-producer tests in both orders); 9.4 |
-| S4-M1 | MEDIUM | 8.3 (content-hash-aware warm gates: an unchanged relink with zero recompiles, and a body-only edit in a scratch checkout with exactly one recompile) |
+- **S4-H1:**
+  - **Severity:** HIGH
+  - **Settled in:** 4.5 (`sgi` gains `rtype` as a fifth slot in place; the rewrap passes `(nth 4 sgi)`; `t21c_ret_only_guard_trap` covers the initial lowering under `--no-typecheck`, and the typed `-O2` `t21c_ret_only_guard_cw_rewrap_trap` proves the rewrap happened and still traps before the body); 9.3; 15
+- **S4-H2:**
+  - **Severity:** HIGH
+  - **Settled in:** 7.1 (`xal-xif-text-of` groups metadata and signatures per producer behind its own `xif-unit` boundary; signature-only producer and two-producer tests in both orders); 9.4
+- **S4-M1:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 8.3 (content-hash-aware warm gates: an unchanged relink with zero recompiles, and a body-only edit in a scratch checkout with exactly one recompile)
 
 </details>
 
@@ -1947,9 +2722,11 @@ Round 5: reviewer S raised the two remaining sites below, each settled in v6.
 <details>
 <summary>Round-5 findings and where v6 settles them (click to expand)</summary>
 
-| Finding | Severity | Settled in |
-|---|---|---|
-| S5-H1 | HIGH | 7.1 (`xal-xif-meta-text-for` uses the producer-group serializer for phase-2 refinement imports; ADT tag pins stay outside the groups; `xa-xao-iface-with` and its `.xme` variant check groups; phase-2 tests with and without `.xme`); 9.3, 9.4 |
-| S5-M1 | MEDIUM | 4.5 (`xa-air-l-dual-wrapper` keeps `(nth 4 sgi)` in place; public dual-entry test `t21c_ret_only_guard_dual_trap`); 9.3 (`src/xa_air_lower_dual.aln`, 661 LOC, line-neutral); 15 |
+- **S5-H1:**
+  - **Severity:** HIGH
+  - **Settled in:** 7.1 (`xal-xif-meta-text-for` uses the producer-group serializer for phase-2 refinement imports; ADT tag pins stay outside the groups; `xa-xao-iface-with` and its `.xme` variant check groups; phase-2 tests with and without `.xme`); 9.3, 9.4
+- **S5-M1:**
+  - **Severity:** MEDIUM
+  - **Settled in:** 4.5 (`xa-air-l-dual-wrapper` keeps `(nth 4 sgi)` in place; public dual-entry test `t21c_ret_only_guard_dual_trap`); 9.3 (`src/xa_air_lower_dual.aln`, 661 LOC, line-neutral); 15
 
 </details>

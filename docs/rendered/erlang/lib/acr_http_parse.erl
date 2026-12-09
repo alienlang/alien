@@ -1,7 +1,11 @@
-% [Alien pure view (erlang) | 110 fns, 2 structs | 22 effectful]
+% [Alien pure view (erlang) | 128 fns, 4 structs | 37 effectful]
 -module(acr_http_parse).
--export([int_to_hex/1, starts_with_p/2, format_status_line/1, wire_atom_p/1, parse_status_line/1, read_header_block/5, read_until_eof_loop/5, tls_read_header_block/5, tls_read_exact_body/4, tls_read_chunked_loop/6, tls_read_until_eof_loop/5, sanitize_hdr_str/1, format_headers_tracked/9, http_ascii_lower/1, http_trim_ows/1, http_parse_nonneg_int/1, http_eq_ci_slice_p/4, http_token_range_p/3, http_header_has_token_ci_p/2, http_should_keep_alive_p/2, http_head_framing_ok_p/1, http_parse_headers/3, http_read_exact_body/4, http_read_chunked/4, repeat_http_request/3, no_prev_req/0, read_http_request_from/8, read_http_request/4, tls_read_http_request/3]).
+-export([int_to_hex/1, starts_with_p/2, format_status_line/1, wire_atom_p/1, parse_status_line/1, read_header_block/5, read_until_eof_loop/5, tls_read_header_block/5, tls_read_exact_body/4, tls_read_chunked_loop/6, tls_read_until_eof_loop/5, dl_left_ms/1, read_header_range_dl/5, read_exact_loop_dl/4, read_line_crlf_dl/4, read_chunked_trailers_dl/3, read_chunked_loop_dl/6, read_until_eof_dl/5, sanitize_hdr_str/1, format_headers_tracked/9, http_ascii_lower/1, http_trim_ows/1, http_parse_nonneg_int/1, http_eq_ci_slice_p/4, http_token_range_p/3, http_header_has_token_ci_p/2, http_should_keep_alive_p/2, http_head_framing_ok_p/1, http_parse_headers/3, http_read_exact_body/4, http_read_chunked/4, repeat_http_request/3, no_prev_req/0, read_http_request_from/8, read_http_request/4, tls_read_http_request/3]).
 -export_type([httpheaders/0, httpcfg/0, rdres/0, reqline/0, statusline/0, hdrstate/0]).
+
+%% -dl reader result: tag 'ok, 'timeout, 'too-large, 'eof / 'err (nothing read), 'eof-partial / 'err-partial, or
+%% 'bad (malformed framing); the bytes read (or a detail), the bytes buffered past them, and the latest source.
+-record(dlres, {tag, data, rest, src}).
 
 %% Parsed HTTP/1.1 header map: lowercase field names mapped to a string or (for repeated Set-Cookie) a list.
 -type httpheaders() :: #{string() => string() | list(string())}.
@@ -30,6 +34,9 @@
 
 %% Result of reading a body/chunked body/line over TLS 1.3 (threading latest TLSConnection).
 %% -type tlsbufres() :: {tlsbufok, acr_tls:tlsconnection(), string(), string()} | {tlsbuftoolarge, acr_tls:tlsconnection(), string()} | {tlsbuferr, acr_tls:tlsconnection(), string()}.
+
+%% A byte source of the -dl readers: a plain TCP fd, or a TLS 1.3 connection threaded through every read.
+%% -type dlsrc() :: {dlfd, integer()} | {dltls, acr_tls:tlsconnection()}.
 
 %% Request result #(tag detail req buf cursor reusable memo): a cursor into the unread buffer and whether the
 %% complete head can be reused. A head delta result (delta-tcp-request) names in detail the field it changed and
@@ -196,38 +203,38 @@ chunk_ext_ok_p(S, I, N, SawWs) ->
             end
     end.
 
-%% Parses leading ASCII hex digits of a chunk-size line, returning -1 on invalid framing or a size
-%% above 2^60-1 so a lenient front end and this parser can never disagree on chunk boundaries.
+%% Parses leading ASCII hex digits of a chunk-size line, returning (values size ext-bytes) or (values -1 0) on error.
+%% Rejects sizes above 2^60-1 so a lenient front end and this parser can never disagree on chunk boundaries.
 % local
-% -spec parse_hex_loop(string(), integer(), integer(), integer(), integer()) -> integer().
+% -spec parse_hex_loop(string(), integer(), integer(), integer(), integer()) -> {integer(), integer()}.
 parse_hex_loop(S, I, N, Acc, Digits) ->
     case (I >= N) of
         true ->
             case (Digits > 0) of
-                true -> Acc;
-                false -> -1
+                true -> {values, Acc, 0};
+                false -> {values, -1, 0}
             end;
         false ->
             V = hex_digit_val(al_at(S, I)),
             case (V >= 0) of
                 true -> case (Acc > 72057594037927935) of
-                    true -> -1;
+                    true -> {values, -1, 0};
                     false -> parse_hex_loop(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 16)) + V)), al_wrap((Digits + 1)))
                 end;
                 false -> case ((Digits > 0) andalso al_truthy(chunk_ext_ok_p(S, I, N, nil))) of
-                    true -> Acc;
-                    false -> -1
+                    true -> {values, Acc, al_wrap((N - I))};
+                    false -> {values, -1, 0}
                 end
             end
     end.
 
-%% Parses an HTTP/1.1 chunk-size line strictly (1*HEXDIG with an optional ';ext'), returning -1 on error.
+%% Parses an HTTP/1.1 chunk-size line strictly (1*HEXDIG with an optional ';ext'), returning (values size ext-bytes).
 % local
-% -spec parse_hex_int(string()) -> integer().
-parse_hex_int(S) ->
+% -spec parse_hex_int_ext(string()) -> {integer(), integer()}.
+parse_hex_int_ext(S) ->
     N = al_len(S),
     case (N =:= 0) of
-        true -> -1;
+        true -> {values, -1, 0};
         false -> parse_hex_loop(S, 0, N, 0, 0)
     end.
 
@@ -319,7 +326,11 @@ format_status_line(Code) ->
         431 -> "HTTP/1.1 431 Request Header Fields Too Large\r\n";
         500 -> "HTTP/1.1 500 Internal Server Error\r\n";
         503 -> "HTTP/1.1 503 Service Unavailable\r\n";
-        _ -> ("HTTP/1.1 " ++ al_str(Code) ++ " " ++ status_reason(Code) ++ "\r\n")
+        _ -> C = case ((Code >= 100) andalso (Code =< 999)) of
+            true -> Code;
+            false -> 200
+        end,
+        ("HTTP/1.1 " ++ al_str(C) ++ " " ++ status_reason(C) ++ "\r\n")
     end.
 
 %% Folds A-Z onto a-z in every lane of w, a 7-byte word of ASCII bytes (high bits clear): adding 0x3F sets a
@@ -1304,58 +1315,75 @@ consume_trailers(Fd, Buf, TimeoutMs, MaxLines) ->
             end
     end.
 
-%% Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf),
-%% #('body-too-large detail ""), or #('err detail ""). Checks 61-bit sum wrap before max-body - total.
+%% Packed initial chunked amplification budget: (65536 chunks << 20) | 65536 cumulative extension bytes.
+% local
+% -spec chunk_budget_init() -> integer().
+chunk_budget_init() ->
+    68719542272.
+
+%% Reads HTTP/1.1 chunked body with packed chunk-count (<= 65536) and cumulative extension-byte (<= 64 KiB) bounds.
 % local
 % !caps: !io
-% -spec read_chunked_loop(integer(), string(), integer(), integer(), integer(), list(string())) -> rdres().
-read_chunked_loop(Fd, Buf, MaxBody, TimeoutMs, Total, Parts) ->
+% -spec read_chunked_bounded(integer(), string(), integer(), integer(), integer(), integer(), list(string())) -> rdres().
+read_chunked_bounded(Fd, Buf, MaxBody, TimeoutMs, Total, Budget, Parts) ->
     Lr = read_line_crlf(Fd, Buf, 1024, TimeoutMs, 0),
     case (not (al_at(Lr, 0) =:= ok)) of
         true -> Lr;
         false ->
-            SzLine = al_at(Lr, 1),
             Buf1 = al_at(Lr, 2),
-            Sz = parse_hex_int(SzLine),
+            ChunksLeft = (Budget bsr 20),
+            ExtLeft = (Budget band 1048575),
+            {values, Sz, Elen} = parse_hex_int_ext(al_at(Lr, 1)),
             case (Sz < 0) of
                 true -> al_vec([err, "invalid chunk size", ""]);
-                false -> case (Sz =:= 0) of
-                    true -> Tr = consume_trailers(Fd, Buf1, TimeoutMs, 64),
-                    case (not (al_at(Tr, 0) =:= ok)) of
-                        true -> Tr;
-                        false -> al_vec([ok, bytes_concat(lists:reverse(Parts)), al_at(Tr, 2)])
-                    end;
-                    false -> case (Sz > al_wrap((1152921504606846975 - Total))) of
-                        true -> al_vec([err, "chunk size overflow", ""]);
-                        false -> case (Sz > al_wrap((MaxBody - Total))) of
-                            true -> al_vec(['body-too-large', "chunked body too large", ""]);
-                            false -> Br = read_exact_body(Fd, Buf1, Sz, TimeoutMs),
-                            case (not (al_at(Br, 0) =:= ok)) of
-                                true -> Br;
-                                false ->
-                                    ChunkData = al_at(Br, 1),
-                                    Buf2 = al_at(Br, 2),
-                                    Cr = read_exact_body(Fd, Buf2, 2, TimeoutMs),
-                                    case (not (al_at(Cr, 0) =:= ok)) of
-                                        true -> Cr;
-                                        false -> case (not (al_at(Cr, 1) =:= "\r\n")) of
-                                            true -> al_vec([err, "missing chunk CRLF", ""]);
-                                            false -> read_chunked_loop(
-                                                Fd,
-                                                al_at(Cr, 2),
-                                                MaxBody,
-                                                TimeoutMs,
-                                                al_wrap((Total + Sz)),
-                                                al_cons(ChunkData, Parts)
-                                            )
-                                        end
+                false -> case (Elen > ExtLeft) of
+                    true -> al_vec([err, "chunk extensions too large", ""]);
+                    false -> case (Sz =:= 0) of
+                        true -> Tr = consume_trailers(Fd, Buf1, TimeoutMs, 64),
+                        case (not (al_at(Tr, 0) =:= ok)) of
+                            true -> Tr;
+                            false -> al_vec([ok, bytes_concat(lists:reverse(Parts)), al_at(Tr, 2)])
+                        end;
+                        false -> case (ChunksLeft =< 0) of
+                            true -> al_vec([err, "too many chunks", ""]);
+                            false -> case (Sz > al_wrap((1152921504606846973 - Total))) of
+                                true -> al_vec([err, "chunk size overflow", ""]);
+                                false -> case (Sz > al_wrap((MaxBody - Total))) of
+                                    true -> al_vec(['body-too-large', "chunked body too large", ""]);
+                                    false -> Br = read_exact_body(Fd, Buf1, al_wrap((Sz + 2)), TimeoutMs),
+                                    case (not (al_at(Br, 0) =:= ok)) of
+                                        true -> Br;
+                                        false ->
+                                            ChunkWire = al_at(Br, 1),
+                                            case (not al_truthy(string_eq_at(ChunkWire, Sz, "\r\n"))) of
+                                                true -> al_vec([err, "missing chunk CRLF", ""]);
+                                                false ->
+                                                    read_chunked_bounded(
+                                                        Fd,
+                                                        al_at(Br, 2),
+                                                        MaxBody,
+                                                        TimeoutMs,
+                                                        al_wrap((Total + Sz)),
+                                                        al_wrap((al_wrap((Budget - 1048576)) - Elen)),
+                                                        al_cons(al_sub(ChunkWire, 0, Sz), Parts)
+                                                    )
+                                            end
                                     end
+                                end
                             end
                         end
                     end
                 end
             end
     end.
+
+%% Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf),
+%% #('body-too-large detail ""), or #('err detail ""). Checks 61-bit sum wrap before max-body - total.
+% local
+% !caps: !io
+% -spec read_chunked_loop(integer(), string(), integer(), integer(), integer(), list(string())) -> rdres().
+read_chunked_loop(Fd, Buf, MaxBody, TimeoutMs, Total, Parts) ->
+    read_chunked_bounded(Fd, Buf, MaxBody, TimeoutMs, Total, chunk_budget_init(), Parts).
 
 %% Reads all remaining bytes from fd until clean EOF, allowing up to max-body bytes inclusively.
 % !caps: !io
@@ -1561,49 +1589,58 @@ tls_consume_trailers(Conn, Buf, TimeoutMs, MaxLines) ->
             end
     end.
 
-%% Reads HTTP/1.1 chunked transfer-encoded body chunks over TLS 1.3.
-%% Checks 61-bit sum wrap before max-body - total and distinguishes body-too-large (413) from parse errors.
+%% Reads HTTP/1.1 chunked body over TLS 1.3 with packed chunk-count and cumulative extension-byte bounds.
+% local
 % !caps: !io
-% -spec tls_read_chunked_loop(acr_tls:tlsconnection(), string(), integer(), integer(), integer(), list(string())) -> tlsbufres().
-tls_read_chunked_loop(Conn, Buf, MaxBody, TimeoutMs, Total, Parts) ->
+% -spec tls_read_chunked_bounded(acr_tls:tlsconnection(), string(), integer(), integer(), integer(), integer(), list(string())) -> tlsbufres().
+tls_read_chunked_bounded(Conn, Buf, MaxBody, TimeoutMs, Total, Budget, Parts) ->
     case tls_read_line_crlf(Conn, Buf, 1024, TimeoutMs, 0) of
         {tlsbuferr, C1, Msg} -> {tlsbuferr, C1, Msg};
         {tlsbuftoolarge, C1_1, Msg_1} -> {tlsbuftoolarge, C1_1, Msg_1};
-        {tlsbufok, C1_2, SzLine, Buf1} -> Sz = parse_hex_int(SzLine),
+        {tlsbufok, C1_2, SzLine, Buf1} -> ChunksLeft = (Budget bsr 20),
+        ExtLeft = (Budget band 1048575),
+        {values, Sz, Elen} = parse_hex_int_ext(SzLine),
         case (Sz < 0) of
             true -> {tlsbuferr, C1_2, "invalid chunk size"};
-            false -> case (Sz =:= 0) of
-                true -> case tls_consume_trailers(C1_2, Buf1, TimeoutMs, 64) of
-                    {tlsbuferr, C2, Msg_2} -> {tlsbuferr, C2, Msg_2};
-                    {tlsbuftoolarge, C2_1, Msg_3} -> {tlsbuftoolarge, C2_1, Msg_3};
-                    {tlsbufok, C2_2, _, Rest} -> {tlsbufok, C2_2, bytes_concat(lists:reverse(Parts)), Rest};
-                    _ -> nil
-                end;
-                false -> case (Sz > al_wrap((1152921504606846975 - Total))) of
-                    true -> {tlsbuferr, C1_2, "chunk size overflow"};
-                    false -> case (Sz > al_wrap((MaxBody - Total))) of
-                        true -> {tlsbuftoolarge, C1_2, "chunked body too large"};
-                        false -> case tls_read_exact_body(C1_2, Buf1, Sz, TimeoutMs) of
-                            {tlsbuferr, C2_3, Msg_4} -> {tlsbuferr, C2_3, Msg_4};
-                            {tlsbuftoolarge, C2_4, Msg_5} -> {tlsbuftoolarge, C2_4, Msg_5};
-                            {tlsbufok, C2_5, ChunkData, Buf2} -> case tls_read_exact_body(C2_5, Buf2, 2, TimeoutMs) of
-                                {tlsbuferr, C3, Msg_6} -> {tlsbuferr, C3, Msg_6};
-                                {tlsbuftoolarge, C3_1, Msg_7} -> {tlsbuftoolarge, C3_1, Msg_7};
-                                {tlsbufok, C3_2, Crlf, Buf3} -> case (not (Crlf =:= "\r\n")) of
-                                    true -> {tlsbuferr, C3_2, "missing chunk CRLF"};
-                                    false ->
-                                        tls_read_chunked_loop(
-                                            C3_2,
-                                            Buf3,
-                                            MaxBody,
-                                            TimeoutMs,
-                                            al_wrap((Total + Sz)),
-                                            al_cons(ChunkData, Parts)
-                                        )
-                                end;
-                                _ -> nil
-                            end;
-                            _ -> nil
+            false -> case (Elen > ExtLeft) of
+                true -> {tlsbuferr, C1_2, "chunk extensions too large"};
+                false -> case (Sz =:= 0) of
+                    true -> case tls_consume_trailers(C1_2, Buf1, TimeoutMs, 64) of
+                        {tlsbuferr, C2, Msg_2} -> {tlsbuferr, C2, Msg_2};
+                        {tlsbuftoolarge, C2_1, Msg_3} -> {tlsbuftoolarge, C2_1, Msg_3};
+                        {tlsbufok, C2_2, _, Rest} -> {tlsbufok, C2_2, bytes_concat(lists:reverse(Parts)), Rest};
+                        _ -> nil
+                    end;
+                    false -> case (ChunksLeft =< 0) of
+                        true -> {tlsbuferr, C1_2, "too many chunks"};
+                        false -> case (Sz > al_wrap((1152921504606846973 - Total))) of
+                            true -> {tlsbuferr, C1_2, "chunk size overflow"};
+                            false -> case (Sz > al_wrap((MaxBody - Total))) of
+                                true -> {tlsbuftoolarge, C1_2, "chunked body too large"};
+                                false -> case tls_read_exact_body(C1_2, Buf1, Sz, TimeoutMs) of
+                                    {tlsbuferr, C2_3, Msg_4} -> {tlsbuferr, C2_3, Msg_4};
+                                    {tlsbuftoolarge, C2_4, Msg_5} -> {tlsbuftoolarge, C2_4, Msg_5};
+                                    {tlsbufok, C2_5, ChunkData, Buf2} -> case tls_read_exact_body(C2_5, Buf2, 2, TimeoutMs) of
+                                        {tlsbuferr, C3, Msg_6} -> {tlsbuferr, C3, Msg_6};
+                                        {tlsbuftoolarge, C3_1, Msg_7} -> {tlsbuftoolarge, C3_1, Msg_7};
+                                        {tlsbufok, C3_2, Crlf, Buf3} -> case (not (Crlf =:= "\r\n")) of
+                                            true -> {tlsbuferr, C3_2, "missing chunk CRLF"};
+                                            false ->
+                                                tls_read_chunked_bounded(
+                                                    C3_2,
+                                                    Buf3,
+                                                    MaxBody,
+                                                    TimeoutMs,
+                                                    al_wrap((Total + Sz)),
+                                                    al_wrap((al_wrap((Budget - 1048576)) - Elen)),
+                                                    al_cons(ChunkData, Parts)
+                                                )
+                                        end;
+                                        _ -> nil
+                                    end;
+                                    _ -> nil
+                                end
+                            end
                         end
                     end
                 end
@@ -1611,6 +1648,13 @@ tls_read_chunked_loop(Conn, Buf, MaxBody, TimeoutMs, Total, Parts) ->
         end;
         _ -> nil
     end.
+
+%% Reads HTTP/1.1 chunked transfer-encoded body chunks over TLS 1.3.
+%% Checks 61-bit sum wrap before max-body - total and distinguishes body-too-large (413) from parse errors.
+% !caps: !io
+% -spec tls_read_chunked_loop(acr_tls:tlsconnection(), string(), integer(), integer(), integer(), list(string())) -> tlsbufres().
+tls_read_chunked_loop(Conn, Buf, MaxBody, TimeoutMs, Total, Parts) ->
+    tls_read_chunked_bounded(Conn, Buf, MaxBody, TimeoutMs, Total, chunk_budget_init(), Parts).
 
 %% Reads all remaining TLS application data until authenticated close_notify EOF, allowing up to max-body bytes inclusively.
 % !caps: !io
@@ -1630,6 +1674,328 @@ tls_read_until_eof_loop(Conn, MaxBody, TimeoutMs, Total, Chunks) ->
                         true -> {tlsbuftoolarge, C1, "body too large"};
                         false -> tls_read_until_eof_loop(C1, MaxBody, TimeoutMs, al_wrap((Total + al_len(D1))), al_cons(D1, Chunks))
                     end
+                end
+            end
+    end.
+
+make_dlres(Tag, Data, Rest, Src) -> #dlres{tag = Tag, data = Data, rest = Rest, src = Src}.
+dlres_p(X) -> is_record(X, dlres).
+dlres_tag(#dlres{tag = Val}) -> Val.
+dlres_with_tag(Rec, Val) -> Rec#dlres{tag = Val}.
+dlres_data(#dlres{data = Val}) -> Val.
+dlres_with_data(Rec, Val) -> Rec#dlres{data = Val}.
+dlres_rest(#dlres{rest = Val}) -> Val.
+dlres_with_rest(Rec, Val) -> Rec#dlres{rest = Val}.
+dlres_src(#dlres{src = Val}) -> Val.
+dlres_with_src(Rec, Val) -> Rec#dlres{src = Val}.
+
+%% Milliseconds left before the monotonic deadline dl-ns (0 once it passed).
+% !caps: !io
+% -spec dl_left_ms(integer()) -> integer().
+dl_left_ms(DlNs) ->
+    Rem = al_wrap((DlNs - acr_net:acr_monotonic_ns())),
+    case (Rem =< 0) of
+        true -> 0;
+        false -> al_wrap(al_div(al_wrap((Rem + 999999)), 1000000))
+    end.
+
+%% Plain socket reads may resume after a one-second slice, but early failures are terminal.
+% local
+% !caps: !io
+% -spec dl_read_fd(dlsrc(), integer(), integer(), integer()) -> {atom(), dlsrc(), string()}.
+dl_read_fd(S, Fd, Want, Dl) ->
+    Left = dl_left_ms(Dl),
+    W = case (Left > 1000) of
+        true -> 1000;
+        false -> Left
+    end,
+    Slack = case (W < 40) of
+        true -> al_wrap(al_div(al_wrap((W + 1)), 2));
+        false -> 20
+    end,
+    T0 = acr_net:acr_monotonic_ns(),
+    R = case (Left =< 0) of
+        true -> nil;
+        false -> acr_net:acr_tcp_read_opt(Fd, Want, W)
+    end,
+    case (not (R =:= nil orelse R =:= [])) of
+        true -> al_vec([ok, S, R]);
+        false -> case (Left =< 0) of
+            true -> al_vec([timeout, S, ""]);
+            false -> case (al_wrap((acr_net:acr_monotonic_ns() - T0)) < al_wrap((al_wrap((W - Slack)) * 1000000))) of
+                true -> al_vec([err, S, ""]);
+                false -> case (dl_left_ms(Dl) =< 0) of
+                    true -> al_vec([timeout, S, ""]);
+                    false -> dl_read_fd(S, Fd, Want, Dl)
+                end
+            end
+        end
+    end.
+
+%% A TLS read claims its state and closes on failure, so it gets the full remaining deadline exactly once.
+% local
+% !caps: !io
+% -spec dl_read(dlsrc(), integer(), integer()) -> {atom(), dlsrc(), string()}.
+dl_read(S, Want, Dl) ->
+    case S of
+        {dlfd, Fd} -> dl_read_fd(S, Fd, Want, Dl);
+        {dltls, C} -> R = tls_read_chunk_dl(C, Dl),
+        al_vec([al_at(R, 0), {dltls, al_at(R, 1)}, al_at(R, 2)]);
+        _ -> nil
+    end.
+
+%% DlRes for a failed dl-read: 'timeout, or err-tag for any other failure.
+% local
+% -spec dl_fail({atom(), dlsrc(), string()}, atom()) -> dlres().
+dl_fail(Rd, ErrTag) ->
+    make_dlres(
+        case (al_at(Rd, 0) =:= timeout) of
+            true -> timeout;
+            false -> ErrTag
+        end,
+        "read failed",
+        "",
+        al_at(Rd, 1)
+    ).
+
+%% Joined reversed pieces.
+% local
+% -spec dl_join(list(string())) -> string().
+dl_join(Parts) ->
+    case al_null(al_cdr(Parts)) of
+        true ->
+            case (Parts =:= nil orelse Parts =:= []) of
+                true -> "";
+                false -> al_car(Parts)
+            end;
+        false -> bytes_concat(lists:reverse(Parts))
+    end.
+
+%% Bytes from buf then s until delim, the cap checked as bytes arrive: 'ok with the bytes before delim and the rest,
+%% 'too-large once cap bytes hold no delimiter or it starts beyond cap (no byte after it is ever parsed).
+% !caps: !io
+% -spec read_header_range_dl(dlsrc(), string(), string(), integer(), integer()) -> dlres().
+read_header_range_dl(S, Buf, Delim, Cap, Dl) ->
+    K = string_find(Buf, Delim, 0),
+    case (K > Cap) of
+        true -> make_dlres('too-large', "head too large", "", S);
+        false -> case (K >= 0) of
+            true -> make_dlres(ok, al_sub(Buf, 0, K), al_sub(Buf, al_wrap((K + al_len(Delim))), al_len(Buf)), S);
+            false -> case (al_len(Buf) >= al_wrap((Cap + al_len(Delim)))) of
+                true -> make_dlres('too-large', "head too large", "", S);
+                false -> delim_dl_loop(
+                    S,
+                    case (Buf =:= "") of
+                        true -> nil;
+                        false -> [Buf]
+                    end,
+                    al_len(Buf),
+                    tls_tail(Buf, al_wrap((al_len(Delim) - 1))),
+                    Delim,
+                    Cap,
+                    Dl
+                )
+            end
+        end
+    end.
+
+%% Gather loop of read-header-range-dl: searches only each new read and the tail before it.
+% local
+% !caps: !io
+% -spec delim_dl_loop(dlsrc(), list(string()), integer(), string(), string(), integer(), integer()) -> dlres().
+delim_dl_loop(S, Parts, Total, Tail, Delim, Cap, Dl) ->
+    Rd = dl_read(S, 4096, Dl),
+    case (not (al_at(Rd, 0) =:= ok)) of
+        true -> dl_fail(
+            Rd,
+            case (Total =:= 0) of
+                true -> err;
+                false -> 'err-partial'
+            end
+        );
+        false -> case (al_len(al_at(Rd, 2)) =:= 0) of
+            true -> make_dlres(
+                case (Total =:= 0) of
+                    true -> eof;
+                    false -> 'eof-partial'
+                end,
+                "eof",
+                "",
+                al_at(Rd, 1)
+            );
+            false -> D = al_at(Rd, 2),
+            Probe = (Tail ++ D),
+            K = string_find(Probe, Delim, 0),
+            N = al_wrap((Total + al_len(D))),
+            case (K >= 0) of
+                true -> read_header_range_dl(al_at(Rd, 1), dl_join(al_cons(D, Parts)), Delim, Cap, Dl);
+                false -> case (N >= al_wrap((Cap + al_len(Delim)))) of
+                    true -> make_dlres('too-large', "head too large", "", al_at(Rd, 1));
+                    false -> delim_dl_loop(
+                        al_at(Rd, 1),
+                        al_cons(D, Parts),
+                        N,
+                        tls_tail(Probe, al_wrap((al_len(Delim) - 1))),
+                        Delim,
+                        Cap,
+                        Dl
+                    )
+                end
+            end
+        end
+    end.
+
+%% Exactly want bytes from buf then s before dl: 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
+% !caps: !io
+% -spec read_exact_loop_dl(dlsrc(), string(), integer(), integer()) -> dlres().
+read_exact_loop_dl(S, Buf, Want, Dl) ->
+    case (al_len(Buf) >= Want) of
+        true -> make_dlres(ok, al_sub(Buf, 0, Want), al_sub(Buf, Want, al_len(Buf)), S);
+        false -> exact_dl_loop(S, [Buf], al_len(Buf), Want, Dl)
+    end.
+
+%% Read loop of read-exact-loop-dl over reversed pieces (no quadratic copying).
+% local
+% !caps: !io
+% -spec exact_dl_loop(dlsrc(), list(string()), integer(), integer(), integer()) -> dlres().
+exact_dl_loop(S, Parts, Got, Want, Dl) ->
+    case (Got >= Want) of
+        true -> read_exact_loop_dl(S, dl_join(Parts), Want, Dl);
+        false ->
+            Rd = dl_read(
+                S,
+                case (al_wrap((Want - Got)) < 16384) of
+                    true -> al_wrap((Want - Got));
+                    false -> 16384
+                end,
+                Dl
+            ),
+            case (not (al_at(Rd, 0) =:= ok)) of
+                true -> dl_fail(Rd, 'err-partial');
+                false -> case (al_len(al_at(Rd, 2)) =:= 0) of
+                    true -> make_dlres('eof-partial', "eof in body", "", al_at(Rd, 1));
+                    false -> exact_dl_loop(
+                        al_at(Rd, 1),
+                        al_cons(al_at(Rd, 2), Parts),
+                        al_wrap((Got + al_len(al_at(Rd, 2)))),
+                        Want,
+                        Dl
+                    )
+                end
+            end
+    end.
+
+%% One CRLF-terminated line of at most max-line bytes before dl.
+% !caps: !io
+% -spec read_line_crlf_dl(dlsrc(), string(), integer(), integer()) -> dlres().
+read_line_crlf_dl(S, Buf, MaxLine, Dl) ->
+    R = read_header_range_dl(S, Buf, "\r\n", MaxLine, Dl),
+    case (dlres_tag(R) =:= 'too-large') of
+        true -> make_dlres(bad, "line too long", "", dlres_src(R));
+        false -> R
+    end.
+
+%% Chunked trailer lines until the empty line (each checked by trailer-line-ok-p, at most n lines).
+% local
+% !caps: !io
+% -spec trailers_dl(dlsrc(), string(), integer(), integer()) -> dlres().
+trailers_dl(S, Buf, Dl, N) ->
+    Lr = read_line_crlf_dl(S, Buf, 8192, Dl),
+    case (not (dlres_tag(Lr) =:= ok)) of
+        true -> Lr;
+        false -> case (al_len(dlres_data(Lr)) =:= 0) of
+            true -> make_dlres(ok, "", dlres_rest(Lr), dlres_src(Lr));
+            false -> case ((N =< 0) orelse (not al_truthy(trailer_line_ok_p(dlres_data(Lr))))) of
+                true -> make_dlres(bad, "invalid trailer line", "", dlres_src(Lr));
+                false -> trailers_dl(dlres_src(Lr), dlres_rest(Lr), Dl, al_wrap((N - 1)))
+            end
+        end
+    end.
+
+%% Discard up to 64 well-formed HTTP/1.1 trailers, requiring a final empty line before reporting success.
+% !caps: !io
+% -spec read_chunked_trailers_dl(dlsrc(), string(), integer()) -> dlres().
+read_chunked_trailers_dl(S, Buf, Dl) ->
+    trailers_dl(S, Buf, Dl, 64).
+
+%% Deadline-bounded chunked body loop with packed chunk-count and cumulative extension-byte bounds.
+% local
+% !caps: !io
+% -spec read_chunked_dl_bounded(dlsrc(), string(), integer(), integer(), integer(), integer(), list(string())) -> dlres().
+read_chunked_dl_bounded(S, Buf, MaxBody, Dl, Total, Budget, Parts) ->
+    Lr = read_line_crlf_dl(S, Buf, 1024, Dl),
+    case (not (dlres_tag(Lr) =:= ok)) of
+        true -> Lr;
+        false ->
+            S1 = dlres_src(Lr),
+            ChunksLeft = (Budget bsr 20),
+            ExtLeft = (Budget band 1048575),
+            {values, Sz, Elen} = parse_hex_int_ext(dlres_data(Lr)),
+            case (Sz < 0) of
+                true -> make_dlres(bad, "invalid chunk size", "", S1);
+                false -> case (Elen > ExtLeft) of
+                    true -> make_dlres(bad, "chunk extensions too large", "", S1);
+                    false -> case (Sz =:= 0) of
+                        true -> Tr = read_chunked_trailers_dl(S1, dlres_rest(Lr), Dl),
+                        case (dlres_tag(Tr) =:= ok) of
+                            true -> make_dlres(ok, dl_join(Parts), dlres_rest(Tr), dlres_src(Tr));
+                            false -> Tr
+                        end;
+                        false -> case (ChunksLeft =< 0) of
+                            true -> make_dlres(bad, "too many chunks", "", S1);
+                            false -> case (Sz > al_wrap((1152921504606846973 - Total))) of
+                                true -> make_dlres(bad, "chunk size overflow", "", S1);
+                                false -> case (Sz > al_wrap((MaxBody - Total))) of
+                                    true -> make_dlres('too-large', "chunked body too large", "", S1);
+                                    false -> Br = read_exact_loop_dl(S1, dlres_rest(Lr), al_wrap((Sz + 2)), Dl),
+                                    case (not (dlres_tag(Br) =:= ok)) of
+                                        true -> Br;
+                                        false -> case (not al_truthy(string_eq_at(dlres_data(Br), Sz, "\r\n"))) of
+                                            true -> make_dlres(bad, "missing chunk CRLF", "", dlres_src(Br));
+                                            false -> read_chunked_dl_bounded(
+                                                dlres_src(Br),
+                                                dlres_rest(Br),
+                                                MaxBody,
+                                                Dl,
+                                                al_wrap((Total + Sz)),
+                                                al_wrap((al_wrap((Budget - 1048576)) - Elen)),
+                                                al_cons(al_sub(dlres_data(Br), 0, Sz), Parts)
+                                            )
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Chunked body of at most max-body bytes before dl ('too-large past max-body, 'bad on malformed framing).
+% !caps: !io
+% -spec read_chunked_loop_dl(dlsrc(), string(), integer(), integer(), integer(), list(string())) -> dlres().
+read_chunked_loop_dl(S, Buf, MaxBody, Dl, Total, Parts) ->
+    read_chunked_dl_bounded(S, Buf, MaxBody, Dl, Total, chunk_budget_init(), Parts).
+
+%% Body delimited by connection close: every byte until EOF, at most max-body bytes, before dl.
+% !caps: !io
+% -spec read_until_eof_dl(dlsrc(), list(string()), integer(), integer(), integer()) -> dlres().
+read_until_eof_dl(S, Parts, Total, MaxBody, Dl) ->
+    case (Total > MaxBody) of
+        true -> make_dlres('too-large', "body too large", "", S);
+        false ->
+            Rd = dl_read(S, 16384, Dl),
+            case (not (al_at(Rd, 0) =:= ok)) of
+                true -> dl_fail(Rd, 'err-partial');
+                false -> case (al_len(al_at(Rd, 2)) =:= 0) of
+                    true -> make_dlres(ok, dl_join(Parts), "", al_at(Rd, 1));
+                    false -> read_until_eof_dl(
+                        al_at(Rd, 1),
+                        al_cons(al_at(Rd, 2), Parts),
+                        al_wrap((Total + al_len(al_at(Rd, 2)))),
+                        MaxBody,
+                        Dl
+                    )
                 end
             end
     end.

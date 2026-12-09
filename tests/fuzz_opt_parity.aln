@@ -228,63 +228,117 @@
 (def- run-to ((argv (list (? str)))) -> (tuple i64 str str) !exec
   (sh/exec-cmd (cons "/usr/bin/timeout" (cons "60" argv)) ""))
 
-;; Compare one oracle output against the -O1 baseline, returning nil on match or a diagnostic string.
-(def- check-oracle ((tag str) (base-rc i64) (base-out str) (res (tuple i64 str str))) -> (? str)
+;; Truncate a diagnostic string to at most n bytes for concise error reporting.
+(def- trunc-s ((s str) (n i64)) -> str
+  (if (fx> (len s) n) (sub s 0 n) s))
+
+;; Require a zero exit code for positive fixtures; classify timeout (124), signal crash, or non-zero exit as [FAIL].
+(def- check-rc-ok ((tag str) (res (tuple i64 str str))) -> (? str)
+  (let ((rc (at res 0))
+        (err (at res 2)))
+    (cond
+      ((fx= rc 0) nil)
+      ((fx= rc 124) (cat "[FAIL] " tag " TIMEOUT (60s) err=" (trunc-s err 200)))
+      ((or (fx< rc 0) (fx>= rc 128))
+       (cat "[FAIL] " tag " SIGNAL CRASH rc=" (str rc) " err=" (trunc-s err 200)))
+      (t (cat "[FAIL] " tag " non-zero exit rc=" (str rc) " err=" (trunc-s err 200))))))
+
+;; Compare one positive oracle output against the rc=0 -O1 baseline; non-zero exits, crashes, and timeouts always fail.
+(def- check-oracle ((tag str) (base-out str) (res (tuple i64 str str))) -> (? str)
+  (let ((rc-err (check-rc-ok tag res)))
+    (if (not (null rc-err))
+      rc-err
+      (let ((out (at res 1)))
+        (if (equal out base-out)
+          nil
+          (cat "[FAIL] " tag " stdout mismatch: got=" (trunc-s out 160) " exp=" (trunc-s base-out 160)))))))
+
+;; Verify an intentional error-parity oracle: must exit non-zero cleanly (never rc=0, timeout, or signal crash) with a diagnostic.
+(def- check-error-oracle ((tag str) (res (tuple i64 str str))) -> (? str)
   (let ((rc (at res 0))
         (out (at res 1))
         (err (at res 2)))
-    (if (and (fx= rc base-rc) (equal out base-out))
-      nil
-      (cat tag " mismatch: rc=" (str rc) " (exp " (str base-rc) ") err=" (sub err 0 (if (fx> (len err) 200) 200 (len err)))))))
+    (cond
+      ((fx= rc 0) (cat "[FAIL] " tag " unexpectedly exited 0 on error-parity fixture (out=" (trunc-s out 120) ")"))
+      ((fx= rc 124) (cat "[FAIL] " tag " TIMEOUT (60s) on error-parity fixture"))
+      ((or (fx< rc 0) (fx>= rc 128))
+       (cat "[FAIL] " tag " SIGNAL CRASH rc=" (str rc) " on error-parity fixture"))
+      ((and (fx= (len err) 0) (fx= (len out) 0))
+       (cat "[FAIL] " tag " exited rc=" (str rc) " with empty diagnostic on error-parity fixture"))
+      (t nil))))
 
-;; Execute all parity oracles on one generated batch file, returning nil on full agreement or an error string.
+;; Run a dedicated intentional error-parity fixture across -O1, -O2, GC64K, and alien-eval to verify fail-closed error parity.
+(def- verify-error-parity ((tmp-dir str)) -> (? str) (!fs !exec)
+  (let* ((src-path (cat tmp-dir "/err_parity.aln"))
+         (bin-o1 (cat tmp-dir "/err_o1"))
+         (bin-o2 (cat tmp-dir "/err_o2"))
+         (_w (write-file src-path "(def main () (fx/ 42 0))\n"))
+         (c1 (run-to (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" src-path "--out-elf" bin-o1)))
+         (c2 (run-to (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-o2" "--aln-file-arg" src-path "--out-elf" bin-o2)))
+         (ec1 (check-rc-ok "err-parity O1 compile" c1))
+         (ec2 (if (null ec1) (check-rc-ok "err-parity O2 compile" c2) ec1)))
+    (if (not (null ec2))
+      ec2
+      (let* ((e1 (check-error-oracle "err-parity O1" (run-to (list bin-o1 "--call" "main"))))
+             (e2 (if (null e1) (check-error-oracle "err-parity O2" (run-to (list bin-o2 "--call" "main"))) e1))
+             (e3 (if (null e2) (check-error-oracle "err-parity O1-GC64K" (run-to (list bin-o1 "--gc-size" "65536" "--call" "main"))) e2))
+             (e4 (if (null e3) (check-error-oracle "err-parity O2-GC64K" (run-to (list bin-o2 "--gc-size" "65536" "--call" "main"))) e3)))
+        (if (null e4)
+          (check-error-oracle "err-parity eval" (run-to (list "build/alien-eval" "--eval-file" src-path "--call" "main")))
+          e4)))))
+
+;; Execute all positive parity oracles on one generated batch file, requiring rc=0 across every oracle and exact stdout agreement.
 (def- verify-batch ((src-path str) (tmp-dir str) (qemu (? str)) (do-irv bool) (do-aireval bool) (area i64)) -> (? str) (!io !fs !exec)
   (let* ((bin-o1 (cat tmp-dir "/b_o1"))
          (bin-o2 (cat tmp-dir "/b_o2"))
          (bin-a64 (cat tmp-dir "/b_a64"))
          (c1 (run-to (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" src-path "--out-elf" bin-o1)))
-         (c2 (run-to (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-o2" "--aln-file-arg" src-path "--out-elf" bin-o2))))
-    (cond
-      ((not (fx= (at c1 0) 0)) (cat "O1 compile failed: " (at c1 2)))
-      ((not (fx= (at c2 0) 0)) (cat "O2 compile failed: " (at c2 2)))
-      (t
-       (let* ((r-o1 (run-to (list bin-o1 "--call" "main")))
-              (brc (at r-o1 0))
-              (bout (at r-o1 1))
-              (r-o2 (run-to (list bin-o2 "--call" "main")))
-              (r-g1 (run-to (list bin-o1 "--gc-size" "65536" "--call" "main")))
-              (r-g2 (run-to (list bin-o2 "--gc-size" "65536" "--call" "main")))
-              (r-ev (run-to (list "build/alien-eval" "--eval-file" src-path "--call" "main")))
-              (e1 (check-oracle "O2" brc bout r-o2))
-              (e2 (if (null e1) (check-oracle "O1-GC64K" brc bout r-g1) e1))
-              (e3 (if (null e2) (check-oracle "O2-GC64K" brc bout r-g2) e2))
-              (e4 (if (null e3) (check-oracle "eval" brc bout r-ev) e3)))
-         (if (not (null e4))
-           e4
-           (let ((e5 (if (null qemu)
-                       nil
-                       (let ((ca (run-to (list "build/alien-compiler" "--call" "xa-compile-air-a64-to-elf-o2" "--aln-file-arg" src-path "--out-elf" bin-a64))))
-                         (if (not (fx= (at ca 0) 0))
-                           (cat "A64 compile failed: " (at ca 2))
-                           (check-oracle "A64-O2" brc bout (run-to (list qemu bin-a64 "--call" "main"))))))))
-             (if (not (null e5))
-               e5
-               (let ((e6 (if (not do-irv)
-                           nil
-                           (let ((ir (run-to (list "build/alien-ir-verify" "--compiler" "build/alien-compiler" "--file" src-path))))
-                             (if (fx= (at ir 0) 0) nil (cat "ir-verify failed: " (at ir 2)))))))
-                 (cond
-                   ((not (null e6)) e6)
-                   ((or (not do-aireval) (fx= area 6)) nil)
-                   (t
-                    (let* ((air-p (cat tmp-dir "/b.airh"))
-                           (em (run-to (list "build/alien-compiler" "--call" "xa-emit-air-text" "--aln-file-arg" src-path "--args" "(\"all\" nil nil)" "--raw"))))
-                      (if (not (fx= (at em 0) 0))
-                        (cat "emit-air failed: " (at em 2))
-                        (progn
-                          (write-file air-p (at em 1))
-                          (check-oracle "air-eval" brc bout
-                            (run-to (list "build/alien-air-eval" "--check-facts" "--file" air-p "--call" "main")))))))))))))))))
+         (c2 (run-to (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-o2" "--aln-file-arg" src-path "--out-elf" bin-o2)))
+         (ec1 (check-rc-ok "O1 compile" c1))
+         (ec2 (if (null ec1) (check-rc-ok "O2 compile" c2) ec1)))
+    (if (not (null ec2))
+      ec2
+      (let* ((r-o1 (run-to (list bin-o1 "--call" "main")))
+             (eo1 (check-rc-ok "O1" r-o1)))
+        (if (not (null eo1))
+          eo1
+          (let* ((bout (at r-o1 1))
+                 (r-o2 (run-to (list bin-o2 "--call" "main")))
+                 (r-g1 (run-to (list bin-o1 "--gc-size" "65536" "--call" "main")))
+                 (r-g2 (run-to (list bin-o2 "--gc-size" "65536" "--call" "main")))
+                 (r-ev (run-to (list "build/alien-eval" "--eval-file" src-path "--call" "main")))
+                 (e1 (check-oracle "O2" bout r-o2))
+                 (e2 (if (null e1) (check-oracle "O1-GC64K" bout r-g1) e1))
+                 (e3 (if (null e2) (check-oracle "O2-GC64K" bout r-g2) e2))
+                 (e4 (if (null e3) (check-oracle "eval" bout r-ev) e3)))
+            (if (not (null e4))
+              e4
+              (let ((e5 (if (null qemu)
+                          nil
+                          (let* ((ca (run-to (list "build/alien-compiler" "--call" "xa-compile-air-a64-to-elf-o2" "--aln-file-arg" src-path "--out-elf" bin-a64)))
+                                 (eca (check-rc-ok "A64 compile" ca)))
+                            (if (not (null eca))
+                              eca
+                              (check-oracle "A64-O2" bout (run-to (list qemu bin-a64 "--call" "main"))))))))
+                (if (not (null e5))
+                  e5
+                  (let ((e6 (if (not do-irv)
+                              nil
+                              (check-rc-ok "ir-verify"
+                                (run-to (list "build/alien-ir-verify" "--compiler" "build/alien-compiler" "--file" src-path))))))
+                    (cond
+                      ((not (null e6)) e6)
+                      ((or (not do-aireval) (fx= area 6)) nil)
+                      (t
+                       (let* ((air-p (cat tmp-dir "/b.airh"))
+                              (em (run-to (list "build/alien-compiler" "--call" "xa-emit-air-text" "--aln-file-arg" src-path "--args" "(\"all\" nil nil)" "--raw")))
+                              (eem (check-rc-ok "emit-air" em)))
+                         (if (not (null eem))
+                           eem
+                           (progn
+                             (write-file air-p (at em 1))
+                             (check-oracle "air-eval" bout
+                               (run-to (list "build/alien-air-eval" "--check-facts" "--file" air-p "--call" "main"))))))))))))))))))
 
 ;; Run all batches for one area, returning #(ok-count fail-count irv-count aireval-count).
 (def- run-area-loop ((area i64) (seed i64) (bidx i64) (nbatches i64) (bsz i64)
@@ -307,15 +361,21 @@
           (run-area-loop area seed (fx+ bidx 1) nbatches bsz irv-every ae-every tmp-dir qemu
             ok-p (fx+ fail-p 1) irv-p ae-p))))))
 
-;; Run all 10 feature areas sequentially and print per-area and total counts; return exit code 0 or 1.
+;; Run all 10 feature areas plus the intentional error-parity check and print summary; return exit code 0 or 1.
 (def- run-all-areas ((area i64) (seed i64) (nbatches i64) (bsz i64) (irv-every i64) (ae-every i64)
                      (tmp-dir str) (qemu (? str)) (tot-ok i64) (tot-fail i64) (tot-irv i64) (tot-ae i64)) -> i64 (!io !fs !exec)
   (if (fx>= area 10)
-    (progn
-      (print (cat "OPT-PARITY FUZZ SUMMARY: programs=" (str tot-ok) " mismatches=" (str tot-fail)
-                  " ir-verify=" (str tot-irv) " air-eval=" (str tot-ae)
-                  " aarch64=" (if (null qemu) "SKIP" (str tot-ok))))
-      (if (fx= tot-fail 0) 0 1))
+    (let* ((ep-err (verify-error-parity tmp-dir))
+           (all-fail (if (null ep-err) tot-fail (fx+ tot-fail 1))))
+      (progn
+        (if (null ep-err)
+          (print "  error-parity: ok=1 fail=0")
+          (print-err (cat "DIVERGENCE in error-parity: " ep-err)))
+        (print (cat "OPT-PARITY FUZZ SUMMARY: programs=" (str tot-ok) " error_parity=" (if (null ep-err) "1" "0")
+                    " mismatches=" (str all-fail)
+                    " ir-verify=" (str tot-irv) " air-eval=" (str tot-ae)
+                    " aarch64=" (if (null qemu) "SKIP" (str tot-ok))))
+        (if (fx= all-fail 0) 0 1)))
     (let ((r (run-area-loop area seed 0 nbatches bsz irv-every ae-every tmp-dir qemu 0 0 0 0)))
       (progn
         (print (cat "  area " (area-name area) ": ok=" (str (at r 0)) " fail=" (str (at r 1))
@@ -332,7 +392,7 @@
         (if (and (fixnump n) (fx>= n 0)) n defval)))))
 
 ;; CLI entrypoint for tests/fuzz_opt_parity.aln.
-(def xa-cli-main () -> i64 (!io !fs !exec)
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((specs (list
                   (list "seed" 'str nil nil "PRNG seed (default 20261205)")
                   (list "per-area" 'str nil nil "Programs per area across 10 areas (default 200)")
@@ -354,11 +414,11 @@
                  (irv-ev (opt-i64 opts "irv-every" 2))
                  (ae-ev (opt-i64 opts "air-eval-every" 4))
                  (qemu (sh/find-qemu-aarch64))
-                 (user-tmp (get opts "tmp-dir"))
-                 (tmp (if (null user-tmp) (sh/mktemp-dir "xa_optfuzz") (str user-tmp))))
+                 (user-tmp (get opts "tmp-dir")))
             (progn
               (if (null qemu) (print "[SKIP] aarch64: qemu-aarch64 not found") nil)
-              (let ((rc (run-all-areas 0 seed nbatches bsz irv-ev ae-ev tmp qemu 0 0 0 0)))
-                (progn
-                  (if (and (null user-tmp) (fx= rc 0)) (sh/rm-rf tmp) nil)
-                  rc)))))))))
+              (if (null user-tmp)
+                (sh/with-temp-dir "xa_optfuzz"
+                  (lambda ((tmp str)) -> i64
+                    (run-all-areas 0 seed nbatches bsz irv-ev ae-ev tmp qemu 0 0 0 0)))
+                (run-all-areas 0 seed nbatches bsz irv-ev ae-ev (str user-tmp) qemu 0 0 0 0)))))))))

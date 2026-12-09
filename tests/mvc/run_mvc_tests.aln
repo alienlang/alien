@@ -19,7 +19,9 @@
                "(def deny ((ctx m/MvcCtx)) -> m/MvcBeforeOutcome (m/mvc-halt (c/render-status 403 \"Denied\")))\n"))
         (action "(:action destroy ((ctx m/MvcCtx)) -> m/MvcResp (c/render-status 200 \"OK\"))")
         (app "(import mvc.app :as app)\n(app/defapp Boot (:routes routes dispatch) ")
-        (schema "(import mvc.schema :as s)\n(s/defschema Entry (:table-id 10) (:pk id i64) (:col title str :permit (create) "))
+        (schema "(import mvc.schema :as s)\n(s/defschema Entry (:table-id 10) (:pk id i64) (:col title str :permit (create) ")
+        (admin (cat "(import mvc.admin :as a)\n(import mvc.schema :as s)\n(s/defschema Entry (:table-id 10) (:pk id i64 :auto t :expose t)"
+                    " (:col title str :permit (create update) :expose t))\n(a/defadmin Probe (:audit-table-id 90) ")))
     (list
       (vec "defview disallowed tag" "(import mvc.view :as v)\n(v/defview probe () (:script \"text\"))"
            "mvc-html: disallowed tag")
@@ -42,11 +44,56 @@
       (vec "defschema rejects exposed secret" (cat schema ":expose t :secret t))") "defschema: :secret t conflicts with :expose t")
       (vec "defschema rejects :secret on primary key"
         "(import mvc.schema :as s) (s/defschema Entry (:table-id 10) (:pk id i64 :secret t))" "defschema: unknown option :secret")
+      (vec "defroutes duplicate :live mount id"
+           (cat "(import mvc.router :as r)\n(import mvc.types :as m)\n(import mvc.controller :as c)\n"
+                "(r/defroutes probe ((deps i64)) (:live \"/a\" Todo) (:scope \"/x\" (:live \"/b\" Todo :as other)))")
+           "duplicate :live mount id todo")
+      (vec "defroutes :live outside a 'session scope"
+           (cat "(import mvc.router :as r)\n(import mvc.types :as m)\n(import mvc.controller :as c)\n"
+                "(r/defroutes probe ((deps i64)) (:scope \"/api\" :auth :bearer (:live \"/b\" Todo)))")
+           ":live needs a 'session scope")
+      (vec "deflive unknown clause"
+           "(import mvc.live :as live)\n(live/deflive Probe (:registry x) (:state S) (:events (a ())) (:bogus 1))"
+           "deflive: unknown or duplicate clause :bogus")
+      (vec "deflive duplicate clause"
+           "(import mvc.live :as live)\n(live/deflive Probe (:registry x) (:state S) (:events (a ())) (:handle h) (:handle h))"
+           "deflive: unknown or duplicate clause :handle")
+      (vec "deflive empty events"
+           "(import mvc.live :as live)\n(live/deflive Probe (:registry x) (:state S) (:events) (:init i) (:handle h) (:render r))"
+           "deflive: (:events ...) needs 1..32 actions")
+      (vec "deflive malformed deps"
+           "(import mvc.live :as live)\n(live/deflive Probe (:deps bad) (:registry x) (:state S) (:events (a ())) (:init i) (:handle h) (:render r))"
+           "deflive: malformed :deps clause")
+      (vec "deflive camel-case ctor collision"
+           "(import mvc.live :as live)\n(live/deflive Probe (:registry x) (:state S) (:events (a_1 ()) (a1 ())) (:init i) (:handle h) (:render r))"
+           "deflive: invalid or duplicate action a1")
+      (vec "deflive case-folded ctor collision"
+           "(import mvc.live :as live)\n(live/deflive Probe (:registry x) (:state S) (:events (ab ()) (a_b ())) (:init i) (:handle h) (:render r))"
+           "deflive: invalid or duplicate action a_b")
+      (vec "deflive field type extra arg"
+           "(import mvc.live :as live)\n(live/deflive Probe (:registry x) (:state S) (:events (a ((x (str 10 20))))) (:init i) (:handle h) (:render r))"
+           "deflive: invalid field type")
+      (vec "defroutes :live nil view name"
+           (cat "(import mvc.router :as r)\n(import mvc.types :as m)\n(import mvc.controller :as c)\n"
+                "(r/defroutes probe ((deps i64)) (:live \"/a\" nil))")
+           "invalid :live declaration")
       (vec "defapp unknown key" (cat app "(:bogus 1))") "defapp: unknown clause :bogus")
       (vec "defapp duplicate key" (cat app "(:routes routes dispatch))") "defapp: duplicate clause :routes")
       (vec "defapp :secret with :secret-env"
            (cat app "(:secret \"0123456789abcdef0123456789abcdef\") (:secret-env \"ALIEN_MVC_SECRET\"))")
-           "defapp: :secret and :secret-env are mutually exclusive"))))
+           "defapp: :secret and :secret-env are mutually exclusive")
+      (vec "defadmin mutable console without :step-up" (cat admin "(:table Entry (:list title) (:edit title) (:global)))")
+           "defadmin: a console with :edit columns needs (:step-up fn accessor ...) or the explicit (:step-up :none)")
+      (vec "defadmin :step-up :none with arguments" (cat admin "(:step-up :none x) (:table Entry (:edit title) (:global)))")
+           "defadmin: :step-up takes a function and static accessors")
+      (vec "defadmin empty :scope (never a TenantGlobal fallback)" (cat admin "(:scope) (:table Entry (:list title) (:global)))")
+           "defadmin: (:scope fn) and (:tenant fn) take one function")
+      (vec "defadmin empty :base (never a /admin fallback)" (cat admin "(:base) (:table Entry (:list title) (:global)))")
+           "defadmin: (:base p) takes one absolute path without a trailing slash")
+      (vec "defadmin :role with two roles" (cat admin "(:role a b) (:table Entry (:list title) (:global)))")
+           "defadmin: (:role r) takes one role symbol")
+      (vec "defadmin repeated :table" (cat admin "(:table Entry (:list title) (:global)) (:table Entry (:global)))")
+           "defadmin: duplicate (:table entry)"))))
 
 ;; Exercise aliased imports, all four public macro families, and local names that could capture expansions.
 (def- smoke-source () -> str
@@ -291,6 +338,11 @@
   (mk-alien-job env (cat name " " opt) 'ret42 "42" nil
     (list "--caps" "none" "--strict-types" opt "--file" (cat "tests/mvc/" name) "--run" "main")))
 
+;; Build a parallel job for a pure strict-typed native MVC suite at -O2 under a 64 KiB GC nursery.
+(def- mk-gc-job ((env runner) (name str)) -> mvc-job
+  (mk-alien-job env (cat name " -O2 GC64K") 'ret42 "42" nil
+    (list "--caps" "none" "--strict-types" "-O2" "--gc-size" "65536" "--file" (cat "tests/mvc/" name) "--run" "main")))
+
 ;; Build a parallel job for an ACR MVC suite with its own isolated ALIEN_MVC_TEST_DIR.
 (def- mk-acr-job ((env runner) (dir str) (name str) (opt str) (extra-env (list (pair str str)))) -> mvc-job !fs
   (let* ((root (sh/path-join dir (cat "acr-" opt "-" name)))
@@ -343,7 +395,6 @@
                  (t nil))))
       (report-par-mvc (cdr results) (report label ok (vec rc out err) failed)))))
 
-
 ;; Build an AlienPic MVC platform job with its own isolated ALIEN_MVC_TEST_DIR subdirectory.
 (def- mk-ap-job ((env runner) (dir str) (sub str) (label str) (kind sym) (expect str) (flags (list str))) -> mvc-job !fs
   (let* ((root (sh/path-join dir sub))
@@ -370,6 +421,12 @@
                     (mk-alien-job env "mvc_warehouse_os_test.aln -O2" 'ret42 "42" nil
                       (list "-O2" "--file" "tests/mvc/mvc_warehouse_os_test.aln" "--run" "main"))
                     (mk-suite-job env "mvc_w6_mail_pure_test.aln" "-O2")
+                    (mk-suite-job env "mvc_w8_admin_pure_test.aln" "-O2")
+                    (mk-gc-job env "mvc_w8_admin_pure_test.aln")
+                    (mk-suite-job env "mvc_w8_live_pure_test.aln" "-O2")
+                    (mk-gc-job env "mvc_w8_live_pure_test.aln")
+                    (mk-suite-job env "mvc_w8_cbor_pure_test.aln" "-O2") (mk-suite-job env "mvc_w8_auth_pure_test.aln" "-O2")
+                    (mk-gc-job env "mvc_w8_cbor_pure_test.aln") (mk-gc-job env "mvc_w8_auth_pure_test.aln")
                     (mk-alien-job env "privacy_r63_regress_test.aln -O2" 'ret42 "42" nil
                       (list "-O2" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main"))
                     (mk-alien-job env "privacy_r63_regress_test.aln -O2 GC64K" 'ret42 "42" nil
@@ -383,18 +440,25 @@
                       (mk-suite-job env "mvc_w7_openapi_pure_test.aln" "-O1")
                       (mk-suite-job env "mvc_w6_storage_pure_test.aln" "-O1")
                       (mk-suite-job env "mvc_w6_mail_pure_test.aln" "-O1")
+                      (mk-suite-job env "mvc_w8_admin_pure_test.aln" "-O1")
+                      (mk-suite-job env "mvc_w8_live_pure_test.aln" "-O1")
+                      (mk-suite-job env "mvc_w8_cbor_pure_test.aln" "-O1") (mk-suite-job env "mvc_w8_auth_pure_test.aln" "-O1")
                       (mk-alien-job env "privacy_r63_regress_test.aln -O1" 'ret42 "42" nil
                         (list "-O1" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main"))
                       (mk-alien-job env "privacy_r63_regress_test.aln -O1 GC64K" 'ret42 "42" nil
                         (list "-O1" "--gc-size" "65536" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main")))))
          (negs (mk-neg-jobs env dir (negative-cases) 0 nil))
-         (wasms (append (mk-wasm-jobs env dir (list "core" "changeset" "schema" "router" "universal" "sync" "privacy" "openapi" "ext_core") nil)
+         (wasms (append (mk-wasm-jobs env dir (list "core" "changeset" "schema" "router" "universal" "sync" "privacy" "openapi" "ext_core" "admin_core"
+                                                    "live_core" "live_diff" "auth_cbor" "auth_core" "auth_mfa_core" "auth_oidc") nil)
                         (list (mk-alien-job env "wasm32-web privacy/policy.aln" 'wasm (sh/path-join dir "privacy_policy.wasm") nil
                                 (list "--target" "wasm32-web" "--caps" "none" "--strict-types"
                                       "--file" "lib/privacy/policy.aln" "--out-obj" (sh/path-join dir "privacy_policy.wasm"))))))
          (acr-o2 (list
                    (mk-acr-job env dir "mvc_p2a_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_stream_test" "-O2" nil)
+                   (mk-alien-job env "mvc_stream_test main-mbox --acr -O2 (ALIEN_ACR_MAX_MBOX=256)" 'ret42 "42"
+                     (list (cons "ALIEN_ACR_MAX_MBOX" "256"))
+                     (list "--acr" "--strict-types" "-O2" "--file" "tests/mvc/mvc_stream_test.aln" "--run" "main-mbox"))
                    (mk-acr-job env dir "mvc_w6_telemetry_acr_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_fullstack_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_universal_test" "-O2" nil)
@@ -408,7 +472,18 @@
                    (mk-acr-job env dir "mvc_w7_ext_acr_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_cache_repo_acr_test" "-O2" nil)
                    (mk-acr-job env dir "fuzz_w7_mvc_adversarial_test" "-O2" nil)
-                   (mk-acr-job env dir "mvc_w75_range_head_test" "-O2" nil)))
+                   (mk-acr-job env dir "mvc_w75_range_head_test" "-O2" nil)
+                   (mk-acr-job env dir "mvc_w8_foundations_test" "-O2" nil)
+                   (mk-alien-job env "mvc_w8_foundations_test main-mbox --acr -O2 (ALIEN_ACR_MAX_MBOX=64)" 'ret42 "42"
+                     (list (cons "ALIEN_ACR_MAX_MBOX" "64"))
+                     (list "--acr" "--strict-types" "-O2" "--file" "tests/mvc/mvc_w8_foundations_test.aln" "--run" "main-mbox"))
+                   (mk-acr-job env dir "mvc_w8_admin_acr_test" "-O2" nil)
+                   (mk-acr-job env dir "mvc_w8_live_acr_test" "-O2" nil)
+                   (mk-alien-job env "examples/mvc/alienmvc_live.aln -O2" 'ret42 "42" nil
+                     (list "--acr" "--strict-types" "-O2" "--file" "examples/mvc/alienmvc_live.aln" "--run" "main"))
+                   (mk-acr-job env dir "mvc_w8_auth_acr_test" "-O2" nil)
+                   (mk-acr-job env dir "mvc_w8_oidc_acr_test" "-O2" (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")))
+                   (mk-acr-job env dir "mvc_w8_integrated_test" "-O2" nil)))
          (acr-o1 (if fast nil
                    (list
                      (mk-acr-job env dir "mvc_fullstack_test" "-O1" nil)
@@ -417,7 +492,13 @@
                      (mk-acr-job env dir "mvc_w7_ext_acr_test" "-O1" nil)
                      (mk-acr-job env dir "mvc_cache_repo_acr_test" "-O1" nil)
                      (mk-acr-job env dir "fuzz_w7_mvc_adversarial_test" "-O1" nil)
-                     (mk-acr-job env dir "mvc_w75_range_head_test" "-O1" nil))))
+                     (mk-acr-job env dir "mvc_w75_range_head_test" "-O1" nil)
+                     (mk-acr-job env dir "mvc_w8_foundations_test" "-O1" nil)
+                     (mk-acr-job env dir "mvc_w8_admin_acr_test" "-O1" nil)
+                     (mk-acr-job env dir "mvc_w8_live_acr_test" "-O1" nil)
+                     (mk-acr-job env dir "mvc_w8_auth_acr_test" "-O1" nil)
+                     (mk-acr-job env dir "mvc_w8_oidc_acr_test" "-O1" (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")))
+                     (mk-acr-job env dir "mvc_w8_integrated_test" "-O1" nil))))
          (ap-jobs (list
                     (mk-ap-job env dir "ap-web" "alienpic/mvc/web_app" 'marker "[PASS] alienpic/mvc/web_app"
                       (list "--acr" "--strict-types" "-O2" "--file" "examples/alienpic/mvc/web_app.aln" "--run" "main"))

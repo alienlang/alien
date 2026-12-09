@@ -262,6 +262,7 @@ func xaO2NoallocBuiltin2P(hn any, args any, hasraw any) any {
 					"byte",
 					"bytes-skip-ws",
 					"bytes-scan-atom",
+					"bytes-find-html-special",
 					"i32-vec-ref",
 					"u8-vec-ref",
 				)

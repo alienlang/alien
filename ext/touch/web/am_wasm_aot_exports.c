@@ -25,6 +25,13 @@ _Static_assert(offsetof(AmExecCtx, nspaces) == 40U, "AmExecCtx.nspaces offset ch
 _Static_assert(offsetof(AmExecCtx, depth) == 44U, "AmExecCtx.depth offset changed (sync aot_wasm32.aln)");
 _Static_assert(offsetof(AmExecCtx, fuel) == 48U, "AmExecCtx.fuel offset changed (sync aot_wasm32.aln)");
 _Static_assert(offsetof(AmExecCtx, work) == 56U, "AmExecCtx.work offset changed (sync aot_wasm32.aln)");
+_Static_assert(offsetof(AmExecCtx, cap_mask) == 64U, "AmExecCtx.cap_mask offset changed (sync aot_wasm32_stubs.aln)");
+_Static_assert(AM_CAP_TIMER == (1U << (AM_EFF_TIMER - 1U)) &&
+               AM_CAP_LOG == (1U << (AM_EFF_LOG - 1U)) &&
+               AM_CAP_HAPTIC == (1U << (AM_EFF_HAPTIC - 1U)) &&
+               AM_CAP_NET == (1U << (AM_EFF_HTTP - 1U)) &&
+               AM_CAP_STORAGE == (1U << (AM_EFF_STORAGE - 1U)),
+               "AM_CAP_* bit positions must equal 1u << (AM_EFF_* - 1) (sync aot_wasm32_stubs.aln)");
 _Static_assert(offsetof(AmExecCtx, trap) == 68U, "AmExecCtx.trap offset changed (sync aot_wasm32.aln)");
 _Static_assert(offsetof(AmArena, base) == 0U, "AmArena.base offset changed (sync aot_wasm32.aln)");
 _Static_assert(offsetof(AmArena, cap) == 4U, "AmArena.cap offset changed (sync aot_wasm32.aln)");
@@ -85,7 +92,13 @@ static const AmSlabConfig *tier_config(uint32_t tier) {
 }
 
 static size_t tier_pages(uint32_t tier) {
-    static const uint8_t pages[] = {24, 59, 112};
+    /* AOT-only slab plan drops vm_regs (128 KiB), verify_scratch, both VM bc/
+     * consts buffers, slot 1's strs/str_arena and fwd_code[1], shrinking each
+     * tier's AmApp footprint by ~272 KiB (WIDGET 908 KB -> 629 KB, COMPACT
+     * 3,086 KB -> 2,086 KB, FEED 6,441 KB -> 5,130 KB). Each tier reserves
+     * enough extra 64 KiB pages for __heap_base + AMEV/AMMR buffers above the
+     * slab. Pre-AOT-diet baseline was {24, 59, 112} (1.5 / 3.7 / 7.0 MiB). */
+    static const uint8_t pages[] = {22, 46, 94};
     return pages[tier];
 }
 
@@ -369,13 +382,9 @@ AM_WASM_EXPORT(am_rt_struct_get)
 AmVal w_struct_get(AmExecCtx *c, AmVal s, uint32_t i, int *e) { return am_rt_struct_get(c, s, i, e); }
 AM_WASM_EXPORT(am_rt_struct_tag_of)
 uint32_t w_struct_tag_of(AmExecCtx *c, AmVal s, int *e) { return am_rt_struct_tag_of(c, s, e); }
-AM_WASM_EXPORT(am_rt_struct_pred)
-AmVal w_struct_pred(AmExecCtx *c, AmVal s, uint32_t t, int *e) { return am_rt_struct_pred(c, s, t, e); }
 AM_WASM_EXPORT(am_rt_mk_vnode)
 AmVal w_mk_vnode(AmExecCtx *c, const AmVal *a, uint32_t n, int *e) { return am_rt_mk_vnode(c, a, n, e); }
 AM_WASM_EXPORT(am_rt_mk_effect)
 AmVal w_mk_effect(AmExecCtx *c, uint32_t k, AmVal p, int *e) { return am_rt_mk_effect(c, k, p, e); }
 AM_WASM_EXPORT(am_rt_freeze)
 AmVal w_freeze(AmExecCtx *c, AmVal v, int *e) { return am_rt_freeze(c, v, e); }
-AM_WASM_EXPORT(am_rt_i59_op)
-AmVal w_i59_op(AmExecCtx *c, uint32_t op, AmVal a, AmVal b, int *e) { return am_rt_i59_op(c, op, a, b, e); }

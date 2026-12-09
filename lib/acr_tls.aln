@@ -34,8 +34,9 @@
     acr-tls-self-signed-cert acr-tls-cert-pubkey
     acr-tls-connect acr-tls-connect-pinned acr-tls-connect-ca acr-tls-connect-opts acr-tls-connect-insecure
     acr-tls-handoff acr-tls-handoff-duplex acr-tls-read-duplex acr-tls-read-ahead acr-tls-record-limit
-    acr-tls-accept acr-tls-accept-opts acr-tls-accept-fd acr-tls-read acr-tls-write acr-tls-close acr-tls-close-notify
-    acr-tls-scrub acr-tls-close-scrub acr-tls-session-secrets
+    acr-tls-accept acr-tls-accept-opts acr-tls-accept-fd acr-tls-read acr-tls-write acr-tls-write-deadline
+    acr-tls-close acr-tls-close-notify
+    acr-tls-scrub acr-tls-close-scrub acr-tls-session-secrets acr-tls-dir-slots
     TLSServerCfg acr-tls-server-cfg-opts acr-tls-accept-fd-opts
     acr-tls-key-update acr-tls-update-owed acr-tls-cipher acr-tls-alpn acr-tls-peer-cert
     acr-tls-resumed acr-tls-take-ticket
@@ -439,7 +440,8 @@
   (struct TLSConnMeta
     (update-owed bool) (cipher i64) (alpn str) (peer-cert str) (rbuf str) (roff i64)
     (epoch i64) (lane i64)
-    (resumed bool) (res-secret str) (ticket str) (ticket-scope str) (ticket-epoch i64) (ticket-base-ns i64))
+    (resumed bool) (res-secret str) (ticket str) (ticket-scope str) (ticket-epoch i64) (ticket-base-ns i64)
+    (c-key-slot i64) (s-key-slot i64) (c-sec-slot i64) (s-sec-slot i64))
 
   ;; Single-owner application traffic state: acquiring the socket epoch spends the previous state. It keeps
   ;; both traffic secrets for KeyUpdate and per-connection metadata. The field count is a stable
@@ -461,6 +463,20 @@
     (cert-msg str) (key str) (key-kind sym) (alpn (list str)) (client-roots (list X509Certificate))
     (require-client bool) (cipher-pref i64) (groups (list i64)) (ticket-key str) (ticket-lifetime i64)
     (cert-request-msg str) (ee-cache (list (pair str str))))
+
+  ;; Seal one bounded TLSInnerPlaintext using a non-moving SecretSlot (zero GC-heap key copy).
+  (def- tls-seal-slot ((cipher i64) (slot i64) (iv str) (seq Word64) (ct i64) (body str)) -> (? str)
+    (if (or (not (tls-seq-ok seq)) (fx> (len body) 16384)) nil
+      (let* ((inner (cat body (bytes-byte ct)))
+             (aad (tls-header 23 (fx+ (len inner) 16))))
+        (cat aad (tls-slot-seal cipher slot (tls-nonce iv seq) aad inner)))))
+
+  ;; Authenticate and decode one encrypted record using a non-moving SecretSlot (zero GC-heap key copy).
+  (def- tls-decrypt-record-slot ((rec TLSRecord) (cipher i64) (slot i64) (iv str) (seq Word64)) -> (? (pair i64 str))
+    (if (or (not (fx= (at rec 0) 23)) (not (tls-seq-ok seq))) nil
+      (let ((inner (tls-slot-open cipher slot (tls-nonce iv seq) (at rec 1) (at rec 2))))
+        (if (or (null inner) (fx> (len inner) 16624)) nil
+          (tls-strip-inner inner (fx- (len inner) 1))))))
 
   ;; Seal one bounded TLSInnerPlaintext under (key, iv XOR seq), authenticating the exact outer header; nil once seq
   ;; is exhausted or body exceeds 16 KiB. Sealing is pure: the owner of seq writes the record at most once.
@@ -984,11 +1000,17 @@
     (tls-client-flight fd hk tr cfg deadline 8 (tls-seq-zero) "" (make-x509publickey 'none "" 0)
       cipher ticket-alpn "" peer resumed))
 
-  ;; Install application traffic keys and secrets only after the expected Finished is verified.
+  ;; Install application traffic keys and secrets in non-moving SecretSlots only after expected Finished is verified.
+  ;; Live traffic keys (c-key, s-key) are cleared to "" on TLSConnection so zero GC copies of active AEAD keys persist.
   (def- tls-app-connection ((fd i64) (ak (map sym str)) (client bool) (cipher i64) (alpn str) (peer str)
                             (resumed bool) (res-secret str)) -> TLSConnection
-    (make-tlsconnection fd client (get ak 'c-key) (get ak 'c-iv) (get ak 's-key) (get ak 's-iv) (tls-seq-zero) (tls-seq-zero)
-      (get ak 'c-ap) (get ak 's-ap) (make-tlsconnmeta nil cipher alpn peer "" 0 0 0 resumed res-secret "" "" 0 0)))
+    (let ((cks (tls-slot-from-key (get ak 'c-key)))
+          (sks (tls-slot-from-key (get ak 's-key)))
+          (css (secret-slot-from-bytes (get ak 'c-ap)))
+          (sss (secret-slot-from-bytes (get ak 's-ap))))
+      (make-tlsconnection fd client "" (get ak 'c-iv) "" (get ak 's-iv) (tls-seq-zero) (tls-seq-zero)
+        (get ak 'c-ap) (get ak 's-ap)
+        (make-tlsconnmeta nil cipher alpn peer "" 0 0 0 resumed res-secret "" "" 0 0 cks sks css sss))))
 
   ;; Send the client's second flight, then install application keys derived from the transcript through
   ;; server Finished (tr) and resumption_master_secret through client Finished.
@@ -1065,10 +1087,10 @@
               (and tk-on (or (fx<= tlife 0) (fx> tlife 604800))))
         nil
         (let* ((tkey (cond
-                      ((not tk-on) "")
+                      ((or (not tk-on) (not (null roots))) "")
                       ((not (equal tk-raw ""))
                        (hmac-sha256 (tls-psk-ticket-key-32 tk-raw)
-                         (cat "alien-tls13-server-scope-v1" (bytes-u32-be tlife) cert-der)))
+                         (cat "alien-tls13-server-scope-v2" (bytes-u32-be tlife) cert-der)))
                       (t (sys-random-bytes 32))))
                (alpn-list (tls-alpn-csv alpn-s 0 nil)))
           (make-tlsservercfg (tls-build-cert (list cert-der))
@@ -1259,10 +1281,10 @@
                (stkt (make-tlsserverticket cipher (x509-now-seconds) life age-add psk alpn peer))
                (blob (tls-psk-seal-server-ticket tkey nonce12 stkt))
                (nst (tls-psk-build-nst life age-add tnonce blob))
-               (seq (tls-write-hs (tlsconnection-fd conn) (tlsconnection-s-key conn)
-                      (tlsconnection-s-iv conn) (tlsconnection-s-seq conn) nst 0)))
-          (if (null seq) (tls-abort (tlsconnection-fd conn))
-            (tls-update-seq conn nil seq))))))
+               (rec (tls-seal-tx conn 22 nst))
+               (ok (if (null rec) nil (acr-tcp-write (tlsconnection-fd conn) rec 10000))))
+          (if (null ok) (tls-abort-conn! conn)
+            (tls-update-seq conn nil (tls-seq-next (tlsconnection-s-seq conn))))))))
 
   ;; Verify the reassembled client Finished over ftr (the transcript through the client's last message),
   ;; then derive application keys from tr (through server Finished) and emit NewSessionTicket if configured.
@@ -1304,10 +1326,27 @@
 
   ;; RFC 8446 7.2: replace one direction's traffic secret with its "traffic upd" successor under the suite hash,
   ;; restart its sequence at zero, and record whether this side now owes the peer a KeyUpdate.
+  ;; When live SecretSlots are installed, derives next secret/key/IV SecretSlot -> SecretSlot and wipes old slots.
   (def- tls-rotate ((c TLSConnection) (client-dir bool) (owed bool)) -> TLSConnection
-    (let ((nx (tls-next-traffic (if client-dir (tlsconnection-c-secret c) (tlsconnection-s-secret c))
-                (if client-dir (tlsconnection-c-key c) (tlsconnection-s-key c)))))
-      (tls-set-dir c client-dir (at nx 0) (at nx 1) (at nx 2) (tls-seq-zero) owed)))
+    (let* ((m (tlsconnection-meta c))
+           (ks (if client-dir (tlsconnmeta-c-key-slot m) (tlsconnmeta-s-key-slot m)))
+           (ss (if client-dir (tlsconnmeta-c-sec-slot m) (tlsconnmeta-s-sec-slot m))))
+      (if (fx> ss 0)
+        (let* ((nx (tls-slot-next-traffic (tlsconnmeta-cipher m) ss ks))
+               (m1 (tlsconnmeta-with-update-owed m owed))
+               (m2 (if client-dir
+                     (tlsconnmeta-with-c-sec-slot (tlsconnmeta-with-c-key-slot m1 (at nx 1)) (at nx 0))
+                     (tlsconnmeta-with-s-sec-slot (tlsconnmeta-with-s-key-slot m1 (at nx 1)) (at nx 0)))))
+          (make-tlsconnection (tlsconnection-fd c) (tlsconnection-client c)
+            (if client-dir "" (tlsconnection-c-key c)) (if client-dir (at nx 2) (tlsconnection-c-iv c))
+            (if client-dir (tlsconnection-s-key c) "") (if client-dir (tlsconnection-s-iv c) (at nx 2))
+            (if client-dir (tls-seq-zero) (tlsconnection-c-seq c))
+            (if client-dir (tlsconnection-s-seq c) (tls-seq-zero))
+            (if client-dir "" (tlsconnection-c-secret c))
+            (if client-dir (tlsconnection-s-secret c) "") m2))
+        (let ((nx (tls-next-traffic (if client-dir (tlsconnection-c-secret c) (tlsconnection-s-secret c))
+                    (if client-dir (tlsconnection-c-key c) (tlsconnection-s-key c)))))
+          (tls-set-dir c client-dir (at nx 0) (at nx 1) (at nx 2) (tls-seq-zero) owed)))))
 
   ;; This endpoint's write sequence (the client direction for a client).
   (def- tls-write-seq ((c TLSConnection)) -> Word64
@@ -1324,20 +1363,31 @@
       (cond
         ((or (and (not (fx= lane 0)) (not (fx= lane dir)))
              (not (acr-tcp-owner-cas (tlsconnection-fd c) lane e next))) nil)
-        ((and (not retire) (fx= next -1)) (tls-abort (tlsconnection-fd c)))
+        ((and (not retire) (fx= next -1)) (tls-abort-conn! c))
         (t (tlsconnection-with-meta c (tlsconnmeta-with-epoch m next))))))
+
+  ;; Effective key-length tag for record budget checks (16 AES-128, 33 AES-256, 32 ChaCha20).
+  (def- tls-dir-klen ((c TLSConnection) (client-dir bool)) -> i64
+    (let* ((m (tlsconnection-meta c))
+           (sl (if client-dir (tlsconnmeta-c-key-slot m) (tlsconnmeta-s-key-slot m))))
+      (if (fx> sl 0) (tls-slot-klen-tag (tlsconnmeta-cipher m))
+        (len (if client-dir (tlsconnection-c-key c) (tlsconnection-s-key c))))))
 
   ;; Seal one record of content type ct under this endpoint's current transmit key and sequence (nil when exhausted).
   (def- tls-seal-tx ((c TLSConnection) (ct i64) (body str)) -> (? str)
-    (let ((client (tlsconnection-client c)))
-      (let ((key (if client (tlsconnection-c-key c) (tlsconnection-s-key c))) (seq (tls-write-seq c)))
-        (if (fx>= (tls-seq-count seq) (tls-record-limit (len key) nil)) nil
-          (tls-seal key (if client (tlsconnection-c-iv c) (tlsconnection-s-iv c)) seq ct body)))))
+    (let* ((client (tlsconnection-client c))
+           (m (tlsconnection-meta c))
+           (sl (if client (tlsconnmeta-c-key-slot m) (tlsconnmeta-s-key-slot m)))
+           (seq (tls-write-seq c))
+           (iv (if client (tlsconnection-c-iv c) (tlsconnection-s-iv c))))
+      (if (fx>= (tls-seq-count seq) (tls-record-limit (tls-dir-klen c client) nil)) nil
+        (if (fx> sl 0)
+          (tls-seal-slot (tlsconnmeta-cipher m) sl iv seq ct body)
+          (tls-seal (if client (tlsconnection-c-key c) (tlsconnection-s-key c)) iv seq ct body)))))
 
   ;; True once the next transmit record must be a KeyUpdate to keep the key within its RFC 8446 5.5 record budget.
   (def- tls-tx-at-limit ((c TLSConnection)) -> bool
-    (let ((key (if (tlsconnection-client c) (tlsconnection-c-key c) (tlsconnection-s-key c))))
-      (fx>= (tls-seq-count (tls-write-seq c)) (fx- (tls-record-limit (len key) nil) 1))))
+    (fx>= (tls-seq-count (tls-write-seq c)) (fx- (tls-record-limit (tls-dir-klen c (tlsconnection-client c)) nil) 1)))
 
   ;; Seal a KeyUpdate under the current transmit key, then switch this side's sending keys (RFC 8446 4.6.3),
   ;; returning (next state . sealed record); sending it settles any owed update.
@@ -1345,12 +1395,15 @@
     (let ((rec (tls-seal-tx c 22 (cat (bytes-byte 24) (bytes-u24-be 1) (bytes-byte (if request 1 0))))))
       (if (null rec) nil (cons (tls-rotate c (tlsconnection-client c) nil) rec))))
 
-  ;; Flush the already sealed pending batch. ACR resumes short sends from the exact offset in this string;
-  ;; nil means the offset is no longer available to TLS and this batch must never be retried.
-  (def- tls-flush ((c TLSConnection) (acc (list str))) -> bool !io
+  ;; Flush the already sealed pending batch before deadline (absolute monotonic ns, or < 0 for the default
+  ;; 10 s per-batch budget). ACR resumes short sends from the exact offset in this string; nil means the
+  ;; offset is no longer available to TLS and this batch must never be retried.
+  (def- tls-flush ((c TLSConnection) (acc (list str)) (deadline i64)) -> bool !io
     (or (null acc)
-        (let ((pending (bytes-concat (reverse acc))))
-          (equal (acr-tcp-write-opt (tlsconnection-fd c) pending 10000) (len pending)))))
+        (let ((left (tls-ms-left deadline)))
+          (and (not (fx= left 0))
+               (let ((pending (bytes-concat (reverse acc))))
+                 (equal (acr-tcp-write-opt (tlsconnection-fd c) pending (if (fx< left 0) 10000 left)) (len pending)))))))
 
   ;; Pure sealing step of acr-tls-write: seal any owed or budget KeyUpdate and then data from off in records of at
   ;; most 16 KiB, at most 4 records per batch, as (state off sealed-records-newest-first); nil once a sequence is
@@ -1370,20 +1423,31 @@
       (t (vec c off acc))))
 
   ;; Seal and write batches until data is sent. The transmit lane is already claimed, so only this call can seal
-  ;; these sequence numbers; a failed write is terminal (the socket closes), so a sealed sequence is never resealed.
-  (def- tls-write-loop ((c TLSConnection) (data str) (off i64)) -> (? TLSConnection) !io
+  ;; these sequence numbers; a failed write is terminal (wiping all slots on c and any rotated successor before closing).
+  (def- tls-write-loop ((c TLSConnection) (data str) (off i64) (deadline i64)) -> (? TLSConnection) !io
     (let ((b (tls-seal-batch c data off nil 0)))
       (cond
-        ((or (null b) (not (tls-flush c (at b 2)))) (tls-abort (tlsconnection-fd c)))
+        ((null b) (tls-abort-conn! c))
+        ((not (tls-flush c (at b 2) deadline)) (progn (tls-wipe-conn-slots! (at b 0)) (tls-abort-conn! c)))
         ((fx>= (at b 1) (len data)) (at b 0))
-        (t (tls-write-loop (at b 0) data (at b 1))))))
+        (t (tls-write-loop (at b 0) data (at b 1) deadline)))))
 
   ;; Write application data, first sending any KeyUpdate the peer requested and rotating before a key reaches its
   ;; record limit (2^23 AES-128-GCM, 2^36 ChaCha20-Poly1305). Use only the returned state: nil for a stale or
   ;; handed-off state (the socket is left to its owner), and otherwise nil is terminal and closes the socket.
   (def acr-tls-write ((conn TLSConnection) (data str)) -> (? TLSConnection) !io
     (let ((c (tls-claim conn 1 nil)))
-      (if (null c) nil (tls-write-loop c data 0))))
+      (if (null c) nil (tls-write-loop c data 0 -1))))
+
+  ;; Write application data bounded by one absolute monotonic deadline (sys-time-ns / acr-monotonic-ns); a
+  ;; deadline <= 0 or already reached fails closed instead of waiting indefinitely. Use only the returned state:
+  ;; nil for a stale or handed-off state leaves the socket alone, otherwise nil is terminal and closes the socket.
+  (def acr-tls-write-deadline ((conn TLSConnection) (data str) (deadline-ns i64)) -> (? TLSConnection) !io
+    (let ((c (tls-claim conn 1 nil)))
+      (cond
+        ((null c) nil)
+        ((or (fx<= deadline-ns 0) (fx= (tls-ms-left deadline-ns) 0)) (tls-abort-conn! c))
+        (t (tls-write-loop c data 0 deadline-ns)))))
 
   ;; Send a TLS 1.3 KeyUpdate and move to the next sending keys; request-peer asks the peer to update too.
   ;; Use only the returned state; nil as for acr-tls-write.
@@ -1391,7 +1455,10 @@
     (let ((c (tls-claim conn 1 nil)))
       (if (null c) nil
         (let ((ku (tls-seal-ku c request-peer)))
-          (if (and (not (null ku)) (tls-flush c (list (cdr ku)))) (car ku) (tls-abort (tlsconnection-fd conn)))))))
+          (cond
+            ((null ku) (tls-abort-conn! c))
+            ((tls-flush c (list (cdr ku)) -1) (car ku))
+            (t (progn (tls-wipe-conn-slots! (car ku)) (tls-abort-conn! c))))))))
 
   ;; Atomically retire both directions of the original socket owner. A stale handoff has no side effects.
   (def acr-tls-handoff ((conn TLSConnection)) -> (? TLSConnection) !io
@@ -1399,12 +1466,20 @@
 
   ;; Consume the original state and create write-only and read-only owners for the WSS actor pair.
   ;; One CAS retires the original epoch and enables both lanes without losing buffered input or sequences.
+  ;; Each lane receives strictly its own direction's SecretSlots (zeroing the peer lane's slots) so wipes never race.
   (def acr-tls-handoff-duplex ((conn TLSConnection)) -> (? (pair TLSConnection TLSConnection)) !io
     (let ((m (tlsconnection-meta conn)))
       (if (and (fx= (tlsconnmeta-lane m) 0) (acr-tcp-owner-cas (tlsconnection-fd conn) 0 (tlsconnmeta-epoch m) -2))
-        (cons (tlsconnection-with-meta conn (tlsconnmeta-with-epoch (tlsconnmeta-with-lane m 1) -2))
-              (tlsconnection-with-meta conn
-                (tlsconnmeta-with-update-owed (tlsconnmeta-with-epoch (tlsconnmeta-with-lane m 2) 0) nil)))
+        (let* ((cli (tlsconnection-client conn))
+               (m-tx0 (if cli
+                        (tlsconnmeta-with-s-sec-slot (tlsconnmeta-with-s-key-slot m 0) 0)
+                        (tlsconnmeta-with-c-sec-slot (tlsconnmeta-with-c-key-slot m 0) 0)))
+               (m-rx0 (if cli
+                        (tlsconnmeta-with-c-sec-slot (tlsconnmeta-with-c-key-slot m 0) 0)
+                        (tlsconnmeta-with-s-sec-slot (tlsconnmeta-with-s-key-slot m 0) 0))))
+          (cons (tlsconnection-with-meta conn (tlsconnmeta-with-epoch (tlsconnmeta-with-lane m-tx0 1) -2))
+                (tlsconnection-with-meta conn
+                  (tlsconnmeta-with-update-owed (tlsconnmeta-with-epoch (tlsconnmeta-with-lane m-rx0 2) 0) nil))))
         nil)))
 
   ;; Whether a record with sequence seq may still be opened under receive key rkey (RFC 8446 5.5 receive budget).
@@ -1417,7 +1492,7 @@
   (def- tls-limit-self-check () -> bool
     (let* ((k (zero-bytes 16)) (iv (zero-bytes 12)) (sec (zero-bytes 32)) (lim (tls-record-limit 16 nil))
            (seq (make-word64 0 (fx- lim 1)))
-           (conn (make-tlsconnection -1 t k iv k iv seq (tls-seq-zero) sec sec (make-tlsconnmeta nil 4865 "" "" "" 0 0 0 nil "" "" "" 0 0)))
+           (conn (make-tlsconnection -1 t k iv k iv seq (tls-seq-zero) sec sec (make-tlsconnmeta nil 4865 "" "" "" 0 0 0 nil "" "" "" 0 0 0 0 0 0)))
            (b (tls-seal-batch conn "hi" 0 nil 0))
            (recs (if (null b) nil (reverse (at b 2))))
            (ku (if (null recs) nil
@@ -1425,7 +1500,7 @@
            (b2 (tls-seal-batch (tls-update-seq conn t (make-word64 0 (fx- lim 2))) "hi" 0 nil 0))
            (ck (zero-bytes 32))
            (cc (make-tlsconnection -1 t ck iv ck iv (make-word64 15 4294967294) (tls-seq-zero) sec sec
-                 (make-tlsconnmeta nil 4867 "" "" "" 0 0 0 nil "" "" "" 0 0))))
+                 (make-tlsconnmeta nil 4867 "" "" "" 0 0 0 nil "" "" "" 0 0 0 0 0 0))))
       (and (not (null b)) (fx= (len recs) 2)
            (equal ku (cat (bytes-byte 24) (bytes-u24-be 1) (bytes-byte 0) (bytes-byte 22)))
            (equal (tlsconnection-c-secret (at b 0)) (hkdf-expand-label sec "traffic upd" "" 32))
@@ -1482,15 +1557,19 @@
   (def- (tls-read-loop r !e) ((conn TLSConnection) (deadline i64) (pend (list str)) (have i64) (want i64)
                               (budget i64) (notify (fn () bool !e))) -> (? (pair TLSConnection r)) (!io !e)
     (let* ((client (tlsconnection-client conn))
+           (m (tlsconnection-meta conn))
            (seq (if client (tlsconnection-s-seq conn) (tlsconnection-c-seq conn)))
-           (rkey (if client (tlsconnection-s-key conn) (tlsconnection-c-key conn))))
-      (if (or (fx<= budget 0) (not (tls-rx-budget-ok seq rkey))) nil
-        (let* ((m (tlsconnection-meta conn))
-               (rr (tls-buf-record (tlsconnection-fd conn) (tlsconnmeta-rbuf m) (tlsconnmeta-roff m) deadline))
+           (rslot (if client (tlsconnmeta-s-key-slot m) (tlsconnmeta-c-key-slot m)))
+           (rkey (if client (tlsconnection-s-key conn) (tlsconnection-c-key conn)))
+           (rklen (tls-dir-klen conn (not client))))
+      (if (or (fx<= budget 0) (not (and (tls-seq-ok seq) (fx< (tls-seq-count seq) (tls-record-limit rklen t))))) nil
+        (let* ((rr (tls-buf-record (tlsconnection-fd conn) (tlsconnmeta-rbuf m) (tlsconnmeta-roff m) deadline))
                (rec (if (null rr) nil (at rr 0)))
+               (riv (if client (tlsconnection-s-iv conn) (tlsconnection-c-iv conn)))
                (dec (if (null rec) nil
-                      (tls-decrypt-record rec rkey
-                        (if client (tlsconnection-s-iv conn) (tlsconnection-c-iv conn)) seq))))
+                      (if (fx> rslot 0)
+                        (tls-decrypt-record-slot rec (tlsconnmeta-cipher m) rslot riv seq)
+                        (tls-decrypt-record rec rkey riv seq)))))
           (if (null dec) nil
             (let* ((ct (car dec)) (body (cdr dec)) (c1 (tls-update-seq conn (not client) (tls-seq-next seq)))
                    (m1 (tlsconnmeta-with-rbuf (tlsconnection-meta c1) (if (null rr) "" (at rr 1))))
@@ -1504,11 +1583,16 @@
                          (let* ((m2 (tlsconnection-meta c2))
                                 (signal (and (fx= (tlsconnmeta-lane m2) 2) (tlsconnmeta-update-owed m2)))
                                 (ready (if signal (tlsconnection-with-meta c2 (tlsconnmeta-with-update-owed m2 nil)) c2)))
-                           (if (and signal (not (funcall notify))) nil
-                             (tls-read-loop ready deadline (at sp 1) (at sp 2) (at sp 3) (fx- budget 1) notify))))))))
+                           (if (and signal (not (funcall notify)))
+                             (progn (tls-wipe-conn-slots! ready) nil)
+                             (let ((res (tls-read-loop ready deadline (at sp 1) (at sp 2) (at sp 3) (fx- budget 1) notify)))
+                               (if (null res) (progn (tls-wipe-conn-slots! ready) nil) res)))))))))
                 ((not (fx= have 0)) nil)
                 ((or (fx= ct 23) (and (fx= ct 21) (fx= (len body) 2) (fx= (byte body 0) 1) (fx= (byte body 1) 0)))
-                 (cons next (if (fx= ct 23) body 'eof)))
+                 (progn
+                   (if (and (not (fx= ct 23)) (fx= (tlsconnmeta-lane (tlsconnection-meta next)) 2))
+                     (tls-wipe-conn-slots! next) nil)
+                   (cons next (if (fx= ct 23) body 'eof))))
                 (t nil))))))))
 
   ;; Join socket reads (newest first in acc) until have reaches need, sharing one deadline; nil on EOF, error or
@@ -1549,7 +1633,7 @@
   (def- tls-post-hs-self-check () -> bool
     (let* ((sec (zero-bytes 32)) (iv (zero-bytes 12))
            (conn (make-tlsconnection -1 t sec iv sec iv (tls-seq-zero) (make-word64 0 7) sec sec
-                   (make-tlsconnmeta nil 4867 "" "" "" 0 0 0 nil "" "" "" 0 0)))
+                   (make-tlsconnmeta nil 4867 "" "" "" 0 0 0 nil "" "" "" 0 0 0 0 0 0)))
            (ku (cat (bytes-byte 24) (bytes-u24-be 1) (bytes-byte 1)))
            (nst (cat (bytes-byte 4) (bytes-u24-be 15) (bytes-u32-be 3600) (bytes-u32-be 0) (bytes-byte 1) "a"
                      (bytes-u16-be 1) "b" (bytes-u16-be 0)))
@@ -1562,7 +1646,7 @@
            ;; received-at == base-sec (not base-sec + 1) so immediate PSK decode succeeds without flake.
            (anc (tls-client-install-ticket-context
                   (make-tlsconnection -1 t sec iv sec iv (tls-seq-zero) (tls-seq-zero) sec sec
-                    (make-tlsconnmeta nil 4867 "" "" "" 0 0 0 nil sec "" "" 0 0))
+                    (make-tlsconnmeta nil 4867 "" "" "" 0 0 0 nil sec "" "" 0 0 0 0 0 0))
                   sec 1796577727 27842997000000))
            (cap0 (tls-ph-apply anc (list nst) t 27843017000000))
            (tkt0 (if (null cap0) "" (acr-tls-take-ticket cap0)))
@@ -1585,13 +1669,13 @@
            (null (tls-ph-split (cat (bytes-byte 13) (bytes-u24-be 1) (bytes-byte 0)) 0 nil 0 -1 nil t))
            (null (tls-ph-split (cat (bytes-byte 24) (bytes-u24-be 2) (bytes-u16-be 0)) 0 nil 0 -1 nil t)))))
 
-  ;; Spend the RX state before opening records. Failed claimed reads close; rejected claims leave the socket alone.
+  ;; Spend the RX state before opening records. Failed claimed reads wipe slots & close; rejected claims leave socket alone.
   (def- (tls-read-owned r !e) ((conn TLSConnection) (timeout-ms i64) (notify (fn () bool !e)))
       -> (? (pair TLSConnection r)) (!io !e)
     (let ((c (tls-claim conn 2 nil)))
       (if (null c) nil
         (let ((result (tls-read-loop c (tls-deadline timeout-ms) nil 0 -1 32 notify)))
-          (if (null result) (tls-abort (tlsconnection-fd c)) result)))))
+          (if (null result) (tls-abort-conn! c) result)))))
 
   ;; Read application data or authenticated close_notify ('eof), handling KeyUpdate and tickets.
   ;; Unsplittable or stale state leaves the socket untouched; a claimed failed read closes it.
@@ -1607,28 +1691,45 @@
   ;; Seal and flush the terminal alert from a state whose epoch has already been retired.
   (def- tls-send-close ((c TLSConnection)) -> bool !io
     (let ((rec (tls-seal-tx c 21 (bytes-u16-be 256))))
-      (and (not (null rec)) (tls-flush c (list rec)))))
+      (and (not (null rec)) (tls-flush c (list rec) -1))))
 
-  ;; Consume TLS state and send close_notify. On success the socket owner must drain/close the raw fd;
-  ;; on failure close immediately because the last write's offset may be unknown.
+  ;; Wipe all live SecretSlots on conn (idempotent no-op for already-wiped or 0 slots).
+  (def- tls-wipe-conn-slots! ((c TLSConnection)) -> bool
+    (let ((m (tlsconnection-meta c)))
+      (tls-slot-wipe-all! (tlsconnmeta-c-key-slot m) (tlsconnmeta-s-key-slot m)
+        (tlsconnmeta-c-sec-slot m) (tlsconnmeta-s-sec-slot m))))
+
+  ;; Wipe all live SecretSlots on conn and abort the underlying socket, returning nil.
+  (def- (tls-abort-conn! a) ((c TLSConnection)) -> (? a) !io
+    (progn (tls-wipe-conn-slots! c) (tls-abort (tlsconnection-fd c))))
+
+  ;; Export cipher and live SecretSlot handles #(cipher c-key-slot s-key-slot c-sec-slot s-sec-slot) for acr_grpc_tls.
+  (def acr-tls-dir-slots ((conn TLSConnection)) -> (tuple i64 i64 i64 i64 i64)
+    (let ((m (tlsconnection-meta conn)))
+      (vec (tlsconnmeta-cipher m) (tlsconnmeta-c-key-slot m) (tlsconnmeta-s-key-slot m)
+           (tlsconnmeta-c-sec-slot m) (tlsconnmeta-s-sec-slot m))))
+
+  ;; Consume TLS state, send close_notify, and deterministically wipe all live SecretSlots.
   (def acr-tls-close-notify ((conn TLSConnection)) -> bool !io
     (let ((c (tls-claim conn 1 t)))
-      (if (or (null c) (tls-send-close c)) (not (null c))
-        (progn (tls-abort (tlsconnection-fd c)) nil))))
+      (if (null c) nil
+        (let ((ok (tls-send-close c)))
+          (tls-wipe-conn-slots! c)
+          (if ok t (progn (tls-abort (tlsconnection-fd c)) nil))))))
 
-  ;; Consume the live state, send close_notify when possible and release the socket once.
+  ;; Consume the live state, send close_notify when possible, wipe all live SecretSlots, and release the socket once.
   (def acr-tls-close ((conn TLSConnection)) -> bool !io
     (let ((c (tls-claim conn 1 t)))
       (if (null c) nil
-        (progn (tls-send-close c) (acr-tcp-close (tlsconnection-fd c))))))
+        (progn (tls-send-close c) (tls-wipe-conn-slots! c) (acr-tcp-close (tlsconnection-fd c))))))
 
-  ;; Copy of conn with every traffic key, IV, traffic and resumption secret, ticket and read-ahead dropped and the
-  ;; fd and epoch retired, so rebinding the caller's handle releases the last references to the session secrets.
+  ;; Deterministically wipe all SecretSlots and return a scrubbed handle with empty strings and retired fd/epoch.
   (def acr-tls-scrub ((conn TLSConnection)) -> TLSConnection
-    (let ((m (tlsconnection-meta conn)))
+    (let ((_w (tls-wipe-conn-slots! conn))
+          (m (tlsconnection-meta conn)))
       (make-tlsconnection -1 (tlsconnection-client conn) "" "" "" "" (tls-seq-zero) (tls-seq-zero) "" ""
         (make-tlsconnmeta nil (tlsconnmeta-cipher m) (tlsconnmeta-alpn m) (tlsconnmeta-peer-cert m) "" 0 -1 0
-          (tlsconnmeta-resumed m) "" "" "" 0 0))))
+          (tlsconnmeta-resumed m) "" "" "" 0 0 0 0 0 0))))
 
   ;; True when an acr-tls-scrub result holds no key, IV, secret, ticket or read-ahead and a retired fd and epoch.
   (def- tls-scrubbed-p ((c TLSConnection)) -> bool

@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 122 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtyp_eval_bi_poly/6, xa_gtyp_norm_list/2, xa_rest_fix_loop/4, xa_rest_fix_ptypes/3, xa_gtyp_fresh_uvs_cont/5, xa_gtyp_fresh_uvs_eval/5, xa_gtyp_inst_poly_cont/5, xa_gtyp_inst_poly_eval/5, xa_gtyp_has_uv_ge_p/3, xa_gtyp_curfn_untyped_p/1, xa_gtyp_widen_inf_opt_one/1, xa_gtyp_widen_inf_opt_list/2, xa_gtyp_widen_inf_opt/1, xa_gtyp_bind_val_type/6, xa_gtyp_env_lookup_inst/2, xa_gtyp_any_concrete_p/2, xa_gtyp_fn_has_concrete_p/2, xa_gtyp_fhit_untyped_p/1, xa_gtyp_all_zero_p/1, xa_gtyp_mk_nils/2, xa_gtyp_bi_arg_types/4, xa_gtyp_primary_type/2, xa_gtyp_primary_list_need_p/2, xa_gtyp_primary_list/3, xa_gtyp_primary_list_loop/3, xa_gtyp_fn_cap_eff/2, xa_gtyp_inst_eff_vars/3, xa_gtyp_evars_any_in_p/2, xa_gtyp_subst_eff_vars_loop/7, xa_gtyp_evars_minus/3, xa_gtyp_eff_subst_one/5, xa_gtyp_rw_eff_eval/5, xa_gtyp_rw_eff_cont/5, xa_gtyp_rw_eff_list/5, xa_gtyp_bind_eff_evars_k/5, xa_gtyp_chk_eff_invariant/4, xa_gtyp_bind_eff_inv_unk/3, xa_gtyp_bind_eff_evars/4, xa_gtyp_push_type_pairs/3, xa_gtyp_push_eff_pairs/4, xa_gtyp_push_eff_one_to_all/4, xa_gtyp_push_eff_all_to_one/4, xa_gtyp_eff_or_shape_p/2, xa_gtyp_push_eff_or/4, xa_gtyp_push_eff_or_ors/4, xa_gtyp_eff_vec_elems/1, xa_gtyp_eff_seq_tag_p/1, xa_gtyp_bind_eff_mark/4, xa_gtyp_tag_inv_list/3, xa_gtyp_tag_inv_g/7, xa_gtyp_push_eff_g_pairs/8, xa_gtyp_type_evars_split/4, xa_gtyp_bind_eff_unknown_pair/6, xa_gtyp_reconcile_eff_maps/3, xa_gtyp_ret_only_evars/2, xa_gtyp_ret_only_eff/4, xa_gtyp_bind_ro_loop/3, xa_gtyp_bind_ret_only/5, xa_gtyp_ret_only_tmap/4, xa_gtyp_ro_tmap_loop/3, xa_gtyp_eff_at_unknown_p/2, xa_gtyp_bind_eff_work/5, xa_gtyp_inst_eff_ptypes/3, xa_gtyp_unwrap_poly/1, xa_gtyp_lam_eff_ho_arg/8, xa_gtyp_rawt_has_evar_p/2, xa_gtyp_rawps_cover_efdecl_p/2, xa_gtyp_lam_eff_push_one_to_all/3, xa_gtyp_lam_eff_push_progn/3, xa_gtyp_lam_eff_ty_fold/5, xa_gtyp_lam_eff_poly_work/9, xa_gtyp_lam_eff_poly_args/10, xa_gtyp_lam_eff_par_vec/8, xa_gtyp_lam_eff_loop/6, xa_gtyp_lam_eff_body/4, xa_gtyp_validate_body_type/2, xa_gtyp_validate_binder_type/2, xa_gtyp_alloc_lam_params/6, xa_gtyp_bind_lam_expected/5, xa_gtyp_bind_mvlet_slots/5, xa_gtyp_bind_mvlet_any/5, xa_gtyp_bind_mvlet/5, xa_gtyp_raw_signature/2, xa_gtyp_fn_ref_type/3, xa_gtyp_chk_call_eff_allowed/3, xa_gtyp_scope_evars/1, xa_gtyp_call_fn_type/7, xa_gtyp_count_uv/4, xa_gtyp_clean_orphan_uvs/5, xa_gtyp_first_untyped_param/1, xa_gtyp_first_unconcrete_param/3, xa_gtyp_unwrap_opt/2, xa_gtyp_chk_strict_lam_args/4, xa_gtyp_refine_lambda_args/7, xa_gtyp_chk_worker_pure/4, xa_gtyp_chk_worker_eff/3, xa_gtyp_chk_workers_pure/4, xa_gtyp_apply_vec_elem/5, xa_gtyp_get_claim_val/2, xa_gtyp_chk_pure_ho_args/4, xa_gtyp_chk_pure_ho_idxs/5, xa_gtyp_chk_apply_claims/6, xa_gtyp_chk_claim_arg/4, xa_gtyp_chk_apply_rest_claims/6, xa_gtyp_chk_apply_rest_or/5, xa_gtyp_chk_apply_lit_claims/5, xa_gtyp_chk_apply_same_claims/4, xa_gtyp_chk_apply_each_claim/4, xa_gtyp_apply_neg_ets/4, xa_gtyp_chk_apply_sinks/4, xa_gtyp_chk_apply_hard_loop/4, xa_gtyp_apply_soft_loop/5]).
+-export([xa_gtyp_eval_bi_poly/6, xa_gtyp_norm_list/2, xa_rest_fix_loop/4, xa_rest_fix_ptypes/3, xa_gtyp_fresh_uvs_cont/5, xa_gtyp_fresh_uvs_eval/5, xa_gtyp_inst_poly_cont/5, xa_gtyp_inst_poly_eval/5, xa_gtyp_has_uv_ge_p/3, xa_gtyp_curfn_untyped_p/1, xa_gtyp_widen_inf_opt_one/1, xa_gtyp_widen_inf_opt_list/2, xa_gtyp_widen_inf_opt/1, xa_gtyp_bind_val_type/6, xa_gtyp_env_lookup_inst/2, xa_gtyp_any_concrete_p/2, xa_gtyp_fn_has_concrete_p/2, xa_gtyp_fhit_untyped_p/1, xa_gtyp_all_zero_p/1, xa_gtyp_mk_nils/2, xa_gtyp_bi_arg_types/4, xa_gtyp_primary_type/2, xa_gtyp_primary_list_need_p/2, xa_gtyp_primary_list/3, xa_gtyp_primary_list_loop/3, xa_gtyp_fn_cap_eff/2, xa_gtyp_inst_eff_vars/3, xa_gtyp_evars_any_in_p/2, xa_gtyp_subst_eff_vars_loop/7, xa_gtyp_evars_minus/3, xa_gtyp_eff_subst_one/5, xa_gtyp_rw_eff_eval/5, xa_gtyp_rw_eff_cont/5, xa_gtyp_rw_eff_list/5, xa_gtyp_bind_eff_evars_k/5, xa_gtyp_chk_eff_invariant/4, xa_gtyp_bind_eff_inv_unk/3, xa_gtyp_bind_eff_evars/4, xa_gtyp_push_type_pairs/3, xa_gtyp_push_eff_pairs/4, xa_gtyp_push_eff_one_to_all/4, xa_gtyp_push_eff_all_to_one/4, xa_gtyp_eff_or_shape_p/2, xa_gtyp_push_eff_or/4, xa_gtyp_push_eff_or_ors/4, xa_gtyp_eff_vec_elems/1, xa_gtyp_eff_seq_tag_p/1, xa_gtyp_bind_eff_mark/4, xa_gtyp_tag_inv_list/3, xa_gtyp_tag_inv_g/7, xa_gtyp_push_eff_g_pairs/8, xa_gtyp_type_evars_split/4, xa_gtyp_bind_eff_unknown_pair/6, xa_gtyp_reconcile_eff_maps/3, xa_gtyp_ret_only_evars/2, xa_gtyp_ret_only_eff/4, xa_gtyp_bind_ro_loop/3, xa_gtyp_bind_ret_only/5, xa_gtyp_ret_only_tmap/4, xa_gtyp_ro_tmap_loop/3, xa_gtyp_eff_at_unknown_p/2, xa_gtyp_bind_eff_work/5, xa_gtyp_inst_eff_ptypes/3, xa_gtyp_unwrap_poly/1, xa_gtyp_lam_eff_ho_arg/8, xa_gtyp_rawt_has_evar_p/2, xa_gtyp_rawps_cover_efdecl_p/2, xa_gtyp_lam_eff_push_one_to_all/3, xa_gtyp_lam_eff_push_progn/3, xa_gtyp_lam_eff_ty_fold/5, xa_gtyp_lam_eff_poly_work/9, xa_gtyp_lam_eff_poly_args/10, xa_gtyp_lam_eff_par_vec/8, xa_gtyp_lam_eff_loop/6, xa_gtyp_lam_eff_body/4, xa_gtyp_validate_body_type/2, xa_gtyp_validate_binder_type/2, xa_gtyp_alloc_lam_params/6, xa_gtyp_bind_lam_expected/5, xa_gtyp_bind_mvlet_slots/5, xa_gtyp_bind_mvlet_any/5, xa_gtyp_bind_mvlet/5, xa_gtyp_raw_signature/2, xa_gtyp_fn_ref_type/3, xa_gtyp_chk_call_eff_allowed/3, xa_gtyp_scope_evars/1, xa_gtyp_call_fn_type/7, xa_gtyp_count_uv/4, xa_gtyp_clean_orphan_uvs/5, xa_gtyp_first_untyped_param/1, xa_gtyp_first_unconcrete_param/3, xa_gtyp_unwrap_opt/2, xa_gtyp_chk_strict_lam_args/4, xa_gtyp_refine_lambda_args/7, xa_gtyp_chk_worker_pure/4, xa_gtyp_chk_worker_eff/3, xa_gtyp_chk_workers_pure/4, xa_gtyp_apply_vec_elem/5, xa_gtyp_get_claim_val/2, xa_gtyp_chk_pure_ho_args/4, xa_gtyp_chk_pure_ho_idxs/5, xa_gtyp_chk_apply_claims/7, xa_gtyp_chk_claim_arg/5, xa_gtyp_chk_apply_rest_claims/7, xa_gtyp_chk_apply_rest_or/6, xa_gtyp_chk_apply_lit_claims/6, xa_gtyp_chk_apply_same_claims/5, xa_gtyp_chk_apply_each_claim/5, xa_gtyp_apply_neg_ets/4, xa_gtyp_chk_apply_sinks/5, xa_gtyp_chk_apply_hard_loop/5, xa_gtyp_apply_soft_loop/5]).
 
 %% Polymorphic type inference and checking for built-in length, list, pair, and map primitives (`vec-len`, `len`,
 %% `list`, `cons`, `car`/`cdr`/`cadr`/`cddr`, `nth`/`elt`, `reverse`, `append`, `make-map`/`map-*`); returns `nil` if unhandled.
@@ -112,10 +112,16 @@ xa_gtyp_eval_bi_poly_actor(Hn, Argc, ArgVals, State, Dyn) ->
         case ((T0 =:= nil orelse T0 =:= []) orelse (T0 =:= "__err__") orelse (T0 =:= "future")) of
             true -> al_cons(nil, Dyn);
             false -> case (xa_gtyp_tp_ref_kind(T0) =:= "future") of
-                true -> al_cons(case al_truthy(al_at(State, 10)) of
-    true -> xa_gtyp_tp_elem(T0, "#v");
-    false -> nil
-end, Dyn);
+                true -> xa_gtyp_vecref_neg_chk(
+                    Hn,
+                    T0,
+                    nil,
+                    State,
+                    al_cons(case al_truthy(al_at(State, 10)) of
+                        true -> xa_gtyp_tp_elem(T0, "#v");
+                        false -> nil
+                    end, Dyn)
+                );
                 false -> case ((is_list(T0) andalso T0 =/= []) andalso
                     (al_car(T0) =:= "g") andalso
                     (al_nth(1, T0) =:= "future") andalso
@@ -565,10 +571,16 @@ end, Dyn);
             true -> T1_1 = xa_gtyp_deref(al_nth(1, ArgVals), al_car(Dyn)),
             case (xa_gtyp_tp_ref_kind(T1_1) =:= "nil") of
                 true -> al_cons("nil", Dyn);
-                false -> al_cons(case al_truthy(al_at(State, 10)) of
-    true -> xa_gtyp_mk_opt(xa_gtyp_tp_elem(T1_1, "#0"));
-    false -> nil
-end, Dyn)
+                false -> xa_gtyp_vecref_neg_chk(
+                    Hn,
+                    T1_1,
+                    nil,
+                    State,
+                    al_cons(case al_truthy(al_at(State, 10)) of
+                        true -> xa_gtyp_mk_opt(xa_gtyp_tp_elem(T1_1, "#0"));
+                        false -> nil
+                    end, Dyn)
+                )
             end;
             false -> case ((Hn =:= "member") andalso
                 (Argc =:= 2) andalso
@@ -579,10 +591,16 @@ end, Dyn)
                 true -> T1_3 = xa_gtyp_deref(al_nth(1, ArgVals), al_car(Dyn)),
                 case (xa_gtyp_tp_ref_kind(T1_3) =:= "nil") of
                     true -> al_cons("nil", Dyn);
-                    false -> al_cons(case al_truthy(al_at(State, 10)) of
-    true -> xa_gtyp_mk_opt(xa_gtyp_tp_derived(T1_3, "#m", "pair"));
-    false -> nil
-end, Dyn)
+                    false -> xa_gtyp_vecref_neg_chk(
+                        Hn,
+                        T1_3,
+                        nil,
+                        State,
+                        al_cons(case al_truthy(al_at(State, 10)) of
+                            true -> xa_gtyp_mk_opt(xa_gtyp_tp_derived(T1_3, "#m", "pair"));
+                            false -> nil
+                        end, Dyn)
+                    )
                 end;
                 false -> nil
             end
@@ -782,10 +800,16 @@ xa_gtyp_eval_bi_poly_map(Hn, Argc, ArgsOrig, ArgVals, State, Dyn) ->
             false -> case (((Hn =:= "map-get") orelse (Hn =:= "get")) andalso (Argc =:= 2)) of
                 true -> Tm_1 = xa_gtyp_deref(al_nth(0, ArgVals), al_car(Dyn)),
                 case (xa_gtyp_tp_ref_kind(Tm_1) =:= "map") of
-                    true -> al_cons(case al_truthy(al_at(State, 10)) of
-    true -> xa_gtyp_tp_elem(Tm_1, "#v");
-    false -> nil
-end, Dyn);
+                    true -> xa_gtyp_vecref_neg_chk(
+                        Hn,
+                        Tm_1,
+                        nil,
+                        State,
+                        al_cons(case al_truthy(al_at(State, 10)) of
+                            true -> xa_gtyp_tp_elem(Tm_1, "#v");
+                            false -> nil
+                        end, Dyn)
+                    );
                     false -> case ((is_list(Tm_1) andalso Tm_1 =/= []) andalso
                         (al_car(Tm_1) =:= "m") andalso
                         (al_nth(1, Tm_1) =:= "map") andalso
@@ -864,7 +888,15 @@ end, Dyn);
                             Dyn2_2 = xa_gtyp_chk_arg_pairs(Hn, ArgVals, [Mexp_4], State, Dyn1_5),
                             Rk = xa_gtyp_resolve_eval(Uk_4, al_car(Dyn2_2), nil),
                             case (al_null(xa_gtyp_own_uv_or_nil(Rk, Gid_5)) orelse (Rk =:= "__het__")) of
-                                true -> al_cons("list", Dyn2_2);
+                                true ->
+                                    _N = xa_gtyp_vecref_neg_chk(
+                                        Hn,
+                                        xa_gtyp_deref(al_car(ArgVals), al_car(Dyn)),
+                                        nil,
+                                        State,
+                                        al_cons(nil, Dyn2_2)
+                                    ),
+                                    al_cons("list", Dyn2_2);
                                 false -> al_cons(["g", "list", [Rk]], Dyn2_2)
                             end;
                             false -> case ((Hn =:= "map-merge") andalso (Argc =:= 2)) of
@@ -1108,7 +1140,7 @@ xa_gtyp_fresh_uvs_eval(Tp, Tmap, Uvmap, Kstk, Gid) ->
         (al_car(Tp) =:= "tp") andalso
         (not (Tmap =:= nil orelse Tmap =:= []))) of
         true -> Th = case is_list(al_nth(1, Tp)) of
-            true -> xa_avl_get(al_nth(1, Tp), Tmap);
+            true -> xa_gtyp_lr_get(al_nth(1, Tp), Tmap);
             false -> nil
         end,
         xa_gtyp_fresh_uvs_cont(
@@ -3858,6 +3890,7 @@ xa_gtyp_bind_mvlet_slots(Vars, Ts, Env, State, Dyn) ->
                         true -> xa_gtyp_bind_mvlet_slots(al_cdr(Vars), Rts, xa_gtyp_env_put(Nm, Declt, Env), State, Dyn);
                         false ->
                             _Bc = xa_gtrec_chk_binder_cast(St, Declt, al_car(Dyn), "bind binder"),
+                            _Nt = xa_nt_gchk_refined(St, Declt, State, Dyn),
                             Ur = xa_gtyp_unify_one(St, Declt, Dyn),
                             case al_truthy(al_car(Ur)) of
                                 true ->
@@ -3908,6 +3941,10 @@ xa_gtyp_bind_mvlet_any(Vars, Prod, Env, State, Dyn) ->
                     _Rc = case (Prod =:= "__err__") of
                         true -> true;
                         false -> xa_gtrec_chk_binder_cast(nil, Declt, al_car(Dyn), "bind binder")
+                    end,
+                    _Nt = case (Prod =:= "__err__") of
+                        true -> true;
+                        false -> xa_nt_gchk_refined(nil, Declt, State, Dyn)
                     end,
                     _C = case ((not (Prod =:= "__err__")) andalso al_truthy(xa_gtyp_eff_cast_bad_p(Declt, al_car(Dyn)))) of
                         true -> error(("Type error in " ++ (al_at(State, 0) ++ (": bind/mv-let binder " ++ (Nm ++ (" expected " ++ (xa_gtyp_fmt_eval(Declt, al_car(Dyn), nil) ++ ", got any")))))));
@@ -3983,7 +4020,7 @@ xa_gtyp_fn_ref_type(Nm, State, Dyn) ->
         Fneff = xa_sb_get_val((" ?gfneff:" ++ Nm), St0),
         Fr0 = xa_gtyp_fresh_from_list(Fntps, nil, al_cdr(Dyn)),
         Alltp = xa_sb_get_val(" ?all_tparams", St0),
-        Fr = xa_gtyp_fresh_tmap_loop([Rawps, Rawret], Alltp, al_car(Fr0), al_cdr(Fr0)),
+        Fr = xa_gtyp_fresh_tmap_loop([Rawps, Rawret], Alltp, al_car(Fr0), al_cdr(Fr0), St0),
         Tmap1 = al_car(Fr),
         Gid1 = al_cdr(Fr),
         Subst1 = xa_vlu_note_tmap_names(
@@ -4129,7 +4166,8 @@ xa_gtyp_scope_evars(State) ->
 %% Checks a higher-order call (`funcall`, local fn variable, or direct expression call) against a callee type: exact
 %% arity for every `("fn" ...)` term, argument types (fitting list/vector literals as direct calls do via
 %% `xa-gtyp-lit-args`), effect bounds, and bidirectional checking of literal lambda arguments. An unknown or bare `fn`
-%% callee checks nothing, so an argument owing a negative effect obligation is refused (`xa-gtyp-chk-any-args`).
+%% callee checks nothing, so an argument owing a negative effect obligation is refused (`xa-gtyp-chk-any-args`), and a
+%% `functionp`-refined type parameter whose instance owes one is not called at all (`xa-gtyp-tp-fn-neg-chk`).
 xa_gtyp_call_fn_type(Callee, Ftype, ArgVals, ArgsOrig, Env, State, Dyn) ->
     Ft = xa_gtyp_deref(Ftype, al_car(Dyn)),
     case ((Ft =:= nil orelse Ft =:= []) orelse (Ft =:= "fn") orelse (Ft =:= "__err__")) of
@@ -4148,6 +4186,7 @@ end)
             true -> case (al_truthy(al_at(State, 10)) andalso (is_list(ArgVals) andalso ArgVals =/= [])) of
                 true -> error(("Type error in " ++ (al_at(State, 0) ++ (": cannot call functionp-refined type parameter " ++ (Callee ++ (" of type " ++ (xa_gtyp_fmt_eval(Ft, al_car(Dyn), nil) ++ " with arguments under --strict-types")))))));
                 false ->
+                    _Ng = xa_gtyp_tp_fn_neg_chk(Callee, Ft, State, al_car(Dyn)),
                     _Sl_1 = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
                     al_cons(case al_truthy(al_at(State, 10)) of
     true -> xa_gtyp_tp_elem(Ft, "#r");
@@ -4634,15 +4673,17 @@ xa_gtyp_chk_pure_ho_idxs(Hn, Pidxs, ArgVals, State, Dyn) ->
             end
     end.
 
-%% Checks the arguments `avs` (source forms `aos`) of `(apply f a1 ... an xs)` against `f`'s parameter types `ps` as a
-%% direct call would (`xa-gtyp-chk-apply-each-claim`): `apply` hands them over unchecked and its result is typed from
-%% `ps` themselves, so a positional argument meets the parameter it fills, and every element the spread list `xs`
-%% may hold meets each parameter it may fill (`xa-gtyp-chk-apply-rest-claims`). Returns the updated `dyn`.
-xa_gtyp_chk_apply_claims(Avs, Aos, Ps, Env, State, Dyn) ->
+%% Checks the arguments `avs` (source forms `aos`) of `(apply f a1 ... an xs)`, or of `(spawn f xs)`, against `f`'s
+%% parameter types `ps` as a direct call would (`xa-gtyp-chk-apply-each-claim`): builtin `hn` hands them over
+%% unchecked (`apply` types its result from `ps` themselves), so a positional argument meets the parameter it fills, and
+%% every element the spread list `xs` may hold meets each parameter it may fill (`xa-gtyp-chk-apply-rest-claims`).
+%% Returns the updated `dyn`.
+xa_gtyp_chk_apply_claims(Hn, Avs, Aos, Ps, Env, State, Dyn) ->
     case ((Avs =:= nil orelse Avs =:= []) orelse (Ps =:= nil orelse Ps =:= [])) of
         true -> Dyn;
         false -> case al_null(al_cdr(Avs)) of
             true -> xa_gtyp_chk_apply_rest_claims(
+                Hn,
                 xa_gtyp_deref(al_car(Avs), al_car(Dyn)),
                 case (is_list(Aos) andalso Aos =/= []) of
                     true -> al_car(Aos);
@@ -4654,6 +4695,7 @@ xa_gtyp_chk_apply_claims(Avs, Aos, Ps, Env, State, Dyn) ->
                 Dyn
             );
             false -> xa_gtyp_chk_apply_claims(
+                Hn,
                 al_cdr(Avs),
                 case (is_list(Aos) andalso Aos =/= []) of
                     true -> al_cdr(Aos);
@@ -4662,37 +4704,50 @@ xa_gtyp_chk_apply_claims(Avs, Aos, Ps, Env, State, Dyn) ->
                 al_cdr(Ps),
                 Env,
                 State,
-                xa_gtyp_chk_claim_arg(al_car(Avs), al_car(Ps), State, Dyn)
+                xa_gtyp_chk_claim_arg(Hn, al_car(Avs), al_car(Ps), State, Dyn)
             )
         end
     end.
 
-%% Checks one `apply` argument type `ta` (nil when unknown) against the parameter type `tk` it fills
+%% Checks one argument type `ta` (nil when unknown) that builtin `hn` passes to the parameter type `tk` it fills
 %% (`xa-gtyp-chk-apply-each-claim`).
-xa_gtyp_chk_claim_arg(Ta, Tk, State, Dyn) ->
-    xa_gtyp_chk_apply_each_claim([Ta], Tk, State, Dyn).
+xa_gtyp_chk_claim_arg(Hn, Ta, Tk, State, Dyn) ->
+    xa_gtyp_chk_apply_each_claim(Hn, [Ta], Tk, State, Dyn).
 
 %% `xa-gtyp-chk-apply-claims` for the spread list of type `lt` and source form `lo` against the parameters `ps` it
 %% fills: `nil` fills nothing, a literal `(list e1 ... en)` fills them in order (each element typed on its own), a
 %% `(pair A B)` fills one with `A` and the rest from `B`, a `(list E)` fills each with `E`, a heterogeneous list of
 %% recorded element types may put any of them anywhere, an element-less one owing obligations (slot 3) may put any of
 %% them or an unknown value anywhere, a union or `(? L)` may be any of its lists, and any other list holds elements of
-%% unknown type.
-xa_gtyp_chk_apply_rest_claims(Lt, Lo, Ps, Env, State, Dyn) ->
+%% unknown type (a refined type parameter owing an obligation is refused there, `xa-gtyp-vecref-neg-chk`).
+xa_gtyp_chk_apply_rest_claims(Hn, Lt, Lo, Ps, Env, State, Dyn) ->
     case ((Ps =:= nil orelse Ps =:= []) orelse (Lt =:= "nil") orelse (xa_gtyp_tp_ref_kind(Lt) =:= "nil")) of
         true -> Dyn;
         false -> case al_truthy(xa_gtyp_or_p(Lt)) of
-            true -> xa_gtyp_chk_apply_rest_or(al_nth(1, Lt), Ps, Env, State, Dyn);
+            true -> xa_gtyp_chk_apply_rest_or(Hn, al_nth(1, Lt), Ps, Env, State, Dyn);
             false -> case ((is_list(Lt) andalso Lt =/= []) andalso (al_car(Lt) =:= "?")) of
-                true -> xa_gtyp_chk_apply_rest_claims(xa_gtyp_deref(al_nth(1, Lt), al_car(Dyn)), nil, Ps, Env, State, Dyn);
+                true -> xa_gtyp_chk_apply_rest_claims(
+                    Hn,
+                    xa_gtyp_deref(al_nth(1, Lt), al_car(Dyn)),
+                    nil,
+                    Ps,
+                    Env,
+                    State,
+                    Dyn
+                );
                 false -> case ((is_list(Lo) andalso Lo =/= []) andalso
                     is_atom(al_car(Lo)) andalso
                     (xa_bi_name(al_str(al_car(Lo))) =:= "list") andalso
                     al_truthy(xa_gtyp_builtin_head_p(al_str(al_car(Lo)), Env, State)) andalso
                     al_truthy(xa_proper_list_p(Lo))) of
-                    true -> xa_gtyp_chk_apply_lit_claims(al_cdr(Lo), Ps, Env, State, Dyn);
+                    true -> xa_gtyp_chk_apply_lit_claims(Hn, al_cdr(Lo), Ps, Env, State, Dyn);
                     false -> case ((is_list(Lt) andalso Lt =/= []) andalso (al_car(Lt) =:= "tp")) of
-                        true -> xa_gtyp_chk_apply_same_claims(
+                        true -> _N = case al_truthy(al_at(State, 10)) of
+                            true -> true;
+                            false -> xa_gtyp_vecref_neg_chk(Hn, Lt, nil, State, al_cons(nil, Dyn))
+                        end,
+                        xa_gtyp_chk_apply_same_claims(
+                            Hn,
                             [
                                 case al_truthy(al_at(State, 10)) of
                                     true -> xa_gtyp_tp_elem(Lt, "#e");
@@ -4707,8 +4762,9 @@ xa_gtyp_chk_apply_rest_claims(Lt, Lo, Ps, Env, State, Dyn) ->
                             (al_car(Lt) =:= "g") andalso
                             (al_nth(1, Lt) =:= "pair") andalso
                             (xa_list_len(al_nth(2, Lt)) =:= 2)) of
-                            true -> Dyn1 = xa_gtyp_chk_claim_arg(al_nth(0, al_nth(2, Lt)), al_car(Ps), State, Dyn),
+                            true -> Dyn1 = xa_gtyp_chk_claim_arg(Hn, al_nth(0, al_nth(2, Lt)), al_car(Ps), State, Dyn),
                             xa_gtyp_chk_apply_rest_claims(
+                                Hn,
                                 xa_gtyp_deref(al_nth(1, al_nth(2, Lt)), al_car(Dyn1)),
                                 nil,
                                 al_cdr(Ps),
@@ -4720,17 +4776,17 @@ xa_gtyp_chk_apply_rest_claims(Lt, Lo, Ps, Env, State, Dyn) ->
                                 (al_car(Lt) =:= "g") andalso
                                 (al_nth(1, Lt) =:= "list") andalso
                                 (xa_list_len(al_nth(2, Lt)) =:= 1)) of
-                                true -> xa_gtyp_chk_apply_same_claims([al_car(al_nth(2, Lt))], Ps, State, Dyn);
+                                true -> xa_gtyp_chk_apply_same_claims(Hn, [al_car(al_nth(2, Lt))], Ps, State, Dyn);
                                 false -> case ((is_list(Lt) andalso Lt =/= []) andalso
                                     (al_car(Lt) =:= "h") andalso
                                     (al_nth(1, Lt) =:= "list") andalso
                                     al_pairp(xa_nth_safe(2, Lt))) of
-                                    true -> xa_gtyp_chk_apply_same_claims(al_nth(2, Lt), Ps, State, Dyn);
+                                    true -> xa_gtyp_chk_apply_same_claims(Hn, al_nth(2, Lt), Ps, State, Dyn);
                                     false -> case ((is_list(Lt) andalso Lt =/= []) andalso
                                         (al_car(Lt) =:= "h") andalso
                                         al_pairp(xa_gtyp_het_obl(Lt))) of
-                                        true -> xa_gtyp_chk_apply_same_claims(al_cons(nil, xa_gtyp_het_obl(Lt)), Ps, State, Dyn);
-                                        false -> xa_gtyp_chk_apply_same_claims([nil], Ps, State, Dyn)
+                                        true -> xa_gtyp_chk_apply_same_claims(Hn, al_cons(nil, xa_gtyp_het_obl(Lt)), Ps, State, Dyn);
+                                        false -> xa_gtyp_chk_apply_same_claims(Hn, [nil], Ps, State, Dyn)
                                     end
                                 end
                             end
@@ -4741,69 +4797,72 @@ xa_gtyp_chk_apply_rest_claims(Lt, Lo, Ps, Env, State, Dyn) ->
         end
     end.
 
-%% `xa-gtyp-chk-apply-rest-claims` for each member type of a spread list union `ms`, any of which `apply` may spread.
-xa_gtyp_chk_apply_rest_or(Ms, Ps, Env, State, Dyn) ->
+%% `xa-gtyp-chk-apply-rest-claims` for each member type of a spread list union `ms`, any of which `hn` may spread.
+xa_gtyp_chk_apply_rest_or(Hn, Ms, Ps, Env, State, Dyn) ->
     case (Ms =:= nil orelse Ms =:= []) of
         true -> Dyn;
         false ->
             xa_gtyp_chk_apply_rest_or(
+                Hn,
                 al_cdr(Ms),
                 Ps,
                 Env,
                 State,
-                xa_gtyp_chk_apply_rest_claims(xa_gtyp_deref(al_car(Ms), al_car(Dyn)), nil, Ps, Env, State, Dyn)
+                xa_gtyp_chk_apply_rest_claims(Hn, xa_gtyp_deref(al_car(Ms), al_car(Dyn)), nil, Ps, Env, State, Dyn)
             )
     end.
 
 %% Types each element form of a literal spread list in `env` and checks it against the parameter it fills.
-xa_gtyp_chk_apply_lit_claims(Es, Ps, Env, State, Dyn) ->
+xa_gtyp_chk_apply_lit_claims(Hn, Es, Ps, Env, State, Dyn) ->
     case ((Es =:= nil orelse Es =:= []) orelse (Ps =:= nil orelse Ps =:= [])) of
         true -> Dyn;
         false ->
             Er = xa_gtyp_eval(al_car(Es), Env, nil, State, Dyn),
             xa_gtyp_chk_apply_lit_claims(
+                Hn,
                 al_cdr(Es),
                 al_cdr(Ps),
                 Env,
                 State,
-                xa_gtyp_chk_claim_arg(al_car(Er), al_car(Ps), State, al_cdr(Er))
+                xa_gtyp_chk_claim_arg(Hn, al_car(Er), al_car(Ps), State, al_cdr(Er))
             )
     end.
 
 %% Checks every possible spread-list element type in `ets` (nil when unknown) against every parameter in `ps`.
-xa_gtyp_chk_apply_same_claims(Ets, Ps, State, Dyn) ->
+xa_gtyp_chk_apply_same_claims(Hn, Ets, Ps, State, Dyn) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Dyn;
         false ->
             xa_gtyp_chk_apply_same_claims(
+                Hn,
                 Ets,
                 al_cdr(Ps),
                 State,
-                xa_gtyp_chk_apply_each_claim(Ets, al_car(Ps), State, Dyn)
+                xa_gtyp_chk_apply_each_claim(Hn, Ets, al_car(Ps), State, Dyn)
             )
     end.
 
-%% Checks the possible types `ets` (nil when unknown) of the value `apply` passes to a parameter of type `tk`, as a
-%% direct call checks its argument. A parameter making a definite effect claim (`xa-gtyp-eff-claim-p`), or under
+%% Checks the possible types `ets` (nil when unknown) of the value builtin `hn` passes to a parameter of type `tk`, as
+%% a direct call checks its argument. A parameter making a definite effect claim (`xa-gtyp-eff-claim-p`), or under
 %% `--strict-types` carrying a typed `(pid M)` protocol (`xa-gtyp-type-has-typed-pid-p`, including through generic
 %% struct/ADT fields) or a `fn` type (`xa-gtyp-type-has-fn-p`), is unified with each of them and raises the direct
 %% call's type error on a mismatch, and so is every one of them that owes a negative effect obligation
 %% (`xa-gtyp-eff-claim-neg-p`). Any other value is unified with the parameter in turn (`xa-gtyp-apply-soft-loop`),
 %% so its open variables, such as the `A` of `(def (id A) ((x A)) -> A x)`, are bound to the types they receive:
 %% `(apply id (list r))` then types as `r` does, never as an open variable a later use could claim as `(Router !pure)`.
-xa_gtyp_chk_apply_each_claim(Ets, Tk, State, Dyn) ->
-    _Bs = xa_gtyp_chk_apply_sinks(Ets, Tk, State, Dyn),
+xa_gtyp_chk_apply_each_claim(Hn, Ets, Tk, State, Dyn) ->
+    _Bs = xa_gtyp_chk_apply_sinks(Hn, Ets, Tk, State, Dyn),
     Sp = al_at(State, 10),
     case (al_truthy(xa_gtyp_eff_claim_p([Tk], al_car(Dyn), 0)) orelse
         (al_truthy(Sp) andalso
             (al_truthy(xa_gtyp_type_has_typed_pid_p(Tk, al_car(Dyn))) orelse
                 al_truthy(xa_gtyp_type_has_fn_p(Tk, al_car(Dyn)))))) of
-        true -> xa_gtyp_chk_apply_hard_loop(Ets, Tk, State, Dyn);
+        true -> xa_gtyp_chk_apply_hard_loop(Hn, Ets, Tk, State, Dyn);
         false ->
             Neg = xa_gtyp_apply_neg_ets(Ets, al_car(Dyn), true, nil),
             Dyn1 = case (Neg =:= nil orelse Neg =:= []) of
                 true -> Dyn;
-                false -> xa_gtyp_chk_apply_hard_loop(Neg, Tk, State, Dyn)
+                false -> xa_gtyp_chk_apply_hard_loop(Hn, Neg, Tk, State, Dyn)
             end,
             Rest = case (Neg =:= nil orelse Neg =:= []) of
                 true -> Ets;
@@ -4828,18 +4887,18 @@ xa_gtyp_apply_neg_ets(Ets, Subst, Want, Acc) ->
             )
     end.
 
-%% Rejects an `apply` value of `ets` that would fill a bottom slot of the parameter type `tk`
+%% Rejects a value of `ets` that builtin `hn` would pass into a bottom slot of the parameter type `tk`
 %% (`xa-gtyp-chk-bot-sinks`); returns nil when none does.
-xa_gtyp_chk_apply_sinks(Ets, Tk, State, Dyn) ->
+xa_gtyp_chk_apply_sinks(Hn, Ets, Tk, State, Dyn) ->
     case (Ets =:= nil orelse Ets =:= []) of
         true -> nil;
         false ->
-            _Bs = xa_gtyp_chk_bot_sinks("apply", [al_car(Ets)], [Tk], State, Dyn),
-            xa_gtyp_chk_apply_sinks(al_cdr(Ets), Tk, State, Dyn)
+            _Bs = xa_gtyp_chk_bot_sinks(Hn, [al_car(Ets)], [Tk], State, Dyn),
+            xa_gtyp_chk_apply_sinks(Hn, al_cdr(Ets), Tk, State, Dyn)
     end.
 
 %% Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, strict typed-pid, or strict function parameter type `tk`.
-xa_gtyp_chk_apply_hard_loop(Ets, Tk, State, Dyn) ->
+xa_gtyp_chk_apply_hard_loop(Hn, Ets, Tk, State, Dyn) ->
     case (Ets =:= nil orelse Ets =:= []) of
         true -> Dyn;
         false ->
@@ -4848,13 +4907,14 @@ xa_gtyp_chk_apply_hard_loop(Ets, Tk, State, Dyn) ->
                 al_truthy(al_at(State, 10)) andalso
                 (al_truthy(xa_gtyp_type_has_typed_pid_p(Tk, al_car(Dyn))) orelse
                     al_truthy(xa_gtyp_type_has_fn_p(Tk, al_car(Dyn))))) of
-                true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to apply expected " ++ (xa_gtyp_fmt_eval(Tk, al_car(Dyn), nil) ++ ", got any")))));
+                true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to " ++ (Hn ++ (" expected " ++ (xa_gtyp_fmt_eval(Tk, al_car(Dyn), nil) ++ ", got any")))))));
                 false ->
                     xa_gtyp_chk_apply_hard_loop(
+                        Hn,
                         al_cdr(Ets),
                         Tk,
                         State,
-                        xa_gtyp_chk_arg_pairs("apply", [Ta], [Tk], State, Dyn)
+                        xa_gtyp_chk_arg_pairs(Hn, [Ta], [Tk], State, Dyn)
                     )
             end
     end.
