@@ -576,7 +576,8 @@
       (sb-lbl s13 d-lbl)))
 
   ;; -8: __a64_cstr(x1=str_idx, x2=utf8, x3=byte_len) -> x0=AM_TAG_STR.
-  ;; Leaf O(1) lookup in ctx->code_slot->strs[str_idx]; tail-calls am_rt_const_str on first intern/miss.
+  ;; Leaf O(1) lookup in ctx->code_slot->strs[str_idx] when nspaces == 4 && spaces[3] == &slot->str_arena;
+  ;; tail-calls am_rt_const_str on first intern, customized spaces, or miss.
   (def- build-cstr-tramp () -> StubChunk
     (let* ((s0 (sb-new))
            (s1 (sb-w s0 (enc/ins-ldr-x 9 19 0))) ; ctx->app
@@ -585,8 +586,12 @@
            (s4 (sb-cbz s3 10 t 1))
            (s5 (sb-w s4 (enc/ins-ldr-w 11 19 20))) ; ctx->nspaces (offset 80)
            (s6 (sb-w s5 (enc/ins-cmp-w-imm 11 4)))
-           (s7 (sb-bcond s6 (enc/cc-hi) 1))
-           (s8 (sb-w s7 (enc/ins-ldrh 12 10 0))) ; slot->loaded | (slot->is_aot << 8) == 0x0101
+           (s7 (sb-bcond s6 (enc/cc-ne) 1))
+           (s7a (sb-w s7 (enc/ins-ldr-x 11 19 5))) ; ctx->spaces[3] (offset 40)
+           (s7b (sb-w s7a (enc/ins-add-imm 12 10 144))) ; &slot->str_arena (offset 144)
+           (s7c (sb-w s7b (enc/ins-cmp-reg 11 12)))
+           (s7d (sb-bcond s7c (enc/cc-ne) 1))
+           (s8 (sb-w s7d (enc/ins-ldrh 12 10 0))) ; slot->loaded | (slot->is_aot << 8) == 0x0101
            (s9 (sb-w s8 (enc/ins-cmp-w-imm 12 257)))
            (s11 (sb-bcond s9 (enc/cc-ne) 1))
            (s12 (sb-w s11 (enc/ins-ldr-w 12 9 26))) ; app->cfg.bc_max_strs (offset 104)
