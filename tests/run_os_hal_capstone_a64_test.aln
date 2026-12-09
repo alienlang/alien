@@ -1239,10 +1239,12 @@
   (let* ((hdr (read-file "examples/alien_os/unified_a64/unified_a64.h"))
          (bound-ok (and (not (high-half-vma-p -281473902968833))
                         (high-half-vma-p -281473902968832)))
-         (hdr-ok (has-substr hdr "#define A64_KERNEL_VA_BASE   0xffff000040000000ULL")))
+         (hdr-ok (and (has-substr hdr "#define A64_KERNEL_VA_BASE   0xffff000040000000ULL")
+                      (has-substr hdr "#define A64_GICR_STRIDE_V4   0x00040000ULL")
+                      (has-substr hdr "#define A64_GICR_REGION_LEN  ((uint64_t)A64_MAX_CPUS * A64_GICR_STRIDE_V4)"))))
     (if (and bound-ok hdr-ok)
-      (progn (print "PASS high-half VMA bound: 0xffff00003fffffff rejected, 0xffff000040000000 == A64_KERNEL_VA_BASE accepted") 0)
-      (progn (print-err (cat "FAIL high-half VMA bound: bound=" (str bound-ok) " hdr=" (str hdr-ok))) 1))))
+      (progn (print "PASS high-half VMA & GICv4 region bounds: 0xffff000040000000 == A64_KERNEL_VA_BASE, GICR_REGION_LEN covers 4x256 KiB VLPIS") 0)
+      (progn (print-err (cat "FAIL high-half VMA & GICv4 region bounds: bound=" (str bound-ok) " hdr=" (str hdr-ok))) 1))))
 
 ;; Builds a map `vma -> sym-name` for all 13 hal_a64_* global function symbols at high-half VMAs.
 (def- hal-vma-map ((syms (list str)) (sym-map (map str (list i64)))
