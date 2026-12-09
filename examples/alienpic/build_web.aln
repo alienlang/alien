@@ -136,11 +136,11 @@
                       ((aw/WasmAotErr code msg) (error (cat "alienpic aot_wasm32 failed (" (str code) "): " msg)))
                       ((aw/WasmAotOk bytes) bytes))))
       (need (sh/write-atomic (cat stage "/alienpic.aot.wasm") aot-wasm 420) "write aot wasm failed"))
-    ;; 2b. Compile lazy companion AlienDB + ADML v1 Wasm engine (alienpic_db.wasm, loaded async after UI paint)
+    ;; 2b. Compile lazy companion AlienDB Mobile (ADML v1 + HLC LWW + BM25) Wasm engine
     (let ((alien-bin (let ((b (cat root "/build/alien")))
                        (if (sh/file-p b) b "alien"))))
       (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "--wasm-strip" "--wasm-no-eh"
-                     "--wasm-min-pages" "16" "-O2" "--lib-dir" (cat root "/lib")
+                     "--wasm-compact" "--wasm-min-pages" "8" "-O1" "--lib-dir" (cat root "/lib")
                      "--file" (cat app-dir "/mvc/alienpic_db_wasm.aln")
                      "--out-obj" (cat stage "/alienpic_db.wasm"))))
     ;; 3. Generate square PWA icons
@@ -209,7 +209,8 @@
         (print (cat "AlienPic Direct-Wasm32-AOT Web bundle built: gen=" gen " out=" out-dir))
         (print (cat "  core-wasm=" (str core-gz) "B  app-wasm=" (str app-gz)
                     "B  core-js=" (str js-gz) "B  glue=" (str glue-gz)
-                    "B  total-cold-shell=" (str total-gz) "B (<= 87040 B PASS)"))
+                    "B  total-cold-shell=" (str total-gz) "B (<= 87040 B PASS)  lazy-db-wasm="
+                    (str (gz-bytes (cat stage "/alienpic_db.wasm"))) "B"))
         0))))
 
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
