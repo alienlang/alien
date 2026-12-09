@@ -1062,7 +1062,13 @@
                 "a 65-byte version_label decodes (no field cap beyond the document cap)" t)
            (chk (and (fails-with-p (bc/bpk-aosu1-decode (splice uw 43 (bc/bpk-u32 0)) t) "ERR_CORRUPT")
                      (res/ok-p (bc/bpk-aosu1-decode (splice uw 43 (bc/bpk-u32 0)) nil)))
-                "trial_deadline_ms = 0 only on profiles without a trial" t)))))
+                "trial_deadline_ms = 0 only on profiles without a trial" t)
+           (chk (let* ((z (bc/bpk-zero32))
+                       (ov (bc/bpk-aosu1-encode
+                             (bc/make-releasemanifest 1 6 1 1 1 1 1 1 65536 3 1000 0 z (ba/BA-MAX-ID) z (ba/BA-MAX-ID)
+                                                      z z z z z z z z nil "1.0"))))
+                  (fails-with-p (bc/bpk-aosu1-decode ov t) "ERR_CORRUPT"))
+                "kernel_size + init_size > BA-MAX-ID with zero apps is ERR_CORRUPT" t)))))
 
 ;; Root 3 over AOSU1 bytes re-signed by the RELEASE anchor: the counted signatures and the decoded fields against
 ;; the demo device (epoch-1 set, class 1, tier T1, floor 0, Stage 1 version 1); 1 true, 0 false, -1 when the bytes do
