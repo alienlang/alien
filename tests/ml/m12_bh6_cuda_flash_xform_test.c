@@ -724,11 +724,147 @@ static void qcomms_capture_case(RtState *st, const uint64_t *h) {
     code[0] = message[0] = '\0';
     CHECK(!rt_dist_all_to_all_v_quant(st, 99, 1, h[0], RT_DIST_Q_BF16, 4, 1, ss, rs,
                                       &out_h, &wire_b, code, message, sizeof(message)));
-    CHECK(strcmp(code, "ERR_INVALID_ARG") == 0 && strstr(message, "CUDA Graph capture") != NULL);
+    CHECK(strcmp(code, "ERR_CAPTURE") == 0 && strstr(message, "CUDA Graph capture") != NULL);
     CHECK(out_h == 0 && wire_b == 0 && !st->poisoned);
     CHECK(rt_cgraph_abort_capture(st));
 }
 #undef H
+
+/* Counts accepted launches without entering the mock driver (the fixtures below use fake CUfunction handles). */
+static CUresult guard_launch_count(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by,
+                                   unsigned bz, unsigned smem, CUstream s, void **p, void **e) {
+    (void)f; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; (void)smem; (void)s; (void)p; (void)e;
+    ++launches;
+    return CUDA_SUCCESS;
+}
+
+/* Multimodal FA2 scale/alignment validation (VLM_FLASH_FWD_D80, FX_ATTN_TOK) and L3 spec record bounds. */
+static void multimodal_and_spec_guard_cases(RtState *st) {
+    char line[512], *toks[32], *save = NULL, pay[64];
+    int n = 0;
+    uint64_t q = allocate(st, DT_BF16, 1 * 2 * 16 * 128), k = allocate(st, DT_BF16, 1 * 2 * 16 * 128);
+    uint64_t v = allocate(st, DT_BF16, 1 * 2 * 16 * 128), o = allocate(st, DT_BF16, 1 * 2 * 16 * 256);
+    uint64_t lse = allocate(st, DT_F32, 1 * 2 * 16);
+    bool saved_mock = st->cu.is_mock;
+    CUfunction saved_vlm_fn = st->cu.vlm_flash_d80_fn;
+    void *saved_flux = st->cu.flux;
+    struct RtCublasLt *saved_lt = st->cublaslt;
+    st->cu.is_mock = false;
+    snprintf(st->sm_arch, sizeof(st->sm_arch), "sm_80");
+    st->cu.vlm_flash_d80_fn = (CUfunction)(uintptr_t)0x1234;
+    RtFlxState fx;
+    memset(&fx, 0, sizeof(fx));
+    fx.mod = (CUmodule)(uintptr_t)0x1;
+    fx.attn_fn = (CUfunction)(uintptr_t)0x5678;
+    fx.fn[RT_FLX_SOFTMAX] = (CUfunction)(uintptr_t)0x9abc;
+    st->cu.flux = &fx;
+    struct RtCublasLt dummy_lt;
+    memset(&dummy_lt, 0, sizeof(dummy_lt));
+    st->cublaslt = &dummy_lt;
+    CUresult (*saved_launch)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream,
+                             void **, void **) = st->cu.cuLaunchKernel;
+    st->cu.cuLaunchKernel = guard_launch_count;
+
+    const char *bad_vlm[] = {"0.0", "-0.1118", "3.0e38", " 0.1118", "nan", "inf"};
+    for (size_t i = 0; i < sizeof(bad_vlm) / sizeof(bad_vlm[0]); ++i) {
+        unsigned prev = launches;
+        n = 0;
+        snprintf(line, sizeof(line), "REQ 1 VLM_FLASH_FWD_D80 %llu %llu %llu %llu %llu 0 1 2 2 16 16 PLACEHOLDER 0",
+                 (unsigned long long)q, (unsigned long long)k, (unsigned long long)v,
+                 (unsigned long long)o, (unsigned long long)lse);
+        for (char *p = strtok_r(line, " ", &save); p && n < 32; p = strtok_r(NULL, " ", &save)) toks[n++] = p;
+        toks[14] = (char *)bad_vlm[i];
+        code[0] = message[0] = pay[0] = '\0';
+        CHECK(rt_cuda_vlm_try_dispatch(st, toks[2], toks, n, pay, sizeof(pay), code, message, sizeof(message)) == -1);
+        CHECK(strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+    }
+    const char *bad_fx[] = {"0.0", "-0.0884", "1e39", "3.0e38", "1e-46", "nan", "inf"};
+    for (size_t i = 0; i < sizeof(bad_fx) / sizeof(bad_fx[0]); ++i) {
+        unsigned prev = launches;
+        n = 0;
+        snprintf(line, sizeof(line), "REQ 1 FX_ATTN_TOK %llu %llu %llu %llu 256 2 16 %s",
+                 (unsigned long long)q, (unsigned long long)k, (unsigned long long)v,
+                 (unsigned long long)o, bad_fx[i]);
+        for (char *p = strtok_r(line, " ", &save); p && n < 32; p = strtok_r(NULL, " ", &save)) toks[n++] = p;
+        code[0] = message[0] = pay[0] = '\0';
+        CHECK(rt_cuda_flux_try_dispatch(st, toks[2], toks, n, pay, sizeof(pay), code, message, sizeof(message)) == -1);
+        CHECK(strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+    }
+    /* FX_SOFTMAX mirrors the FX_ATTN_TOK fp32 scale * log2(e) guard: bad scales reject, positive finite scale launches. */
+    {
+        uint64_t sm_s = allocate(st, DT_F32, 4 * 8), sm_p = allocate(st, DT_BF16, 4 * 8);
+        for (size_t i = 0; i < sizeof(bad_fx) / sizeof(bad_fx[0]); ++i) {
+            unsigned prev = launches;
+            n = 0;
+            snprintf(line, sizeof(line), "REQ 1 FX_SOFTMAX %llu %llu 4 8 %s",
+                     (unsigned long long)sm_s, (unsigned long long)sm_p, bad_fx[i]);
+            for (char *p = strtok_r(line, " ", &save); p && n < 32; p = strtok_r(NULL, " ", &save)) toks[n++] = p;
+            code[0] = message[0] = pay[0] = '\0';
+            CHECK(rt_cuda_flux_try_dispatch(st, toks[2], toks, n, pay, sizeof(pay), code, message, sizeof(message)) == -1);
+            CHECK(strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev);
+        }
+        {
+            unsigned prev = launches;
+            n = 0;
+            snprintf(line, sizeof(line), "REQ 1 FX_SOFTMAX %llu %llu 4 8 0.125",
+                     (unsigned long long)sm_s, (unsigned long long)sm_p);
+            for (char *p = strtok_r(line, " ", &save); p && n < 32; p = strtok_r(NULL, " ", &save)) toks[n++] = p;
+            code[0] = message[0] = pay[0] = '\0';
+            CHECK(rt_cuda_flux_try_dispatch(st, toks[2], toks, n, pay, sizeof(pay), code, message, sizeof(message)) == 1);
+            CHECK(launches == prev + 1);
+        }
+        rt_free_slot_idx(st, rt_handle_slot(sm_s));
+        rt_free_slot_idx(st, rt_handle_slot(sm_p));
+    }
+    /* lse and norm are written with 4-byte f32 stores: +2 B bases fail closed, +4 B bases launch. */
+    {
+        uint64_t nrm = allocate(st, DT_F32, 2 * 1 * 2 * 16);
+        struct { uint64_t h; unsigned delta; bool ok; } al[] = {{lse, 2, false}, {nrm, 2, false}, {lse, 4, true}, {nrm, 4, true}};
+        for (size_t i = 0; i < sizeof(al) / sizeof(al[0]); ++i) {
+            RtSlot *s = rt_lookup_handle(st, al[i].h);
+            CUdeviceptr keep = s->dev_ptr;
+            unsigned prev = launches;
+            s->dev_ptr += al[i].delta;
+            n = 0;
+            snprintf(line, sizeof(line), "REQ 1 VLM_FLASH_FWD_D80 %llu %llu %llu %llu %llu %llu 1 2 2 16 16 0.1118 0",
+                     (unsigned long long)q, (unsigned long long)k, (unsigned long long)v, (unsigned long long)o,
+                     (unsigned long long)lse, (unsigned long long)nrm);
+            for (char *p = strtok_r(line, " ", &save); p && n < 32; p = strtok_r(NULL, " ", &save)) toks[n++] = p;
+            code[0] = message[0] = pay[0] = '\0';
+            int rc = rt_cuda_vlm_try_dispatch(st, toks[2], toks, n, pay, sizeof(pay), code, message, sizeof(message));
+            CHECK(al[i].ok ? (rc == 1 && launches == prev + 1) : (rc == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev));
+            s->dev_ptr = keep;
+        }
+        rt_free_slot_idx(st, rt_handle_slot(nrm));
+    }
+    /* The real post-download record guard: 2^31 (== 2147483647.0f), fractions, p > capacity - R, tokens >= vocab. */
+    {
+        int cap = 128, R = 5, vocab = 128256;
+        float good[6] = {(float)(cap - R), 0.0f, 1.0f, 2.0f, (float)(vocab - 1), 7.0f};
+        CHECK(rt_l3t_spec_record_ok(good, R, cap, vocab));
+        float bad_p[] = {2147483648.0f, -1.0f, 1.5f, (float)(cap - R + 1), NAN, INFINITY};
+        for (size_t i = 0; i < sizeof(bad_p) / sizeof(bad_p[0]); ++i) {
+            float rec[6] = {bad_p[i], 0.0f, 1.0f, 2.0f, 3.0f, 4.0f};
+            CHECK(!rt_l3t_spec_record_ok(rec, R, cap, vocab));
+        }
+        float bad_t[] = {(float)vocab, 2147483648.0f, 0.5f, -1.0f, NAN};
+        for (size_t i = 0; i < sizeof(bad_t) / sizeof(bad_t[0]); ++i) {
+            float rec[6] = {0.0f, 0.0f, 1.0f, bad_t[i], 3.0f, 4.0f};
+            CHECK(!rt_l3t_spec_record_ok(rec, R, cap, vocab));
+        }
+    }
+
+    st->cu.cuLaunchKernel = saved_launch;
+    st->cu.is_mock = saved_mock;
+    st->cu.vlm_flash_d80_fn = saved_vlm_fn;
+    st->cu.flux = saved_flux;
+    st->cublaslt = saved_lt;
+    rt_free_slot_idx(st, rt_handle_slot(q));
+    rt_free_slot_idx(st, rt_handle_slot(k));
+    rt_free_slot_idx(st, rt_handle_slot(v));
+    rt_free_slot_idx(st, rt_handle_slot(o));
+    rt_free_slot_idx(st, rt_handle_slot(lse));
+}
 
 static void mock_cases(RtState *st) {
     ptx_oracles();
@@ -743,6 +879,7 @@ static void mock_cases(RtState *st) {
     single_capture_cases(st, h);
     gemm_restore_case(st, h);
     qcomms_capture_case(st, h);
+    multimodal_and_spec_guard_cases(st);
     for (unsigned i = 0; i < sizeof(h) / sizeof(h[0]); ++i) rt_free_slot_idx(st, rt_handle_slot(h[i]));
 }
 
