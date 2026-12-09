@@ -156,8 +156,8 @@ int ampk_validate_tokenizer(const ampk_prefix_info *pi, const uint8_t *sec, uint
         uint32_t want_fam = (arch == AMPK_ARCH_LLAMA) ? 1u
                             : (arch == AMPK_ARCH_QWEN2 || arch == AMPK_ARCH_QWEN3) ? 2u
                             : (arch == AMPK_ARCH_SMOLLM2) ? 3u : 0u;
-        if (want_fam == 0u || fam != want_fam || ranges == 0u) {
-            return ampk_set_err(e, AMPK_ERR_FORMAT, "tokenizer family or missing unicode ranges");
+        if (want_fam == 0u || fam != want_fam) {
+            return ampk_set_err(e, AMPK_ERR_FORMAT, "tokenizer family mismatch");
         }
     } else if (kind == AMPK_KIND_WHISPER) {
         if (fam != 4u || merges != 0u || ranges != 0u) return ampk_set_err(e, AMPK_ERR_FORMAT, "bad whisper tokenizer");
@@ -269,12 +269,6 @@ static size_t decode_utf8(const uint8_t *s, size_t pos, size_t end, uint32_t *cp
 }
 
 static uint32_t ucat_of(const ampk_tok_info *tok, uint32_t cp) {
-    if (tok->ranges == 0u) {
-        if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return 1u;
-        if (cp >= '0' && cp <= '9') return 2u;
-        if (cp == ' ' || (cp >= 9u && cp <= 13u)) return 3u;
-        return 0u;
-    }
     uint32_t lo = 0u, hi = tok->ranges;
     const uint8_t *base = tok->sec + tok->range_off;
     while (lo < hi) {
@@ -594,10 +588,17 @@ int ampk_tokenize(ampk_model *m, const uint8_t *text, size_t len, uint32_t flags
     if ((flags & ~AMPK_TOK_PARSE_SPECIAL) != 0u) return ampk_set_err(e, AMPK_ERR_ARG, "unknown tokenize flags");
     if (len > 0u && !text) return ampk_set_err(e, AMPK_ERR_ARG, "null text");
     if (cap < 0 || (cap > 0 && !out)) return ampk_set_err(e, AMPK_ERR_ARG, "invalid output buffer");
-    if (!m->has_tok || m->tok.family == 4u || m->tok.family == 0u || m->tok.family > 3u) {
+    if (!m->has_tok || m->tok.family == 4u || m->tok.family == 0u || m->tok.family > 3u || m->tok.ranges == 0u) {
         return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "model lacks an encoding tokenizer");
     }
     if (len > AMPK_TOKENIZER_INPUT_CAP) return ampk_set_err(e, AMPK_ERR_ARG, "tokenize input exceeds 65536 bytes");
+    if (len > 0u && cap > 0) {
+        uintptr_t ts = (uintptr_t)text, te = ts + len;
+        uintptr_t os = (uintptr_t)out, oe = os + (size_t)cap * sizeof(int32_t);
+        if (te < ts || oe < os || (ts < oe && os < te)) {
+            return ampk_set_err(e, AMPK_ERR_ARG, "tokenize text and out buffers overlap");
+        }
+    }
     uint8_t *scratch = m->role_ptr[AMPK_ROLE_TOKENIZER_SCRATCH];
     if (!scratch || m->role_size[AMPK_ROLE_TOKENIZER_SCRATCH] < AMPK_TOKENIZER_SCRATCH_BYTES) {
         return ampk_set_err(e, AMPK_ERR_BACKEND, "tokenizer scratch unavailable");
