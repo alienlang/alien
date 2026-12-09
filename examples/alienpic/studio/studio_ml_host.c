@@ -20,14 +20,19 @@
 ADSP_DECLARE_KERNEL(adsp_studio_shutter);
 ADSP_DECLARE_KERNEL(adsp_w6_comp_lim);
 ADSP_DECLARE_KERNEL(adsp_w1_biquad8);
+ADSP_DECLARE_KERNEL(adsp_studio_delay_fb);
 
-/* Track 6 handle-table FFI entrypoints (exact signatures from ext/ml_mobile/ampk_ffi.c). */
+/* Track 6 + Wave 2 Track 2/3 handle-table FFI entrypoints (exact signatures from ext/ml_mobile/ampk_ffi.c). */
 extern int32_t ampk_ffi_open(const char *path, uint32_t weights_mode, uint32_t max_ctx,
                              uint32_t threads, uint64_t memory_ceiling, uint32_t disable_avail);
 extern int32_t ampk_ffi_close(int32_t handle);
 extern int32_t ampk_ffi_last_err(void);
 extern int32_t ampk_ffi_vocab(int32_t handle);
 extern int32_t ampk_ffi_append(int32_t handle, int32_t token);
+extern int32_t ampk_ffi_token_len(int32_t handle, int32_t token);
+extern int32_t ampk_ffi_token_byte(int32_t handle, int32_t token, int32_t idx);
+extern int32_t ampk_ffi_tokenize_utf8(int32_t handle, const char *text, int32_t len, uint32_t flags);
+extern int32_t ampk_ffi_tok_out(int32_t handle, int32_t idx);
 extern int32_t ampk_ffi_decode_bits(int32_t handle, uint32_t temp_b, int32_t top_k,
                                     uint32_t top_p_b, uint32_t min_p_b, uint32_t rp_b,
                                     uint32_t seed_lo, uint32_t seed_hi);
@@ -187,7 +192,8 @@ static void verify_ampk_package_plan(const char *ampk_path) {
 }
 
 int main(int argc, char **argv) {
-    need(argc == 4, "usage: studio_ml_host STUDIO_APP_AMBC STUDIO_TAGGER_AMPK STUDIO_CAPTIONER_AMPK");
+    need(argc == 5,
+         "usage: studio_ml_host STUDIO_APP_AMBC STUDIO_TAGGER_AMPK STUDIO_CAPTIONER_AMPK STUDIO_QWEN3_AMPK");
 
     /* 0. Validate real AMPK v1 PLAN + MEMPLAN + TENSORS before executing any ML kernel! */
     verify_ampk_package_plan(argv[2]);
@@ -338,30 +344,71 @@ int main(int argc, char **argv) {
         need(ampk_verify_hash(&rd, &aerr) != AMPK_OK, "Track 5 ampk_verify_hash rejects 1-bit tamper");
         free(abuf);
 
-        /* 4e. Track 6 ext/ml_mobile/ampk_ffi.c handle-table FFI, live decode & ABA generation isolation. */
+        /* 4e. Wave 2 Track 2+3 ext/ml_mobile/ampk_ffi.c: real byte-level BPE ampk_ffi_tokenize_utf8
+         * (Region-1 special tokens + llama-bpe merges), live Llama 3.2 decode, ABA generation isolation,
+         * and multi-arch Qwen3 (Q/K HEAD_RMSNORM + NeoX RoPE + qwen2 BPE) live decode. */
         need(ampk_ffi_close(0) == -AMPK_ERR_ARG && ampk_ffi_last_err() == AMPK_ERR_ARG,
              "Track 6 FFI rejects invalid handle 0");
         need(ampk_ffi_close(-1) == -AMPK_ERR_ARG, "Track 6 FFI rejects negative handle");
         int32_t h1 = ampk_ffi_open(argv[3], 0u, 64u, 1u, 64ULL << 20, 0u);
         need(h1 > 0 && ampk_ffi_last_err() == 0, "Track 6 FFI opens studio_captioner.ampk into handle table");
-        need(ampk_ffi_append(h1, 256) == 0, "Track 6 FFI append BOS token");
-        need(ampk_ffi_vocab(h1) == 258 && ampk_ffi_last_err() == 0, "Track 6 FFI vocab == 258 after prefill");
+        const char *l_prompt = "<|begin_of_text|>Mars Mars<|eot_id|>";
+        int32_t l_ntok = ampk_ffi_tokenize_utf8(h1, l_prompt, (int32_t)strlen(l_prompt), AMPK_TOK_PARSE_SPECIAL);
+        need(l_ntok == 4 && ampk_ffi_last_err() == 0, "Llama 3.2 BPE tokenized prompt into exact 4 merged/special tokens");
+        need(ampk_ffi_tok_out(h1, 0) == 265 && ampk_ffi_tok_out(h1, 1) == 258 &&
+             ampk_ffi_tok_out(h1, 2) == 264 && ampk_ffi_tok_out(h1, 3) == 266,
+             "Llama 3.2 BPE produced exact [BOS=265, 'Mars'=258, ' Mars'=264, EOS=266]");
+        /* Verify byte-exact detokenization of merged token 258 ("Mars"). */
+        need(ampk_ffi_token_len(h1, 258) == 4 &&
+             ampk_ffi_token_byte(h1, 258, 0) == 'M' && ampk_ffi_token_byte(h1, 258, 1) == 'a' &&
+             ampk_ffi_token_byte(h1, 258, 2) == 'r' && ampk_ffi_token_byte(h1, 258, 3) == 's',
+             "Llama 3.2 detokenize token 258 == 'Mars'");
+        for (int32_t ti = 0; ti < 3; ++ti) {
+            need(ampk_ffi_append(h1, ampk_ffi_tok_out(h1, ti)) == 0, "Llama 3.2 append BPE prompt token");
+        }
+        need(ampk_ffi_vocab(h1) == 267 && ampk_ffi_last_err() == 0, "Llama 3.2 captioner vocab == 267 after prefill");
         int32_t tok = ampk_ffi_decode_bits(h1, 0u, 1, 0x3F800000u, 0u, 0x3F800000u, 42u, 0u);
-        need(tok >= 0 && tok < 258, "Track 6 FFI greedy decode produced valid token in [0, 258)");
-        /* Check vocab on unallocated handle after clean decode cleared last_err. */
+        need(tok >= 0 && tok < 267, "Llama 3.2 greedy decode produced valid token in [0, 267)");
         need(ampk_ffi_vocab(999) == 0 && ampk_ffi_last_err() == AMPK_ERR_ARG,
              "Track 6 FFI vocab rejects unallocated handle and sets last_err");
         need(ampk_ffi_close(h1) == 0 && ampk_ffi_last_err() == 0, "Track 6 FFI close h1");
         int32_t h2 = ampk_ffi_open(argv[3], 0u, 64u, 1u, 64ULL << 20, 0u);
         need(h2 > 0 && h2 != h1 && (h2 & 0x7F) == (h1 & 0x7F),
              "Track 6 FFI reuses slot with incremented generation handle h2");
-        /* True ABA check: stale h1 must remain rejected while h2 is actively live in the same slot! */
         need(ampk_ffi_close(h1) == -AMPK_ERR_ARG && ampk_ffi_last_err() == AMPK_ERR_ARG,
              "Track 6 FFI rejects stale ABA handle h1 while h2 is live");
-        need(ampk_ffi_append(h2, 256) == 0, "Track 6 FFI append BOS on h2");
+        need(ampk_ffi_append(h2, 265) == 0 && ampk_ffi_append(h2, 258) == 0 && ampk_ffi_append(h2, 264) == 0,
+             "Track 6 FFI append identical prompt on h2");
         int32_t tok2 = ampk_ffi_decode_bits(h2, 0u, 1, 0x3F800000u, 0u, 0x3F800000u, 42u, 0u);
         need(tok2 == tok, "Track 6 FFI greedy decode deterministic across handle generations");
         need(ampk_ffi_close(h2) == 0, "Track 6 FFI close h2");
+
+        /* Multi-arch Qwen3 (Wave 2 Track 3): Q/K HEAD_RMSNORM + NeoX RoPE + qwen2 BPE + USER_DEFINED specials. */
+        {
+            verify_ampk_package_plan(argv[4]);
+            int32_t hq = ampk_ffi_open(argv[4], 0u, 64u, 1u, 64ULL << 20, 0u);
+            need(hq > 0 && ampk_ffi_last_err() == 0, "Wave 2 Track 3 FFI opens studio_qwen3.ampk");
+            const char *q_prompt = "<|im_start|>Europa<|im_end|>";
+            int32_t q_ntok = ampk_ffi_tokenize_utf8(hq, q_prompt, (int32_t)strlen(q_prompt), AMPK_TOK_PARSE_SPECIAL);
+            need(q_ntok == 3 && ampk_ffi_last_err() == 0, "Qwen3 BPE tokenized prompt into exact 3 tokens");
+            need(ampk_ffi_tok_out(hq, 0) == 265 && ampk_ffi_tok_out(hq, 1) == 263 && ampk_ffi_tok_out(hq, 2) == 266,
+                 "Qwen3 BPE produced exact [<|im_start|>=265, 'Europa'=263, <|im_end|>=266]");
+            need(ampk_ffi_append(hq, 265) == 0 && ampk_ffi_append(hq, 263) == 0, "Qwen3 append tokenized prompt");
+            need(ampk_ffi_vocab(hq) == 267 && ampk_ffi_last_err() == 0, "Qwen3 captioner vocab == 267 after prefill");
+            int32_t qtok1 = ampk_ffi_decode_bits(hq, 0u, 1, 0x3F800000u, 0u, 0x3F800000u, 7u, 0u);
+            need(qtok1 >= 0 && qtok1 < 267, "Qwen3 pos=2 decode produced valid token in [0, 267)");
+            /* Second decode step at nonzero pos=3 exercises NeoX RoPE rotation + Q/K HEAD_RMSNORM KV cache. */
+            int32_t qtok2 = ampk_ffi_decode_bits(hq, 0u, 1, 0x3F800000u, 0u, 0x3F800000u, 7u, 0u);
+            need(qtok2 >= 0 && qtok2 < 267, "Qwen3 pos=3 KV-cached decode produced valid token in [0, 267)");
+            need(ampk_ffi_close(hq) == 0, "Qwen3 close handle");
+            /* Verify bit-exact determinism across a fresh Qwen3 handle generation. */
+            int32_t hq2 = ampk_ffi_open(argv[4], 0u, 64u, 1u, 64ULL << 20, 0u);
+            need(hq2 > 0 && ampk_ffi_append(hq2, 265) == 0 && ampk_ffi_append(hq2, 263) == 0, "Qwen3 hq2 prefill");
+            need(ampk_ffi_decode_bits(hq2, 0u, 1, 0x3F800000u, 0u, 0x3F800000u, 7u, 0u) == qtok1 &&
+                 ampk_ffi_decode_bits(hq2, 0u, 1, 0x3F800000u, 0u, 0x3F800000u, 7u, 0u) == qtok2,
+                 "Qwen3 2-step greedy decode deterministic across handle generations");
+            need(ampk_ffi_close(hq2) == 0, "Qwen3 close hq2");
+        }
     }
 
     /* 4f. audio_rt adsp_w1_biquad8: 8-section stereo TDF-II biquad + unstable-pole reject + 64-frame dual-instance bank crossfade. */
@@ -435,6 +482,74 @@ int main(int argc, char **argv) {
         free(raw_b);
     }
 
+    /* 4g. audio_rt Wave 2 Slice 4b adsp_studio_delay_fb: certified graph-level delayed feedback cycle
+     * (NDelayInt delay=4, fb=0.25, in-loop crossfaded biquad default gain=0.5).
+     * Analytical impulse response for x[0]=1, x[n>0]=0:
+     *   y[0]=1.0, y[4]=0.50, y[8]=0.375, y[12]=0.28125 (zero-delay loop free, exact decay!). */
+    {
+        need(adsp_studio_delay_fb_abi_version() == ADSP_ABI_VERSION_V1, "studio_delay_fb ABI v1");
+        uint32_t db = adsp_studio_delay_fb_slab_bytes();
+        uint32_t da = adsp_studio_delay_fb_slab_align();
+        need(db > 0U && db <= 262144U && da >= 8U && (da & (da - 1U)) == 0U, "studio_delay_fb slab bounds");
+        uint8_t *raw_d = (uint8_t *)calloc(1, (size_t)db + (size_t)da);
+        need(raw_d != NULL, "alloc studio_delay_fb slab");
+        uintptr_t dmask = (uintptr_t)(da - 1U);
+        void *dslab = (void *)(((uintptr_t)raw_d + dmask) & ~dmask);
+        need(adsp_studio_delay_fb_init(dslab, 48000U) == ADSP_OK, "studio_delay_fb init 48kHz");
+        need(adsp_studio_delay_fb_prefault(dslab) == ADSP_OK, "studio_delay_fb prefault");
+        float din[64], dout[64];
+        for (uint32_t i = 0; i < 64U; ++i) {
+            din[i] = (i == 0U) ? 1.0f : 0.0f;
+            dout[i] = NAN;
+        }
+        const float *dins[1] = { din };
+        float *douts[1] = { dout };
+        need(adsp_studio_delay_fb_process(dslab, dins, douts, 64U) == ADSP_OK, "studio_delay_fb impulse block");
+        for (uint32_t i = 0; i < 64U; ++i) need(isfinite(dout[i]), "studio_delay_fb finite echo output");
+        need(fabsf(dout[0] - 1.0f) < 1e-5f, "studio_delay_fb y[0] == 1.0");
+        need(fabsf(dout[4] - 0.5f) < 1e-5f, "studio_delay_fb first feedback echo y[4] == 0.50");
+        need(fabsf(dout[8] - 0.375f) < 1e-5f, "studio_delay_fb second feedback echo y[8] == 0.375");
+        need(fabsf(dout[12] - 0.28125f) < 1e-5f, "studio_delay_fb third feedback echo y[12] == 0.28125");
+        for (uint32_t i = 1U; i < 16U; ++i) {
+            if ((i & 3U) != 0U) need(fabsf(dout[i]) < 1e-6f, "studio_delay_fb inter-echo frames == 0");
+        }
+        /* Re-init slab cleanly to verify the exact L=8 binary32 in-loop crossfade contract (dpos+4..dpos+11,
+         * w = (_pr + 1) / 8, gain 0.50 -> 0.25): four disjoint mod-4 probe impulses at frames 2, 4, 5, 7 echo at
+         * frames 6 (w=3/8 -> 0.40625), 8 (w=5/8 -> 0.34375), 9 (w=6/8 -> 0.3125), and 11 (w=8/8 handoff -> 0.25). */
+        need(adsp_studio_delay_fb_init(dslab, 48000U) == ADSP_OK, "studio_delay_fb re-init for xfade");
+        uint32_t dpos = 0U;
+        need(adsp_studio_delay_fb_position(dslab, &dpos) == ADSP_OK, "studio_delay_fb query pos");
+        struct adsp_event df_ev[6];
+        df_ev[0].kind = ADSP_EV_BANK; df_ev[0].flags = ADSP_EV_FLAG_GROUP_HEAD;
+        df_ev[0].target = 0U; df_ev[0].when = dpos + 4U; df_ev[0].group = 6U; df_ev[0].value = 0.0;
+        const double dfv[5] = { 0.25, 0.0, 0.0, 0.0, 0.0 };
+        for (uint32_t i = 0; i < 5U; ++i) {
+            df_ev[1U + i].kind = ADSP_EV_BANK_COEF; df_ev[1U + i].flags = ADSP_EV_FLAG_GROUP_MEMBER;
+            df_ev[1U + i].target = i; df_ev[1U + i].when = dpos + 4U; df_ev[1U + i].group = 0U; df_ev[1U + i].value = dfv[i];
+        }
+        need(adsp_studio_delay_fb_ring_push_n(dslab, df_ev, 6U) == ADSP_OK, "studio_delay_fb push in-loop xfade");
+        for (uint32_t i = 0; i < 64U; ++i) {
+            din[i] = (i == 2U || i == 4U || i == 5U || i == 7U) ? 1.0f : 0.0f;
+            dout[i] = NAN;
+        }
+        need(adsp_studio_delay_fb_process(dslab, dins, douts, 64U) == ADSP_OK, "studio_delay_fb xfade block");
+        for (uint32_t i = 0; i < 64U; ++i) need(isfinite(dout[i]), "studio_delay_fb finite xfade output");
+        need(fabsf(dout[6] - 0.40625f) < 1e-5f, "studio_delay_fb L=8 fade frame 6 (w=3/8) == 0.40625");
+        need(fabsf(dout[8] - 0.34375f) < 1e-5f, "studio_delay_fb L=8 fade frame 8 (w=5/8) == 0.34375");
+        need(fabsf(dout[9] - 0.31250f) < 1e-5f, "studio_delay_fb L=8 fade frame 9 (w=6/8) == 0.31250");
+        need(fabsf(dout[11] - 0.25000f) < 1e-5f, "studio_delay_fb L=8 exact handoff frame 11 (w=8/8) == 0.25000");
+        /* Follow-up block verifies steady-state 0.25 gain persists after retirement. */
+        for (uint32_t i = 0; i < 64U; ++i) {
+            din[i] = (i == 0U) ? 1.0f : 0.0f;
+            dout[i] = NAN;
+        }
+        need(adsp_studio_delay_fb_process(dslab, dins, douts, 64U) == ADSP_OK, "studio_delay_fb post-handoff block");
+        for (uint32_t i = 0; i < 64U; ++i) need(isfinite(dout[i]), "studio_delay_fb finite post-handoff output");
+        need(fabsf(dout[0] - 1.0f) < 1e-3f && fabsf(dout[4] - 0.25f) < 1e-3f,
+             "studio_delay_fb steady-state post-handoff echo within 1e-3 of 0.25");
+        free(raw_d);
+    }
+
     /* 5. Deliver classification result back into AlienTouch State via AM_EV_EFFECT_RESULT! */
     const char *tag = WORLD_NAMES[top_world];
     need(am_ios_host_send_effect_result(h, eff_id, AM_OK, code_epoch,
@@ -446,7 +561,7 @@ int main(int argc, char **argv) {
          "AlienTouch UI updated atomically to Mars");
 
     am_ios_host_destroy(h);
-    printf("[PASS] AlienPic Studio v6 E2E (ml_mobile tier=%s + Track5/6 hash & FFI + audio_rt shutter/comp-lim/biquad8-xfade): tap -> AM_EFF_NATIVE -> A8_32/Q8_0 dot (%.3f vs f32 %.3f) -> UI updated to 'Mars'\n",
+    printf("[PASS] AlienPic Studio v7 E2E (ml_mobile tier=%s + Llama3/Qwen3 BPE FFI + audio_rt shutter/comp-lim/biquad8-xfade/delay-fb): tap -> AM_EFF_NATIVE -> A8_32/Q8_0 dot (%.3f vs f32 %.3f) -> UI updated to 'Mars'\n",
            tier->name, best_q8, best_f32);
     return 0;
 }
