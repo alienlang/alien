@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 232 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3672,10 +3672,12 @@ function xaBeWasmLabelTargets(succs, i, minJ, marks, back) {
   }
 }
 
-/** Ignore normal fallthroughs. An immediate successor of a switch can still be the target of a nested arm. */
-function xaBeWasmLabelMarks(blks, infos, i, n, layout) {
+/** Ignore normal fallthroughs and native 2-block loop bodies. An immediate successor of a switch can still be the target of a nested arm. */
+function xaBeWasmLabelMarks(blks, infos, nlb, i, n, layout) {
   if ((i >= n)) {
     return layout;
+  } else if ((!((nlb.get(i) ?? null) === null))) {
+    return xaBeWasmLabelMarks(blks, infos, nlb, al_wrap((i + 1n)), n, layout);
   } else {
     const tm = xaAirBlkTerm(xaAirVBlkAt(blks, i));
     const minJ = (
@@ -3683,7 +3685,7 @@ function xaBeWasmLabelMarks(blks, infos, i, n, layout) {
         ? al_wrap((i + 1n))
         : al_wrap((i + 2n))
     );
-    return xaBeWasmLabelMarks(blks, infos, al_wrap((i + 1n)), n, xaBeWasmLabelTargets(nth(0n, (infos.get(i) ?? null)), i, minJ, head(layout), tail(layout)));
+    return xaBeWasmLabelMarks(blks, infos, nlb, al_wrap((i + 1n)), n, xaBeWasmLabelTargets(nth(0n, (infos.get(i) ?? null)), i, minJ, head(layout), tail(layout)));
   }
 }
 
@@ -3759,7 +3761,8 @@ function xaBeWasmMkFx(fn, dm, flm, rtP, mc) {
   const lvtbl = ((al_len(tail(kcs)) === 0n) ? valtbl : xaBeWasmKconstValtbl(mapKeys(tail(kcs)), valtbl));
   const cfg = xaBeWasmCfgInfo(blks, lvtbl);
   const infos = nth(2n, cfg);
-  const layout = xaBeWasmLabelMarks(blks, infos, 0n, nb, cons(new Map(), new Map()));
+  const nloops = xaBeWasmNloops(blks, infos, nth(1n, cfg), nb);
+  const layout = xaBeWasmLabelMarks(blks, infos, tail(nloops), 0n, nb, cons(new Map(), new Map()));
   const levels = xaBeWasmLabelLevels(head(layout), 0n, nb, 0n, new Map());
   const back = tail(layout);
   const entryOnly = al_eq(al_len(back), (((back.get(0n) ?? null) === null) ? 0n : 1n));
@@ -3768,6 +3771,7 @@ function xaBeWasmMkFx(fn, dm, flm, rtP, mc) {
   const across = xaBeWasmAcrossAll(blks, infos, livein, 0n, nb, lvtbl, (mc.get("nogc") ?? null), new Map());
   const sl = xaBeWasmAssignSlots(mapKeys(across), across, new Map(), 0n);
   const srm = xaBeWasmSlotResMap(head(sl), across, uses);
+  const vpair = xaBeWasmVpairPlan(blks, nb, nth(1n, al), valtbl, uses, srm, head(sl));
   const bparams = xaBeWasmBparams(blks, 0n, nb, new Map());
   const k = tail(sl);
   const scan = xaBeWasmScanFn(blks, 0n, nb, mc, 0n, 0n, new Map(), null, null);
@@ -3790,44 +3794,48 @@ function xaBeWasmMkFx(fn, dm, flm, rtP, mc) {
   const __th_3 = xaBeWasmMput("valtbl", valtbl, __th_2);
   const __th_4 = xaBeWasmMput("kconst", kc, __th_3);
   const __th_5 = xaBeWasmMput("tree", xaBeWasmBuildTrees(blks, nb, kc, srm, head(sl)), __th_4);
-  const __th_6 = xaBeWasmMput("lvtbl", lvtbl, __th_5);
-  const __th_7 = xaBeWasmMput("loc", nth(0n, al), __th_6);
-  const __th_8 = xaBeWasmMput("lvt", nth(1n, al), __th_7);
-  const __th_9 = xaBeWasmMput("ltypes", xaBeWasmRevcat(temps, nth(3n, al)), __th_8);
-  const __th_10 = xaBeWasmMput("ta", next, __th_9);
-  const __th_11 = xaBeWasmMput("tb", al_wrap((next + 1n)), __th_10);
-  const __th_12 = xaBeWasmMput("tc", al_wrap((next + 2n)), __th_11);
-  const __th_13 = xaBeWasmMput("tf", al_wrap((next + 3n)), __th_12);
-  const __th_14 = xaBeWasmMput("tf2", al_wrap((next + 4n)), __th_13);
-  const __th_15 = xaBeWasmMput("tg", al_wrap((next + 5n)), __th_14);
-  const __th_16 = xaBeWasmMput("tg2", al_wrap((next + 6n)), __th_15);
-  const __th_17 = xaBeWasmMput("ti", al_wrap((next + 7n)), __th_16);
-  const __th_18 = xaBeWasmMput("ti2", al_wrap((next + 8n)), __th_17);
-  const __th_19 = xaBeWasmMput("tpc", al_wrap((next + 9n)), __th_18);
-  const __th_20 = xaBeWasmMput("tsb", al_wrap((next + 10n)), __th_19);
-  const __th_21 = xaBeWasmMput("tlow", al_wrap((next + 11n)), __th_20);
-  const __th_22 = xaBeWasmMput("tprev", al_wrap((next + 12n)), __th_21);
-  const __th_23 = xaBeWasmMput("slots", head(sl), __th_22);
-  const __th_24 = xaBeWasmMput("slot-res", srm, __th_23);
-  const __th_25 = xaBeWasmMput("K", k, __th_24);
-  const __th_26 = xaBeWasmMput("S", s, __th_25);
-  const __th_27 = xaBeWasmMput("N", al_wrap((k + s)), __th_26);
-  const __th_28 = xaBeWasmMput("R", al_wrap((xaBeWasmAlign(r, 16n) + nat)), __th_27);
-  const __th_29 = xaBeWasmMput("alloca", nth(2n, scan), __th_28);
-  const __th_30 = xaBeWasmMput("framed", framed, __th_29);
-  const __th_31 = xaBeWasmMput("has-hnd", xaBeWasmFnHasHndP(blks, 0n, nb), __th_30);
-  const __th_32 = xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_31);
-  const __th_33 = xaBeWasmMput("across", across, __th_32);
-  const __th_34 = xaBeWasmMput("ssync", xaBeWasmSsyncSkip(blks, infos, nb, across, bparams), __th_33);
-  const __th_35 = xaBeWasmMput("bidx", nth(1n, cfg), __th_34);
-  const __th_36 = xaBeWasmMput("bparams", bparams, __th_35);
-  const __th_37 = xaBeWasmMput("nb", nb, __th_36);
-  const __th_38 = xaBeWasmMput("back", al_bool((al_len(back) > 0n)), __th_37);
-  const __th_39 = xaBeWasmMput("dispatch", head(dispatch), __th_38);
-  const __th_40 = xaBeWasmMput("dispatch-depths", tail(dispatch), __th_39);
-  const __th_41 = xaBeWasmMput("label-levels", levels, __th_40);
-  const __th_42 = xaBeWasmMput("nlabels", al_len(head(layout)), __th_41);
-  const __th_43 = xaBeWasmMput(
+  const __th_6 = xaBeWasmMput("vpair-pos", head(vpair), __th_5);
+  const __th_7 = xaBeWasmMput("dead-add16", tail(vpair), __th_6);
+  const __th_8 = xaBeWasmMput("nloop-hdr", head(nloops), __th_7);
+  const __th_9 = xaBeWasmMput("nloop-body", tail(nloops), __th_8);
+  const __th_10 = xaBeWasmMput("lvtbl", lvtbl, __th_9);
+  const __th_11 = xaBeWasmMput("loc", nth(0n, al), __th_10);
+  const __th_12 = xaBeWasmMput("lvt", nth(1n, al), __th_11);
+  const __th_13 = xaBeWasmMput("ltypes", xaBeWasmRevcat(temps, nth(3n, al)), __th_12);
+  const __th_14 = xaBeWasmMput("ta", next, __th_13);
+  const __th_15 = xaBeWasmMput("tb", al_wrap((next + 1n)), __th_14);
+  const __th_16 = xaBeWasmMput("tc", al_wrap((next + 2n)), __th_15);
+  const __th_17 = xaBeWasmMput("tf", al_wrap((next + 3n)), __th_16);
+  const __th_18 = xaBeWasmMput("tf2", al_wrap((next + 4n)), __th_17);
+  const __th_19 = xaBeWasmMput("tg", al_wrap((next + 5n)), __th_18);
+  const __th_20 = xaBeWasmMput("tg2", al_wrap((next + 6n)), __th_19);
+  const __th_21 = xaBeWasmMput("ti", al_wrap((next + 7n)), __th_20);
+  const __th_22 = xaBeWasmMput("ti2", al_wrap((next + 8n)), __th_21);
+  const __th_23 = xaBeWasmMput("tpc", al_wrap((next + 9n)), __th_22);
+  const __th_24 = xaBeWasmMput("tsb", al_wrap((next + 10n)), __th_23);
+  const __th_25 = xaBeWasmMput("tlow", al_wrap((next + 11n)), __th_24);
+  const __th_26 = xaBeWasmMput("tprev", al_wrap((next + 12n)), __th_25);
+  const __th_27 = xaBeWasmMput("slots", head(sl), __th_26);
+  const __th_28 = xaBeWasmMput("slot-res", srm, __th_27);
+  const __th_29 = xaBeWasmMput("K", k, __th_28);
+  const __th_30 = xaBeWasmMput("S", s, __th_29);
+  const __th_31 = xaBeWasmMput("N", al_wrap((k + s)), __th_30);
+  const __th_32 = xaBeWasmMput("R", al_wrap((xaBeWasmAlign(r, 16n) + nat)), __th_31);
+  const __th_33 = xaBeWasmMput("alloca", nth(2n, scan), __th_32);
+  const __th_34 = xaBeWasmMput("framed", framed, __th_33);
+  const __th_35 = xaBeWasmMput("has-hnd", xaBeWasmFnHasHndP(blks, 0n, nb), __th_34);
+  const __th_36 = xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_35);
+  const __th_37 = xaBeWasmMput("across", across, __th_36);
+  const __th_38 = xaBeWasmMput("ssync", xaBeWasmSsyncSkip(blks, infos, nb, across, bparams), __th_37);
+  const __th_39 = xaBeWasmMput("bidx", nth(1n, cfg), __th_38);
+  const __th_40 = xaBeWasmMput("bparams", bparams, __th_39);
+  const __th_41 = xaBeWasmMput("nb", nb, __th_40);
+  const __th_42 = xaBeWasmMput("back", al_bool((al_len(back) > 0n)), __th_41);
+  const __th_43 = xaBeWasmMput("dispatch", head(dispatch), __th_42);
+  const __th_44 = xaBeWasmMput("dispatch-depths", tail(dispatch), __th_43);
+  const __th_45 = xaBeWasmMput("label-levels", levels, __th_44);
+  const __th_46 = xaBeWasmMput("nlabels", al_len(head(layout)), __th_45);
+  const __th_47 = xaBeWasmMput(
     "res",
     (() => {
       const info = (((mc.get("fns") ?? null) === null) ? null : xaBeWasmFnInfo(xaAirFnName(fn), mc));
@@ -3837,35 +3845,45 @@ function xaBeWasmMkFx(fn, dm, flm, rtP, mc) {
         return xaBeWasmInfoRvts(info);
       }
     })(),
-    __th_42
+    __th_46
   );
-  const __th_44 = xaBeWasmMput("rets", rets, __th_43);
-  const __th_45 = xaBeWasmMput("dm", dm, __th_44);
-  const __th_46 = xaBeWasmMput("flm", flm, __th_45);
-  return xaBeWasmMput("rt-p", rtP, __th_46);
+  const __th_48 = xaBeWasmMput("rets", rets, __th_47);
+  const __th_49 = xaBeWasmMput("dm", dm, __th_48);
+  const __th_50 = xaBeWasmMput("flm", flm, __th_49);
+  return xaBeWasmMput("rt-p", rtP, __th_50);
 }
 
-/** Emit one block's instructions and terminator. */
+/** Emit one block's instructions and terminator, wrapping native 2-block loops in a direct Wasm `loop ... br 0 ... end`. */
 function xaBeWasmEmitBlk(b, bi, fx, mc, acc) {
+  const hdr = ((fx.get("nloop-hdr") ?? null).get(bi) ?? null);
+  const bodyH = ((fx.get("nloop-body") ?? null).get(bi) ?? null);
+  const a0 = ((hdr === null) ? acc : xaObjWasmLoop(64n, acc));
   const insts = xaAirBlkInsts(b);
-  const r = xaBeWasmEmitInsts(insts, 0n, xaAirVNinsts(insts), bi, fx, mc, acc);
+  const r = xaBeWasmEmitInsts(insts, 0n, xaAirVNinsts(insts), bi, fx, mc, a0);
   const tm = xaAirBlkTerm(b);
-  if ((tm === null)) {
-    return cons(xaObjWasmUnreachable(head(r)), tail(r));
+  const r1 = ((tm === null) ? cons(xaObjWasmUnreachable(head(r)), tail(r)) : ((!(hdr === null)) ? xaBeWasmEmitNloopBr(tm, bi, fx, tail(r), head(r)) : ((!(bodyH === null)) ? xaBeWasmEmitNloopBack(tm, bodyH, fx, tail(r), head(r)) : xaBeWasmLowerTerm(tm, bi, fx, tail(r), head(r)))));
+  if ((bodyH === null)) {
+    return r1;
   } else {
-    return xaBeWasmLowerTerm(tm, bi, fx, tail(r), head(r));
+    return cons(xaObjWasmEnd(head(r1)), tail(r1));
   }
 }
 
-/** Emit a block's instructions in order (skipping defs treed inline at their sole same-block use). */
+/** Emit a block's instructions in order (skipping treed or fused-add16 defs, and fusing paired 2x128-bit vector accesses). */
 function xaBeWasmEmitInsts(insts, i, n, bi, fx, mc, acc) {
   if ((i >= n)) {
     return cons(acc, mc);
   } else {
     const ins = xaAirVInstAt(insts, i);
     const ds = xaAirInstDsts(ins);
-    if ((pairp(ds) && (tail(ds) === null) && (!(xaBeWasmTreeOf(xaAirVDstName(head(ds)), fx) === null)))) {
+    const dn = ((pairp(ds) && (tail(ds) === null)) ? xaAirVDstName(head(ds)) : null);
+    if (((!(dn === null)) &&
+      ((!(xaBeWasmTreeOf(dn, fx) === null)) ||
+        (!(((fx.get("dead-add16") ?? null).get(dn) ?? null) === null))))) {
       return xaBeWasmEmitInsts(insts, al_wrap((i + 1n)), n, bi, fx, mc, acc);
+    } else if ((!(((fx.get("vpair-pos") ?? null).get(al_wrap((al_wrap((bi * 4294967296n)) + i))) ?? null) === null))) {
+      const r = xaBeWasmEmitVpair(ins, xaAirVInstAt(insts, al_wrap((i + 1n))), fx, mc, acc);
+      return xaBeWasmEmitInsts(insts, al_wrap((i + 2n)), n, bi, fx, tail(r), head(r));
     } else {
       const r = xaBeWasmLowerInst(ins, bi, i, fx, mc, acc);
       return xaBeWasmEmitInsts(insts, al_wrap((i + 1n)), n, bi, fx, tail(r), head(r));
@@ -4000,13 +4018,13 @@ function xaBeWasmEmitBody(fn, fx, mc) {
 }
 
 /**
- * Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Every dual-width
- * AVX2 select first goes to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: SIMD128 has no 256-bit vectors); under
- * --wasm-no-simd 128-bit copies are scalarized first and any v128 local, parameter or result left fails closed.
+ * Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Dual-width AVX2
+ * selects legalize to 2x128-bit SIMD128 loops (failing closed to xa-air-opt-lv-avx2-strip-fn on unsupported shapes);
+ * under --wasm-no-simd they strip to 128-bit, scalarize 128-bit copies, and reject any remaining v128 value.
  */
 function xaBeWasmCompileFn(fn00, dm, flm, rtP, mc) {
   const ns = xaBeWasmO(mc, "no-simd");
-  const fn0 = xaAirOptLvAvx2StripFn(fn00);
+  const fn0 = (al_truthy(ns) ? xaAirOptLvAvx2StripFn(fn00) : xaBeWasmW256Fn(fn00, mc));
   const fn1 = (al_truthy(ns) ? xaBeWasmNosimdFn(fn0) : fn0);
   const fn = xaBeWasmPruneFn(fn1);
   const nm = xaAirFnName(fn);
@@ -4251,7 +4269,7 @@ function xaBeWasmVbinCode(op, ety) {
     "v.add"(nth(k, [110n, 142n, 174n, 206n, 228n, 240n])),
     "v.sub"(nth(k, [113n, 145n, 177n, 209n, 229n, 241n])),
     "v.mul"(nth(k, [null, 149n, 181n, 213n, 230n, 242n])),
-    "v.div"(nth(k, [null, null, null, null, null, 243n])),
+    "v.div"(nth(k, [null, null, null, null, 231n, 243n])),
     "v.cmpeq"(nth(k, [35n, 45n, 55n, 214n, 65n, 71n])),
     "v.cmpgt"(nth(k, [39n, 49n, 59n, 217n, 68n, 74n])),
     "v.min"(nth(k, [118n, 150n, 182n, null, null, null])),
@@ -4315,26 +4333,50 @@ function xaBeWasmEmitVI8mul(a, b, fx, mc, acc) {
 }
 
 /**
- * Lower a lane-wise binary v.* op (add sub mul div min max and or xor cmpeq cmpgt) into its v128 destination, keeping
+ * Push a lane-wise binary v.* op (add sub mul div min max and or xor cmpeq cmpgt) onto the Wasm stack, keeping
  * the exact AIR operand order of every float op so NaN payload selection matches the scalar -O1 code.
  */
-function xaBeWasmEmitVbin(ins, op, fx, mc, acc) {
+function xaBeWasmPushVbin(ins, op, fx, mc, acc) {
   const args = xaAirInstArgs(ins);
   const a = nth(0n, args);
   const b = nth(1n, args);
-  const d0 = xaAirVDstName(head(xaAirInstDsts(ins)));
   const ety = nth(0n, xaBeWasmVinfo(xaBeWasmVopTy(a, fx)));
   const code = xaBeWasmVbinCode(op, ety);
   const mm = (al_equal(op, "v.min") || al_equal(op, "v.max"));
-  const r = ((!(code === null)) ? xaBeWasmVpush2(a, b, code, fx, mc, acc) : ((al_truthy(mm) && al_truthy(xaBeWasmVflP(ety))) ? xaBeWasmVpush2(b, a, xaBeWasmVfmmCode(al_equal(op, "v.min"), ety), fx, mc, acc) : ((al_truthy(mm) && al_equal(ety, "i64")) ? xaBeWasmEmitVI64mm(al_equal(op, "v.min"), a, b, fx, mc, acc) : ((al_equal(op, "v.mul") && al_equal(ety, "i8")) ? xaBeWasmEmitVI8mul(a, b, fx, mc, acc) : (() => { throw new Error(("unsupported on wasm32: " + (op + (" on " + ety)))); })()))));
+  if ((!(code === null))) {
+    return xaBeWasmVpush2(a, b, code, fx, mc, acc);
+  } else if ((al_truthy(mm) && al_truthy(xaBeWasmVflP(ety)))) {
+    return xaBeWasmVpush2(b, a, xaBeWasmVfmmCode(al_equal(op, "v.min"), ety), fx, mc, acc);
+  } else if ((al_truthy(mm) && al_equal(ety, "i64"))) {
+    return xaBeWasmEmitVI64mm(al_equal(op, "v.min"), a, b, fx, mc, acc);
+  } else if ((al_equal(op, "v.mul") && al_equal(ety, "i8"))) {
+    return xaBeWasmEmitVI8mul(a, b, fx, mc, acc);
+  } else {
+    throw new Error(("unsupported on wasm32: " + (op + (" on " + ety))));
+  }
+}
+
+/** Lower a lane-wise binary v.* op into its v128 destination. */
+function xaBeWasmEmitVbin(ins, op, fx, mc, acc) {
+  const d0 = xaAirVDstName(head(xaAirInstDsts(ins)));
+  const r = xaBeWasmPushVbin(ins, op, fx, mc, acc);
   return cons(xaBeWasmSet(d0, 123n, fx, head(r)), tail(r));
 }
 
-/** Lower `v.sqrt` of a `(vec f64 2)` as `f64x2.sqrt` (sub-opcode 239), lane-wise IEEE-754 exactly like `l.fsqrt`. */
+/** Push `v.sqrt` of `(vec f32 4)` (`f32x4.sqrt`, 227) or `(vec f64 2)` (`f64x2.sqrt`, 239) onto the Wasm stack. */
+function xaBeWasmPushVsqrt(ins, fx, mc, acc) {
+  const src = head(xaAirInstArgs(ins));
+  const ety = nth(0n, xaBeWasmVinfo(xaBeWasmVopTy(src, fx)));
+  const code = (al_equal(ety, "f32") ? 227n : (al_equal(ety, "f64") ? 239n : (() => { throw new Error(("unsupported on wasm32: v.sqrt on " + ety)); })()));
+  const r = xaBeWasmOp(src, 123n, null, fx, mc, acc);
+  return cons(xaObjWasmSimd(code, head(r)), tail(r));
+}
+
+/** Lower `v.sqrt` into its v128 destination, lane-wise IEEE-754 exactly like `l.fsqrt`. */
 function xaBeWasmEmitVsqrt(ins, fx, mc, acc) {
   const d0 = xaAirVDstName(head(xaAirInstDsts(ins)));
-  const r = xaBeWasmOp(head(xaAirInstArgs(ins)), 123n, null, fx, mc, acc);
-  return cons(xaBeWasmSet(d0, 123n, fx, xaObjWasmSimd(239n, head(r))), tail(r));
+  const r = xaBeWasmPushVsqrt(ins, fx, mc, acc);
+  return cons(xaBeWasmSet(d0, 123n, fx, head(r)), tail(r));
 }
 
 /** Push lane k of float vector op as an f64 (f32 lanes promoted exactly). Returns (acc . mc). */

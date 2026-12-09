@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 139 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 166 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -6084,8 +6084,34 @@ func xaBeWasmTreeableOpP(op any) any {
 			"l.rotr32",
 			"l.alloca",
 			"l.sym.addr",
+			"v.add",
+			"v.sub",
+			"v.mul",
+			"v.div",
+			"v.sqrt",
+			"v.min",
+			"v.max",
+			"v.and",
+			"v.or",
+			"v.xor",
+			"v.cmpeq",
+			"v.cmpgt",
 		)(true),
 		else_(nil),
+	)
+}
+
+// Exclude multi-eval SIMD expansions (`v.mul` on `i8`, `v.min`/`v.max` on `i64`) from expression treeing.
+// local
+func xaBeWasmTreeableInstP(op any, dty any) any {
+	return alAnd(
+		xaBeWasmTreeableOpP(op),
+		func() any {
+			return ((!(alEqual(op, "v.mul") && pairp(dty) && alEqual(alStr(nth(1, dty)), "i8"))) &&
+				(!((alEqual(op, "v.min") || alEqual(op, "v.max")) &&
+					pairp(dty) &&
+					alEqual(alStr(nth(1, dty)), "i64"))))
+		},
 	)
 }
 
@@ -6150,7 +6176,9 @@ func xaBeWasmTreeScanInsts(insts any, i any, n any, bi any, ep any, ust any, dst
 		ep1 := func() any { if alTruthy(xaBeWasmTreeBarrierP(op)) { return alWrap((ep0 + 1)) }; return ep0 }()
 		ds := xaAirInstDsts(ins)
 		dst1 := func() any {
-			if (pairp(ds) && (alTail(ds) == nil) && alTruthy(xaBeWasmTreeableOpP(op))) {
+			if (pairp(ds) &&
+				(alTail(ds) == nil) &&
+				alTruthy(xaBeWasmTreeableInstP(op, xaAirVDstType(alHead(ds))))) {
 				nm := xaAirVDstName(alHead(ds))
 				return []any{alPut(nth(0, dst), nm, bi), alPut(nth(1, dst), nm, ep1), alPut(nth(2, dst), nm, ins)}
 			} else {
@@ -6648,6 +6676,29 @@ func xaBeWasmEmitTree(ins any, want any, fx any, mc any, acc any) any {
 				}
 			}(),
 		),
+		"v.add"(
+			"v.sub",
+			"v.mul",
+			"v.div",
+			"v.min",
+			"v.max",
+			"v.and",
+			"v.or",
+			"v.xor",
+			"v.cmpeq",
+			"v.cmpgt",
+		)(
+			func() any {
+				r := xaBeWasmPushVbin(ins, op, fx, mc, acc)
+				return []any{alHead(r), alTail(r), 123}
+			}(),
+		),
+		"v.sqrt"(
+			func() any {
+				r := xaBeWasmPushVsqrt(ins, fx, mc, acc)
+				return []any{alHead(r), alTail(r), 123}
+			}(),
+		),
 		else_(xaBeWasmPushUnary(ins, op, fx, mc, acc)),
 	)
 	return alCons(xaBeWasmConv(nth(2, res), want, nth(0, res)), nth(1, res))
@@ -6768,6 +6819,8 @@ func xaBeWasmDietStubSpecs() any {
 		[]any{"__wasm_f64_to_i64", []any{"f64"}, []any{"i64"}, []any{124}, []any{126}},
 		[]any{"__wasm_memcpy", []any{"i64", "i64", "i64"}, nil, []any{126, 126, 126}, nil},
 		[]any{"__wasm_memset", []any{"i64", "i32", "i64"}, nil, []any{126, 127, 126}, nil},
+		[]any{"__wasm_chk32", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
+		[]any{"__wasm_chk32_off", []any{"i64", "i64"}, []any{"i32"}, []any{126, 126}, []any{127}},
 	}
 }
 
@@ -7053,6 +7106,42 @@ func xaBeWasmDietStubBody(nm any, mc any) any {
 				),
 			},
 		),
+		"__wasm_chk32"(
+			[]any{
+				nil,
+				xaBeWasmAsm(
+					nil,
+					lget(0),
+					i64(4096),
+					op(125),
+					gget(xaBeWasmGLim(16)),
+					i64(16),
+					op(125),
+					op(86),
+					trapIf("rt_wasm_oob_trap", mc),
+					lget(0),
+					op(167),
+				),
+			},
+		),
+		"__wasm_chk32_off"(
+			[]any{
+				nil,
+				xaBeWasmAsm(
+					nil,
+					lget(0),
+					lget(1),
+					op(125),
+					gget(xaBeWasmGLim(16)),
+					i64(16),
+					op(125),
+					op(86),
+					trapIf("rt_wasm_oob_trap", mc),
+					lget(0),
+					op(167),
+				),
+			},
+		),
 		else_(func() any { panic(alCat("xa-be-wasm: no stub body for ", nm)) }()),
 	)
 }
@@ -7261,5 +7350,574 @@ func xaBeWasmEmitStorexDiet(ins any, fx any, mc any, acc any) any {
 			return alCons(xaBeWasmStoreTyO(mty, xaBeWasmMoff(off), alHead(r1)), alTail(r1))
 		}
 	}
+}
+
+// True when a wide vector instruction `ins` uses only ops Wasm32 SIMD128 can lower after 2x128-bit splitting.
+// local
+func xaBeWasmW256InstOkP(ins any, valtbl any, mc any) any {
+	op := alStr(xaAirInstOp(ins))
+	ds := xaAirInstDsts(ins)
+	d0 := func() any { if pairp(ds) { return alHead(ds) }; return nil }()
+	dty := func() any { if (d0 == nil) { return nil }; return xaAirVDstType(d0) }()
+	hasW := alOr(xaBeA64VWideTyP(dty), func() any { return xaBeA64VWideOpsP(xaAirInstArgs(ins), valtbl) })
+	if (!alTruthy(hasW)) {
+		return true
+	} else if (alEqual(op, "v.div") || alEqual(op, "v.sqrt")) {
+		return alAnd(pairp(dty), func() any { return xaBeWasmVflP(alStr(nth(1, dty))) })
+	} else if alEqual(op, "v.fma") {
+		if (pairp(dty) && alTruthy(xaBeWasmVflP(alStr(nth(1, dty))))) {
+			return (!(xaBeWasmFnInfo(xaBeWasmFmaHelper(alEqual(alStr(nth(1, dty)), "f32"), nil), mc) == nil))
+		} else {
+			return true
+		}
+	} else {
+		return true
+	}
+}
+
+// Check Wasm32 SIMD128 lowering support across instructions `i..n-1` of one block.
+// local
+func xaBeWasmW256InstsOkP(insts any, i any, n any, valtbl any, mc any) any {
+	if (i >= n) {
+		return true
+	} else if alTruthy(xaBeWasmW256InstOkP(xaAirVInstAt(insts, i), valtbl, mc)) {
+		return xaBeWasmW256InstsOkP(insts, alWrap((i + 1)), n, valtbl, mc)
+	} else {
+		return nil
+	}
+}
+
+// Check Wasm32 SIMD128 lowering support across all blocks `b..nb-1` before 2x128-bit legalization.
+// local
+func xaBeWasmW256BlksOkP(blks any, b any, nb any, valtbl any, mc any) any {
+	if (b >= nb) {
+		return true
+	} else {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blks, b))
+		if alTruthy(xaBeWasmW256InstsOkP(insts, 0, xaAirVNinsts(insts), valtbl, mc)) {
+			return xaBeWasmW256BlksOkP(blks, alWrap((b + 1)), nb, valtbl, mc)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Legalize dual-width `lv-avx2` 256-bit arms into 2x128-bit Wasm32 SIMD128 loops via `xa-be-a64-neon-w256-fn`,
+// failing closed to `xa-air-opt-lv-avx2-strip-fn` on any unsupported op or malformed select.
+func xaBeWasmW256Fn(fn any, mc any) any {
+	if (!alTruthy(xaAirOptLvAvx2P(fn))) {
+		return fn
+	} else {
+		blks := xaAirFnBlocks(fn)
+		if alTruthy(xaBeWasmW256BlksOkP(blks, 0, xaAirVNblks(blks), xaAirFnValtbl(fn), mc)) {
+			return xaBeA64NeonW256Fn(fn)
+		} else {
+			return xaAirOptLvAvx2StripFn(fn)
+		}
+	}
+}
+
+// True when operand `op` has an i64-backed Wasm representation suitable for offset+16 matching.
+// local
+func xaBeWasmVpairI64OpP(op any, lvt any) any {
+	tg := xaAirVOpTag(op)
+	return alOr(
+		alEq(tg, alSym("imm-i")),
+		func() any {
+			return alAnd(
+				alEq(tg, alSym("var")),
+				func() any {
+					return func() any {
+						v := alGet(lvt, xaAirVOpArg1(op))
+						return ((v == nil) || (v == 126))
+					}()
+				},
+			)
+		},
+	)
+}
+
+// Collect same-block `v = l.add off0 (imm-i 16)` definitions of i64 type into `m` (`v -> off0`).
+// local
+func xaBeWasmVpairBlkAdd16(insts any, i any, n any, lvt any, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		ds := xaAirInstDsts(ins)
+		args := xaAirInstArgs(ins)
+		m1 := func() any {
+			if (alEqual(op, "l.add") &&
+				pairp(ds) &&
+				(alTail(ds) == nil) &&
+				alEqual(xaBeWasmTyname(xaAirVDstType(alHead(ds))), "i64") &&
+				pairp(args) &&
+				pairp(alTail(args))) {
+				a0 := nth(0, args)
+				a1 := nth(1, args)
+				dn := xaAirVDstName(alHead(ds))
+				if (alEq(xaAirVOpTag(a1), alSym("imm-i")) &&
+					(xaAirVOpArg1(a1) == 16) &&
+					alTruthy(xaBeWasmVpairI64OpP(a0, lvt))) {
+					return alPut(m, dn, a0)
+				} else if (alEq(xaAirVOpTag(a0), alSym("imm-i")) &&
+					(xaAirVOpArg1(a0) == 16) &&
+					alTruthy(xaBeWasmVpairI64OpP(a1, lvt))) {
+					return alPut(m, dn, a1)
+				} else {
+					return m
+				}
+			} else {
+				return m
+			}
+		}()
+		return xaBeWasmVpairBlkAdd16(insts, alWrap((i + 1)), n, lvt, m1)
+	}
+}
+
+// True when offset `off1` equals `off0 + 16` via immediate arithmetic or a same-block `add16` definition.
+// local
+func xaBeWasmVpairOff16P(off0 any, off1 any, add16 any) any {
+	if (alEq(xaAirVOpTag(off0), alSym("imm-i")) && alEq(xaAirVOpTag(off1), alSym("imm-i"))) {
+		k0 := xaAirVOpArg1(off0)
+		k1 := xaAirVOpArg1(off1)
+		return ((k0 >= -9223372036854775808) && (k0 <= 9223372036854775791) && (k1 == (k0 + 16)))
+	} else if alEq(xaAirVOpTag(off1), alSym("var")) {
+		src := alGet(add16, xaAirVOpArg1(off1))
+		return ((!(src == nil)) && alEqual(src, off0))
+	} else {
+		return nil
+	}
+}
+
+// True when consecutive instructions `ins0` and `ins1` form a fusible 2x128-bit `v.load` or `v.store` pair.
+// local
+func xaBeWasmVpairMatchP(ins0 any, ins1 any, add16 any, valtbl any) any {
+	op0 := alStr(xaAirInstOp(ins0))
+	op1 := alStr(xaAirInstOp(ins1))
+	a0 := xaAirInstArgs(ins0)
+	a1 := xaAirInstArgs(ins1)
+	if (alEqual(op0, "v.load") && alEqual(op1, "v.load")) {
+		d0 := alHead(xaAirInstDsts(ins0))
+		d1 := alHead(xaAirInstDsts(ins1))
+		return alAnd(
+			alEqual(nth(1, a0), nth(1, a1)),
+			func() any {
+				return alAnd(
+					xaBeWasmVpairOff16P(nth(2, a0), nth(2, a1), add16),
+					func() any {
+						return alAnd(
+							xaBeWasmV128TyP(xaAirVDstType(d0)),
+							func() any {
+								return alAnd(
+									xaBeWasmV128TyP(xaAirVDstType(d1)),
+									func() any {
+										return (!(alEqual(xaAirVDstName(d0), xaAirVDstName(d1))))
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	} else if (alEqual(op0, "v.store") && alEqual(op1, "v.store")) {
+		return alAnd(
+			alEqual(nth(1, a0), nth(1, a1)),
+			func() any {
+				return alAnd(
+					xaBeWasmVpairOff16P(nth(2, a0), nth(2, a1), add16),
+					func() any {
+						return alAnd(
+							xaBeWasmV128TyP(xaAirVOpType(nth(3, a0), valtbl)),
+							func() any {
+								return xaBeWasmV128TyP(xaAirVOpType(nth(3, a1), valtbl))
+							},
+						)
+					},
+				)
+			},
+		)
+	} else {
+		return nil
+	}
+}
+
+// Greedily match adjacent 2x128-bit load/store pairs in block `bi`, recording pair positions and fused `add16` uses.
+// local
+func xaBeWasmVpairScanInsts(insts any, i any, n any, bi any, add16 any, valtbl any, ppos any, fused any) any {
+	if (i >= n) {
+		return alCons(ppos, fused)
+	} else if ((alWrap((i + 1)) < n) &&
+		alTruthy(xaBeWasmVpairMatchP(xaAirVInstAt(insts, i), xaAirVInstAt(insts, alWrap((i + 1))), add16, valtbl))) {
+		off1 := nth(2, xaAirInstArgs(xaAirVInstAt(insts, alWrap((i + 1)))))
+		v1 := func() any { if alEq(xaAirVOpTag(off1), alSym("var")) { return xaAirVOpArg1(off1) }; return nil }()
+		fused1 := func() any {
+			if ((!(v1 == nil)) && (!(alGet(add16, v1) == nil))) {
+				c := alGet(fused, v1)
+				return alPut(fused, v1, func() any { if (c == nil) { return 1 }; return alWrap((c + 1)) }())
+			} else {
+				return fused
+			}
+		}()
+		return xaBeWasmVpairScanInsts(
+			insts,
+			alWrap((i + 2)),
+			n,
+			bi,
+			add16,
+			valtbl,
+			alPut(ppos, alWrap((alWrap((bi * 4294967296)) + i)), true),
+			fused1,
+		)
+	} else {
+		return xaBeWasmVpairScanInsts(insts, alWrap((i + 1)), n, bi, add16, valtbl, ppos, fused)
+	}
+}
+
+// Scan all blocks `bi..nb-1` for paired 2x128-bit accesses, accumulating `(ppos . fused)`.
+// local
+func xaBeWasmVpairScanBlks(blks any, bi any, nb any, lvt any, valtbl any, ppos any, fused any) any {
+	if (bi >= nb) {
+		return alCons(ppos, fused)
+	} else {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blks, bi))
+		n := xaAirVNinsts(insts)
+		add16 := xaBeWasmVpairBlkAdd16(insts, 0, n, lvt, map[any]any{})
+		r := xaBeWasmVpairScanInsts(insts, 0, n, bi, add16, valtbl, ppos, fused)
+		return xaBeWasmVpairScanBlks(blks, alWrap((bi + 1)), nb, lvt, valtbl, alHead(r), alTail(r))
+	}
+}
+
+// Select `add16` variables whose every use across the function was absorbed into paired `offset=16` accesses.
+// local
+func xaBeWasmVpairDead(ks any, fused any, uses any, srm any, slots any, dead any) any {
+	if (ks == nil) {
+		return dead
+	} else {
+		k := alHead(ks)
+		ok := (alEqual(alGet(fused, k), alGet(uses, k)) && (alGet(srm, k) == nil) && (alGet(slots, k) == nil))
+		return xaBeWasmVpairDead(
+			alTail(ks),
+			fused,
+			uses,
+			srm,
+			slots,
+			func() any { if alTruthy(ok) { return alPut(dead, k, true) }; return dead }(),
+		)
+	}
+}
+
+// Plan paired 2x128-bit `v.load`/`v.store` fusion for a function: returns `(cons pair-positions dead-add16-set)`.
+func xaBeWasmVpairPlan(blks any, nb any, lvt any, valtbl any, uses any, srm any, slots any) any {
+	r := xaBeWasmVpairScanBlks(blks, 0, nb, lvt, valtbl, map[any]any{}, map[any]any{})
+	fused := alTail(r)
+	return alCons(alHead(r), xaBeWasmVpairDead(mapKeys(fused), fused, uses, srm, slots, map[any]any{}))
+}
+
+// Check a 32-byte vector access span `[base + off, base + off + 32)` once, folding `1..4080` into memarg offsets.
+// local
+func xaBeWasmVmemAddr32(base any, off any, fx any, mc any, acc any) any {
+	k := func() any { if alEq(xaAirVOpTag(off), alSym("imm-i")) { return xaAirVOpArg1(off) }; return 0 }()
+	ioff := xaBeWasmFnInfo("__wasm_chk32_off", mc)
+	ichk := xaBeWasmFnInfo("__wasm_chk32", mc)
+	if ((!(ioff == nil)) && (1 <= k) && (k <= 4080)) {
+		r := xaBeWasmOp(base, 126, nil, fx, mc, acc)
+		return []any{xaObjWasmCall(nth(0, ioff), xaObjWasmI64Const((4096 - k), alHead(r))), alTail(r), k}
+	} else {
+		r0 := xaBeWasmOp(base, 126, nil, fx, mc, acc)
+		r1 := func() any {
+			if (alEq(xaAirVOpTag(off), alSym("imm-i")) && (xaAirVOpArg1(off) == 0)) {
+				return r0
+			} else {
+				r := xaBeWasmOp(off, 126, nil, fx, alTail(r0), alHead(r0))
+				return alCons(alCons(124, alHead(r)), alTail(r))
+			}
+		}()
+		a := func() any { if (!(ichk == nil)) { return xaObjWasmCall(nth(0, ichk), alHead(r1)) }; return xaBeWasmChkAddr(32, fx, alTail(r1), alHead(r1)) }()
+		return []any{a, alTail(r1), 0}
+	}
+}
+
+// Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked i32 pointer and `offset=mo` / `offset=mo+16`.
+func xaBeWasmEmitVpair(ins0 any, ins1 any, fx any, mc any, acc any) any {
+	op := alStr(xaAirInstOp(ins0))
+	a0 := xaAirInstArgs(ins0)
+	a1 := xaAirInstArgs(ins1)
+	ti := alGet(fx, "ti")
+	r0 := xaBeWasmVmemAddr32(nth(1, a0), nth(2, a0), fx, mc, acc)
+	mo := nth(2, r0)
+	if alEqual(op, "v.load") {
+		d0 := xaAirVDstName(alHead(xaAirInstDsts(ins0)))
+		d1 := xaAirVDstName(alHead(xaAirInstDsts(ins1)))
+		a := func() any {
+			__th_1 := nth(0, r0)
+			__th_2 := xaObjWasmLocalTee(ti, __th_1)
+			__th_3 := xaBeWasmLoadTyO("vec", mo, __th_2)
+			__th_4 := xaBeWasmSet(d0, 123, fx, __th_3)
+			__th_5 := xaObjWasmLocalGet(ti, __th_4)
+			__th_6 := xaBeWasmLoadTyO("vec", alWrap((mo + 16)), __th_5)
+			return xaBeWasmSet(d1, 123, fx, __th_6)
+		}()
+		return alCons(a, nth(1, r0))
+	} else {
+		r1 := xaBeWasmOp(nth(3, a0), 123, nil, fx, nth(1, r0), xaObjWasmLocalTee(ti, nth(0, r0)))
+		aSt0 := xaObjWasmLocalGet(ti, xaBeWasmStoreTyO("vec", mo, alHead(r1)))
+		r2 := xaBeWasmOp(nth(3, a1), 123, nil, fx, alTail(r1), aSt0)
+		return alCons(xaBeWasmStoreTyO("vec", alWrap((mo + 16)), alHead(r2)), alTail(r2))
+	}
+}
+
+// True when every predecessor `p` of loop header `h` is either a forward entry `< h` or the loop body `b`.
+// local
+func xaBeWasmNloopPredsOkP(ps any, h any, b any) any {
+	if (ps == nil) {
+		return true
+	} else if ((alHead(ps) < h) || (alHead(ps) == b)) {
+		return xaBeWasmNloopPredsOkP(alTail(ps), h, b)
+	} else {
+		return nil
+	}
+}
+
+// Detect consecutive 2-block natural loops `(h, h+1)` eligible for a native reducible Wasm `loop ... br 0 ... end`.
+// local
+func xaBeWasmNloopsScan(blks any, bidx any, preds any, h any, nb any, hdrs any, bodies any) any {
+	if (alWrap((h + 1)) >= nb) {
+		return alCons(hdrs, bodies)
+	} else {
+		b := alWrap((h + 1))
+		bh := xaAirVBlkAt(blks, h)
+		bb := xaAirVBlkAt(blks, b)
+		th := xaAirBlkTerm(bh)
+		tb := xaAirBlkTerm(bb)
+		okT := alAnd(
+			(!(th == nil)),
+			func() any {
+				return alAnd(
+					alEqual(alStr(xaAirTermOp(th)), "br"),
+					func() any {
+						return alAnd(
+							(xaAirBlkParams(bb) == nil),
+							func() any {
+								return alAnd(
+									(!(tb == nil)),
+									func() any {
+										return alAnd(
+											alEqual(alStr(xaAirTermOp(tb)), "jump"),
+											func() any {
+												return alAnd(
+													(alGet(bidx, xaAirVOpArg1(alHead(xaAirTermArgs(tb)))) == h),
+													func() any {
+														return alAnd(
+															alEqual(alGet(preds, b), []any{h}),
+															func() any {
+																return xaBeWasmNloopPredsOkP(alGet(preds, h), h, b)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		if (!alTruthy(okT)) {
+			return xaBeWasmNloopsScan(blks, bidx, preds, alWrap((h + 1)), nb, hdrs, bodies)
+		} else {
+			targs := xaAirTermArgs(th)
+			bt := nth(1, targs)
+			bf := nth(2, targs)
+			ti := alGet(bidx, xaAirVOpArg1(bt))
+			fi := alGet(bidx, xaAirVOpArg1(bf))
+			isT := ((ti == b) && (xaAirVOpArg2(bt) == nil) && ((fi < h) || (fi > b)))
+			isF := ((fi == b) && (xaAirVOpArg2(bf) == nil) && ((ti < h) || (ti > b)))
+			if (alTruthy(isT) || alTruthy(isF)) {
+				return xaBeWasmNloopsScan(
+					blks,
+					bidx,
+					preds,
+					alWrap((h + 2)),
+					nb,
+					alPut(hdrs, h, alCons(b, isT)),
+					alPut(bodies, b, h),
+				)
+			} else {
+				return xaBeWasmNloopsScan(blks, bidx, preds, alWrap((h + 1)), nb, hdrs, bodies)
+			}
+		}
+	}
+}
+
+// Plan native reducible 2-block Wasm loops for a function: returns `(cons hdr-map body-map)`.
+func xaBeWasmNloops(blks any, infos any, bidx any, nb any) any {
+	return xaBeWasmNloopsScan(
+		blks,
+		bidx,
+		xaBeWasmSsyncPreds(infos, 0, nb, map[any]any{}),
+		0,
+		nb,
+		map[any]any{},
+		map[any]any{},
+	)
+}
+
+// Emit the header branch of a native 2-block loop, exiting out of `loop` (depth +1/+2) and falling through to body `h+1`.
+func xaBeWasmEmitNloopBr(tm any, bi any, fx any, mc any, acc any) any {
+	args := xaAirTermArgs(tm)
+	c0 := nth(0, args)
+	bt := nth(1, args)
+	bf := nth(2, args)
+	bodyIsT := alTail(alGet(alGet(fx, "nloop-hdr"), bi))
+	ex := func() any { if alTruthy(bodyIsT) { return bf }; return bt }()
+	j := xaBeWasmEdgeIdx(ex, fx)
+	if ((j > bi) && (xaAirVOpArg2(ex) == nil)) {
+		r0 := xaBeWasmPushBrCond(c0, bodyIsT, fx, mc, acc)
+		return alCons(xaBeWasmBrif(ex, bi, 1, fx, alHead(r0)), alTail(r0))
+	} else {
+		r0 := xaBeWasmPushBrCond(c0, bodyIsT, fx, mc, acc)
+		r1 := xaBeWasmEdge(ex, bi, 2, fx, alTail(r0), xaObjWasmIf(64, alHead(r0)))
+		return alCons(xaObjWasmEnd(alHead(r1)), alTail(r1))
+	}
+}
+
+// Emit the back-edge jump of a native 2-block loop body directly to its enclosing `loop` (`br 0`).
+func xaBeWasmEmitNloopBack(tm any, h any, fx any, mc any, acc any) any {
+	r := xaBeWasmEdgeCopy(alHead(xaAirTermArgs(tm)), h, fx, mc, acc)
+	return alCons(xaObjWasmBr(0, alHead(r)), alTail(r))
+}
+
+// True when forward Wasm byte list `bs` contains contiguous 4-byte sequence `(b0 b1 b2 b3)`.
+// local
+func xaBeWasmBytesHas4P(bs any, b0 any, b1 any, b2 any, b3 any) any {
+	if ((bs == nil) ||
+		(alTail(bs) == nil) ||
+		(alTail(alTail(bs)) == nil) ||
+		(alTail(alTail(alTail(bs))) == nil)) {
+		return nil
+	} else if (alEqual(nth(0, bs), b0) &&
+		alEqual(nth(1, bs), b1) &&
+		alEqual(nth(2, bs), b2) &&
+		alEqual(nth(3, bs), b3)) {
+		return true
+	} else {
+		return xaBeWasmBytesHas4P(alTail(bs), b0, b1, b2, b3)
+	}
+}
+
+// True when forward Wasm byte list `bs` contains contiguous 3-byte sequence `(b0 b1 b2)`.
+// local
+func xaBeWasmBytesHas3P(bs any, b0 any, b1 any, b2 any) any {
+	if ((bs == nil) || (alTail(bs) == nil) || (alTail(alTail(bs)) == nil)) {
+		return nil
+	} else if (alEqual(nth(0, bs), b0) && alEqual(nth(1, bs), b1) && alEqual(nth(2, bs), b2)) {
+		return true
+	} else {
+		return xaBeWasmBytesHas3P(alTail(bs), b0, b1, b2)
+	}
+}
+
+// Minimal `f32` `v.div` + `v.sqrt` AIR-L module verifying `f32x4.div` (231) and `f32x4.sqrt` (227) emission.
+// local
+func xaBeWasmF32DivsqrtSrc() any {
+	return alCat("(air-module wasm_f32_ds\n", "  (func f32_ds ((d val ((kind f32-vec))) (a val ((kind f32-vec))) (b val ((kind f32-vec)))) -> (val)\n", "    (attrs (effects read write) loop-opt)\n", "    (block entry ((d val ((kind f32-vec))) (a val ((kind f32-vec))) (b val ((kind f32-vec))))\n", "      (= (va (vec f32 4)) (v.load (type (vec f32 4)) a (i 11)))\n", "      (= (vb (vec f32 4)) (v.load (type (vec f32 4)) b (i 11)))\n", "      (= (vs (vec f32 4)) (v.sqrt va))\n", "      (= (vr (vec f32 4)) (v.div vs vb))\n", "      (v.store (type (vec f32 4)) d (i 11) vr)\n", "      (ret d))))\n")
+}
+
+// Minimal dual-width `lv-avx2` f64 add map fixture for `xa-be-wasm-w256-selftest`.
+// local
+func xaBeWasmW256StSrc() any {
+	return alCat("(air-module wasm_w256\n", "  (func w256_add ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64)) -> (val)\n", "    (attrs (effects read write div sync) loop-opt)\n", "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64))\n", "      (= (l4 i64) (l.sub n (i 4))) (= (l2 i64) (l.sub n (i 2))) (jump sel))\n", "    (block sel () (attrs lv-avx2) (= (hx b1) (l.cpu.has (sym avx2-fma))) (br hx (h4 (i 0)) (h2 (i 0))))\n", "    (block h4 ((i4 i64)) (attrs loop-header) (= (c4 b1) (l.le i4 l4)) (br c4 b4 vz))\n", "    (block b4 () (= (s4 i64) (l.shl i4 (i 3))) (= (o4 i64) (l.add s4 (i 11)))\n", "      (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4)) (= (vb (vec f64 4)) (v.load (type (vec f64 4)) b o4))\n", "      (= (vr (vec f64 4)) (v.add va vb)) (v.store (type (vec f64 4)) d o4 vr) (= (n4 i64) (l.add i4 (i 4))) (jump h4 n4))\n", "    (block vz () (v.zeroupper) (jump done i4))\n", "    (block h2 ((i2 i64)) (attrs loop-header) (= (c2 b1) (l.le i2 l2)) (br c2 b2 (done i2)))\n", "    (block b2 () (= (s2 i64) (l.shl i2 (i 3))) (= (o2 i64) (l.add s2 (i 11)))\n", "      (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2)) (= (vb2 (vec f64 2)) (v.load (type (vec f64 2)) b o2))\n", "      (= (vr2 (vec f64 2)) (v.add va2 vb2)) (v.store (type (vec f64 2)) d o2 vr2) (= (n2 i64) (l.add i2 (i 2))) (jump h2 n2))\n", "    (block done ((ix i64)) (ret d))))\n")
+}
+
+// Mismatched-exit `lv-avx2` fixture (`vz` exits to `done`, `h2` exits to `done2`): must fail closed to 128-bit strip.
+// local
+func xaBeWasmW256BadSrc() any {
+	return alCat("(air-module wasm_w256_bad\n", "  (func w256_bad ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64)) -> (val)\n", "    (attrs (effects read write div sync) loop-opt)\n", "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64))\n", "      (= (l4 i64) (l.sub n (i 4))) (= (l2 i64) (l.sub n (i 2))) (jump sel))\n", "    (block sel () (attrs lv-avx2) (= (hx b1) (l.cpu.has (sym avx2-fma))) (br hx (h4 (i 0)) (h2 (i 0))))\n", "    (block h4 ((i4 i64)) (attrs loop-header) (= (c4 b1) (l.le i4 l4)) (br c4 b4 vz))\n", "    (block b4 () (= (s4 i64) (l.shl i4 (i 3))) (= (o4 i64) (l.add s4 (i 11)))\n", "      (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4)) (v.store (type (vec f64 4)) d o4 va) (= (n4 i64) (l.add i4 (i 4))) (jump h4 n4))\n", "    (block vz () (v.zeroupper) (jump done i4))\n", "    (block h2 ((i2 i64)) (attrs loop-header) (= (c2 b1) (l.le i2 l2)) (br c2 b2 (done2 i2)))\n", "    (block b2 () (= (s2 i64) (l.shl i2 (i 3))) (= (o2 i64) (l.add s2 (i 11)))\n", "      (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2)) (v.store (type (vec f64 2)) d o2 va2) (= (n2 i64) (l.add i2 (i 2))) (jump h2 n2))\n", "    (block done ((ix i64)) (ret d))\n", "    (block done2 ((iy i64)) (ret a))))\n")
+}
+
+// Unit self-test for Wasm32 2x128-bit SIMD128 legalization, `offset=16` fusion, fail-closed bad-exit, and f32 div/sqrt.
+func xaBeWasmW256Selftest() any {
+	infos := alPut(alPut(alPut(alPut(map[any]any{}, "rt_wasm_oob_trap", []any{0}), "__wasm_chk16", []any{1}), "__wasm_chk32", []any{2}), "__wasm_chk32_off", []any{3})
+	mc := alPut(alPut(map[any]any{}, "nogc", map[any]any{}), "fns", infos)
+	pr := xaAirParseStr(xaBeWasmW256StSrc())
+	fn0 := func() any { if alTruthy(alHead(pr)) { return alHead(xaAirModFuncs(alTail(pr))) }; return nil }()
+	fn1 := func() any { if (fn0 == nil) { return nil }; return xaBeWasmW256Fn(fn0, mc) }()
+	rec := func() any { if (fn1 == nil) { return nil }; return alHead(xaBeWasmCompileFn(fn0, nil, nil, nil, mc)) }()
+	body := func() any { if (rec == nil) { return nil }; return reverse(nth(4, rec)) }()
+	hasLd16 := xaBeWasmBytesHas4P(body, 253, 0, 4, 16)
+	hasSt16 := xaBeWasmBytesHas4P(body, 253, 11, 4, 16)
+	hasNloop := xaBeWasmBytesHas3P(body, 12, 0, 11)
+	bpr := xaAirParseStr(xaBeWasmW256BadSrc())
+	bfn0 := func() any { if alTruthy(alHead(bpr)) { return alHead(xaAirModFuncs(alTail(bpr))) }; return nil }()
+	bfn1 := func() any { if (bfn0 == nil) { return nil }; return xaBeWasmW256Fn(bfn0, mc) }()
+	badOk := ((!(bfn1 == nil)) &&
+		(!alTruthy(xaAirOptLvAvx2P(bfn1))) &&
+		(alGet(xaAirFnBlkidx(bfn1), "h4") == nil))
+	dpr := xaAirParseStr(xaBeWasmF32DivsqrtSrc())
+	dfn0 := func() any { if alTruthy(alHead(dpr)) { return alHead(xaAirModFuncs(alTail(dpr))) }; return nil }()
+	drec := func() any { if (dfn0 == nil) { return nil }; return alHead(xaBeWasmCompileFn(dfn0, nil, nil, nil, mc)) }()
+	dbody := func() any { if (drec == nil) { return nil }; return reverse(nth(4, drec)) }()
+	hasF32Sqrt := xaBeWasmBytesHas3P(dbody, 253, 227, 1)
+	hasF32Div := xaBeWasmBytesHas3P(dbody, 253, 231, 1)
+	ok := alAnd(
+		(!(fn1 == nil)),
+		func() any {
+			return alAnd(
+				(!alTruthy(xaAirOptLvAvx2P(fn1))),
+				func() any {
+					return alAnd(
+						hasLd16,
+						func() any {
+							return alAnd(
+								hasSt16,
+								func() any {
+									return alAnd(
+										hasNloop,
+										func() any {
+											return alAnd(badOk, func() any { return alAnd(hasF32Sqrt, func() any { return hasF32Div }) })
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	if alTruthy(ok) {
+		return true
+	} else {
+		panic(alCat("wasm-w256 selftest: ", formatSexp(
+	[]any{
+		alSym("ld16"),
+		hasLd16,
+		alSym("st16"),
+		hasSt16,
+		alSym("nloop"),
+		hasNloop,
+		alSym("bad"),
+		badOk,
+		alSym("f32-sqrt"),
+		hasF32Sqrt,
+		alSym("f32-div"),
+		hasF32Div,
+	},
+)))
+	}
+}
+
+// CLI entry point for `xa-be-wasm-w256-selftest` (`--call xa-be-wasm-w256-selftest-cli`).
+// !caps: !io
+func xaBeWasmW256SelftestCli() any {
+	xaBeWasmW256Selftest()
+	print("[PASS] wasm32 2x128 SIMD128 legalization, offset=16 fusion, native loop, bad-exit & f32 div/sqrt")
+	return 0
 }
 

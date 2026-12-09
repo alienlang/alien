@@ -1962,9 +1962,16 @@
       "l.zext" "l.sext" "l.trunc" "l.bitcast"
       "l.fadd" "l.fsub" "l.fmul" "l.fdiv" "l.fsqrt" "l.cvt.f64.i64" "l.cvt.f32.f64" "l.cvt.f64.f32"
       "l.tag" "l.addr" "l.fix.word" "l.val.bits" "l.ptr.to.i64" "l.i64.to.ptr" "l.val.from.i64" "h.refine"
-      "l.select" "l.rotr32" "l.alloca" "l.sym.addr")
+      "l.select" "l.rotr32" "l.alloca" "l.sym.addr"
+      "v.add" "v.sub" "v.mul" "v.div" "v.sqrt" "v.min" "v.max" "v.and" "v.or" "v.xor" "v.cmpeq" "v.cmpgt")
      t)
     (else nil)))
+
+;; Exclude multi-eval SIMD expansions (`v.mul` on `i8`, `v.min`/`v.max` on `i64`) from expression treeing.
+(def- xa-be-wasm-treeable-inst-p (op dty)
+  (and (xa-be-wasm-treeable-op-p op)
+       (not (and (equal op "v.mul") (pairp dty) (equal (str (nth 1 dty)) "i8")))
+       (not (and (or (equal op "v.min") (equal op "v.max")) (pairp dty) (equal (str (nth 1 dty)) "i64")))))
 
 ;; True when an instruction is a safepoint barrier for expression treeing.
 (def- xa-be-wasm-tree-barrier-p (op)
@@ -1996,7 +2003,7 @@
            (ust1 (xa-be-wasm-tree-rec-uses (xa-be-wasm-ops-vars (xa-air-inst-args ins) nil) bi ep0 ust))
            (ep1 (if (xa-be-wasm-tree-barrier-p op) (fx+ ep0 1) ep0))
            (ds (xa-air-inst-dsts ins))
-           (dst1 (if (and (pairp ds) (null (cdr ds)) (xa-be-wasm-treeable-op-p op))
+           (dst1 (if (and (pairp ds) (null (cdr ds)) (xa-be-wasm-treeable-inst-p op (xa-air-v-dst-type (car ds))))
                    (let ((nm (xa-air-v-dst-name (car ds))))
                      (list (put (nth 0 dst) nm bi) (put (nth 1 dst) nm ep1) (put (nth 2 dst) nm ins)))
                    dst)))
@@ -2235,6 +2242,10 @@
               (let* ((lbl (str (xa-air-v-op-arg1 (car args))))
                      (fnm (xa-be-wasm-code-lbl-name lbl mc)))
                 (list (if (null fnm) (xa-be-wasm-addr64 lbl 0 acc) (cons (list 'tslot fnm) acc)) mc 126)))
+             (("v.add" "v.sub" "v.mul" "v.div" "v.min" "v.max" "v.and" "v.or" "v.xor" "v.cmpeq" "v.cmpgt")
+              (let ((r (xa-be-wasm-push-vbin ins op fx mc acc))) (list (car r) (cdr r) 123)))
+             ("v.sqrt"
+              (let ((r (xa-be-wasm-push-vsqrt ins fx mc acc))) (list (car r) (cdr r) 123)))
              (else (xa-be-wasm-push-unary ins op fx mc acc)))))
     (cons (xa-be-wasm-conv (nth 2 res) want (nth 0 res)) (nth 1 res))))
 
@@ -2299,7 +2310,9 @@
     (list "__wasm_urem" (list "i64" "i64") (list "i64") (list 126 126) (list 126))
     (list "__wasm_f64_to_i64" (list "f64") (list "i64") (list 124) (list 126))
     (list "__wasm_memcpy" (list "i64" "i64" "i64") nil (list 126 126 126) nil)
-    (list "__wasm_memset" (list "i64" "i32" "i64") nil (list 126 127 126) nil)))
+    (list "__wasm_memset" (list "i64" "i32" "i64") nil (list 126 127 126) nil)
+    (list "__wasm_chk32" (list "i64") (list "i32") (list 126) (list 127))
+    (list "__wasm_chk32_off" (list "i64" "i64") (list "i32") (list 126 126) (list 127))))
 
 ;; Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: 1-arg shadow-frame prologue for framed `N=0, alloca=0` functions.
 (def- xa-be-wasm-pro-nat-body (ng mc)
@@ -2375,6 +2388,12 @@
          (lget 0) (call-fn "__wasm_chk1" mc) (lset 3)
          (lget 0) (i64 4096) (op 125) (lget 2) (op 124) (gget (xa-be-wasm-g-memlim)) (op 86) (trap-if "rt_wasm_oob_trap" mc)
          (lget 3) (lget 1) (lget 2) (op 167) (mfill) (end))))
+    ("__wasm_chk32"
+     (list nil (xa-be-wasm-asm nil (lget 0) (i64 4096) (op 125)
+       (gget (xa-be-wasm-g-lim 16)) (i64 16) (op 125) (op 86) (trap-if "rt_wasm_oob_trap" mc) (lget 0) (op 167))))
+    ("__wasm_chk32_off"
+     (list nil (xa-be-wasm-asm nil (lget 0) (lget 1) (op 125)
+       (gget (xa-be-wasm-g-lim 16)) (i64 16) (op 125) (op 86) (trap-if "rt_wasm_oob_trap" mc) (lget 0) (op 167))))
     (else (error (cat "xa-be-wasm: no stub body for " nm)))))
 
 ;; Compact division/remainder lowering: inline constant non-zero divisors (3B), else call 2-byte outlined stub.
@@ -2517,3 +2536,353 @@
           (let* ((r0 (xa-be-wasm-addrx-b (nth 0 rest) (nth 1 rest) scale off (xa-be-wasm-mem-width mty) fx mc acc))
                  (r1 (xa-be-wasm-op vop (xa-be-wasm-mem-vt mty) nil fx (cdr r0) (car r0))))
             (cons (xa-be-wasm-store-ty-o mty (xa-be-wasm-moff off) (car r1)) (cdr r1))))))))
+
+;;; ============================================================================
+;;; 2x128-Bit SIMD128 Legalization, Paired offset=16 Accesses & Native 2-Block Loops
+;;; ============================================================================
+
+;; True when a wide vector instruction `ins` uses only ops Wasm32 SIMD128 can lower after 2x128-bit splitting.
+(def- xa-be-wasm-w256-inst-ok-p (ins valtbl mc)
+  (let* ((op (str (xa-air-inst-op ins)))
+         (ds (xa-air-inst-dsts ins))
+         (d0 (if (pairp ds) (car ds) nil))
+         (dty (if (null d0) nil (xa-air-v-dst-type d0)))
+         (has-w (or (xa-be-a64-v-wide-ty-p dty) (xa-be-a64-v-wide-ops-p (xa-air-inst-args ins) valtbl))))
+    (cond
+      ((not has-w) t)
+      ((or (equal op "v.div") (equal op "v.sqrt"))
+       (and (pairp dty) (xa-be-wasm-vfl-p (str (nth 1 dty)))))
+      ((equal op "v.fma")
+       (if (and (pairp dty) (xa-be-wasm-vfl-p (str (nth 1 dty))))
+         (not (null (xa-be-wasm-fn-info (xa-be-wasm-fma-helper (equal (str (nth 1 dty)) "f32") nil) mc)))
+         t))
+      (t t))))
+
+;; Check Wasm32 SIMD128 lowering support across instructions `i..n-1` of one block.
+(def- xa-be-wasm-w256-insts-ok-p (insts i n valtbl mc)
+  (cond
+    ((fx>= i n) t)
+    ((xa-be-wasm-w256-inst-ok-p (xa-air-v-inst-at insts i) valtbl mc)
+     (xa-be-wasm-w256-insts-ok-p insts (fx+ i 1) n valtbl mc))
+    (t nil)))
+
+;; Check Wasm32 SIMD128 lowering support across all blocks `b..nb-1` before 2x128-bit legalization.
+(def- xa-be-wasm-w256-blks-ok-p (blks b nb valtbl mc)
+  (if (fx>= b nb)
+    t
+    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks b))))
+      (if (xa-be-wasm-w256-insts-ok-p insts 0 (xa-air-v-ninsts insts) valtbl mc)
+        (xa-be-wasm-w256-blks-ok-p blks (fx+ b 1) nb valtbl mc)
+        nil))))
+
+;; Legalize dual-width `lv-avx2` 256-bit arms into 2x128-bit Wasm32 SIMD128 loops via `xa-be-a64-neon-w256-fn`,
+;; failing closed to `xa-air-opt-lv-avx2-strip-fn` on any unsupported op or malformed select.
+(def xa-be-wasm-w256-fn (fn mc)
+  (if (not (xa-air-opt-lv-avx2-p fn))
+    fn
+    (let ((blks (xa-air-fn-blocks fn)))
+      (if (xa-be-wasm-w256-blks-ok-p blks 0 (xa-air-v-nblks blks) (xa-air-fn-valtbl fn) mc)
+        (xa-be-a64-neon-w256-fn fn)
+        (xa-air-opt-lv-avx2-strip-fn fn)))))
+
+;; True when operand `op` has an i64-backed Wasm representation suitable for offset+16 matching.
+(def- xa-be-wasm-vpair-i64-op-p (op lvt)
+  (let ((tg (xa-air-v-op-tag op)))
+    (or (eq tg 'imm-i)
+        (and (eq tg 'var) (let ((v (get lvt (xa-air-v-op-arg1 op)))) (or (null v) (fx= v 126)))))))
+
+;; Collect same-block `v = l.add off0 (imm-i 16)` definitions of i64 type into `m` (`v -> off0`).
+(def- xa-be-wasm-vpair-blk-add16 (insts i n lvt m)
+  (if (fx>= i n)
+    m
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (str (xa-air-inst-op ins)))
+           (ds (xa-air-inst-dsts ins))
+           (args (xa-air-inst-args ins))
+           (m1 (if (and (equal op "l.add") (pairp ds) (null (cdr ds))
+                        (equal (xa-be-wasm-tyname (xa-air-v-dst-type (car ds))) "i64")
+                        (pairp args) (pairp (cdr args)))
+                 (let ((a0 (nth 0 args)) (a1 (nth 1 args)) (dn (xa-air-v-dst-name (car ds))))
+                   (cond
+                     ((and (eq (xa-air-v-op-tag a1) 'imm-i) (= (xa-air-v-op-arg1 a1) 16)
+                           (xa-be-wasm-vpair-i64-op-p a0 lvt))
+                      (put m dn a0))
+                     ((and (eq (xa-air-v-op-tag a0) 'imm-i) (= (xa-air-v-op-arg1 a0) 16)
+                           (xa-be-wasm-vpair-i64-op-p a1 lvt))
+                      (put m dn a1))
+                     (t m)))
+                 m)))
+      (xa-be-wasm-vpair-blk-add16 insts (fx+ i 1) n lvt m1))))
+
+;; True when offset `off1` equals `off0 + 16` via immediate arithmetic or a same-block `add16` definition.
+(def- xa-be-wasm-vpair-off16-p (off0 off1 add16)
+  (cond
+    ((and (eq (xa-air-v-op-tag off0) 'imm-i) (eq (xa-air-v-op-tag off1) 'imm-i))
+     (let ((k0 (xa-air-v-op-arg1 off0)) (k1 (xa-air-v-op-arg1 off1)))
+       (and (>= k0 -9223372036854775808) (<= k0 9223372036854775791) (= k1 (+ k0 16)))))
+    ((eq (xa-air-v-op-tag off1) 'var)
+     (let ((src (get add16 (xa-air-v-op-arg1 off1))))
+       (and (not (null src)) (equal src off0))))
+    (t nil)))
+
+;; True when consecutive instructions `ins0` and `ins1` form a fusible 2x128-bit `v.load` or `v.store` pair.
+(def- xa-be-wasm-vpair-match-p (ins0 ins1 add16 valtbl)
+  (let* ((op0 (str (xa-air-inst-op ins0)))
+         (op1 (str (xa-air-inst-op ins1)))
+         (a0 (xa-air-inst-args ins0))
+         (a1 (xa-air-inst-args ins1)))
+    (cond
+      ((and (equal op0 "v.load") (equal op1 "v.load"))
+       (let ((d0 (car (xa-air-inst-dsts ins0)))
+             (d1 (car (xa-air-inst-dsts ins1))))
+         (and (equal (nth 1 a0) (nth 1 a1))
+              (xa-be-wasm-vpair-off16-p (nth 2 a0) (nth 2 a1) add16)
+              (xa-be-wasm-v128-ty-p (xa-air-v-dst-type d0))
+              (xa-be-wasm-v128-ty-p (xa-air-v-dst-type d1))
+              (not (equal (xa-air-v-dst-name d0) (xa-air-v-dst-name d1))))))
+      ((and (equal op0 "v.store") (equal op1 "v.store"))
+       (and (equal (nth 1 a0) (nth 1 a1))
+            (xa-be-wasm-vpair-off16-p (nth 2 a0) (nth 2 a1) add16)
+            (xa-be-wasm-v128-ty-p (xa-air-v-op-type (nth 3 a0) valtbl))
+            (xa-be-wasm-v128-ty-p (xa-air-v-op-type (nth 3 a1) valtbl))))
+      (t nil))))
+
+;; Greedily match adjacent 2x128-bit load/store pairs in block `bi`, recording pair positions and fused `add16` uses.
+(def- xa-be-wasm-vpair-scan-insts (insts i n bi add16 valtbl ppos fused)
+  (cond
+    ((fx>= i n) (cons ppos fused))
+    ((and (fx< (fx+ i 1) n)
+          (xa-be-wasm-vpair-match-p (xa-air-v-inst-at insts i) (xa-air-v-inst-at insts (fx+ i 1)) add16 valtbl))
+     (let* ((off1 (nth 2 (xa-air-inst-args (xa-air-v-inst-at insts (fx+ i 1)))))
+            (v1 (if (eq (xa-air-v-op-tag off1) 'var) (xa-air-v-op-arg1 off1) nil))
+            (fused1 (if (and (not (null v1)) (not (null (get add16 v1))))
+                      (let ((c (get fused v1))) (put fused v1 (if (null c) 1 (fx+ c 1))))
+                      fused)))
+       (xa-be-wasm-vpair-scan-insts insts (fx+ i 2) n bi add16 valtbl (put ppos (fx+ (fx* bi 4294967296) i) t) fused1)))
+    (t
+     (xa-be-wasm-vpair-scan-insts insts (fx+ i 1) n bi add16 valtbl ppos fused))))
+
+;; Scan all blocks `bi..nb-1` for paired 2x128-bit accesses, accumulating `(ppos . fused)`.
+(def- xa-be-wasm-vpair-scan-blks (blks bi nb lvt valtbl ppos fused)
+  (if (fx>= bi nb)
+    (cons ppos fused)
+    (let* ((insts (xa-air-blk-insts (xa-air-v-blk-at blks bi)))
+           (n (xa-air-v-ninsts insts))
+           (add16 (xa-be-wasm-vpair-blk-add16 insts 0 n lvt (map)))
+           (r (xa-be-wasm-vpair-scan-insts insts 0 n bi add16 valtbl ppos fused)))
+      (xa-be-wasm-vpair-scan-blks blks (fx+ bi 1) nb lvt valtbl (car r) (cdr r)))))
+
+;; Select `add16` variables whose every use across the function was absorbed into paired `offset=16` accesses.
+(def- xa-be-wasm-vpair-dead (ks fused uses srm slots dead)
+  (if (null ks)
+    dead
+    (let* ((k (car ks))
+           (ok (and (equal (get fused k) (get uses k)) (null (get srm k)) (null (get slots k)))))
+      (xa-be-wasm-vpair-dead (cdr ks) fused uses srm slots (if ok (put dead k t) dead)))))
+
+;; Plan paired 2x128-bit `v.load`/`v.store` fusion for a function: returns `(cons pair-positions dead-add16-set)`.
+(def xa-be-wasm-vpair-plan (blks nb lvt valtbl uses srm slots)
+  (let* ((r (xa-be-wasm-vpair-scan-blks blks 0 nb lvt valtbl (map) (map)))
+         (fused (cdr r)))
+    (cons (car r) (xa-be-wasm-vpair-dead (map-keys fused) fused uses srm slots (map)))))
+
+;; Check a 32-byte vector access span `[base + off, base + off + 32)` once, folding `1..4080` into memarg offsets.
+(def- xa-be-wasm-vmem-addr32 (base off fx mc acc)
+  (let* ((k (if (eq (xa-air-v-op-tag off) 'imm-i) (xa-air-v-op-arg1 off) 0))
+         (ioff (xa-be-wasm-fn-info "__wasm_chk32_off" mc))
+         (ichk (xa-be-wasm-fn-info "__wasm_chk32" mc)))
+    (if (and (not (null ioff)) (<= 1 k) (<= k 4080))
+      (let ((r (xa-be-wasm-op base 126 nil fx mc acc)))
+        (list (xa-obj-wasm-call (nth 0 ioff) (xa-obj-wasm-i64-const (- 4096 k) (car r))) (cdr r) k))
+      (let* ((r0 (xa-be-wasm-op base 126 nil fx mc acc))
+             (r1 (if (and (eq (xa-air-v-op-tag off) 'imm-i) (= (xa-air-v-op-arg1 off) 0))
+                   r0
+                   (let ((r (xa-be-wasm-op off 126 nil fx (cdr r0) (car r0)))) (cons (cons 124 (car r)) (cdr r)))))
+             (a (if (not (null ichk))
+                  (xa-obj-wasm-call (nth 0 ichk) (car r1))
+                  (xa-be-wasm-chk-addr 32 fx (cdr r1) (car r1)))))
+        (list a (cdr r1) 0)))))
+
+;; Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked i32 pointer and `offset=mo` / `offset=mo+16`.
+(def xa-be-wasm-emit-vpair (ins0 ins1 fx mc acc)
+  (let* ((op (str (xa-air-inst-op ins0)))
+         (a0 (xa-air-inst-args ins0))
+         (a1 (xa-air-inst-args ins1))
+         (ti (get fx "ti"))
+         (r0 (xa-be-wasm-vmem-addr32 (nth 1 a0) (nth 2 a0) fx mc acc))
+         (mo (nth 2 r0)))
+    (if (equal op "v.load")
+      (let* ((d0 (xa-air-v-dst-name (car (xa-air-inst-dsts ins0))))
+             (d1 (xa-air-v-dst-name (car (xa-air-inst-dsts ins1))))
+             (a (->> (nth 0 r0)
+                  (xa-obj-wasm-local-tee ti)
+                  (xa-be-wasm-load-ty-o "vec" mo)
+                  (xa-be-wasm-set d0 123 fx)
+                  (xa-obj-wasm-local-get ti)
+                  (xa-be-wasm-load-ty-o "vec" (fx+ mo 16))
+                  (xa-be-wasm-set d1 123 fx))))
+        (cons a (nth 1 r0)))
+      (let* ((r1 (xa-be-wasm-op (nth 3 a0) 123 nil fx (nth 1 r0) (xa-obj-wasm-local-tee ti (nth 0 r0))))
+             (a-st0 (xa-obj-wasm-local-get ti (xa-be-wasm-store-ty-o "vec" mo (car r1))))
+             (r2 (xa-be-wasm-op (nth 3 a1) 123 nil fx (cdr r1) a-st0)))
+        (cons (xa-be-wasm-store-ty-o "vec" (fx+ mo 16) (car r2)) (cdr r2))))))
+
+;; True when every predecessor `p` of loop header `h` is either a forward entry `< h` or the loop body `b`.
+(def- xa-be-wasm-nloop-preds-ok-p (ps h b)
+  (cond
+    ((null ps) t)
+    ((or (fx< (car ps) h) (fx= (car ps) b)) (xa-be-wasm-nloop-preds-ok-p (cdr ps) h b))
+    (t nil)))
+
+;; Detect consecutive 2-block natural loops `(h, h+1)` eligible for a native reducible Wasm `loop ... br 0 ... end`.
+(def- xa-be-wasm-nloops-scan (blks bidx preds h nb hdrs bodies)
+  (if (fx>= (fx+ h 1) nb)
+    (cons hdrs bodies)
+    (let* ((b (fx+ h 1))
+           (bh (xa-air-v-blk-at blks h))
+           (bb (xa-air-v-blk-at blks b))
+           (th (xa-air-blk-term bh))
+           (tb (xa-air-blk-term bb))
+           (ok-t (and (not (null th)) (equal (str (xa-air-term-op th)) "br")
+                      (null (xa-air-blk-params bb))
+                      (not (null tb)) (equal (str (xa-air-term-op tb)) "jump")
+                      (fx= (get bidx (xa-air-v-op-arg1 (car (xa-air-term-args tb)))) h)
+                      (equal (get preds b) (list h))
+                      (xa-be-wasm-nloop-preds-ok-p (get preds h) h b))))
+      (if (not ok-t)
+        (xa-be-wasm-nloops-scan blks bidx preds (fx+ h 1) nb hdrs bodies)
+        (let* ((targs (xa-air-term-args th))
+               (bt (nth 1 targs)) (bf (nth 2 targs))
+               (ti (get bidx (xa-air-v-op-arg1 bt)))
+               (fi (get bidx (xa-air-v-op-arg1 bf)))
+               (is-t (and (fx= ti b) (null (xa-air-v-op-arg2 bt)) (or (fx< fi h) (fx> fi b))))
+               (is-f (and (fx= fi b) (null (xa-air-v-op-arg2 bf)) (or (fx< ti h) (fx> ti b)))))
+          (if (or is-t is-f)
+            (xa-be-wasm-nloops-scan blks bidx preds (fx+ h 2) nb (put hdrs h (cons b is-t)) (put bodies b h))
+            (xa-be-wasm-nloops-scan blks bidx preds (fx+ h 1) nb hdrs bodies)))))))
+
+;; Plan native reducible 2-block Wasm loops for a function: returns `(cons hdr-map body-map)`.
+(def xa-be-wasm-nloops (blks infos bidx nb)
+  (xa-be-wasm-nloops-scan blks bidx (xa-be-wasm-ssync-preds infos 0 nb (map)) 0 nb (map) (map)))
+
+;; Emit the header branch of a native 2-block loop, exiting out of `loop` (depth +1/+2) and falling through to body `h+1`.
+(def xa-be-wasm-emit-nloop-br (tm bi fx mc acc)
+  (let* ((args (xa-air-term-args tm))
+         (c0 (nth 0 args))
+         (bt (nth 1 args))
+         (bf (nth 2 args))
+         (body-is-t (cdr (get (get fx "nloop-hdr") bi)))
+         (ex (if body-is-t bf bt))
+         (j (xa-be-wasm-edge-idx ex fx)))
+    (if (and (fx> j bi) (null (xa-air-v-op-arg2 ex)))
+      (let ((r0 (xa-be-wasm-push-br-cond c0 body-is-t fx mc acc)))
+        (cons (xa-be-wasm-brif ex bi 1 fx (car r0)) (cdr r0)))
+      (let* ((r0 (xa-be-wasm-push-br-cond c0 body-is-t fx mc acc))
+             (r1 (xa-be-wasm-edge ex bi 2 fx (cdr r0) (xa-obj-wasm-if 64 (car r0)))))
+        (cons (xa-obj-wasm-end (car r1)) (cdr r1))))))
+
+;; Emit the back-edge jump of a native 2-block loop body directly to its enclosing `loop` (`br 0`).
+(def xa-be-wasm-emit-nloop-back (tm h fx mc acc)
+  (let ((r (xa-be-wasm-edge-copy (car (xa-air-term-args tm)) h fx mc acc)))
+    (cons (xa-obj-wasm-br 0 (car r)) (cdr r))))
+
+;; True when forward Wasm byte list `bs` contains contiguous 4-byte sequence `(b0 b1 b2 b3)`.
+(def- xa-be-wasm-bytes-has4-p (bs b0 b1 b2 b3)
+  (cond
+    ((or (null bs) (null (cdr bs)) (null (cdr (cdr bs))) (null (cdr (cdr (cdr bs))))) nil)
+    ((and (equal (nth 0 bs) b0) (equal (nth 1 bs) b1) (equal (nth 2 bs) b2) (equal (nth 3 bs) b3)) t)
+    (t (xa-be-wasm-bytes-has4-p (cdr bs) b0 b1 b2 b3))))
+
+;; True when forward Wasm byte list `bs` contains contiguous 3-byte sequence `(b0 b1 b2)`.
+(def- xa-be-wasm-bytes-has3-p (bs b0 b1 b2)
+  (cond
+    ((or (null bs) (null (cdr bs)) (null (cdr (cdr bs)))) nil)
+    ((and (equal (nth 0 bs) b0) (equal (nth 1 bs) b1) (equal (nth 2 bs) b2)) t)
+    (t (xa-be-wasm-bytes-has3-p (cdr bs) b0 b1 b2))))
+
+;; Minimal `f32` `v.div` + `v.sqrt` AIR-L module verifying `f32x4.div` (231) and `f32x4.sqrt` (227) emission.
+(def- xa-be-wasm-f32-divsqrt-src ()
+  (cat "(air-module wasm_f32_ds\n"
+       "  (func f32_ds ((d val ((kind f32-vec))) (a val ((kind f32-vec))) (b val ((kind f32-vec)))) -> (val)\n"
+       "    (attrs (effects read write) loop-opt)\n"
+       "    (block entry ((d val ((kind f32-vec))) (a val ((kind f32-vec))) (b val ((kind f32-vec))))\n"
+       "      (= (va (vec f32 4)) (v.load (type (vec f32 4)) a (i 11)))\n"
+       "      (= (vb (vec f32 4)) (v.load (type (vec f32 4)) b (i 11)))\n"
+       "      (= (vs (vec f32 4)) (v.sqrt va))\n"
+       "      (= (vr (vec f32 4)) (v.div vs vb))\n"
+       "      (v.store (type (vec f32 4)) d (i 11) vr)\n"
+       "      (ret d))))\n"))
+
+;; Minimal dual-width `lv-avx2` f64 add map fixture for `xa-be-wasm-w256-selftest`.
+(def- xa-be-wasm-w256-st-src ()
+  (cat "(air-module wasm_w256\n"
+       "  (func w256_add ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64)) -> (val)\n"
+       "    (attrs (effects read write div sync) loop-opt)\n"
+       "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64))\n"
+       "      (= (l4 i64) (l.sub n (i 4))) (= (l2 i64) (l.sub n (i 2))) (jump sel))\n"
+       "    (block sel () (attrs lv-avx2) (= (hx b1) (l.cpu.has (sym avx2-fma))) (br hx (h4 (i 0)) (h2 (i 0))))\n"
+       "    (block h4 ((i4 i64)) (attrs loop-header) (= (c4 b1) (l.le i4 l4)) (br c4 b4 vz))\n"
+       "    (block b4 () (= (s4 i64) (l.shl i4 (i 3))) (= (o4 i64) (l.add s4 (i 11)))\n"
+       "      (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4)) (= (vb (vec f64 4)) (v.load (type (vec f64 4)) b o4))\n"
+       "      (= (vr (vec f64 4)) (v.add va vb)) (v.store (type (vec f64 4)) d o4 vr) (= (n4 i64) (l.add i4 (i 4))) (jump h4 n4))\n"
+       "    (block vz () (v.zeroupper) (jump done i4))\n"
+       "    (block h2 ((i2 i64)) (attrs loop-header) (= (c2 b1) (l.le i2 l2)) (br c2 b2 (done i2)))\n"
+       "    (block b2 () (= (s2 i64) (l.shl i2 (i 3))) (= (o2 i64) (l.add s2 (i 11)))\n"
+       "      (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2)) (= (vb2 (vec f64 2)) (v.load (type (vec f64 2)) b o2))\n"
+       "      (= (vr2 (vec f64 2)) (v.add va2 vb2)) (v.store (type (vec f64 2)) d o2 vr2) (= (n2 i64) (l.add i2 (i 2))) (jump h2 n2))\n"
+       "    (block done ((ix i64)) (ret d))))\n"))
+
+;; Mismatched-exit `lv-avx2` fixture (`vz` exits to `done`, `h2` exits to `done2`): must fail closed to 128-bit strip.
+(def- xa-be-wasm-w256-bad-src ()
+  (cat "(air-module wasm_w256_bad\n"
+       "  (func w256_bad ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64)) -> (val)\n"
+       "    (attrs (effects read write div sync) loop-opt)\n"
+       "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64))\n"
+       "      (= (l4 i64) (l.sub n (i 4))) (= (l2 i64) (l.sub n (i 2))) (jump sel))\n"
+       "    (block sel () (attrs lv-avx2) (= (hx b1) (l.cpu.has (sym avx2-fma))) (br hx (h4 (i 0)) (h2 (i 0))))\n"
+       "    (block h4 ((i4 i64)) (attrs loop-header) (= (c4 b1) (l.le i4 l4)) (br c4 b4 vz))\n"
+       "    (block b4 () (= (s4 i64) (l.shl i4 (i 3))) (= (o4 i64) (l.add s4 (i 11)))\n"
+       "      (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4)) (v.store (type (vec f64 4)) d o4 va) (= (n4 i64) (l.add i4 (i 4))) (jump h4 n4))\n"
+       "    (block vz () (v.zeroupper) (jump done i4))\n"
+       "    (block h2 ((i2 i64)) (attrs loop-header) (= (c2 b1) (l.le i2 l2)) (br c2 b2 (done2 i2)))\n"
+       "    (block b2 () (= (s2 i64) (l.shl i2 (i 3))) (= (o2 i64) (l.add s2 (i 11)))\n"
+       "      (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2)) (v.store (type (vec f64 2)) d o2 va2) (= (n2 i64) (l.add i2 (i 2))) (jump h2 n2))\n"
+       "    (block done ((ix i64)) (ret d))\n"
+       "    (block done2 ((iy i64)) (ret a))))\n"))
+
+;; Unit self-test for Wasm32 2x128-bit SIMD128 legalization, `offset=16` fusion, fail-closed bad-exit, and f32 div/sqrt.
+(def xa-be-wasm-w256-selftest ()
+  (let* ((infos (put (put (put (put (map) "rt_wasm_oob_trap" '(0)) "__wasm_chk16" '(1))
+                      "__wasm_chk32" '(2)) "__wasm_chk32_off" '(3)))
+         (mc (put (put (map) "nogc" (map)) "fns" infos))
+         (pr (xa-air-parse-str (xa-be-wasm-w256-st-src)))
+         (fn0 (if (car pr) (car (xa-air-mod-funcs (cdr pr))) nil))
+         (fn1 (if (null fn0) nil (xa-be-wasm-w256-fn fn0 mc)))
+         (rec (if (null fn1) nil (car (xa-be-wasm-compile-fn fn0 nil nil nil mc))))
+         (body (if (null rec) nil (reverse (nth 4 rec))))
+         (has-ld16 (xa-be-wasm-bytes-has4-p body 253 0 4 16))
+         (has-st16 (xa-be-wasm-bytes-has4-p body 253 11 4 16))
+         (has-nloop (xa-be-wasm-bytes-has3-p body 12 0 11))
+         (bpr (xa-air-parse-str (xa-be-wasm-w256-bad-src)))
+         (bfn0 (if (car bpr) (car (xa-air-mod-funcs (cdr bpr))) nil))
+         (bfn1 (if (null bfn0) nil (xa-be-wasm-w256-fn bfn0 mc)))
+         (bad-ok (and (not (null bfn1)) (not (xa-air-opt-lv-avx2-p bfn1)) (null (get (xa-air-fn-blkidx bfn1) "h4"))))
+         (dpr (xa-air-parse-str (xa-be-wasm-f32-divsqrt-src)))
+         (dfn0 (if (car dpr) (car (xa-air-mod-funcs (cdr dpr))) nil))
+         (drec (if (null dfn0) nil (car (xa-be-wasm-compile-fn dfn0 nil nil nil mc))))
+         (dbody (if (null drec) nil (reverse (nth 4 drec))))
+         (has-f32-sqrt (xa-be-wasm-bytes-has3-p dbody 253 227 1))
+         (has-f32-div (xa-be-wasm-bytes-has3-p dbody 253 231 1))
+         (ok (and (not (null fn1)) (not (xa-air-opt-lv-avx2-p fn1))
+                  has-ld16 has-st16 has-nloop bad-ok has-f32-sqrt has-f32-div)))
+    (if ok
+      t
+      (error (cat "wasm-w256 selftest: "
+               (format-sexp (list 'ld16 has-ld16 'st16 has-st16 'nloop has-nloop 'bad bad-ok
+                                  'f32-sqrt has-f32-sqrt 'f32-div has-f32-div)))))))
+
+;; CLI entry point for `xa-be-wasm-w256-selftest` (`--call xa-be-wasm-w256-selftest-cli`).
+(def xa-be-wasm-w256-selftest-cli () !io
+  (xa-be-wasm-w256-selftest)
+  (print "[PASS] wasm32 2x128 SIMD128 legalization, offset=16 fusion, native loop, bad-exit & f32 div/sqrt")
+  0)
