@@ -122,6 +122,11 @@
   ;; Validation: duplicate keys, duplicate field_id/list_id, depth cap
   ;; ---------------------------------------------------------------------------
 
+  ;; Normalize field-id to canonical u32 bits (matching layout.aln & C11 am_rt_mk_vnode).
+  (def- norm-field-id ((vn ui/VNode)) -> i64
+    (let ((f (ui/vnode-get-field-id vn)))
+      (if (= f 0) 0 (cod/u32-bits f))))
+
   ;; Return true iff two LayoutNodes have the exact same 4-tuple keyed identity.
   (def- layout-nodes-same-key? ((a lay/LayoutNode) (b lay/LayoutNode)) -> bool
     (let ((va (lay/layoutnode-vnode a))
@@ -131,7 +136,7 @@
         (let ((k (ui/vnode-kind va)))
           (cond
             ((= k (p/AM-VIEW-TEXT-FIELD))
-             (= (ui/vnode-get-field-id va) (ui/vnode-get-field-id vb)))
+             (= (norm-field-id va) (norm-field-id vb)))
             ((= k (p/AM-VIEW-LAZY-LIST))
              (= (ui/vnode-get-list-id va) (ui/vnode-get-list-id vb)))
             (t t)))
@@ -148,7 +153,7 @@
   (def- layout-match-key ((ln lay/LayoutNode)) -> (tuple i64 i64 i64 i64)
     (let ((vn (lay/layoutnode-vnode ln)))
       (vec (ui/vnode-kind vn) (ui/vnode-key vn)
-           (ui/vnode-get-field-id vn) (ui/vnode-get-list-id vn))))
+           (norm-field-id vn) (ui/vnode-get-list-id vn))))
 
   ;; Check sibling uniqueness without scanning a bucket of shared UI keys.
   (def- check-sibling-keys-map ((cs (list lay/LayoutNode))
@@ -218,12 +223,13 @@
              (is-ll (= kind (p/AM-VIEW-LAZY-LIST))))
         (cond
           (is-tf
-           (let ((fid (ui/vnode-get-field-id vn)))
+           (let* ((raw-fid (ui/vnode-get-field-id vn))
+                  (fid (norm-field-id vn)))
              (match st
                ((res/Err e) (res/Err e))
                ((res/Ok pr)
                 (cond
-                  ((or (<= fid 0) (> fid 4294967295)) (res/Err (p/AM-ERR-INVALID)))
+                  ((or (= fid 0) (< raw-fid -2147483648) (> raw-fid 4294967295)) (res/Err (p/AM-ERR-INVALID)))
                   ((has (car pr) fid) (res/Err (p/AM-ERR-DUP-KEY)))
                   (t
                    (let ((st1 (res/Ok (cons (put (car pr) fid t) (cdr pr))))
@@ -595,7 +601,7 @@
                                           (lay/listwindowinfo-content-h-q4 lw)
                                           (lay/listwindowinfo-window-origin-y-q4 lw)
                                           (lay/listwindowinfo-restore-scroll-y-q4 lw)
-                                          (lay/listwindowinfo-scroll-gen lw)
+                                          (if is-reset 0 (lay/listwindowinfo-scroll-gen lw))
                                           (lay/listwindowinfo-jump-seq lw)))
                                   nil))
                            (jop (if (and (not is-reset) (lay/listwindowinfo-has-new-jump lw))
@@ -640,11 +646,24 @@
            (cres (mount-fresh-children nid (lay/layoutnode-children ln) 0 is-reset acc2 nil))
            (mchildren (car cres))
            (acc3 (cdr cres))
+           (mounted-lw
+             (match (lay/layoutnode-list-window ln)
+               ((res/None) (res/None))
+               ((res/Some lw)
+                (res/Some (if is-reset
+                            (lay/make-listwindowinfo
+                              (lay/listwindowinfo-list-id lw) (lay/listwindowinfo-total-items lw)
+                              (lay/listwindowinfo-first-idx lw) (lay/listwindowinfo-end-idx lw)
+                              (lay/listwindowinfo-item-h-q4 lw) (lay/listwindowinfo-content-h-q4 lw)
+                              (lay/listwindowinfo-window-origin-y-q4 lw) (lay/listwindowinfo-restore-scroll-y-q4 lw)
+                              0 (lay/listwindowinfo-jump-seq lw) (lay/listwindowinfo-max-scroll lw)
+                              (lay/listwindowinfo-has-new-jump lw) (lay/listwindowinfo-jump-target-y-q4 lw))
+                            lw)))))
            (mnode (make-mountednode nid kind (ui/vnode-key vn)
-                                    (ui/vnode-get-field-id vn) (ui/vnode-get-list-id vn)
+                                    (norm-field-id vn) (ui/vnode-get-list-id vn)
                                     (at meta 0) (at meta 1) (at meta 2)
                                     (lay/layoutnode-frame ln) mchildren
-                                    (lay/layoutnode-list-window ln) (lay/layoutnode-scroll-info ln)
+                                    mounted-lw (lay/layoutnode-scroll-info ln)
                                     (at meta 3) (at meta 4))))
       (cons mnode acc3)))
 
@@ -683,7 +702,7 @@
     (let ((vn (lay/layoutnode-vnode ln)))
       (and (= (mountednode-key old) (ui/vnode-key vn))
            (= (mountednode-kind old) (ui/vnode-kind vn))
-           (= (mountednode-field-id old) (ui/vnode-get-field-id vn))
+           (= (mountednode-field-id old) (norm-field-id vn))
            (= (mountednode-list-id old) (ui/vnode-get-list-id vn))
            (native-kind-matches? old ln))))
 
@@ -744,7 +763,7 @@
   ;; node on (kind, field-id, list-id). Returns #t only when all three match.
   (def- vnode-identity-match? ((oc MountedNode) (vn ui/VNode)) -> bool
     (and (= (mountednode-kind oc) (ui/vnode-kind vn))
-         (= (mountednode-field-id oc) (ui/vnode-get-field-id vn))
+         (= (mountednode-field-id oc) (norm-field-id vn))
          (= (mountednode-list-id oc) (ui/vnode-get-list-id vn))))
 
   ;; Fast-path match pass: look up each new child by vnode-key in an i64-keyed

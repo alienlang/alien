@@ -320,10 +320,12 @@ export function createLiveAlienPicHost({
       let postId = 0;
       let saved = false;
       let loadedFor = -1;
+      let commentSeq = 0;
 
       async function loadComments(pid) {
+        const mySeq = ++commentSeq;
         const r = await engine.request({ method: "GET", path: `/api/posts/${pid}` });
-        if (r.status !== 200) return;
+        if (r.status !== 200 || mySeq !== commentSeq || pid !== postId || ctx.signal?.aborted) return;
         const data = JSON.parse(r.body);
         cmtsEl.replaceChildren();
         const list = data.comments || [];
@@ -344,15 +346,16 @@ export function createLiveAlienPicHost({
 
       sendBtn.addEventListener("click", async () => {
         const text = input.value.trim();
-        if (!text || !postId) return;
+        const targetPid = postId;
+        if (!text || !targetPid) return;
         input.value = "";
         const r = await engine.request({
           method: "POST",
-          path: `/api/posts/${postId}/comments`,
+          path: `/api/posts/${targetPid}/comments`,
           body: JSON.stringify({ body: text }),
         });
         if (r.status === 201) {
-          await loadComments(postId);
+          if (targetPid === postId && !ctx.signal?.aborted) await loadComments(targetPid);
           await pushFeedToVm();
         }
       }, { signal: ctx.signal });
@@ -497,7 +500,12 @@ export function createLiveAlienPicHost({
         el: root,
         updateConfig() {},
         setFrame(w, h) { root.style.width = w + "px"; root.style.height = h + "px"; },
-        destroy() { uploadComposerApi = null; root.replaceChildren(); },
+        destroy() {
+          const deadApi = uploadComposerApi;
+          uploadComposerApi = null;
+          onPrefillUpload?.(null, deadApi);
+          root.replaceChildren();
+        },
       };
     },
   });
@@ -524,10 +532,13 @@ export function createLiveAlienPicHost({
   });
 
   let lastFeedQuery = "";
+  let feedSeq = 0;
   async function pushFeedToVm(query = lastFeedQuery) {
     lastFeedQuery = query;
+    const mySeq = ++feedSeq;
+    const emit = syncEmit;
     const r = await engine.request({ method: "GET", path: "/api/feed", query });
-    if (r.status !== 200 || !syncEmit) return r;
+    if (r.status !== 200 || !emit || mySeq !== feedSeq || syncEmit !== emit) return r;
     const data = JSON.parse(r.body);
     let posts = data.posts || [];
     let scoreMap = null;
@@ -540,19 +551,20 @@ export function createLiveAlienPicHost({
         }
       } catch { /* fall back to unranked order */ }
     }
-    syncEmit(1000000, data.total | 0, data.tx_id | 0, "");
+    if (mySeq !== feedSeq || syncEmit !== emit) return r;
+    emit(1000000, data.total | 0, data.tx_id | 0, "");
     for (let i = 0; i < posts.length; i++) {
       const p = posts[i];
       const ev = packFeedItemEvent(p);
-      syncEmit(ev.a0, ev.a1, ev.a2, ev.str);
+      emit(ev.a0, ev.a1, ev.a2, ev.str);
       if (scoreMap && scoreMap.has(p.id)) {
-        syncEmit(6000000, i, scoreMap.get(p.id) | 0, "");
+        emit(6000000, i, scoreMap.get(p.id) | 0, "");
       }
     }
     const label = scoreMap
       ? `ML Ranked ${posts.length} posts (tx=#${data.tx_id})`
       : `Synced ${posts.length} posts (tx=#${data.tx_id})`;
-    syncEmit(3000000, posts.length, data.tx_id | 0, label);
+    emit(3000000, posts.length, data.tx_id | 0, label);
     return r;
   }
 
@@ -995,7 +1007,15 @@ export async function bootPlayground() {
     const r = await engine.request({ method: "GET", path: `/p/${pid}` });
     ssrMeta.textContent = `GET /p/${pid} -> HTTP ${r.status} (${r.ms.toFixed(1)} ms) via web.html SafeHtml`;
     ssrRaw.textContent = r.body;
-    ssrFrame.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><title>AlienWeb SafeHtml SSR</title></head><body>${r.body}</body></html>`;
+    const isSafeHtml = r.status >= 200 && r.status < 300
+      && typeof r.contentType === "string" && r.contentType.toLowerCase().includes("text/html");
+    ssrFrame.setAttribute?.("sandbox", "");
+    if (isSafeHtml) {
+      ssrFrame.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><title>AlienWeb SafeHtml SSR</title></head><body>${r.body}</body></html>`;
+    } else {
+      const esc = String(r.body ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      ssrFrame.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><title>AlienWeb Plain Response</title></head><body><pre>${esc}</pre></body></html>`;
+    }
   }
 
   async function mountVm(ambcBytes) {
@@ -1010,7 +1030,10 @@ export async function bootPlayground() {
       onOpenSsr: (pid) => { switchInsp("ssr"); refreshSsr(pid); },
       onRankFeed: rankFeedCandidates,
       onOpenAiPanel: () => switchInsp("ai"),
-      onPrefillUpload: (api) => { uploadComposer = api; },
+      onPrefillUpload: (api, deadApi) => {
+        if (api) uploadComposer = api;
+        else if (!deadApi || uploadComposer === deadApi) uploadComposer = null;
+      },
     });
     host.start(ambcBytes);
     host.syncThemeToVm(doc.documentElement.dataset.theme === "light");
@@ -1679,43 +1702,51 @@ export async function bootPlayground() {
     okBtn.addEventListener("click", async () => {
       okBtn.disabled = true;
       cancelBtn.disabled = true;
-      // Enforce live generation & loaded-worker check BEFORE consuming token!
-      if (!llmLoaded || genId !== llmGenSeq) {
-        appendAiMsg("Confirmation rejected: AlienAI session changed or was unloaded.");
+      try {
+        // Enforce live generation & loaded-worker check BEFORE consuming token!
+        if (!llmLoaded || genId !== llmGenSeq) {
+          appendAiMsg("Confirmation rejected: AlienAI session changed or was unloaded.");
+          return;
+        }
+        if (validated.action === "like_post") {
+          // Atomically verify & consume Confirm token + kernel one-shot o_db W cap + commit DB like inside engine's withDbLock!
+          const res = await engine.executeConfirmedLike(tok.nonce, {
+            postId: validated.normalizedArgs.post_id,
+            llmGenId: llmGenSeq,
+            liveAiGen: osHost.getDomainGen("alienai"),
+            liveLlmGenId: llmGenSeq,
+          });
+          if (!res.ok) {
+            appendAiMsg(`Confirmation rejected: ${res.error}`);
+          } else {
+            await host?.pushFeedToVm?.();
+            appendAiMsg(`Confirmed & committed like_post #${validated.normalizedArgs.post_id} via AlienOS one-shot cap (HTTP ${res.response.status}, tx=#${res.response.txId})`);
+          }
+        } else if (validated.action === "draft_caption") {
+          if (!uploadComposer) {
+            appendAiMsg("Confirmation rejected: upload composer is not mounted.");
+            return;
+          }
+          // UI-only draft_caption consumes one-shot o_ui W cap on /dev/ui/composer — NEVER mints o_db W!
+          const check = engine.executeConfirmedDraft(tok.nonce, {
+            world: validated.normalizedArgs.world,
+            caption: validated.normalizedArgs.caption,
+            llmGenId: llmGenSeq,
+            liveAiGen: osHost.getDomainGen("alienai"),
+            liveUiGen: osHost.getDomainGen("alienpic-ui"),
+          });
+          if (!check.ok) {
+            appendAiMsg(`Confirmation rejected: ${check.error}`);
+          } else {
+            uploadComposer?.prefill?.(validated.normalizedArgs.world, validated.normalizedArgs.caption);
+            appendAiMsg(`Confirmed draft_caption via one-shot o_ui cap for ${validated.normalizedArgs.world}: "${validated.normalizedArgs.caption}"`);
+          }
+        }
+      } catch (err) {
+        appendAiMsg(`Confirmation failed: ${String(err?.message || err)}`);
+      } finally {
         card.remove();
-        return;
       }
-      if (validated.action === "like_post") {
-        // Atomically verify & consume Confirm token + kernel one-shot o_db W cap + commit DB like inside engine's withDbLock!
-        const res = await engine.executeConfirmedLike(tok.nonce, {
-          postId: validated.normalizedArgs.post_id,
-          llmGenId: llmGenSeq,
-          liveAiGen: osHost.getDomainGen("alienai"),
-          liveLlmGenId: llmGenSeq,
-        });
-        if (!res.ok) {
-          appendAiMsg(`Confirmation rejected: ${res.error}`);
-        } else {
-          await host?.pushFeedToVm?.();
-          appendAiMsg(`Confirmed & committed like_post #${validated.normalizedArgs.post_id} via AlienOS one-shot cap (HTTP ${res.response.status}, tx=#${res.response.txId})`);
-        }
-      } else if (validated.action === "draft_caption") {
-        // UI-only draft_caption consumes one-shot o_ui W cap on /dev/ui/composer — NEVER mints o_db W!
-        const check = engine.executeConfirmedDraft(tok.nonce, {
-          world: validated.normalizedArgs.world,
-          caption: validated.normalizedArgs.caption,
-          llmGenId: llmGenSeq,
-          liveAiGen: osHost.getDomainGen("alienai"),
-          liveUiGen: osHost.getDomainGen("alienpic-ui"),
-        });
-        if (!check.ok) {
-          appendAiMsg(`Confirmation rejected: ${check.error}`);
-        } else {
-          uploadComposer?.prefill?.(validated.normalizedArgs.world, validated.normalizedArgs.caption);
-          appendAiMsg(`Confirmed draft_caption via one-shot o_ui cap for ${validated.normalizedArgs.world}: "${validated.normalizedArgs.caption}"`);
-        }
-      }
-      card.remove();
     });
 
     cancelBtn.addEventListener("click", () => {
@@ -1833,7 +1864,9 @@ export async function bootPlayground() {
       updateMlPill();
     }
     if (files.ui !== lastAppliedUiSrc) {
-      await applyChain.then(() => applyUiSource(files.ui));
+      const nextUi = files.ui;
+      applyChain = applyChain.then(() => applyUiSource(nextUi));
+      await applyChain;
     }
     switchTab(p.tab);
     await applyActiveTab(files[p.tab]);

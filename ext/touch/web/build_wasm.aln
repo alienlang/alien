@@ -426,7 +426,7 @@
   (list (tuple "am_layout.c" "22520d68e2c28a2a31cf9f2d8e86f6498a97f08b911382a9930f691df2739f89")
         (tuple "am_reconcile.c" "3f68bd3cc212719f0123df4ff14de14c22f726abe8ea3bdc57f348ef0dc0eadd")
         (tuple "am_vm.c" "648c022266c16e1a875430e49bdfdf2aeed1e59de5889223759c29e03dd61b85")
-        (tuple "am_codec.c" "d6dda920fb9c1e97efc4f0189ec1505e9e8bf697dafc59c9ab5a11a31b8b77e5")
+        (tuple "am_codec.c" "42d9153baf3c1f64ebc8a9dc7aba18ad545aef779cb5a311e40e0af24b72d630")
         (tuple "am_reload.c" "7f74d80a9f5780dc540a1dbe0df7cbfab105c5668c509bb3e316074d6ef5e629")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.
