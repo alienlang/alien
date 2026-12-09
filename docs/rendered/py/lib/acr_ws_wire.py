@@ -1,6 +1,5 @@
-# [Alien pure view (python) | 59 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 50 fns, 0 structs | 2 effectful]
 from __future__ import annotations
-from typing import Annotated
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
@@ -20,27 +19,6 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
-def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
-    if type(a) is int and type(b) is int: return a // b
-    if type(a) is float and type(b) is float:
-        if b == 0.0:
-            if a == 0.0 or a != a: return float("nan")
-            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
-        return a / b
-    raise TypeError("Cannot mix integer and float operands")
-def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
-    if type(x) is int: return x
-    if type(x) is float:
-        if x != x or x == float("inf") or x == float("-inf"): raise ValueError("int of a non-finite float")
-        return int(x)
-    if type(x) is str:
-        i, n = 0, len(x)
-        while i < n and x[i] in " \t\n\r": i += 1
-        j = i + 1 if i < n and x[i] in "+-" else i
-        k = j
-        while k < n and "0" <= x[k] <= "9": k += 1
-        return int(x[i:k]) if k > j else 0
-    raise TypeError("int: unsupported operand")
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
@@ -49,30 +27,11 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
-def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # module acr_ws_wire
 
 # export: u16-be-at, u32-be-at, acr-ws-sha1, acr-ws-base64-encode, acr-ws-accept-key, ws-valid-client-key-p, bytes-ct-eq, acr-ws-rand-bytes, trim-ows, wire-atom-p, header-has-token-ci, head-framing-ok-p, parse-headers-loop, ws-xor-mask-chunks, ws-unmask, encode-ws-frame, ws-valid-utf8-p, encode-close-payload, ws-valid-opcode-p, ws-valid-close-code-p, ws-fast-plen
-
-# Mask a fixnum to unsigned 32 bits.
-# local
-def acr_ws_wire__u32(x: int) -> int:
-    return (x & 4294967295)
-
-# Add two 32-bit words modulo 2^32.
-# local
-def acr_ws_wire__u32_plus_(a: int, b: int) -> int:
-    return (al_wrap((a + b)) & 4294967295)
-
-# Overflow-safe 32-bit left rotation by n (1 <= n <= 31) within 61-bit signed fixnums.
-# local
-def acr_ws_wire__u32_rotl(v: int, n: int) -> int:
-    v32 = (v & 4294967295)
-    rshift = al_wrap((32 - n))
-    lo_mask = al_wrap((al_wrap((1 << (rshift & 63))) - 1))
-    return (al_wrap(((v32 & lo_mask) << (n & 63))) | (v32 >> (rshift & 63)))
 
 # Encode an unsigned 32-bit word as 4 big-endian bytes.
 # local
@@ -92,78 +51,9 @@ def acr_ws_wire__u16_be_at(s: str, i: int) -> int:
 def acr_ws_wire__u32_be_at(s: str, i: int) -> int:
     return (al_wrap((acr_ws_wire__u16_be_at(s, i) << 16)) | acr_ws_wire__u16_be_at(s, al_wrap((i + 2))))
 
-# Build n zero bytes tail-recursively.
-# local
-def acr_ws_wire__zero_bytes_loop(n: int, acc: list[str]) -> str:
-    if (n <= 0):
-        return bytes_concat(acc)
-    elif (n >= 8):
-        return acr_ws_wire__zero_bytes_loop(al_wrap((n - 8)), cons(bytes_u64(0), acc))
-    else:
-        return acr_ws_wire__zero_bytes_loop(0, cons(al_sub(bytes_u64(0), 0, n), acc))
-
-# Return a string of n zero bytes.
-# local
-def acr_ws_wire__zero_bytes(n: int) -> str:
-    return acr_ws_wire__zero_bytes_loop(n, None)
-
-# Pad message according to RFC 3174 Section 4 (0x80, zero pad to 56 mod 64, 64-bit BE bit length).
-# local
-def acr_ws_wire__sha1_pad(msg: str) -> str:
-    ml = al_len(msg)
-    ml_bits = (ml * 8)
-    rem = (al_wrap((ml + 1)) % 64)
-    zeros_needed = (al_wrap((56 - rem)) if (rem <= 56) else al_wrap((120 - rem)))
-    hi_bits = al_int(al_div(ml_bits, 4294967296))
-    lo_bits = al_int((ml_bits % 4294967296))
-    return (msg + bytes_byte(128) + acr_ws_wire__zero_bytes(zeros_needed) + acr_ws_wire__bytes_u32_be(hi_bits) + acr_ws_wire__bytes_u32_be(lo_bits))
-
-# Fill the 80-word SHA-1 message schedule in-place on a uniquely owned 80-limb !i64-vec.
-# local
-def acr_ws_wire__sha1_schedule(msg: str, off: int, t_idx: int, w: Annotated[list[int], 80]) -> Annotated[list[int], 80]:
-    if (t_idx >= 80):
-        return w
-    else:
-        word = (
-            acr_ws_wire__u32_be_at(msg, al_wrap((off + al_wrap((t_idx * 4)))))
-            if (t_idx < 16)
-            else acr_ws_wire__u32_rotl(((al_vec_ref(w, al_wrap((t_idx - 3))) ^ al_vec_ref(w, al_wrap((t_idx - 8)))) ^ (al_vec_ref(w, al_wrap((t_idx - 14))) ^ al_vec_ref(w, al_wrap((t_idx - 16))))), 1)
-        )
-        w1: Annotated[list[int], 80] = i64_vec_set(w, t_idx, word)
-        return acr_ws_wire__sha1_schedule(msg, off, al_wrap((t_idx + 1)), w1)
-
-# Run the 80 SHA-1 compression rounds on one 64-byte block and return updated (tuple h0..h4).
-# local
-def acr_ws_wire__sha1_rounds(w: Annotated[list[int], 80], t_idx: int, a: int, b: int, c: int, d: int, e: int, h0: int, h1: int, h2: int, h3: int, h4: int) -> tuple[int, int, int, int, int]:
-    if (t_idx >= 80):
-        return [
-            acr_ws_wire__u32_plus_(h0, a),
-            acr_ws_wire__u32_plus_(h1, b),
-            acr_ws_wire__u32_plus_(h2, c),
-            acr_ws_wire__u32_plus_(h3, d),
-            acr_ws_wire__u32_plus_(h4, e)
-        ]
-    else:
-        nb = (b ^ 4294967295)
-        f = (((b & c) | (nb & d)) if (t_idx < 20) else (((b ^ c) ^ d) if (t_idx < 40) else ((((b & c) | (b & d)) | (c & d)) if (t_idx < 60) else ((b ^ c) ^ d))))
-        k = (1518500249 if (t_idx < 20) else (1859775393 if (t_idx < 40) else (2400959708 if (t_idx < 60) else 3395469782)))
-        temp = acr_ws_wire__u32_plus_(acr_ws_wire__u32_plus_(acr_ws_wire__u32_plus_(acr_ws_wire__u32_rotl(a, 5), f), acr_ws_wire__u32_plus_(e, k)), al_vec_ref(w, t_idx))
-        return acr_ws_wire__sha1_rounds(w, al_wrap((t_idx + 1)), temp, a, acr_ws_wire__u32_rotl(b, 30), c, d, h0, h1, h2, h3, h4)
-
-# Process all 64-byte blocks of padded message and emit the 20-byte big-endian digest.
-# local
-def acr_ws_wire__sha1_blocks(padded: str, off: int, n: int, h0: int, h1: int, h2: int, h3: int, h4: int) -> str:
-    if (off >= n):
-        return (acr_ws_wire__bytes_u32_be(h0) + acr_ws_wire__bytes_u32_be(h1) + acr_ws_wire__bytes_u32_be(h2) + acr_ws_wire__bytes_u32_be(h3) + acr_ws_wire__bytes_u32_be(h4))
-    else:
-        w = acr_ws_wire__sha1_schedule(padded, off, 0, ([0] * 80))
-        nh = acr_ws_wire__sha1_rounds(w, 0, h0, h1, h2, h3, h4, h0, h1, h2, h3, h4)
-        return acr_ws_wire__sha1_blocks(padded, al_wrap((off + 64)), n, al_at(nh, 0), al_at(nh, 1), al_at(nh, 2), al_at(nh, 3), al_at(nh, 4))
-
-# Compute the raw 20-byte SHA-1 digest of msg (RFC 3174).
+# Compute the raw 20-byte SHA-1 digest of msg for RFC 6455 Sec-WebSocket-Accept.
 def acr_ws_wire__acr_ws_sha1(msg: str) -> str:
-    padded = acr_ws_wire__sha1_pad(msg)
-    return acr_ws_wire__sha1_blocks(padded, 0, al_len(padded), 1732584193, 4023233417, 2562383102, 271733878, 3285377520)
+    return bytes_sha1(msg)
 
 # Map a 6-bit index 0..63 to its RFC 4648 standard Base64 character byte.
 # local

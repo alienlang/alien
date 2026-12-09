@@ -4738,7 +4738,8 @@ pub fn xa_xao_unit_prelude_slice(uforms: Val, uid_str: Val) -> Val {
     if xa_umac_has_defmacro_p(u0).is_none() {
         vec![vec![sym("xao-unit-pre"), types, mods, None, None, None, pub_defs, None]]
     } else if xa_xao_unit_has_exp_mac_p(u0).is_none() {
-        vec![vec![sym("xao-unit-pre"), types, mods, None, None, None, pub_defs, None]]
+        let pr = xa_xao_priv_mac_ext_refs(u0, types_avl);
+        vec![vec![sym("xao-unit-pre"), types, mods, None, None, tail(pr), pub_defs, head(pr)]]
     } else if al_truthy(&(xa_xao_unit_has_import_p(u0))) {
         vec![vec![sym("xao-unit-pre"), types, mods, true, None, true, pub_defs, None]]
     } else {

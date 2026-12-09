@@ -73,7 +73,7 @@ Line counts are physical lines (`wc -l`), refreshed for v2.0. "CT-taint" means t
 
 - **SHA-256, HMAC-SHA256:**
   - **Standard:** FIPS 180-4, RFC 2104/4231
-  - **Code (lines):** Builtin in [`src/xa_air_rt_w1_data_str.aln`](../src/xa_air_rt_w1_data_str.aln) (2,032), SHA-NI leaf in [`src/xa_comp_mod_tramp.aln`](../src/xa_comp_mod_tramp.aln) (2,566), [`lib/crypto.aln`](../lib/crypto.aln) (1,467), [`lib/crypto_hash.aln`](../lib/crypto_hash.aln) (189)
+  - **Code (lines):** Builtin in [`src/xa_air_rt_w1_data_str.aln`](../src/xa_air_rt_w1_data_str.aln) (2,032), SHA-NI leaf in [`src/xa_comp_mod_tramp.aln`](../src/xa_comp_mod_tramp.aln) (2,566), [`lib/crypto.aln`](../lib/crypto.aln) (1,467), [`lib/crypto_hash.aln`](../lib/crypto_hash.aln) (47)
   - **Capability:** Pure builtin / `--caps none`
   - **Constant-time status / CT-taint:** Data-independent compression; the hand-emitted `rt_sha256_blocks_shani` leaf (x86-64 SHA-NI, AArch64 SHA-2) is audited by `--ct-leaf`; the portable compressor is not CT-taint audited
   - **Lean 4:** None

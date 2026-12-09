@@ -105,16 +105,21 @@
       ((not (fx= rc 0)) (cat "exit " (str rc)))
       ((not (null fail-lines)) (cat "reported failure: " (car fail-lines)))
       ((and is-main (equal last "nil")) "main returned nil")
-      ((and is-main (s/digits-p last) (not (equal last "0")) (not (equal last "42")) (not (and (equal name "verify_txns.aln") (equal last "1545"))))
+      ((and is-main (s/digits-p last) (not (equal last "0")) (not (and (equal name "verify_txns.aln") (equal last "1545"))))
        (cat "main returned non-zero failure count: " last))
       ((and is-main (s/starts-with last "-") (s/digits-p (sub last 1 (len last))))
        (cat "main returned negative error code: " last))
       (t ""))))
 
-;; Report results in deterministic sorted order and return (passed . failed).
-(def- report-db-results ((results (list db-result)) (pass i64) (fail i64)) -> (pair i64 i64) !io
+;; Print each child [SKIP] line indented beneath its parent [PASS] line.
+(def- print-skip-lines ((lines (list str))) -> i64 !io
+  (if (null lines) 0
+    (progn (print (cat "  " (car lines))) (print-skip-lines (cdr lines)))))
+
+;; Report results in deterministic sorted order and return #(passed failed skips).
+(def- report-db-results ((results (list db-result)) (pass i64) (fail i64) (skips i64)) -> (tuple i64 i64 i64) !io
   (if (null results)
-    (cons pass fail)
+    (vec pass fail skips)
     (let* ((r (car results))
            (name (at (at r 0) 0))
            (is-main (at (at r 0) 1))
@@ -124,13 +129,14 @@
            (ms (at r 4))
            (why (check-db-output name is-main rc out err)))
       (if (equal why "")
-        (progn
+        (let ((skip-lines (tk/skip-scan (cat out "\n" err))))
           (print (cat "[PASS] tests/db/" name " (" (str ms) " ms)"))
-          (report-db-results (cdr results) (fx+ pass 1) fail))
+          (print-skip-lines skip-lines)
+          (report-db-results (cdr results) (fx+ pass 1) fail (fx+ skips (len skip-lines))))
         (progn
           (print (cat "[FAIL] tests/db/" name " (" why ", " (str ms) " ms)"))
           (print (s/rstrip-nl (cat out "\n" err)))
-          (report-db-results (cdr results) pass (fx+ fail 1)))))))
+          (report-db-results (cdr results) pass (fx+ fail 1) skips))))))
 
 ;; Execute all discovered AlienDB test suites in parallel and return process exit code.
 (def- run-db-suite ((root str) (jobs i64) (filt str)) -> i64 (!io !fs-ro !exec !actors !try)
@@ -148,11 +154,15 @@
       (progn (print-err "[FAIL] AlienDB: no matching tests found in tests/db/") 1)
       (let* ((_ (print (cat "AlienDB: running " (str (len job-list)) " suites (jobs=" (str jobs) ")")))
              (results (sh/run-parallel jobs job-list))
-             (tally (report-db-results results 0 0))
-             (ms (fx/ (fx- (sys-time-ns) start) 1000000)))
-        (print (cat "AlienDB summary: " (str (car tally)) " passed, " (str (cdr tally))
-                    " failed (" (str ms) " ms)"))
-        (if (fx= (cdr tally) 0) 0 1)))))
+             (tally (report-db-results results 0 0 0))
+             (passed (at tally 0))
+             (failed (at tally 1))
+             (skips (at tally 2))
+             (ms (fx/ (fx- (sys-time-ns) start) 1000000))
+             (status (cond ((fx> failed 0) "FAILED") ((fx> skips 0) "PASSED-WITH-SKIPS") (t "PASSED"))))
+        (print (cat "AlienDB summary: " (str passed) " passed, " (str failed) " failed, "
+                    (str skips) " skipped [" status "] (" (str ms) " ms)"))
+        (if (fx= failed 0) 0 1)))))
 
 ;; CLI entrypoint for running the full AlienDB test suite in parallel.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)

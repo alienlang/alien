@@ -28,7 +28,8 @@
 ;; Scope clock and PRNG checks to authentication and network/security entrypoints.
 (def- security-path-p ((p str)) -> bool
   (or (pure-module-p p) (jose-p p) (s/starts-with p "lib/acr_") (s/starts-with p "lib/web/")
-      (s/starts-with p "lib/mvc/") (s/starts-with p "lib/db/")
+      (s/starts-with p "lib/mvc/") (s/starts-with p "lib/db/") (s/starts-with p "lib/db_mobile/")
+      (s/starts-with p "lib/dw/") (s/starts-with p "lib/browser/") (s/starts-with p "lib/privacy/")
       (s/starts-with p "lib/os") (s/starts-with p "lib/crypto")
       (member p '("lib/ml/serve_gpu.aln" "lib/websocket.aln"
                   "lib/touch/dev_server.aln"))))
@@ -125,15 +126,17 @@
   (cond
     ;; RFC 6455 Sec-WebSocket-Accept, not a MAC. Keep generic hash calls out of other web code.
     ((equal p "lib/acr_ws_wire.aln")
-     (and (member fnm '("sha1-pad" "sha1-schedule" "sha1-rounds" "sha1-blocks" "acr-ws-sha1" "acr-ws-accept-key"))
-          (member n '("sha1-pad" "sha1-schedule" "sha1-rounds" "sha1-blocks" "acr-ws-sha1"))))
+     (or (and (equal fnm "acr-ws-sha1") (equal n "bytes-sha1"))
+         (and (equal fnm "acr-ws-accept-key") (equal n "acr-ws-sha1"))))
     ((equal p "lib/acr_ws.aln") (and (equal fnm "acr-ws-sha1") (equal n "acr-ws-sha1")))
     ((equal p "lib/web/ws.aln")
-     (and (member fnm '("sha1-pad" "sha1-schedule" "sha1-rounds" "sha1-blocks" "ws-sha1" "ws-accept-key"))
-          (member n '("sha1-pad" "sha1-schedule" "sha1-rounds" "sha1-blocks" "ws-sha1"))))
+     (or (and (equal fnm "ws-sha1") (equal n "bytes-sha1"))
+         (and (equal fnm "ws-accept-key") (equal n "ws-sha1"))))
     ((equal p "lib/websocket.aln") (and (equal fnm "ws-accept-key") (equal n "sha1-pair")))
     ;; Compatibility primitives only; call sites elsewhere are checked independently.
-    ((equal p "lib/crypto_hash.aln") (s/starts-with n "sha1"))
+    ((equal p "lib/crypto_hash.aln")
+     (or (and (equal fnm "sha1-hex") (equal n "sha1"))
+         (and (member fnm '("sha1" "sha1-span" "sha1-pair")) (equal n "bytes-sha1"))))
     ;; Git object identifiers/checksums and FLAC STREAMINFO sample checksums are public.
     ((member p '("lib/git_obj.aln" "lib/git_index.aln" "lib/git_pack.aln"))
      (member n '("sha1" "sha1-pair" "sha1-span")))
@@ -348,6 +351,11 @@
          (equal (scan auth "(set-cipher \"RC4\")") "legacy-alg")
          (equal (scan auth "(set-cipher 'rc4)") "legacy-alg")
          (equal (scan "lib/acr_ws_wire.aln" "(def acr-ws-accept-key (k) (md5 k))") "acr-ws-accept-key: legacy-alg (md5)")
+         (equal (scan auth "(bytes-sha1 msg)") "<top>: legacy-alg (bytes-sha1)")
+         (equal (scan auth "(bytes-hmac-sha1 key msg)") "<top>: legacy-alg (bytes-hmac-sha1)")
+         (equal (scan "lib/db_mobile/engine.aln" "(bytes-sha1 msg)") "<top>: legacy-alg (bytes-sha1)")
+         (equal (scan "lib/privacy/policy.aln" "(bytes-hmac-sha1 k m)") "<top>: legacy-alg (bytes-hmac-sha1)")
+         (equal (scan "lib/browser/net_live.aln" "(def- new-nonce () (sys-time-ns))") "new-nonce: clock-rng")
          (equal (scan tls "(set-min-version \"TLSv1.1\")") "tls-version")
          (equal (scan auth "(mint-token 32 (sys-time-ns))") "<top>: clock-rng (mint-token)")
          (equal (scan auth "(let* ((a (sys-time-ns)) (b (fx+ a 5))) (new-key b))") "<top>: clock-rng (new-key)")
@@ -392,7 +400,8 @@
 ;; Discover the pure crypto family automatically; SecretBuf adapters intentionally need capabilities.
 (def- pure-module-p ((p str)) -> bool
   (and (not (equal p "lib/crypto_secret.aln"))
-       (or (member p '("lib/ct.aln" "lib/crypto.aln" "lib/asn1.aln" "lib/argon2.aln" "lib/noise.aln" "lib/age.aln" "lib/webauth.aln" "lib/x509.aln"))
+       (or (member p '("lib/ct.aln" "lib/crypto.aln" "lib/asn1.aln" "lib/argon2.aln" "lib/noise.aln" "lib/age.aln"
+                       "lib/webauth.aln" "lib/x509.aln" "lib/pem.aln" "lib/bech32.aln"))
            (s/starts-with p "lib/crypto_") (s/starts-with p "lib/x509_")
            (s/starts-with p "lib/webauth_") (s/starts-with p "lib/asn1_") (s/starts-with p "lib/noise_")
            (s/starts-with p "lib/age_"))))
