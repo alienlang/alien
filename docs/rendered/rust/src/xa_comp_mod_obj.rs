@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 145 fns, 0 structs | 16 effectful]
+// [Alien pure view (rust) | 161 fns, 0 structs | 16 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -15,6 +15,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Parse a dotted major.minor[.patch] Apple version string into packed Mach-O LC_BUILD_VERSION u32 (0 if nil/empty).
@@ -155,18 +156,19 @@ pub fn xa_obj_rt_extra_roots(lib_p: Val, has_ffi_p: Val, bclo_flbls: Val) -> Val
 }
 
 /// Option-taking core of `xa-obj-rt-extra-roots`: when `exact-ffi-p` is true, omits the bulk 18-entry FFI marshaler
-/// list (the caller supplies exact `rt_*` symbols scanned from emitted trampoline and user IR).
+/// list (the caller supplies exact `rt_*` symbols scanned from emitted trampoline and user IR) and drops `rt_cons_slow`
+/// unless user or runtime code actually constructs pairs.
 pub fn xa_obj_rt_extra_roots_opts(lib_p: Val, has_ffi_p: Val, exact_ffi_p: Val, bclo_flbls: Val) -> Val {
-    let base = vec![
+    let base0 = vec![
         "rt_gc_run",
         "rt_alloc_slow",
-        "rt_cons_slow",
         "rt_err_arity",
         "rt_err_notfn",
         "rt_err_not_vec",
         "rt_sb_stack_err",
         "rt_err_catch_depth",
         "rt_bad_ret",
+        "rt_arena_unwind_to",
         "rt_arena_unwind_to_depth",
         "rt_freeze_const_globals",
         "rt_intern_buf",
@@ -180,7 +182,11 @@ pub fn xa_obj_rt_extra_roots_opts(lib_p: Val, has_ffi_p: Val, exact_ffi_p: Val, 
         "rt_pal_futex_table_destroy",
         "rt_pal_exit"
     ];
-    let base1 = (if al_truthy(&(exact_ffi_p)) { base } else { cons("rt_err_arity_clo", base) });
+    let base1 = if al_truthy(&(exact_ffi_p)) {
+        base0
+    } else {
+        cons("rt_cons_slow", cons("rt_err_arity_clo", base0))
+    };
     let ffi_roots = if (al_truthy(&(has_ffi_p)) && (!al_truthy(&(exact_ffi_p)))) {
         vec![
             "rt_ffi_i64_to_val",
@@ -228,11 +234,11 @@ pub fn xa_obj_rt_roots_for(cmod: Val, lib_p: Val, has_ffi_p: Val, bclo_flbls: Va
     xa_append_fast(xa_obj_init_rt_roots(cmod), xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls))
 }
 
-/// Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs for compact `--lib` shaking.
+/// Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs and `f64-p` (`t` on x86-64, `nil` on AArch64).
 // local
-fn xa_obj_rt_roots_for_opts(cmod: Val, lib_p: Val, has_ffi_p: Val, exact_ffi_p: Val, ir_refs: Val, bclo_flbls: Val) -> Val {
+fn xa_obj_rt_roots_for_opts(cmod: Val, lib_p: Val, has_ffi_p: Val, exact_ffi_p: Val, f64_p: Val, ir_refs: Val, bclo_flbls: Val) -> Val {
     xa_append_fast(
-        xa_obj_init_rt_roots(cmod),
+        xa_obj_init_rt_roots_for(cmod, f64_p),
         xa_append_fast(ir_refs, xa_obj_rt_extra_roots_opts(lib_p, has_ffi_p, exact_ffi_p, bclo_flbls))
     )
 }
@@ -356,19 +362,16 @@ pub fn xa_obj_a64_label_set(forms: Val, m: Val) -> Val {
     }
 }
 
-/// Runtime roots the generated `xa_init_program` needs beyond the user module: `rt_cstr_to_num` parses BigInt literals
-/// (standalone or inside quoted constants), while quoted constants may also invoke `rt_w2p_alloc_vec_nil` and `rt_b_f64`.
+/// Runtime roots `xa_init_program` needs beyond the user module: `rt_cstr_to_num` for BigInt literals plus only the
+/// exact initializer helpers required by quoted constants (`xa-air-rt-scan-quos-roots`).
+pub fn xa_obj_init_rt_roots_for(cmod: Val, f64_p: Val) -> Val {
+    let r0 = (if xa_cmod_xcmbigord(cmod).is_none() { None } else { vec!["rt_cstr_to_num"] });
+    xa_air_rt_scan_quos_roots(xa_cmod_xcmquos(cmod), f64_p, r0)
+}
+
+/// Default x86-64 wrapper for `xa-obj-init-rt-roots-for`.
 pub fn xa_obj_init_rt_roots(cmod: Val) -> Val {
-    let r0 = if (xa_cmod_xcmbigord(cmod).is_none() && xa_cmod_xcmquos(cmod).is_none()) {
-        None
-    } else {
-        vec!["rt_cstr_to_num"]
-    };
-    if xa_cmod_xcmquos(cmod).is_none() {
-        r0
-    } else {
-        cons("rt_b_f64", cons("rt_w2p_alloc_vec_nil", r0))
-    }
+    xa_obj_init_rt_roots_for(cmod, true)
 }
 
 /// Resolve an export-c alien-fn symbol to its mangled AIR function label from fn-lbl-map.
@@ -704,16 +707,27 @@ pub fn xa_obj_a64_strip_clone_loop(ir: Val, acc: Val) -> Val {
     }
 }
 
-/// Return AArch64 runtime trampolines without Linux _start; strip-clone-p (Apple, Android) replaces rt_clone_thread with
-/// a -1 stub (zero svc on Apple, no TPIDR_EL0 write on Android). ffi-p selects the try trampoline that also unwinds
-/// c-str FFI buffers when a try catches a trap.
-pub fn xa_obj_a64_rt_tramps(strip_clone_p: Val, ffi_p: Val) -> Val {
+/// Return AArch64 runtime trampolines without Linux `_start`, omitting unused SHA-256, CRC32C, and CPU-detect leaves.
+pub fn xa_obj_a64_rt_tramps_opts(strip_clone_p: Val, ffi_p: Val, shani_p: Val, crc32c_p: Val, cpu_det_p: Val) -> Val {
     let core = if al_truthy(&(strip_clone_p)) {
         xa_obj_a64_strip_clone_loop(xa_be_a64_tramp_core_ir(), None)
     } else {
         xa_be_a64_tramp_core_ir()
     };
-    xa_append_fast(core, xa_append_fast(xa_be_a64_tramp_try_ir_opts(ffi_p), xa_be_a64_tramp_sb_ir()))
+    xa_append_fast(
+        core,
+        xa_append_fast(
+            xa_be_a64_tramp_try_ir_opts(ffi_p),
+            xa_be_a64_tramp_sb_ir_opts_cpu(shani_p, crc32c_p, cpu_det_p)
+        )
+    )
+}
+
+/// Return AArch64 runtime trampolines without Linux _start; strip-clone-p (Apple, Android) replaces rt_clone_thread with
+/// a -1 stub (zero svc on Apple, no TPIDR_EL0 write on Android). ffi-p selects the try trampoline that also unwinds
+/// c-str FFI buffers when a try catches a trap.
+pub fn xa_obj_a64_rt_tramps(strip_clone_p: Val, ffi_p: Val) -> Val {
+    xa_obj_a64_rt_tramps_opts(strip_clone_p, ffi_p, true, true, true)
 }
 
 /// Convert frozen callback param descriptors `(name ty)` to dotted `(name . ty)` pairs for x86-64 trampolines.
@@ -882,37 +896,284 @@ fn xa_obj_x64_rt_refs(lmod: Val, rt_mod: Val) -> Val {
     )
 }
 
-/// Emit 1-instruction x86-64 jump stubs mapping canonical ABI names to any retained compact alternatives.
+/// Accumulate `(all-val-p . ffi-flt-p)` flags from one FFI type descriptor `ty`.
 // local
-fn xa_obj_x64_compact_stubs(alts: Val, rt_fns: Val, acc: Val) -> Val {
+fn xa_obj_ffi_ty_step(ty: Val, st: Val) -> Val {
+    let s = (if stringp(ty) { ty } else { ty.to_string() });
+    if ((s == "val") || (s == "any")) {
+        cons(true, true)
+    } else if ((s == "f64") || (s == "f32")) {
+        cons(head(st), true)
+    } else {
+        st
+    }
+}
+
+/// Scan an FFI param list `((name . ty) ...)` or `((name ty) ...)` for raw `val` or float types.
+// local
+fn xa_obj_ffi_params_flags(ps: Val, st: Val) -> Val {
+    if ps.is_none() {
+        st
+    } else {
+        let p = head(ps);
+        let ty = (if (!pairp(p)) { p } else { (if (pairp(tail(p)) && tail(tail(p)).is_none()) { head(tail(p)) } else { tail(p) }) });
+        xa_obj_ffi_params_flags(tail(ps), xa_obj_ffi_ty_step(ty, st))
+    }
+}
+
+/// Scan `export-c`, `extern-c`, and `ffi-callback` boundaries for raw `val` or float inputs entering Alien code.
+// local
+fn xa_obj_ffi_exps_flags(exps: Val, st: Val) -> Val {
+    if exps.is_none() {
+        st
+    } else {
+        xa_obj_ffi_exps_flags(tail(exps), xa_obj_ffi_params_flags(xa_ffi_exp_params(head(exps)), st))
+    }
+}
+
+/// Scan `extern-c` return types for raw `val` or float values produced by foreign C functions.
+// local
+fn xa_obj_ffi_exts_flags(exts: Val, st: Val) -> Val {
+    if exts.is_none() {
+        st
+    } else {
+        xa_obj_ffi_exts_flags(tail(exts), xa_obj_ffi_ty_step(xa_ffi_ext_ret(head(exts)), st))
+    }
+}
+
+/// Scan `ffi-callback` parameter lists for raw `val` or float values passed in by foreign C callers.
+// local
+fn xa_obj_ffi_cbs_flags(cbs: Val, st: Val) -> Val {
+    if cbs.is_none() {
+        st
+    } else {
+        xa_obj_ffi_cbs_flags(tail(cbs), xa_obj_ffi_params_flags(nth(2, head(cbs)), st))
+    }
+}
+
+/// Return `(all-val-p . ffi-flt-p)` across all FFI entry boundaries (`exps`, `exts`, `cbs`).
+// local
+fn xa_obj_ffi_ty_flags(exps: Val, exts: Val, cbs: Val) -> Val {
+    xa_obj_ffi_cbs_flags(cbs, xa_obj_ffi_exts_flags(exts, xa_obj_ffi_exps_flags(exps, cons(None, None))))
+}
+
+/// Insert every string operand of list `xs` into reference map `m`.
+// local
+fn xa_obj_add_str_ops(xs: Val, m: Val) -> Val {
+    if xs.is_none() {
+        m
+    } else {
+        let a = head(xs);
+        xa_obj_add_str_ops(tail(xs), (if stringp(a) { xa_sb_put(a, true, m) } else { m }))
+    }
+}
+
+/// Collect all string label references from normalized x86-64 IR `insts` (skipping label definitions and raw byte/data payloads).
+// local
+fn xa_obj_x64_collect_ref_lbls(insts: Val, m: Val) -> Val {
+    if insts.is_none() {
+        m
+    } else {
+        let ins = head(insts);
+        let op = (if pairp(ins) { head(ins) } else { -1 });
+        if (al_eq(op, 0) ||
+            al_eq(op, sym("label")) ||
+            al_eq(op, 46) ||
+            al_eq(op, 48) ||
+            al_eq(op, 49) ||
+            al_eq(op, 50) ||
+            al_eq(op, 51)) {
+            xa_obj_x64_collect_ref_lbls(tail(insts), m)
+        } else if pairp(ins) {
+            xa_obj_x64_collect_ref_lbls(tail(insts), xa_obj_add_str_ops(tail(ins), m))
+        } else {
+            xa_obj_x64_collect_ref_lbls(tail(insts), m)
+        }
+    }
+}
+
+/// Collect all string label references across a list of x86-64 IR lists.
+// local
+fn xa_obj_x64_irs_collect_ref_lbls(irs: Val, m: Val) -> Val {
+    if irs.is_none() {
+        m
+    } else {
+        xa_obj_x64_irs_collect_ref_lbls(tail(irs), xa_obj_x64_collect_ref_lbls(head(irs), m))
+    }
+}
+
+/// Collect all string label references from AArch64 IR or data forms (skipping `lbl`/`bytes`/`u64`/`zeros`/`align*`).
+// local
+fn xa_obj_a64_collect_ref_lbls(forms: Val, m: Val) -> Val {
+    if forms.is_none() {
+        m
+    } else {
+        let f = head(forms);
+        let op = (if pairp(f) { head(f) } else { None });
+        if (al_eq(op, sym("lbl")) ||
+            al_eq(op, sym("bytes")) ||
+            al_eq(op, sym("u64")) ||
+            al_eq(op, sym("zeros")) ||
+            al_eq(op, sym("align8")) ||
+            al_eq(op, sym("align16"))) {
+            xa_obj_a64_collect_ref_lbls(tail(forms), m)
+        } else if pairp(f) {
+            xa_obj_a64_collect_ref_lbls(tail(forms), xa_obj_add_str_ops(tail(f), m))
+        } else {
+            xa_obj_a64_collect_ref_lbls(tail(forms), m)
+        }
+    }
+}
+
+/// Collect all string label references across a list of AArch64 IR lists.
+// local
+fn xa_obj_a64_irs_collect_ref_lbls(irs: Val, m: Val) -> Val {
+    if irs.is_none() {
+        m
+    } else {
+        xa_obj_a64_irs_collect_ref_lbls(tail(irs), xa_obj_a64_collect_ref_lbls(head(irs), m))
+    }
+}
+
+/// Shake normalized x86-64 PAL `.data` directives down to blocks whose label is referenced in `live-lbls`.
+// local
+fn xa_obj_x64_shake_pal_data(xs: Val, live_lbls: Val, keep: Val, pend_align: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let it = head(xs);
+        let op = (if pairp(it) { head(it) } else { -1 });
+        if (al_eq(op, 50) || al_eq(op, 51)) {
+            xa_obj_x64_shake_pal_data(tail(xs), live_lbls, keep, it, acc)
+        } else if (al_eq(op, 0) || al_eq(op, sym("label"))) {
+            if al_truthy(&(xa_sb_has_p(nth(1, it), live_lbls))) {
+                let a1 = (if pend_align.is_none() { acc } else { cons(pend_align, acc) });
+                xa_obj_x64_shake_pal_data(tail(xs), live_lbls, true, None, cons(it, a1))
+            } else {
+                xa_obj_x64_shake_pal_data(tail(xs), live_lbls, None, None, acc)
+            }
+        } else if al_truthy(&(keep)) {
+            xa_obj_x64_shake_pal_data(tail(xs), live_lbls, true, pend_align, cons(it, acc))
+        } else {
+            xa_obj_x64_shake_pal_data(tail(xs), live_lbls, None, pend_align, acc)
+        }
+    }
+}
+
+/// True when an AArch64 runtime `.data` label is pinned or referenced in `live-lbls`.
+// local
+fn xa_obj_a64_rt_data_keep_p(nm: Val, live_lbls: Val) -> Val {
+    al_or(
+        xa_sb_has_p(nm, live_lbls),
+        || al_or(
+            string_eq_at(nm, 0, "rt_clo_"),
+            || al_or(
+                string_eq_at(nm, 0, "rt_jsym_"),
+                || ((nm == "rt_jit_symtab") || (nm == "rt_jit_symtab_end"))
+            )
+        )
+    )
+}
+
+/// Shake AArch64 runtime `.data` + PAL `.data` forms by `live-lbls`, preserving GC root and core scalar spans.
+// local
+fn xa_obj_a64_shake_rt_data_loop(xs: Val, live_lbls: Val, pin: Val, keep: Val, pend_align: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let it = head(xs);
+        let op = (if pairp(it) { head(it) } else { None });
+        if (al_eq(op, sym("align8")) || al_eq(op, sym("align16"))) {
+            xa_obj_a64_shake_rt_data_loop(tail(xs), live_lbls, pin, keep, it, acc)
+        } else if al_eq(op, sym("lbl")) {
+            let nm = nth(1, it);
+            let acc_a = (if pend_align.is_none() { acc } else { cons(pend_align, acc) });
+            if al_eq(pin, sym("roots")) {
+                if (nm == "rt_static_roots_end") {
+                    xa_obj_a64_shake_rt_data_loop(tail(xs), live_lbls, None, true, None, cons(it, acc_a))
+                } else {
+                    xa_obj_a64_shake_rt_data_loop(tail(xs), live_lbls, sym("roots"), true, None, cons(it, acc_a))
+                }
+            } else if al_eq(pin, sym("semi")) {
+                if (nm == "rt_semi_size") {
+                    xa_obj_a64_shake_rt_data_loop(tail(xs), live_lbls, None, true, None, cons(it, acc_a))
+                } else {
+                    xa_obj_a64_shake_rt_data_loop(tail(xs), live_lbls, sym("semi"), true, None, cons(it, acc_a))
+                }
+            } else if ((nm == "a64_static_roots_start") || (nm == "rt_static_roots_start")) {
+                xa_obj_a64_shake_rt_data_loop(tail(xs), live_lbls, sym("roots"), true, None, cons(it, acc_a))
+            } else if (nm == "rt_cli_argc") {
+                xa_obj_a64_shake_rt_data_loop(tail(xs), live_lbls, sym("semi"), true, None, cons(it, acc_a))
+            } else if al_truthy(&(xa_obj_a64_rt_data_keep_p(nm, live_lbls))) {
+                xa_obj_a64_shake_rt_data_loop(tail(xs), live_lbls, None, true, None, cons(it, acc_a))
+            } else {
+                xa_obj_a64_shake_rt_data_loop(tail(xs), live_lbls, None, None, None, acc)
+            }
+        } else if al_truthy(&(keep)) {
+            xa_obj_a64_shake_rt_data_loop(tail(xs), live_lbls, pin, true, pend_align, cons(it, acc))
+        } else {
+            xa_obj_a64_shake_rt_data_loop(tail(xs), live_lbls, pin, None, pend_align, acc)
+        }
+    }
+}
+
+/// Emit 1-instruction x86-64 jump stubs only for referenced, deduplicated compact alternatives present in `rt-fns`.
+// local
+fn xa_obj_x64_compact_stubs_live(alts: Val, rt_fns: Val, ref_m: Val, seen: Val, acc: Val) -> Val {
     if alts.is_none() {
         reverse(acc)
     } else {
         let edge = head(alts);
-        let next = if (al_truthy(&(xa_obj_a64_has_fn_p(rt_fns, tail(edge)))) &&
-                (!(al_truthy(&(xa_obj_a64_has_fn_p(rt_fns, head(edge))))))) {
-            xa_asm(acc, label(head(edge)), jmp(tail(edge)))
+        let orig = head(edge);
+        let alt = tail(edge);
+        let emit_p = if (!(al_truthy(&(xa_sb_has_p(orig, seen))))) {
+            if al_truthy(&(xa_sb_has_p(orig, ref_m))) {
+                if al_truthy(&(xa_obj_a64_has_fn_p(rt_fns, alt))) {
+                    (!(al_truthy(&(xa_obj_a64_has_fn_p(rt_fns, orig)))))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
-            acc
+            None
         };
-        xa_obj_x64_compact_stubs(tail(alts), rt_fns, next)
+        let next = (if al_truthy(&(emit_p)) { xa_asm(acc, label(orig), jmp(alt)) } else { acc });
+        let seen1 = (if al_truthy(&(emit_p)) { xa_sb_put(orig, true, seen) } else { seen });
+        xa_obj_x64_compact_stubs_live(tail(alts), rt_fns, ref_m, seen1, next)
     }
 }
 
-/// Emit 1-instruction AArch64 branch stubs mapping canonical ABI names to any retained compact alternatives.
+/// Emit 1-instruction AArch64 branch stubs only for referenced, deduplicated compact alternatives present in `rt-fns`.
 // local
-fn xa_obj_a64_compact_stubs(alts: Val, rt_fns: Val, acc: Val) -> Val {
+fn xa_obj_a64_compact_stubs_live(alts: Val, rt_fns: Val, ref_m: Val, seen: Val, acc: Val) -> Val {
     if alts.is_none() {
         acc
     } else {
         let edge = head(alts);
-        let next = if (al_truthy(&(xa_obj_a64_has_fn_p(rt_fns, tail(edge)))) &&
-                (!(al_truthy(&(xa_obj_a64_has_fn_p(rt_fns, head(edge))))))) {
-            cons(vec![sym("lbl"), head(edge)], cons(vec![sym("b"), tail(edge)], acc))
+        let orig = head(edge);
+        let alt = tail(edge);
+        let emit_p = if (!(al_truthy(&(xa_sb_has_p(orig, seen))))) {
+            if al_truthy(&(xa_sb_has_p(orig, ref_m))) {
+                if al_truthy(&(xa_obj_a64_has_fn_p(rt_fns, alt))) {
+                    (!(al_truthy(&(xa_obj_a64_has_fn_p(rt_fns, orig)))))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let next = if al_truthy(&(emit_p)) {
+            cons(vec![sym("lbl"), orig], cons(vec![sym("b"), alt], acc))
         } else {
             acc
         };
-        xa_obj_a64_compact_stubs(tail(alts), rt_fns, next)
+        let seen1 = (if al_truthy(&(emit_p)) { xa_sb_put(orig, true, seen) } else { seen });
+        xa_obj_a64_compact_stubs_live(tail(alts), rt_fns, ref_m, seen1, next)
     }
 }
 
@@ -927,8 +1188,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let cbs = xa_ffi_collect_callbacks(cmod0);
     let has_ffi = ((!exps.is_none()) || ((!exts.is_none()) || (!cbs.is_none())));
     let uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_refs0);
-    let cmod1 = cmod0;
-    let ur = xa_obj_x64_compile_fns_td_ir(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, tgt_desc, check_p, None);
+    let ur = xa_obj_x64_compile_fns_td_ir(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0, ra_tgt, tgt_desc, check_p, None);
     let cmod2 = head(ur);
     let u_irs = tail(ur);
     let exp_ir = xa_be_x64_emit_export_c_tramps_td(
@@ -941,13 +1201,29 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         u_irs
     );
     let cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), tgt_desc, fn_lbl_map);
-    let link_mode = (if al_truthy(&(uses_jit_p)) { None } else { (if al_truthy(&(lib_p)) { sym("compact-lib") } else { sym("compact") }) });
-    let ir_refs = if al_eq(link_mode, sym("compact-lib")) {
-        xa_obj_x64_irs_rt_refs(cons(exp_ir, cons(cb_ir, u_irs)), HashMap::new(), None)
-    } else {
+    let exact_p = (if (!al_truthy(&(uses_jit_p))) { lib_p } else { None });
+    let ir_refs = if al_truthy(&(uses_jit_p)) {
         None
+    } else {
+        xa_obj_x64_irs_rt_refs(cons(exp_ir, cons(cb_ir, u_irs)), HashMap::new(), None)
     };
-    let extra_roots = xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, al_eq(link_mode, sym("compact-lib")), ir_refs, bclo_flbls);
+    let extra_roots = xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, exact_p, true, ir_refs, bclo_flbls);
+    let u_refs0 = if al_truthy(&(uses_jit_p)) {
+        None
+    } else {
+        xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None)
+    };
+    let ffi_fl = (if al_truthy(&(uses_jit_p)) { cons(true, true) } else { xa_obj_ffi_ty_flags(exps, exts, cbs) });
+    let obj_alts = if al_truthy(&(uses_jit_p)) {
+        None
+    } else {
+        xa_air_rt_compact_obj_alts(u_refs0, extra_roots, lib_p, head(ffi_fl), tail(ffi_fl))
+    };
+    let link_mode = if al_truthy(&(uses_jit_p)) {
+        None
+    } else {
+        cons((if al_truthy(&(lib_p)) { sym("compact-lib") } else { sym("compact") }), obj_alts)
+    };
     let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_mode(tgt_desc, lmod, extra_roots, None, link_mode);
     let rt_mod = head(rt_pr);
     let rt_lbl_map = tail(rt_pr);
@@ -981,18 +1257,6 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     } else {
         t2b
     };
-    let cstubs = if link_mode.is_none() {
-        None
-    } else {
-        xa_obj_x64_compact_stubs(xa_air_rt_compact_all_alts(), xa_air_mod_funcs(rt_mod), None)
-    };
-    let tramp_ir0 = xa_append_fast(reverse(t3), xa_append_fast(cstubs, tail(pswap)));
-    let tramp_ir = if ((!al_truthy(&(win64_p))) &&
-            al_truthy(&(xa_rt_ffi_bmi2_needed_p_fns(xa_air_mod_funcs(rt_mod))))) {
-        xa_append_fast(tramp_ir0, xa_rt_ffi_bmi2_x64_ir())
-    } else {
-        tramp_ir0
-    };
     let sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs);
     let cb_enter_ir = if al_truthy(&(sa_p)) {
         xa_obj_x64_standalone_cb_enter_ir((if al_truthy(&(tc_r15_p)) { tc_r15_p } else { win64_p }))
@@ -1005,30 +1269,71 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         xa_be_x64_emit_x64_c_main_td(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc, nursery_bytes)
     };
     let entry_ir = (if al_truthy(&(lib_p)) { xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, tgt_desc) } else { (if al_truthy(&(sa_p)) { xa_obj_x64_sa_anchor_main(main_ir0, (if al_truthy(&(tc_r15_p)) { tc_r15_p } else { win64_p })) } else { main_ir0 }) });
+    let pthr_ir = if (al_truthy(&(tc_r15_p)) || al_truthy(&(win64_p))) {
+        None
+    } else {
+        xa_be_x64_emit_pthread_start_tramp(sa_p)
+    };
+    let tramp_base0 = xa_append_fast(reverse(t3), tail(pswap));
+    let tramp_base = if ((!al_truthy(&(win64_p))) &&
+            al_truthy(&(xa_rt_ffi_bmi2_needed_p_fns(xa_air_mod_funcs(rt_mod))))) {
+        xa_append_fast(tramp_base0, xa_rt_ffi_bmi2_x64_ir())
+    } else {
+        tramp_base0
+    };
+    let udata0 = xa_build_user_data_pooled(modf);
+    let udata = (if al_truthy(&(sa_p)) { xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) } else { udata0 });
+    let stub_refs = if al_truthy(&(uses_jit_p)) {
+        None
+    } else {
+        {
+            let __th_1 = xa_obj_x64_collect_ref_lbls(udata, HashMap::new());
+            let __th_2 = xa_obj_x64_collect_ref_lbls(entry_ir, __th_1);
+            let __th_3 = xa_obj_x64_collect_ref_lbls(cb_enter_ir, __th_2);
+            let __th_4 = xa_obj_x64_collect_ref_lbls(exp_ir, __th_3);
+            let __th_5 = xa_obj_x64_collect_ref_lbls(cb_ir, __th_4);
+            let __th_6 = xa_obj_x64_collect_ref_lbls(tramp_base, __th_5);
+            let __th_7 = xa_obj_x64_collect_ref_lbls(pthr_ir, __th_6);
+            let __th_8 = xa_obj_x64_collect_ref_lbls(init_ir, __th_7);
+            let __th_9 = xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_8);
+            xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_9)
+        }
+    };
+    let cstubs = if al_truthy(&(uses_jit_p)) {
+        None
+    } else {
+        xa_obj_x64_compact_stubs_live(obj_alts, xa_air_mod_funcs(rt_mod), stub_refs, HashMap::new(), None)
+    };
     let code_all = xa_obj_flatten_irs_rev(vec![
         entry_ir,
         cb_enter_ir,
         exp_ir,
         cb_ir,
-        tramp_ir,
-        if (al_truthy(&(tc_r15_p)) || al_truthy(&(win64_p))) {
-            None
-        } else {
-            xa_be_x64_emit_pthread_start_tramp(sa_p)
-        },
+        xa_append_fast(tramp_base, cstubs),
+        pthr_ir,
         xa_obj_flatten_irs_rev(rt_irs, None),
         xa_obj_flatten_irs_rev(u_irs, None),
         init_ir
     ], None);
-    let rt_split = xa_rt_bss_split(
-        xa_append_fast(xa_air_m4b_rt_data_opts(bclo_refs, None), xa_air_m4b_rt_data_pal_for(tgt_desc)),
-        0,
-        49
-    );
-    let rt_bss_labels = tail(tail(rt_split));
-    let udata0 = xa_build_user_data_pooled(modf);
-    let udata = (if al_truthy(&(sa_p)) { xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) } else { udata0 });
     let ncode = xa_norm_insts(code_all);
+    let live_lbls = if al_truthy(&(uses_jit_p)) {
+        None
+    } else {
+        xa_obj_x64_collect_ref_lbls(ncode, xa_obj_x64_collect_ref_lbls(udata, HashMap::new()))
+    };
+    let rt_base = if al_truthy(&(uses_jit_p)) {
+        xa_air_m4b_rt_data_opts(bclo_refs, None)
+    } else {
+        xa_air_m4b_rt_data_shaken(bclo_refs, None, live_lbls)
+    };
+    let rt_pal0 = xa_air_m4b_rt_data_pal_for(tgt_desc);
+    let rt_pal = if al_truthy(&(uses_jit_p)) {
+        rt_pal0
+    } else {
+        xa_obj_x64_shake_pal_data(rt_pal0, live_lbls, None, None, None)
+    };
+    let rt_split = xa_rt_bss_split(xa_append_fast(rt_base, rt_pal), 0, 49);
+    let rt_bss_labels = tail(tail(rt_split));
     let ndata = xa_norm_insts(xa_append_fast(head(rt_split), udata));
     let watch = xa_obj_str_set_loop((if al_truthy(&(lib_p)) { xa_ffi_lifecycle_names(lib_pfx) } else { vec!["main"] }), xa_obj_str_set_loop(xa_obj_export_c_syms(exps, None), HashMap::new()));
     let _dup = xa_obj_x64_check_dup_labels(ndata, watch, xa_obj_x64_check_dup_labels(ncode, watch, HashMap::new()));
@@ -1123,9 +1428,8 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
     let cbs = xa_ffi_collect_callbacks(cmod0);
     let has_ffi = ((!exps.is_none()) || ((!exts.is_none()) || (!cbs.is_none())));
     let uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_refs0);
-    let cmod1 = cmod0;
     let ra_tgt = xa_air_ra_target_a64();
-    let ur = xa_obj_a64_compile_fns_nhr(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, xa_be_a64_user_nhr_fns(xa_air_mod_funcs(lmod), cmod1), check_p, None);
+    let ur = xa_obj_a64_compile_fns_nhr(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0, ra_tgt, xa_be_a64_user_nhr_fns(xa_air_mod_funcs(lmod), cmod0), check_p, None);
     let cmod2 = head(ur);
     let u_irs = tail(ur);
     let exp_idx = if (al_truthy(&(lib_p)) && pairp(exps)) {
@@ -1135,13 +1439,29 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
     };
     let exp_ir = xa_obj_a64_emit_tramps_indexed(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, exp_idx, xa_be_a64_use_lse_p(cmod0), None);
     let cb_ir = xa_be_a64_emit_callback_tramps_lse(cbs, lib_p, tgt_desc, fn_lbl_map, xa_be_a64_use_lse_p(cmod0));
-    let link_mode = (if al_truthy(&(uses_jit_p)) { None } else { (if al_truthy(&(lib_p)) { sym("compact-lib") } else { sym("compact") }) });
-    let ir_refs = if al_eq(link_mode, sym("compact-lib")) {
-        xa_obj_a64_irs_rt_refs(cons(exp_ir, cons(cb_ir, u_irs)), HashMap::new(), None)
-    } else {
+    let exact_p = (if (!al_truthy(&(uses_jit_p))) { lib_p } else { None });
+    let ir_refs = if al_truthy(&(uses_jit_p)) {
         None
+    } else {
+        xa_obj_a64_irs_rt_refs(cons(exp_ir, cons(cb_ir, u_irs)), HashMap::new(), None)
     };
-    let extra_roots = xa_obj_a64_jit_roots(uses_jit_p, xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, al_eq(link_mode, sym("compact-lib")), ir_refs, bclo_flbls)));
+    let extra_roots = xa_obj_a64_jit_roots(uses_jit_p, xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, exact_p, None, ir_refs, bclo_flbls)));
+    let u_refs0 = if al_truthy(&(uses_jit_p)) {
+        None
+    } else {
+        xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None)
+    };
+    let ffi_fl = (if al_truthy(&(uses_jit_p)) { cons(true, true) } else { xa_obj_ffi_ty_flags(exps, exts, cbs) });
+    let obj_alts = if al_truthy(&(uses_jit_p)) {
+        None
+    } else {
+        xa_air_rt_compact_obj_alts(u_refs0, extra_roots, lib_p, head(ffi_fl), tail(ffi_fl))
+    };
+    let link_mode = if al_truthy(&(uses_jit_p)) {
+        None
+    } else {
+        cons((if al_truthy(&(lib_p)) { sym("compact-lib") } else { sym("compact") }), obj_alts)
+    };
     let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_mode(tgt_desc, lmod, extra_roots, None, link_mode);
     let rt_mod = head(rt_pr);
     let rt_lbl_map = tail(rt_pr);
@@ -1160,37 +1480,70 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
     } else {
         xa_be_a64_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf))
     };
-    let cstubs = if link_mode.is_none() {
+    let t_refs = if al_truthy(&(uses_jit_p)) {
         None
     } else {
-        xa_obj_a64_compact_stubs(xa_air_rt_compact_all_alts(), xa_air_mod_funcs(rt_mod), None)
+        xa_obj_a64_irs_collect_ref_lbls(rt_irs, xa_obj_a64_irs_collect_ref_lbls(u_irs, HashMap::new()))
     };
-    let tramp_ir = xa_append_fast(
-        xa_obj_a64_rt_tramps((if al_truthy(&(apple_p)) { apple_p } else { xa_tgt_android_p(tgt_desc) }), (if al_truthy(&(lib_p)) { lib_p } else { has_ffi })),
-        xa_append_fast(cstubs, tail(pswap))
+    let shani_p = if al_truthy(&(uses_jit_p)) {
+        uses_jit_p
+    } else {
+        xa_sb_has_p("rt_sha256_blocks_shani", t_refs)
+    };
+    let crc32c_p = (if al_truthy(&(uses_jit_p)) { uses_jit_p } else { xa_sb_has_p("rt_crc32c_hw", t_refs) });
+    let cpu_det_p = if al_truthy(&(uses_jit_p)) {
+        uses_jit_p
+    } else {
+        ((!al_truthy(&(apple_p))) && (!al_truthy(&(lib_p))))
+    };
+    let tramp_base = xa_append_fast(
+        xa_obj_a64_rt_tramps_opts((if al_truthy(&(apple_p)) { apple_p } else { xa_tgt_android_p(tgt_desc) }), (if al_truthy(&(lib_p)) { lib_p } else { has_ffi }), shani_p, crc32c_p, cpu_det_p),
+        tail(pswap)
     );
     let sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs);
     let main_ir0 = (if al_truthy(&(lib_p)) { None } else { (if al_truthy(&(apple_p)) { xa_be_a64_emit_darwin_main_sized(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc, nursery_bytes) } else { xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map), nursery_bytes) }) });
     let entry_ir = (if al_truthy(&(lib_p)) { xa_be_a64_emit_lib_lifecycle_wrappers(lib_pfx) } else { (if al_truthy(&(sa_p)) { xa_obj_a64_sa_anchor_main(main_ir0) } else { main_ir0 }) });
+    let pthr_ir = (if al_truthy(&(apple_p)) { None } else { xa_be_a64_emit_pthread_start_tramp() });
+    let udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_pooled(modf), None);
+    let udata = (if al_truthy(&(sa_p)) { xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()) } else { udata0 });
+    let stub_refs = if al_truthy(&(uses_jit_p)) {
+        None
+    } else {
+        {
+            let __th_1 = xa_obj_a64_collect_ref_lbls(udata, t_refs);
+            let __th_2 = xa_obj_a64_collect_ref_lbls(entry_ir, __th_1);
+            let __th_3 = xa_obj_a64_collect_ref_lbls(exp_ir, __th_2);
+            let __th_4 = xa_obj_a64_collect_ref_lbls(cb_ir, __th_3);
+            let __th_5 = xa_obj_a64_collect_ref_lbls(tramp_base, __th_4);
+            let __th_6 = xa_obj_a64_collect_ref_lbls(pthr_ir, __th_5);
+            xa_obj_a64_collect_ref_lbls(init_ir, __th_6)
+        }
+    };
+    let cstubs = if al_truthy(&(uses_jit_p)) {
+        None
+    } else {
+        xa_obj_a64_compact_stubs_live(obj_alts, xa_air_mod_funcs(rt_mod), stub_refs, HashMap::new(), None)
+    };
+    let tramp_ir = xa_append_fast(tramp_base, cstubs);
     let code_all = xa_obj_flatten_irs_rev(vec![
         entry_ir,
         exp_ir,
         cb_ir,
         tramp_ir,
-        (if al_truthy(&(apple_p)) { None } else { xa_be_a64_emit_pthread_start_tramp() }),
+        pthr_ir,
         xa_obj_flatten_irs_rev(rt_irs, None),
         xa_obj_flatten_irs_rev(u_irs, None),
         init_ir
     ], None);
-    let udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_pooled(modf), None);
-    let udata = (if al_truthy(&(sa_p)) { xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()) } else { udata0 });
     let rt_data_pal = xa_be_a64_rt_data_pal(apple_p);
     let jit_syms = xa_obj_a64_jit_syms(uses_jit_p, rt_lbl_map, tramp_ir, rt_irs, xa_append_fast(xa_be_a64_rt_data_for_opts_tgt(bclo_refs, None, tgt_desc, minos), rt_data_pal));
-    let rt_split = xa_rt_bss_split(
-        xa_append_fast(xa_be_a64_rt_data_for_opts_tgt(bclo_refs, jit_syms, tgt_desc, minos), rt_data_pal),
-        sym("lbl"),
-        sym("zeros")
-    );
+    let rt_raw0 = xa_append_fast(xa_be_a64_rt_data_for_opts_tgt(bclo_refs, jit_syms, tgt_desc, minos), rt_data_pal);
+    let rt_raw = if al_truthy(&(uses_jit_p)) {
+        rt_raw0
+    } else {
+        xa_obj_a64_shake_rt_data_loop(rt_raw0, stub_refs, None, None, None, None)
+    };
+    let rt_split = xa_rt_bss_split(rt_raw, sym("lbl"), sym("zeros"));
     let data_all = xa_append_fast(head(rt_split), udata);
     let exp_csyms = xa_obj_export_c_syms(exps, None);
     let gdefs = if al_truthy(&(lib_p)) {

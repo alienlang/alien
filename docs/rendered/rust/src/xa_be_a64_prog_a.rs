@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 64 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 65 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2677,8 +2677,8 @@ pub fn xa_be_a64_tramp_try_ir_c() -> Val {
     ]
 }
 
-/// Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256 and CRC32C leaves.
-pub fn xa_be_a64_tramp_sb_ir_opts(shani_p: Val, crc32c_p: Val) -> Val {
+/// Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256, CRC32C, and CPU detect.
+pub fn xa_be_a64_tramp_sb_ir_opts_cpu(shani_p: Val, crc32c_p: Val, cpu_det_p: Val) -> Val {
     xa_append_fast(
         xa_be_a64_tramp_sb_ir_p1(),
         xa_append_fast(
@@ -2691,13 +2691,18 @@ pub fn xa_be_a64_tramp_sb_ir_opts(shani_p: Val, crc32c_p: Val) -> Val {
                         (if al_truthy(&(shani_p)) { xa_be_a64_tramp_sha256_hw_ir() } else { None }),
                         xa_append_fast(
                             (if al_truthy(&(crc32c_p)) { xa_be_a64_tramp_crc32c_hw_ir() } else { None }),
-                            xa_be_a64_tramp_cpu_detect_ir()
+                            (if al_truthy(&(cpu_det_p)) { xa_be_a64_tramp_cpu_detect_ir() } else { None })
                         )
                     )
                 )
             )
         )
     )
+}
+
+/// Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256 and CRC32C leaves.
+pub fn xa_be_a64_tramp_sb_ir_opts(shani_p: Val, crc32c_p: Val) -> Val {
+    xa_be_a64_tramp_sb_ir_opts_cpu(shani_p, crc32c_p, true)
 }
 
 /// Emit AArch64 JIT/sandbox invocation and unwind trampolines (`rt_jit_invoke_tramp`, `rt_sb_catch_a64`,

@@ -928,13 +928,13 @@ private func xaBeA64RtDataShaken(_ bcloRefs: Any?, _ jitSyms: Any?, _ liveLbls: 
     }
 }
 
-/// Route the original ABI entries to any standalone alternatives retained by the runtime walk.
+/// Route the original ABI entries to retained standalone alternatives when the original entry is absent from `fns`.
 private func xaBeA64StandaloneJitStubs(_ alts: Any?, _ fns: Any?, _ acc: Any?) -> Any? {
     if alts == nil {
         return acc
     } else {
         let edge = alts.0
-        let next = (xaAirRtFindFn(fns, edge.1) != nil ? (["lbl", edge.0], (["b", edge.1], acc)) : acc)
+        let next = ((xaAirRtFindFn(fns, edge.1) != nil && !(xaAirRtFindFn(fns, edge.0) != nil)) ? (["lbl", edge.0], (["b", edge.1], acc)) : acc)
         return xaBeA64StandaloneJitStubs(alts.1, fns, next)
     }
 }

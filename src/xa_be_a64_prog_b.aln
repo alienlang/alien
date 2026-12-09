@@ -690,12 +690,12 @@
       base
       (xa-be-a64-shake-rt-data-loop base live-lbls nil nil nil nil))))
 
-;; Route the original ABI entries to any standalone alternatives retained by the runtime walk.
+;; Route the original ABI entries to retained standalone alternatives when the original entry is absent from `fns`.
 (def- xa-be-a64-standalone-jit-stubs (alts fns acc)
   (if (null alts)
     acc
     (let* ((edge (car alts))
-           (next (if (xa-air-rt-find-fn fns (cdr edge))
+           (next (if (and (xa-air-rt-find-fn fns (cdr edge)) (not (xa-air-rt-find-fn fns (car edge))))
                    (cons (list 'lbl (car edge)) (cons (list 'b (cdr edge)) acc))
                    acc)))
       (xa-be-a64-standalone-jit-stubs (cdr alts) fns next))))

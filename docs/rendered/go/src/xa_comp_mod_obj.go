@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 145 fns, 0 structs | 16 effectful]
+// [Alien pure view (go) | 161 fns, 0 structs | 16 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -283,18 +283,19 @@ func xaObjRtExtraRoots(libP any, hasFfiP any, bcloFlbls any) any {
 }
 
 // Option-taking core of `xa-obj-rt-extra-roots`: when `exact-ffi-p` is true, omits the bulk 18-entry FFI marshaler
-// list (the caller supplies exact `rt_*` symbols scanned from emitted trampoline and user IR).
+// list (the caller supplies exact `rt_*` symbols scanned from emitted trampoline and user IR) and drops `rt_cons_slow`
+// unless user or runtime code actually constructs pairs.
 func xaObjRtExtraRootsOpts(libP any, hasFfiP any, exactFfiP any, bcloFlbls any) any {
-	base := []any{
+	base0 := []any{
 		"rt_gc_run",
 		"rt_alloc_slow",
-		"rt_cons_slow",
 		"rt_err_arity",
 		"rt_err_notfn",
 		"rt_err_not_vec",
 		"rt_sb_stack_err",
 		"rt_err_catch_depth",
 		"rt_bad_ret",
+		"rt_arena_unwind_to",
 		"rt_arena_unwind_to_depth",
 		"rt_freeze_const_globals",
 		"rt_intern_buf",
@@ -308,7 +309,7 @@ func xaObjRtExtraRootsOpts(libP any, hasFfiP any, exactFfiP any, bcloFlbls any) 
 		"rt_pal_futex_table_destroy",
 		"rt_pal_exit",
 	}
-	base1 := func() any { if alTruthy(exactFfiP) { return base }; return alCons("rt_err_arity_clo", base) }()
+	base1 := func() any { if alTruthy(exactFfiP) { return base0 }; return alCons("rt_cons_slow", alCons("rt_err_arity_clo", base0)) }()
 	ffiRoots := func() any {
 		if (alTruthy(hasFfiP) && (!alTruthy(exactFfiP))) {
 			return []any{
@@ -360,11 +361,11 @@ func xaObjRtRootsFor(cmod any, libP any, hasFfiP any, bcloFlbls any) any {
 	return xaAppendFast(xaObjInitRtRoots(cmod), xaObjRtExtraRoots(libP, hasFfiP, bcloFlbls))
 }
 
-// Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs for compact `--lib` shaking.
+// Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs and `f64-p` (`t` on x86-64, `nil` on AArch64).
 // local
-func xaObjRtRootsForOpts(cmod any, libP any, hasFfiP any, exactFfiP any, irRefs any, bcloFlbls any) any {
+func xaObjRtRootsForOpts(cmod any, libP any, hasFfiP any, exactFfiP any, f64P any, irRefs any, bcloFlbls any) any {
 	return xaAppendFast(
-		xaObjInitRtRoots(cmod),
+		xaObjInitRtRootsFor(cmod, f64P),
 		xaAppendFast(irRefs, xaObjRtExtraRootsOpts(libP, hasFfiP, exactFfiP, bcloFlbls)),
 	)
 }
@@ -491,15 +492,16 @@ func xaObjA64LabelSet(forms any, m any) any {
 	}
 }
 
-// Runtime roots the generated `xa_init_program` needs beyond the user module: `rt_cstr_to_num` parses BigInt literals
-// (standalone or inside quoted constants), while quoted constants may also invoke `rt_w2p_alloc_vec_nil` and `rt_b_f64`.
+// Runtime roots `xa_init_program` needs beyond the user module: `rt_cstr_to_num` for BigInt literals plus only the
+// exact initializer helpers required by quoted constants (`xa-air-rt-scan-quos-roots`).
+func xaObjInitRtRootsFor(cmod any, f64P any) any {
+	r0 := func() any { if (xaCmodXcmbigord(cmod) == nil) { return nil }; return []any{"rt_cstr_to_num"} }()
+	return xaAirRtScanQuosRoots(xaCmodXcmquos(cmod), f64P, r0)
+}
+
+// Default x86-64 wrapper for `xa-obj-init-rt-roots-for`.
 func xaObjInitRtRoots(cmod any) any {
-	r0 := func() any { if ((xaCmodXcmbigord(cmod) == nil) && (xaCmodXcmquos(cmod) == nil)) { return nil }; return []any{"rt_cstr_to_num"} }()
-	if (xaCmodXcmquos(cmod) == nil) {
-		return r0
-	} else {
-		return alCons("rt_b_f64", alCons("rt_w2p_alloc_vec_nil", r0))
-	}
+	return xaObjInitRtRootsFor(cmod, true)
 }
 
 // Resolve an export-c alien-fn symbol to its mangled AIR function label from fn-lbl-map.
@@ -891,12 +893,20 @@ func xaObjA64StripCloneLoop(ir any, acc any) any {
 	}
 }
 
+// Return AArch64 runtime trampolines without Linux `_start`, omitting unused SHA-256, CRC32C, and CPU-detect leaves.
+func xaObjA64RtTrampsOpts(stripCloneP any, ffiP any, shaniP any, crc32cP any, cpuDetP any) any {
+	core := func() any { if alTruthy(stripCloneP) { return xaObjA64StripCloneLoop(xaBeA64TrampCoreIr(), nil) }; return xaBeA64TrampCoreIr() }()
+	return xaAppendFast(
+		core,
+		xaAppendFast(xaBeA64TrampTryIrOpts(ffiP), xaBeA64TrampSbIrOptsCpu(shaniP, crc32cP, cpuDetP)),
+	)
+}
+
 // Return AArch64 runtime trampolines without Linux _start; strip-clone-p (Apple, Android) replaces rt_clone_thread with
 // a -1 stub (zero svc on Apple, no TPIDR_EL0 write on Android). ffi-p selects the try trampoline that also unwinds
 // c-str FFI buffers when a try catches a trap.
 func xaObjA64RtTramps(stripCloneP any, ffiP any) any {
-	core := func() any { if alTruthy(stripCloneP) { return xaObjA64StripCloneLoop(xaBeA64TrampCoreIr(), nil) }; return xaBeA64TrampCoreIr() }()
-	return xaAppendFast(core, xaAppendFast(xaBeA64TrampTryIrOpts(ffiP), xaBeA64TrampSbIr()))
+	return xaObjA64RtTrampsOpts(stripCloneP, ffiP, true, true, true)
 }
 
 // Convert frozen callback param descriptors `(name ty)` to dotted `(name . ty)` pairs for x86-64 trampolines.
@@ -1086,41 +1096,303 @@ func xaObjX64RtRefs(lmod any, rtMod any) any {
 	return xaAirRtShakeScanModFns(xaAirModFuncs(rtMod), xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil))
 }
 
-// Emit 1-instruction x86-64 jump stubs mapping canonical ABI names to any retained compact alternatives.
+// Accumulate `(all-val-p . ffi-flt-p)` flags from one FFI type descriptor `ty`.
 // local
-func xaObjX64CompactStubs(alts any, rtFns any, acc any) any {
+func xaObjFfiTyStep(ty any, st any) any {
+	s := func() any { if stringp(ty) { return ty }; return alStr(ty) }()
+	if (alEqual(s, "val") || alEqual(s, "any")) {
+		return alCons(true, true)
+	} else if (alEqual(s, "f64") || alEqual(s, "f32")) {
+		return alCons(alHead(st), true)
+	} else {
+		return st
+	}
+}
+
+// Scan an FFI param list `((name . ty) ...)` or `((name ty) ...)` for raw `val` or float types.
+// local
+func xaObjFfiParamsFlags(ps any, st any) any {
+	if (ps == nil) {
+		return st
+	} else {
+		p := alHead(ps)
+		ty := func() any {
+			if (!pairp(p)) {
+				return p
+			} else if (pairp(alTail(p)) && (alTail(alTail(p)) == nil)) {
+				return alHead(alTail(p))
+			} else {
+				return alTail(p)
+			}
+		}()
+		return xaObjFfiParamsFlags(alTail(ps), xaObjFfiTyStep(ty, st))
+	}
+}
+
+// Scan `export-c`, `extern-c`, and `ffi-callback` boundaries for raw `val` or float inputs entering Alien code.
+// local
+func xaObjFfiExpsFlags(exps any, st any) any {
+	if (exps == nil) {
+		return st
+	} else {
+		return xaObjFfiExpsFlags(alTail(exps), xaObjFfiParamsFlags(xaFfiExpParams(alHead(exps)), st))
+	}
+}
+
+// Scan `extern-c` return types for raw `val` or float values produced by foreign C functions.
+// local
+func xaObjFfiExtsFlags(exts any, st any) any {
+	if (exts == nil) {
+		return st
+	} else {
+		return xaObjFfiExtsFlags(alTail(exts), xaObjFfiTyStep(xaFfiExtRet(alHead(exts)), st))
+	}
+}
+
+// Scan `ffi-callback` parameter lists for raw `val` or float values passed in by foreign C callers.
+// local
+func xaObjFfiCbsFlags(cbs any, st any) any {
+	if (cbs == nil) {
+		return st
+	} else {
+		return xaObjFfiCbsFlags(alTail(cbs), xaObjFfiParamsFlags(nth(2, alHead(cbs)), st))
+	}
+}
+
+// Return `(all-val-p . ffi-flt-p)` across all FFI entry boundaries (`exps`, `exts`, `cbs`).
+// local
+func xaObjFfiTyFlags(exps any, exts any, cbs any) any {
+	return xaObjFfiCbsFlags(cbs, xaObjFfiExtsFlags(exts, xaObjFfiExpsFlags(exps, alCons(nil, nil))))
+}
+
+// Insert every string operand of list `xs` into reference map `m`.
+// local
+func xaObjAddStrOps(xs any, m any) any {
+	if (xs == nil) {
+		return m
+	} else {
+		a := alHead(xs)
+		return xaObjAddStrOps(
+			alTail(xs),
+			func() any { if stringp(a) { return xaSbPut(a, true, m) }; return m }(),
+		)
+	}
+}
+
+// Collect all string label references from normalized x86-64 IR `insts` (skipping label definitions and raw byte/data payloads).
+// local
+func xaObjX64CollectRefLbls(insts any, m any) any {
+	if (insts == nil) {
+		return m
+	} else {
+		ins := alHead(insts)
+		op := func() any { if pairp(ins) { return alHead(ins) }; return -1 }()
+		if (alEq(op, 0) ||
+			alEq(op, alSym("label")) ||
+			alEq(op, 46) ||
+			alEq(op, 48) ||
+			alEq(op, 49) ||
+			alEq(op, 50) ||
+			alEq(op, 51)) {
+			return xaObjX64CollectRefLbls(alTail(insts), m)
+		} else if pairp(ins) {
+			return xaObjX64CollectRefLbls(alTail(insts), xaObjAddStrOps(alTail(ins), m))
+		} else {
+			return xaObjX64CollectRefLbls(alTail(insts), m)
+		}
+	}
+}
+
+// Collect all string label references across a list of x86-64 IR lists.
+// local
+func xaObjX64IrsCollectRefLbls(irs any, m any) any {
+	if (irs == nil) {
+		return m
+	} else {
+		return xaObjX64IrsCollectRefLbls(alTail(irs), xaObjX64CollectRefLbls(alHead(irs), m))
+	}
+}
+
+// Collect all string label references from AArch64 IR or data forms (skipping `lbl`/`bytes`/`u64`/`zeros`/`align*`).
+// local
+func xaObjA64CollectRefLbls(forms any, m any) any {
+	if (forms == nil) {
+		return m
+	} else {
+		f := alHead(forms)
+		op := func() any { if pairp(f) { return alHead(f) }; return nil }()
+		if (alEq(op, alSym("lbl")) ||
+			alEq(op, alSym("bytes")) ||
+			alEq(op, alSym("u64")) ||
+			alEq(op, alSym("zeros")) ||
+			alEq(op, alSym("align8")) ||
+			alEq(op, alSym("align16"))) {
+			return xaObjA64CollectRefLbls(alTail(forms), m)
+		} else if pairp(f) {
+			return xaObjA64CollectRefLbls(alTail(forms), xaObjAddStrOps(alTail(f), m))
+		} else {
+			return xaObjA64CollectRefLbls(alTail(forms), m)
+		}
+	}
+}
+
+// Collect all string label references across a list of AArch64 IR lists.
+// local
+func xaObjA64IrsCollectRefLbls(irs any, m any) any {
+	if (irs == nil) {
+		return m
+	} else {
+		return xaObjA64IrsCollectRefLbls(alTail(irs), xaObjA64CollectRefLbls(alHead(irs), m))
+	}
+}
+
+// Shake normalized x86-64 PAL `.data` directives down to blocks whose label is referenced in `live-lbls`.
+// local
+func xaObjX64ShakePalData(xs any, liveLbls any, keep any, pendAlign any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		it := alHead(xs)
+		op := func() any { if pairp(it) { return alHead(it) }; return -1 }()
+		if (alEq(op, 50) || alEq(op, 51)) {
+			return xaObjX64ShakePalData(alTail(xs), liveLbls, keep, it, acc)
+		} else if (alEq(op, 0) || alEq(op, alSym("label"))) {
+			if alTruthy(xaSbHasP(nth(1, it), liveLbls)) {
+				a1 := func() any { if (pendAlign == nil) { return acc }; return alCons(pendAlign, acc) }()
+				return xaObjX64ShakePalData(alTail(xs), liveLbls, true, nil, alCons(it, a1))
+			} else {
+				return xaObjX64ShakePalData(alTail(xs), liveLbls, nil, nil, acc)
+			}
+		} else if alTruthy(keep) {
+			return xaObjX64ShakePalData(alTail(xs), liveLbls, true, pendAlign, alCons(it, acc))
+		} else {
+			return xaObjX64ShakePalData(alTail(xs), liveLbls, nil, pendAlign, acc)
+		}
+	}
+}
+
+// True when an AArch64 runtime `.data` label is pinned or referenced in `live-lbls`.
+// local
+func xaObjA64RtDataKeepP(nm any, liveLbls any) any {
+	return alOr(
+		xaSbHasP(nm, liveLbls),
+		func() any {
+			return alOr(
+				stringEqAt(nm, 0, "rt_clo_"),
+				func() any {
+					return alOr(
+						stringEqAt(nm, 0, "rt_jsym_"),
+						func() any {
+							return (alEqual(nm, "rt_jit_symtab") || alEqual(nm, "rt_jit_symtab_end"))
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Shake AArch64 runtime `.data` + PAL `.data` forms by `live-lbls`, preserving GC root and core scalar spans.
+// local
+func xaObjA64ShakeRtDataLoop(xs any, liveLbls any, pin any, keep any, pendAlign any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		it := alHead(xs)
+		op := func() any { if pairp(it) { return alHead(it) }; return nil }()
+		if (alEq(op, alSym("align8")) || alEq(op, alSym("align16"))) {
+			return xaObjA64ShakeRtDataLoop(alTail(xs), liveLbls, pin, keep, it, acc)
+		} else if alEq(op, alSym("lbl")) {
+			nm := nth(1, it)
+			accA := func() any { if (pendAlign == nil) { return acc }; return alCons(pendAlign, acc) }()
+			if alEq(pin, alSym("roots")) {
+				if alEqual(nm, "rt_static_roots_end") {
+					return xaObjA64ShakeRtDataLoop(alTail(xs), liveLbls, nil, true, nil, alCons(it, accA))
+				} else {
+					return xaObjA64ShakeRtDataLoop(alTail(xs), liveLbls, alSym("roots"), true, nil, alCons(it, accA))
+				}
+			} else if alEq(pin, alSym("semi")) {
+				if alEqual(nm, "rt_semi_size") {
+					return xaObjA64ShakeRtDataLoop(alTail(xs), liveLbls, nil, true, nil, alCons(it, accA))
+				} else {
+					return xaObjA64ShakeRtDataLoop(alTail(xs), liveLbls, alSym("semi"), true, nil, alCons(it, accA))
+				}
+			} else if (alEqual(nm, "a64_static_roots_start") || alEqual(nm, "rt_static_roots_start")) {
+				return xaObjA64ShakeRtDataLoop(alTail(xs), liveLbls, alSym("roots"), true, nil, alCons(it, accA))
+			} else if alEqual(nm, "rt_cli_argc") {
+				return xaObjA64ShakeRtDataLoop(alTail(xs), liveLbls, alSym("semi"), true, nil, alCons(it, accA))
+			} else if alTruthy(xaObjA64RtDataKeepP(nm, liveLbls)) {
+				return xaObjA64ShakeRtDataLoop(alTail(xs), liveLbls, nil, true, nil, alCons(it, accA))
+			} else {
+				return xaObjA64ShakeRtDataLoop(alTail(xs), liveLbls, nil, nil, nil, acc)
+			}
+		} else if alTruthy(keep) {
+			return xaObjA64ShakeRtDataLoop(alTail(xs), liveLbls, pin, true, pendAlign, alCons(it, acc))
+		} else {
+			return xaObjA64ShakeRtDataLoop(alTail(xs), liveLbls, pin, nil, pendAlign, acc)
+		}
+	}
+}
+
+// Emit 1-instruction x86-64 jump stubs only for referenced, deduplicated compact alternatives present in `rt-fns`.
+// local
+func xaObjX64CompactStubsLive(alts any, rtFns any, refM any, seen any, acc any) any {
 	if (alts == nil) {
 		return reverse(acc)
 	} else {
 		edge := alHead(alts)
-		next := func() any {
-			if (alTruthy(xaObjA64HasFnP(rtFns, alTail(edge))) &&
-				(!(alTruthy(xaObjA64HasFnP(rtFns, alHead(edge)))))) {
-				return xaAsm(acc, label(alHead(edge)), jmp(alTail(edge)))
-			} else {
-				return acc
-			}
-		}()
-		return xaObjX64CompactStubs(alTail(alts), rtFns, next)
+		orig := alHead(edge)
+		alt := alTail(edge)
+		emitP := alAnd(
+			(!(alTruthy(xaSbHasP(orig, seen)))),
+			func() any {
+				return alAnd(
+					xaSbHasP(orig, refM),
+					func() any {
+						return alAnd(
+							xaObjA64HasFnP(rtFns, alt),
+							func() any {
+								return (!(alTruthy(xaObjA64HasFnP(rtFns, orig))))
+							},
+						)
+					},
+				)
+			},
+		)
+		next := func() any { if alTruthy(emitP) { return xaAsm(acc, label(orig), jmp(alt)) }; return acc }()
+		seen1 := func() any { if alTruthy(emitP) { return xaSbPut(orig, true, seen) }; return seen }()
+		return xaObjX64CompactStubsLive(alTail(alts), rtFns, refM, seen1, next)
 	}
 }
 
-// Emit 1-instruction AArch64 branch stubs mapping canonical ABI names to any retained compact alternatives.
+// Emit 1-instruction AArch64 branch stubs only for referenced, deduplicated compact alternatives present in `rt-fns`.
 // local
-func xaObjA64CompactStubs(alts any, rtFns any, acc any) any {
+func xaObjA64CompactStubsLive(alts any, rtFns any, refM any, seen any, acc any) any {
 	if (alts == nil) {
 		return acc
 	} else {
 		edge := alHead(alts)
-		next := func() any {
-			if (alTruthy(xaObjA64HasFnP(rtFns, alTail(edge))) &&
-				(!(alTruthy(xaObjA64HasFnP(rtFns, alHead(edge)))))) {
-				return alCons([]any{alSym("lbl"), alHead(edge)}, alCons([]any{alSym("b"), alTail(edge)}, acc))
-			} else {
-				return acc
-			}
-		}()
-		return xaObjA64CompactStubs(alTail(alts), rtFns, next)
+		orig := alHead(edge)
+		alt := alTail(edge)
+		emitP := alAnd(
+			(!(alTruthy(xaSbHasP(orig, seen)))),
+			func() any {
+				return alAnd(
+					xaSbHasP(orig, refM),
+					func() any {
+						return alAnd(
+							xaObjA64HasFnP(rtFns, alt),
+							func() any {
+								return (!(alTruthy(xaObjA64HasFnP(rtFns, orig))))
+							},
+						)
+					},
+				)
+			},
+		)
+		next := func() any { if alTruthy(emitP) { return alCons([]any{alSym("lbl"), orig}, alCons([]any{alSym("b"), alt}, acc)) }; return acc }()
+		seen1 := func() any { if alTruthy(emitP) { return xaSbPut(orig, true, seen) }; return seen }()
+		return xaObjA64CompactStubsLive(alTail(alts), rtFns, refM, seen1, next)
 	}
 }
 
@@ -1135,12 +1407,11 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	cbs := xaFfiCollectCallbacks(cmod0)
 	hasFfi := ((!(exps == nil)) || (!(exts == nil)) || (!(cbs == nil)))
 	usesJitP := xaAirM4bModUsesJitP(lmod, bcloRefs0)
-	cmod1 := cmod0
 	ur := xaObjX64CompileFnsTdIr(
 		xaAirModFuncs(lmod),
 		fnLblMap,
 		dataMap,
-		cmod1,
+		cmod0,
 		raTgt,
 		tgtDesc,
 		checkP,
@@ -1150,24 +1421,13 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	uIrs := alTail(ur)
 	expIr := xaBeX64EmitExportCTrampsTd(exps, libPfx, tgtDesc, fnLblMap, libP, xaAirModFuncs(lmod), uIrs)
 	cbIr := xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, nil), tgtDesc, fnLblMap)
-	linkMode := func() any {
-		if alTruthy(usesJitP) {
-			return nil
-		} else if alTruthy(libP) {
-			return alSym("compact-lib")
-		} else {
-			return alSym("compact")
-		}
-	}()
-	irRefs := func() any { if alEq(linkMode, alSym("compact-lib")) { return xaObjX64IrsRtRefs(alCons(expIr, alCons(cbIr, uIrs)), map[any]any{}, nil) }; return nil }()
-	extraRoots := xaObjRtRootsForOpts(
-		cmod2,
-		libP,
-		hasFfi,
-		alEq(linkMode, alSym("compact-lib")),
-		irRefs,
-		bcloFlbls,
-	)
+	exactP := alAnd((!alTruthy(usesJitP)), func() any { return libP })
+	irRefs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjX64IrsRtRefs(alCons(expIr, alCons(cbIr, uIrs)), map[any]any{}, nil) }()
+	extraRoots := xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, true, irRefs, bcloFlbls)
+	uRefs0 := func() any { if alTruthy(usesJitP) { return nil }; return xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil) }()
+	ffiFl := func() any { if alTruthy(usesJitP) { return alCons(true, true) }; return xaObjFfiTyFlags(exps, exts, cbs) }()
+	objAlts := func() any { if alTruthy(usesJitP) { return nil }; return xaAirRtCompactObjAlts(uRefs0, extraRoots, libP, alHead(ffiFl), alTail(ffiFl)) }()
+	linkMode := func() any { if alTruthy(usesJitP) { return nil }; return alCons(func() any { if alTruthy(libP) { return alSym("compact-lib") }; return alSym("compact") }(), objAlts) }()
 	rtPr := xaAirRtShakenModAndLblMapMode(tgtDesc, lmod, extraRoots, nil, linkMode)
 	rtMod := alHead(rtPr)
 	rtLblMap := alTail(rtPr)
@@ -1195,9 +1455,6 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	tRefs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjX64RtRefs(lmod, rtMod) }()
 	t2b := func() any { if (alTruthy(usesJitP) || (!(xaAirRtInListP("rt_crc32c_hw", tRefs) == nil))) { return xaRtCrc32cHwOnto(t2) }; return t2 }()
 	t3 := func() any { if (alTruthy(usesJitP) || (!(xaAirRtInListP("rt_sha256_blocks_shani", tRefs) == nil))) { return xaAirM4bTrampShaniOnlyIr(t2b) }; return t2b }()
-	cstubs := func() any { if (linkMode == nil) { return nil }; return xaObjX64CompactStubs(xaAirRtCompactAllAlts(), xaAirModFuncs(rtMod), nil) }()
-	trampIr0 := xaAppendFast(reverse(t3), xaAppendFast(cstubs, alTail(pswap)))
-	trampIr := func() any { if ((!alTruthy(win64P)) && alTruthy(xaRtFfiBmi2NeededPFns(xaAirModFuncs(rtMod)))) { return xaAppendFast(trampIr0, xaRtFfiBmi2X64Ir()) }; return trampIr0 }()
 	saP := xaObjSaAnchorP(libP, exps, cbs)
 	cbEnterIr := func() any { if alTruthy(saP) { return xaObjX64StandaloneCbEnterIr(alOr(tcR15P, func() any { return win64P })) }; return nil }()
 	mainIr0 := func() any { if alTruthy(libP) { return nil }; return xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), tgtDesc, nurseryBytes) }()
@@ -1210,29 +1467,49 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 			return mainIr0
 		}
 	}()
+	pthrIr := func() any { if (alTruthy(tcR15P) || alTruthy(win64P)) { return nil }; return xaBeX64EmitPthreadStartTramp(saP) }()
+	trampBase0 := xaAppendFast(reverse(t3), alTail(pswap))
+	trampBase := func() any { if ((!alTruthy(win64P)) && alTruthy(xaRtFfiBmi2NeededPFns(xaAirModFuncs(rtMod)))) { return xaAppendFast(trampBase0, xaRtFfiBmi2X64Ir()) }; return trampBase0 }()
+	udata0 := xaBuildUserDataPooled(modf)
+	udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjX64SaAnchorData()) }; return udata0 }()
+	stubRefs := func() any {
+		if alTruthy(usesJitP) {
+			return nil
+		} else {
+			__th_1 := xaObjX64CollectRefLbls(udata, map[any]any{})
+			__th_2 := xaObjX64CollectRefLbls(entryIr, __th_1)
+			__th_3 := xaObjX64CollectRefLbls(cbEnterIr, __th_2)
+			__th_4 := xaObjX64CollectRefLbls(expIr, __th_3)
+			__th_5 := xaObjX64CollectRefLbls(cbIr, __th_4)
+			__th_6 := xaObjX64CollectRefLbls(trampBase, __th_5)
+			__th_7 := xaObjX64CollectRefLbls(pthrIr, __th_6)
+			__th_8 := xaObjX64CollectRefLbls(initIr, __th_7)
+			__th_9 := xaObjX64IrsCollectRefLbls(rtIrs, __th_8)
+			return xaObjX64IrsCollectRefLbls(uIrs, __th_9)
+		}
+	}()
+	cstubs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjX64CompactStubsLive(objAlts, xaAirModFuncs(rtMod), stubRefs, map[any]any{}, nil) }()
 	codeAll := xaObjFlattenIrsRev(
 		[]any{
 			entryIr,
 			cbEnterIr,
 			expIr,
 			cbIr,
-			trampIr,
-			func() any { if (alTruthy(tcR15P) || alTruthy(win64P)) { return nil }; return xaBeX64EmitPthreadStartTramp(saP) }(),
+			xaAppendFast(trampBase, cstubs),
+			pthrIr,
 			xaObjFlattenIrsRev(rtIrs, nil),
 			xaObjFlattenIrsRev(uIrs, nil),
 			initIr,
 		},
 		nil,
 	)
-	rtSplit := xaRtBssSplit(
-		xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, nil), xaAirM4bRtDataPalFor(tgtDesc)),
-		0,
-		49,
-	)
-	rtBssLabels := alTail(alTail(rtSplit))
-	udata0 := xaBuildUserDataPooled(modf)
-	udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjX64SaAnchorData()) }; return udata0 }()
 	ncode := xaNormInsts(codeAll)
+	liveLbls := func() any { if alTruthy(usesJitP) { return nil }; return xaObjX64CollectRefLbls(ncode, xaObjX64CollectRefLbls(udata, map[any]any{})) }()
+	rtBase := func() any { if alTruthy(usesJitP) { return xaAirM4bRtDataOpts(bcloRefs, nil) }; return xaAirM4bRtDataShaken(bcloRefs, nil, liveLbls) }()
+	rtPal0 := xaAirM4bRtDataPalFor(tgtDesc)
+	rtPal := func() any { if alTruthy(usesJitP) { return rtPal0 }; return xaObjX64ShakePalData(rtPal0, liveLbls, nil, nil, nil) }()
+	rtSplit := xaRtBssSplit(xaAppendFast(rtBase, rtPal), 0, 49)
+	rtBssLabels := alTail(alTail(rtSplit))
 	ndata := xaNormInsts(xaAppendFast(alHead(rtSplit), udata))
 	watch := xaObjStrSetLoop(
 		func() any { if alTruthy(libP) { return xaFfiLifecycleNames(libPfx) }; return []any{"main"} }(),
@@ -1313,15 +1590,14 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 	cbs := xaFfiCollectCallbacks(cmod0)
 	hasFfi := ((!(exps == nil)) || (!(exts == nil)) || (!(cbs == nil)))
 	usesJitP := xaAirM4bModUsesJitP(lmod, bcloRefs0)
-	cmod1 := cmod0
 	raTgt := xaAirRaTargetA64()
 	ur := xaObjA64CompileFnsNhr(
 		xaAirModFuncs(lmod),
 		fnLblMap,
 		dataMap,
-		cmod1,
+		cmod0,
 		raTgt,
-		xaBeA64UserNhrFns(xaAirModFuncs(lmod), cmod1),
+		xaBeA64UserNhrFns(xaAirModFuncs(lmod), cmod0),
 		checkP,
 		nil,
 	)
@@ -1339,31 +1615,20 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 		nil,
 	)
 	cbIr := xaBeA64EmitCallbackTrampsLse(cbs, libP, tgtDesc, fnLblMap, xaBeA64UseLseP(cmod0))
-	linkMode := func() any {
-		if alTruthy(usesJitP) {
-			return nil
-		} else if alTruthy(libP) {
-			return alSym("compact-lib")
-		} else {
-			return alSym("compact")
-		}
-	}()
-	irRefs := func() any { if alEq(linkMode, alSym("compact-lib")) { return xaObjA64IrsRtRefs(alCons(expIr, alCons(cbIr, uIrs)), map[any]any{}, nil) }; return nil }()
+	exactP := alAnd((!alTruthy(usesJitP)), func() any { return libP })
+	irRefs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjA64IrsRtRefs(alCons(expIr, alCons(cbIr, uIrs)), map[any]any{}, nil) }()
 	extraRoots := xaObjA64JitRoots(
 		usesJitP,
 		xaObjA64DarwinMainRoots(
 			appleP,
 			libP,
-			xaObjRtRootsForOpts(
-				cmod2,
-				libP,
-				hasFfi,
-				alEq(linkMode, alSym("compact-lib")),
-				irRefs,
-				bcloFlbls,
-			),
+			xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, nil, irRefs, bcloFlbls),
 		),
 	)
+	uRefs0 := func() any { if alTruthy(usesJitP) { return nil }; return xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil) }()
+	ffiFl := func() any { if alTruthy(usesJitP) { return alCons(true, true) }; return xaObjFfiTyFlags(exps, exts, cbs) }()
+	objAlts := func() any { if alTruthy(usesJitP) { return nil }; return xaAirRtCompactObjAlts(uRefs0, extraRoots, libP, alHead(ffiFl), alTail(ffiFl)) }()
+	linkMode := func() any { if alTruthy(usesJitP) { return nil }; return alCons(func() any { if alTruthy(libP) { return alSym("compact-lib") }; return alSym("compact") }(), objAlts) }()
 	rtPr := xaAirRtShakenModAndLblMapMode(tgtDesc, lmod, extraRoots, nil, linkMode)
 	rtMod := alHead(rtPr)
 	rtLblMap := alTail(rtPr)
@@ -1381,13 +1646,19 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 	modf := alHead(ipr)
 	initIr := alTail(ipr)
 	bcloRefs := func() any { if alTruthy(usesJitP) { return mapKeys(bcloTbl) }; return xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(nil, modf)) }()
-	cstubs := func() any { if (linkMode == nil) { return nil }; return xaObjA64CompactStubs(xaAirRtCompactAllAlts(), xaAirModFuncs(rtMod), nil) }()
-	trampIr := xaAppendFast(
-		xaObjA64RtTramps(
+	tRefs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjA64IrsCollectRefLbls(rtIrs, xaObjA64IrsCollectRefLbls(uIrs, map[any]any{})) }()
+	shaniP := alOr(usesJitP, func() any { return xaSbHasP("rt_sha256_blocks_shani", tRefs) })
+	crc32cP := alOr(usesJitP, func() any { return xaSbHasP("rt_crc32c_hw", tRefs) })
+	cpuDetP := alOr(usesJitP, func() any { return ((!alTruthy(appleP)) && (!alTruthy(libP))) })
+	trampBase := xaAppendFast(
+		xaObjA64RtTrampsOpts(
 			alOr(appleP, func() any { return xaTgtAndroidP(tgtDesc) }),
 			alOr(libP, func() any { return hasFfi }),
+			shaniP,
+			crc32cP,
+			cpuDetP,
 		),
-		xaAppendFast(cstubs, alTail(pswap)),
+		alTail(pswap),
 	)
 	saP := xaObjSaAnchorP(libP, exps, cbs)
 	mainIr0 := func() any {
@@ -1408,21 +1679,37 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 			return mainIr0
 		}
 	}()
+	pthrIr := func() any { if alTruthy(appleP) { return nil }; return xaBeA64EmitPthreadStartTramp() }()
+	udata0 := xaBeA64X86dataToA64Loop(xaBuildUserDataPooled(modf), nil)
+	udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjA64SaAnchorData()) }; return udata0 }()
+	stubRefs := func() any {
+		if alTruthy(usesJitP) {
+			return nil
+		} else {
+			__th_1 := xaObjA64CollectRefLbls(udata, tRefs)
+			__th_2 := xaObjA64CollectRefLbls(entryIr, __th_1)
+			__th_3 := xaObjA64CollectRefLbls(expIr, __th_2)
+			__th_4 := xaObjA64CollectRefLbls(cbIr, __th_3)
+			__th_5 := xaObjA64CollectRefLbls(trampBase, __th_4)
+			__th_6 := xaObjA64CollectRefLbls(pthrIr, __th_5)
+			return xaObjA64CollectRefLbls(initIr, __th_6)
+		}
+	}()
+	cstubs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjA64CompactStubsLive(objAlts, xaAirModFuncs(rtMod), stubRefs, map[any]any{}, nil) }()
+	trampIr := xaAppendFast(trampBase, cstubs)
 	codeAll := xaObjFlattenIrsRev(
 		[]any{
 			entryIr,
 			expIr,
 			cbIr,
 			trampIr,
-			func() any { if alTruthy(appleP) { return nil }; return xaBeA64EmitPthreadStartTramp() }(),
+			pthrIr,
 			xaObjFlattenIrsRev(rtIrs, nil),
 			xaObjFlattenIrsRev(uIrs, nil),
 			initIr,
 		},
 		nil,
 	)
-	udata0 := xaBeA64X86dataToA64Loop(xaBuildUserDataPooled(modf), nil)
-	udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjA64SaAnchorData()) }; return udata0 }()
 	rtDataPal := xaBeA64RtDataPal(appleP)
 	jitSyms := xaObjA64JitSyms(
 		usesJitP,
@@ -1431,11 +1718,9 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 		rtIrs,
 		xaAppendFast(xaBeA64RtDataForOptsTgt(bcloRefs, nil, tgtDesc, minos), rtDataPal),
 	)
-	rtSplit := xaRtBssSplit(
-		xaAppendFast(xaBeA64RtDataForOptsTgt(bcloRefs, jitSyms, tgtDesc, minos), rtDataPal),
-		alSym("lbl"),
-		alSym("zeros"),
-	)
+	rtRaw0 := xaAppendFast(xaBeA64RtDataForOptsTgt(bcloRefs, jitSyms, tgtDesc, minos), rtDataPal)
+	rtRaw := func() any { if alTruthy(usesJitP) { return rtRaw0 }; return xaObjA64ShakeRtDataLoop(rtRaw0, stubRefs, nil, nil, nil, nil) }()
+	rtSplit := xaRtBssSplit(rtRaw, alSym("lbl"), alSym("zeros"))
 	dataAll := xaAppendFast(alHead(rtSplit), udata)
 	expCsyms := xaObjExportCSyms(exps, nil)
 	gdefs := func() any { if alTruthy(libP) { return xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) }; return alCons("main", expCsyms) }()

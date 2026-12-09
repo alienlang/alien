@@ -993,14 +993,15 @@ fn xa_be_a64_rt_data_shaken(bclo_refs: Val, jit_syms: Val, live_lbls: Val) -> Va
     }
 }
 
-/// Route the original ABI entries to any standalone alternatives retained by the runtime walk.
+/// Route the original ABI entries to retained standalone alternatives when the original entry is absent from `fns`.
 // local
 fn xa_be_a64_standalone_jit_stubs(alts: Val, fns: Val, acc: Val) -> Val {
     if alts.is_none() {
         acc
     } else {
         let edge = head(alts);
-        let next = if al_truthy(&(xa_air_rt_find_fn(fns, tail(edge)))) {
+        let next = if (al_truthy(&(xa_air_rt_find_fn(fns, tail(edge)))) &&
+                (!(al_truthy(&(xa_air_rt_find_fn(fns, head(edge))))))) {
             cons(vec![sym("lbl"), head(edge)], cons(vec![sym("b"), tail(edge)], acc))
         } else {
             acc

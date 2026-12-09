@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 64 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 65 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2688,8 +2688,8 @@ export function xaBeA64TrampTryIrC(): unknown {
   ];
 }
 
-/** Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256 and CRC32C leaves. */
-export function xaBeA64TrampSbIrOpts(shaniP: unknown, crc32cP: unknown): unknown {
+/** Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256, CRC32C, and CPU detect. */
+export function xaBeA64TrampSbIrOptsCpu(shaniP: unknown, crc32cP: unknown, cpuDetP: unknown): unknown {
   return xaAppendFast(
     xaBeA64TrampSbIrP1(),
     xaAppendFast(
@@ -2700,12 +2700,20 @@ export function xaBeA64TrampSbIrOpts(shaniP: unknown, crc32cP: unknown): unknown
           xaBeA64TrampSbIrP4(),
           xaAppendFast(
             (al_truthy(shaniP) ? xaBeA64TrampSha256HwIr() : null),
-            xaAppendFast((al_truthy(crc32cP) ? xaBeA64TrampCrc32cHwIr() : null), xaBeA64TrampCpuDetectIr())
+            xaAppendFast(
+              (al_truthy(crc32cP) ? xaBeA64TrampCrc32cHwIr() : null),
+              (al_truthy(cpuDetP) ? xaBeA64TrampCpuDetectIr() : null)
+            )
           )
         )
       )
     )
   );
+}
+
+/** Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256 and CRC32C leaves. */
+export function xaBeA64TrampSbIrOpts(shaniP: unknown, crc32cP: unknown): unknown {
+  return xaBeA64TrampSbIrOptsCpu(shaniP, crc32cP, true);
 }
 
 /**

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 182 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1182,6 +1182,84 @@ export function xaAirFpxSoftHelper(op: unknown, lane: unknown, lanes: unknown): 
   }
 }
 
+/**
+ * Extracts extra subtype roots from inline `l.alloc`/`l.alloc.fill` header subtags so closed-world shaking
+ * never misses heap-allocated floats, raw structs, slices, maps, or typed vectors created without a runtime call.
+ */
+// local
+function xaAirRtShakeAllocRefs(args: unknown, acc: unknown): unknown {
+  const h = ((pairp(args) && pairp(tail(args))) ? nth(1n, args) : null);
+  if ((pairp(h) && al_eq(xaAirVOpTag(h), sym("imm-i")) && numberp(xaAirVOpArg1(h)))) {
+    const sub = (xaAirVOpArg1(h) & 248n);
+    switch (sub) {
+      case 216n:
+      {
+        return cons("rt_f64_box", acc);
+      }
+      case 120n:
+      {
+        return cons("rt_f64_box", cons("rt_w1d_raws_at", acc));
+      }
+      case 152n:
+      {
+        return cons("rt_w1d_raws_at", acc);
+      }
+      case 56n:
+      {
+        return cons("rt_b_f64_vec_len", acc);
+      }
+      case 88n:
+      {
+        return cons("rt_b_f32_vec_len", acc);
+      }
+      case 136n:
+      {
+        return cons("rt_b_i64_vec_len", acc);
+      }
+      case 184n:
+      {
+        return cons("rt_b_i32_vec_len", acc);
+      }
+      case 248n:
+      {
+        return cons("rt_b_u8_vec_len", acc);
+      }
+      case 200n:
+      {
+        return cons("rt_b_slice_ref", acc);
+      }
+      case 168n:
+      {
+        return cons("rt_w1d_hnode_eq", acc);
+      }
+      default:
+      {
+        return acc;
+      }
+    }
+  } else {
+    return cons(
+      "rt_f64_box",
+      cons(
+        "rt_w1d_raws_at",
+        cons(
+          "rt_b_f64_vec_len",
+          cons(
+            "rt_b_f32_vec_len",
+            cons(
+              "rt_b_i64_vec_len",
+              cons(
+                "rt_b_i32_vec_len",
+                cons("rt_b_u8_vec_len", cons("rt_b_slice_ref", cons("rt_w1d_hnode_eq", acc)))
+              )
+            )
+          )
+        )
+      )
+    );
+  }
+}
+
 /** Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking. */
 export function xaAirRtShakeFnRefsInst(ins: unknown, acc: unknown): unknown {
   const op0 = xaAirInstOp(ins);
@@ -1210,6 +1288,8 @@ export function xaAirRtShakeFnRefsInst(ins: unknown, acc: unknown): unknown {
       const v = xaAirVOpArg1(head(args));
       if (al_eq(tg, sym("imm-sym"))) {
         return cons((stringp(v) ? v : al_str(v)), acc);
+      } else if (al_eq(tg, sym("imm-f"))) {
+        return cons("rt_f64_box", acc);
       } else if ((al_eq(tg, sym("imm-i")) &&
         numberp(v) &&
         (!f64p(v)) &&
@@ -1224,6 +1304,9 @@ export function xaAirRtShakeFnRefsInst(ins: unknown, acc: unknown): unknown {
         const ds = (stringp(v) ? v : al_str(v));
         if (((al_len(ds) >= 3n) && al_equal(al_sub(ds, 0n, 3n), "bi_"))) {
           return cons("rt_cstr_to_num", acc);
+        } else if ((((al_len(ds) >= 4n) && al_equal(al_sub(ds, 0n, 4n), "f64_")) ||
+          ((al_len(ds) >= 5n) && al_equal(al_sub(ds, 0n, 5n), "xf64_")))) {
+          return cons("rt_f64_box", acc);
         } else {
           return acc;
         }
@@ -1242,7 +1325,7 @@ export function xaAirRtShakeFnRefsInst(ins: unknown, acc: unknown): unknown {
   } else if ((al_equal(op, "call.clo") || al_equal(op, "h.mv.call"))) {
     return cons("rt_call_clo", acc);
   } else if ((al_equal(op, "l.alloc") || al_equal(op, "l.alloc.fill"))) {
-    return cons("rt_alloc", cons("rt_alloc_slow", cons("rt_rem_slot", acc)));
+    return xaAirRtShakeAllocRefs(args, cons("rt_alloc", cons("rt_alloc_slow", cons("rt_rem_slot", acc))));
   } else if (al_equal(op, "l.store.wb")) {
     return cons("rt_rem_slot", acc);
   } else if ((al_equal(op, "l.sdiv") ||
@@ -1446,7 +1529,7 @@ function xaAirRtScanQvalLoop(stk: unknown, flags: unknown): unknown {
       const n = al_len(x);
       const staged = ((n === 0n) ? true : xaInitQvecStagedP(slot, n));
       const slot1 = ((n === 0n) ? slot : (al_truthy(staged) ? al_wrap((slot + n)) : al_wrap((slot + 1n))));
-      const f1 = (al_truthy(staged) ? flags : (flags | 8n));
+      const f1 = (flags | (al_truthy(staged) ? 64n : 72n));
       return xaAirRtScanQvalLoop(xaAirRtQvalPushVec(x, al_wrap((n - 1n)), slot1, rem), f1);
     } else if (pairp(x)) {
       const hd = head(x);
@@ -1457,7 +1540,7 @@ function xaAirRtScanQvalLoop(stk: unknown, flags: unknown): unknown {
         const n = xaListLen(elems);
         const staged = ((n === 0n) ? true : xaInitQvecStagedP(slot, n));
         const slot1 = ((n === 0n) ? slot : (al_truthy(staged) ? al_wrap((slot + n)) : al_wrap((slot + 1n))));
-        const f1 = (al_truthy(staged) ? flags : (flags | 8n));
+        const f1 = (flags | (al_truthy(staged) ? 64n : 72n));
         return xaAirRtScanQvalLoop(xaAirRtQvalPushElems(elems, slot1, rem), f1);
       } else {
         const s1 = al_wrap((slot + 1n));
@@ -1469,16 +1552,22 @@ function xaAirRtScanQvalLoop(stk: unknown, flags: unknown): unknown {
   }
 }
 
-/** Convert a quote-requirement bitmask `flags` into exact runtime initializer roots onto `acc`. */
+/**
+ * Convert a quote-requirement bitmask `flags` into exact runtime initializer roots onto `acc`.
+ * Bit 1 records any float in quotes/data (`rt_b_f64` on x86-64, `rt_f64_box` on AArch64); bit 32 records a static
+ * IEEE-754 float datum (`inf`/`nan`/hex); bit 64 records any vector literal so `rt_b_vec` is never pruned away.
+ */
 export function xaAirRtQflagsToRoots(flags: unknown, f64P: unknown, acc: unknown): unknown {
-  const a0 = ((al_truthy(f64P) && (!((flags & 1n) === 0n))) ? cons("rt_b_f64", acc) : acc);
+  const a00 = ((!((flags & 32n) === 0n)) ? cons("rt_f64_box", acc) : acc);
+  const a0 = ((!((flags & 1n) === 0n)) ? cons((al_truthy(f64P) ? "rt_b_f64" : "rt_f64_box"), a00) : a00);
   const a1 = ((!((flags & 2n) === 0n)) ? cons("rt_cstr_to_num", a0) : a0);
   const a2 = ((!((flags & 4n) === 0n)) ? cons("rt_b_map_from_pairs", a1) : a1);
   const a3 = ((!((flags & 8n) === 0n)) ? cons("rt_w2p_alloc_vec_nil", a2) : a2);
+  const a4 = ((!((flags & 64n) === 0n)) ? cons("rt_b_vec", a3) : a3);
   if ((!((flags & 16n) === 0n))) {
-    return cons("rt_b_cons", a3);
+    return cons("rt_b_cons", a4);
   } else {
-    return a3;
+    return a4;
   }
 }
 
@@ -1514,11 +1603,13 @@ function xaAirRtScanModDataFlags(ds: unknown, flags: unknown): unknown {
       return xaAirRtScanModDataFlags(tail(ds), (flags | 2n));
     } else if (al_equal(kd, "f64")) {
       const s = (f64p(pl) ? f64ToStr(pl) : al_str(pl));
-      return xaAirRtScanModDataFlags(tail(ds), (al_truthy(xaAirRtF64StaticStrP(s)) ? flags : (flags | 1n)));
+      return xaAirRtScanModDataFlags(tail(ds), (al_truthy(xaAirRtF64StaticStrP(s)) ? (flags | 32n) : (flags | 1n)));
     } else if (al_equal(kd, "map")) {
       return xaAirRtScanModDataFlags(tail(ds), xaAirRtScanQvalLoop([cons(0n, pl)], (flags | 4n)));
-    } else if ((al_equal(kd, "pair") || al_equal(kd, "vec"))) {
-      return xaAirRtScanModDataFlags(tail(ds), xaAirRtScanQvalLoop([cons(0n, pl)], flags));
+    } else if (al_equal(kd, "pair")) {
+      return xaAirRtScanModDataFlags(tail(ds), xaAirRtScanQvalLoop([cons(0n, pl)], (flags | 16n)));
+    } else if (al_equal(kd, "vec")) {
+      return xaAirRtScanModDataFlags(tail(ds), xaAirRtScanQvalLoop([cons(0n, pl)], (flags | 64n)));
     } else {
       return xaAirRtScanModDataFlags(tail(ds), flags);
     }
@@ -1975,71 +2066,35 @@ export function xaAirRtDropPalData(forms: unknown, palM: unknown, keepFfi: unkno
   }
 }
 
-/** Returns the GC, allocation, symbol, arena and error routines every shaken raw runtime keeps, whatever the program. */
+/**
+ * Returns the minimal GC, allocation, symbol and core trap routines every shaken raw runtime keeps.
+ * Non-core helpers (`rt_b_error`, `rt_arena_*`, `rt_b_string_to_symbol`, `rt_alloc_clo`, `rt_div_zero`,
+ * `rt_err_arity_clo`, and dead 1-gen GC helpers) stay reachable only when actually referenced.
+ */
 export function xaAirRtShakeCoreRoots(): unknown {
   return [
     "rt_alloc",
     "rt_alloc_slow",
     "rt_rem_slot",
     "rt_gc_run",
-    "rt_gc_copy",
-    "rt_gc_scan_obj",
-    "rt_gc_scan_range",
-    "rt_gc_sweep_syms",
     "rt_gc_grow_for",
     "rt_intern_buf",
-    "rt_b_string_to_symbol",
     "rt_str_alloc",
     "rt_sb_stack_err",
-    "rt_div_zero",
     "rt_prim_oob",
-    "rt_b_error",
     "rt_fatal_str",
     "rt_restore_heap_regs",
     "rt_err_notfn",
     "rt_err_arity",
-    "rt_err_arity_clo",
     "rt_err_type",
     "rt_err_i64_val",
-    "rt_err_catch_depth",
-    "rt_arena_enter",
-    "rt_arena_exit",
-    "rt_arena_exit_mv",
-    "rt_arena_unwind_to",
-    "rt_alloc_clo"
+    "rt_err_catch_depth"
   ];
 }
 
-/**
- * Compact core roots for non-JIT `--lib` objects: retains GC, allocation, symbol interning and core trap
- * targets while letting `rt_b_error` (formatter/Ryu) and `rt_arena_*` (arena evacuation) be shaken out unless used.
- */
+/** Compact core roots for non-JIT `--lib` objects: identical minimal GC, interning and core trap set. */
 export function xaAirRtCompactLibCoreRoots(): unknown {
-  return [
-    "rt_alloc",
-    "rt_alloc_slow",
-    "rt_rem_slot",
-    "rt_gc_run",
-    "rt_gc_copy",
-    "rt_gc_scan_obj",
-    "rt_gc_scan_range",
-    "rt_gc_sweep_syms",
-    "rt_gc_grow_for",
-    "rt_intern_buf",
-    "rt_str_alloc",
-    "rt_sb_stack_err",
-    "rt_div_zero",
-    "rt_prim_oob",
-    "rt_fatal_str",
-    "rt_restore_heap_regs",
-    "rt_err_notfn",
-    "rt_err_arity",
-    "rt_err_type",
-    "rt_err_i64_val",
-    "rt_err_catch_depth",
-    "rt_arena_unwind_to",
-    "rt_alloc_clo"
-  ];
+  return xaAirRtShakeCoreRoots();
 }
 
 /**
@@ -2054,6 +2109,35 @@ export function xaAirRtStandaloneJitAlts(): unknown {
   ];
 }
 
+/**
+ * Unconditional non-JIT sandbox-mode-2 aliases: in any non-JIT binary TC[320] can never enter sandbox mode 1 or 2,
+ * so sandbox-only fuel charges, cap checks, JIT-eval memo cleanup and `*_sb` slow paths are provably unreachable.
+ */
+export function xaAirRtNonjitSbAlts(): unknown {
+  return [
+    cons("rt_w2s_jev_memo_end", "rt_aot_jit_unwind"),
+    cons("rt_w1d_sb_charge", "rt_aot_jit_unwind"),
+    cons("rt_w1n_sb_charge", "rt_aot_jit_unwind"),
+    cons("rt_sb_charge", "rt_aot_jit_unwind"),
+    cons("rt_w1d_sb_fuel_chk", "rt_aot_jit_unwind"),
+    cons("rt_w1s_chk_cap", "rt_aot_jit_unwind"),
+    cons("rt_w1d_key_cmp_charge", "rt_aot_jit_unwind"),
+    cons("rt_w1d_hnode_eq_sb", "rt_err_type"),
+    cons("rt_w1d_hnode_no_nan_sb", "rt_err_type"),
+    cons("rt_w1d_string_join_sb", "rt_err_type"),
+    cons("rt_w1d_substring_sb", "rt_err_type"),
+    cons("rt_w1d_str_append2_sb", "rt_err_type"),
+    cons("rt_w1d_nth_sb", "rt_err_type"),
+    cons("rt_w1d_length_sb", "rt_err_type"),
+    cons("rt_w1d_hash_bytes_sb", "rt_err_type"),
+    cons("rt_w2p_sb_sym_cap", "rt_err_type"),
+    cons("rt_w1s_fatal_sb_mem", "rt_err_type"),
+    cons("rt_w1n_fatal_sb_mem", "rt_err_type"),
+    cons("rt_sandbox_mem_err", "rt_err_type"),
+    cons("rt_sandbox_fuel_err", "rt_err_type")
+  ];
+}
+
 /** Compact no-par alternatives for `--lib` objects that never spawn actors, nodes, futures or work-steal pool jobs. */
 export function xaAirRtCompactNoparAlts(): unknown {
   return [
@@ -2064,15 +2148,138 @@ export function xaAirRtCompactNoparAlts(): unknown {
 }
 
 /**
+ * Closed-world static-ELF aliases for programs with no reachable floats (`!flt-p`), bound to exclusive static-only
+ * 3-6 B targets (`rt_lib_stop_threads_nopar` returning 0, `rt_lib_abi_version` returning 1) for AArch64 stub safety.
+ */
+// local
+function xaAirRtNoFltElfAlts(): unknown {
+  return [
+    cons("rt_w1d_has_nan", "rt_lib_stop_threads_nopar"),
+    cons("rt_w1d_eq_self_kind", "rt_lib_stop_threads_nopar"),
+    cons("rt_b_f64_to_str", "rt_lib_stop_threads_nopar"),
+    cons("rt_f64_to_str_raw", "rt_lib_stop_threads_nopar"),
+    cons("rt_ryu_format", "rt_lib_stop_threads_nopar"),
+    cons("rt_b_f64_add", "rt_lib_stop_threads_nopar"),
+    cons("rt_b_f64_sub", "rt_lib_stop_threads_nopar"),
+    cons("rt_b_f64_mul", "rt_lib_stop_threads_nopar"),
+    cons("rt_b_f64_div", "rt_lib_stop_threads_nopar"),
+    cons("rt_b_f64_to_int", "rt_lib_stop_threads_nopar"),
+    cons("rt_b_f64", "rt_lib_stop_threads_nopar"),
+    cons("rt_f64_parse_str", "rt_lib_stop_threads_nopar"),
+    cons("rt_f64_box", "rt_lib_stop_threads_nopar"),
+    cons("rt_w1d_cmp_f64", "rt_lib_stop_threads_nopar"),
+    cons("rt_w1d_has_nan_eq", "rt_lib_abi_version"),
+    cons("rt_w1d_eq_self_fast", "rt_lib_abi_version"),
+    cons("rt_w1d_hnode_no_nan", "rt_lib_abi_version")
+  ];
+}
+
+/** Closed-world static-ELF aliases for programs with no reachable `future`/`force` (`!fut-p`). */
+// local
+function xaAirRtNoFutElfAlts(): unknown {
+  return [
+    cons("rt_w1s_fut_weak_sweep", "rt_lib_actor_detach_nopar"),
+    cons("rt_w1s_fut_weak_release_all", "rt_lib_actor_detach_nopar"),
+    cons("rt_w2p_fut_drain_dead", "rt_lib_actor_detach_nopar"),
+    cons("rt_w2p_fut_gc_pressure", "rt_lib_actor_detach_nopar"),
+    cons("rt_w2p_fut_release_blk", "rt_lib_actor_detach_nopar"),
+    cons("rt_w1s_fut_weak_unmap_tab", "rt_lib_actor_detach_nopar"),
+    cons("rt_pool_exec_future", "rt_lib_actor_detach_nopar"),
+    cons("rt_w1s_fut_weak_reg", "rt_lib_actor_detach_nopar")
+  ];
+}
+
+/** Closed-world static-ELF aliases for minimal custom `xa-cli-main` programs with no closures, collections, arenas or file writes. */
+// local
+function xaAirRtCliMinElfAlts(): unknown {
+  return [
+    cons("rt_arena_unwind_to", "rt_pal_futex_table_destroy"),
+    cons("rt_arena_unwind_to_depth", "rt_pal_futex_table_destroy"),
+    cons("rt_w1s_sync_arenas", "rt_pal_futex_table_destroy"),
+    cons("rt_w1s_arena_grow", "rt_pal_futex_table_init"),
+    cons("rt_b_reverse", "rt_pal_futex_table_init"),
+    cons("rt_b_vec", "rt_pal_futex_table_init"),
+    cons("rt_w1s_file_str_storage", "rt_pal_futex_table_init"),
+    cons("rt_err_i64_msg", "rt_lib_err_active_add"),
+    cons("rt_err_expects", "rt_lib_err_active_add"),
+    cons("rt_err_arity_clo", "rt_lib_err_active_add"),
+    cons("rt_err_vsz", "rt_lib_err_active_add"),
+    cons("rt_err_len_type", "rt_lib_err_active_add"),
+    cons("rt_err_not_u8v", "rt_lib_err_active_add"),
+    cons("rt_err_not_i64v", "rt_lib_err_active_add"),
+    cons("rt_err_not_i32v", "rt_lib_err_active_add"),
+    cons("rt_err_not_f64v", "rt_lib_err_active_add"),
+    cons("rt_err_not_f64", "rt_lib_err_active_add"),
+    cons("rt_err_not_f32v", "rt_lib_err_active_add"),
+    cons("rt_err_i32add_len", "rt_lib_err_active_add"),
+    cons("rt_err_f32add_len", "rt_lib_err_active_add"),
+    cons("rt_err_i32_rng", "rt_lib_err_active_add"),
+    cons("rt_err_u8_rng", "rt_lib_err_active_add"),
+    cons("rt_err_not_slice", "rt_lib_err_active_add"),
+    cons("rt_err_not_map", "rt_lib_err_active_add"),
+    cons("rt_err_f64_int", "rt_lib_err_active_add"),
+    cons("rt_err_arena_depth", "rt_lib_err_active_add"),
+    cons("rt_err_io", "rt_lib_err_active_add"),
+    cons("rt_err_nul", "rt_lib_err_active_add"),
+    cons("rt_err_depth", "rt_lib_err_active_add"),
+    cons("rt_err_i64raw_ovf", "rt_lib_err_active_add")
+  ];
+}
+
+/** Closed-world static-ELF subtype and pool-kind aliases, each family bound to its own exclusive 3-6 B target. */
+// local
+function xaAirRtSubElfAlts(): unknown {
+  return [
+    cons("rt_b_f64_vec_set", "rt_lib_free_perm_slabs"),
+    cons("rt_b_f64_vec_ref", "rt_lib_free_perm_slabs"),
+    cons("rt_b_f64_vec_len", "rt_lib_free_perm_slabs"),
+    cons("rt_b_f32_vec_set", "rt_lib_release_msgs"),
+    cons("rt_b_f32_vec_ref", "rt_lib_release_msgs"),
+    cons("rt_b_f32_vec_len", "rt_lib_release_msgs"),
+    cons("rt_b_i64_vec_set", "rt_lib_free_orphans_raw"),
+    cons("rt_b_i64_vec_ref", "rt_lib_free_orphans_raw"),
+    cons("rt_b_i64_vec_len", "rt_lib_free_orphans_raw"),
+    cons("rt_b_i32_vec_set", "rt_lib_wake_actors"),
+    cons("rt_b_i32_vec_ref", "rt_lib_wake_actors"),
+    cons("rt_b_i32_vec_len", "rt_lib_wake_actors"),
+    cons("rt_b_u8_vec_set", "rt_lib_evict_handshakes"),
+    cons("rt_b_u8_vec_ref", "rt_lib_evict_handshakes"),
+    cons("rt_b_u8_vec_len", "rt_lib_evict_handshakes"),
+    cons("rt_b_slice_ref", "rt_lib_reap_all"),
+    cons("rt_b_slice_to_string", "rt_lib_reap_all"),
+    cons("rt_b_slice_to_symbol", "rt_lib_reap_all"),
+    cons("rt_w1d_raws_at", "rt_lib_stop_pool"),
+    cons("rt_w1d_eq_cross_struct", "rt_lib_stop_pool"),
+    cons("rt_b_pvec_get", "rt_lib_thr_key_set"),
+    cons("rt_b_pvec_set", "rt_lib_thr_key_set"),
+    cons("rt_b_pvec_len", "rt_lib_thr_key_set"),
+    cons("rt_w1d_map_put_unchecked", "rt_lib_thr_key_clear"),
+    cons("rt_w1d_hnode_eq", "rt_lib_thr_key_clear"),
+    cons("rt_w1d_hash_hnode", "rt_lib_thr_key_clear"),
+    cons("rt_w2p_pfold_chunk_entry", "rt_lib_attach_tc"),
+    cons("rt_w2p_pmap_chunk_entry", "rt_lib_thread_detach")
+  ];
+}
+
+/**
  * Zero-stub standalone ELF aliases resolved directly to their alternative routine addresses on x86-64 (or via
- * branch stubs on AArch64) when parallelism, compile-daemon hooks, or `apply` are unreachable.
+ * branch stubs on AArch64) when parallelism, compile-daemon hooks, `apply`, sandbox paths, or unused subtypes are absent.
  */
 export function xaAirRtZeroStubAlts(): unknown {
-  return [
-    cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"),
-    cons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"),
-    cons("rt_apply_list", "rt_apply_list_plain")
-  ];
+  return xaAppendFast(
+    [
+      cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"),
+      cons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"),
+      cons("rt_apply_list", "rt_apply_list_plain")
+    ],
+    xaAppendFast(
+      xaAirRtNonjitSbAlts(),
+      xaAppendFast(
+        xaAirRtNoFltElfAlts(),
+        xaAppendFast(xaAirRtNoFutElfAlts(), xaAppendFast(xaAirRtSubElfAlts(), xaAirRtCliMinElfAlts()))
+      )
+    )
+  );
 }
 
 /** True when any runtime symbol reference can invoke variadic `apply` (`rt_b_apply` / `rt_apply_tp`). */
@@ -2095,7 +2302,480 @@ export function xaAirRtRefsUseApplyP(refs: unknown): unknown {
   }
 }
 
-/** Build the compact standalone ELF alias list from user refs, extra roots, and compile-daemon export presence. */
+/** True when substring `pat` occurs anywhere in string `s`. */
+// local
+function xaAirRtDietHasSubP(s: unknown, pat: unknown): unknown {
+  return al_bool((stringFind(s, pat, 0n) >= 0n));
+}
+
+/** Accumulate lower 8 capability bits (flt, fut, f64v, f32v, i64v, i32v, u8v, slice) for symbol `nm`. */
+// local
+function xaAirRtDietRefBitsLo(nm: unknown, bits: unknown): unknown {
+  const b0 = (
+    (al_truthy(xaAirRtDietHasSubP(nm, "f64")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "f32")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "f16")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "ryu")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "parse_lisp")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "cli_validate_flags")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "ffi_")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "json")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "raws")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "adc_")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "beam_")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "rng_")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "code_rows")) ||
+      al_equal(nm, "rt_b_i64_vec_hash_sum") ||
+      al_equal(nm, "rt_b_i64_vec_radix_part8"))
+      ? (bits | 1n)
+      : bits
+  );
+  const b1 = (
+    (al_truthy(stringEqAt(nm, 0n, "rt_b_future")) ||
+      al_truthy(stringEqAt(nm, 0n, "rt_b_force")) ||
+      al_truthy(stringEqAt(nm, 0n, "rt_clo_future")) ||
+      al_truthy(stringEqAt(nm, 0n, "rt_clo_force")) ||
+      al_equal(nm, "rt_acr_future") ||
+      al_equal(nm, "rt_acr_force") ||
+      al_equal(nm, "rt_pool_exec_future"))
+      ? (b0 | 2n)
+      : b0
+  );
+  const b2 = (
+    (al_truthy(xaAirRtDietHasSubP(nm, "f64_vec")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "f64v")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "adc_")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "beam_")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "code_rows")) ||
+      al_equal(nm, "rt_b_i64_vec_hash_sum") ||
+      al_equal(nm, "rt_b_i64_vec_radix_part8"))
+      ? (b1 | 4n)
+      : b1
+  );
+  const b3 = (
+    (al_truthy(xaAirRtDietHasSubP(nm, "f32_vec")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "f32v")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "beam_")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "rng_")))
+      ? (b2 | 8n)
+      : b2
+  );
+  const b4 = (
+    (al_truthy(xaAirRtDietHasSubP(nm, "i64_vec")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "i64v")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "ecc_")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "pq_")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "pqmul")) ||
+      al_equal(nm, "rt_b_i32_vec_hist"))
+      ? (b3 | 16n)
+      : b3
+  );
+  const b5 = (
+    (al_truthy(xaAirRtDietHasSubP(nm, "i32_vec")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "i32v")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "beam_")) ||
+      al_equal(nm, "rt_b_f64_vec_filter_sel"))
+      ? (b4 | 32n)
+      : b4
+  );
+  const b6 = (
+    (al_truthy(xaAirRtDietHasSubP(nm, "u8_vec")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "u8v")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "u8_copy")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "u8_fill")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "u8_set")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "beam_")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "code_rows")) ||
+      al_equal(nm, "rt_b_f64_vec_mask_filter") ||
+      al_equal(nm, "rt_b_i32_vec_mask_range") ||
+      al_equal(nm, "rt_b_i64_vec_count_distinct_sel") ||
+      al_equal(nm, "rt_b_i64_vec_hash_sum") ||
+      al_equal(nm, "rt_b_sys_fd_read_bytes") ||
+      al_equal(nm, "rt_ffi_read_bytes"))
+      ? (b5 | 64n)
+      : b5
+  );
+  if (al_truthy(xaAirRtDietHasSubP(nm, "slice"))) {
+    return (b6 | 128n);
+  } else {
+    return b6;
+  }
+}
+
+/** Accumulate upper capability bits (raws, pvec, map, pfold, pmapv, pmap, jit-sb, cli-gen) for symbol `nm`. */
+// local
+function xaAirRtDietRefBitsHi(nm: unknown, bits: unknown): unknown {
+  const b8 = (
+    (al_truthy(xaAirRtDietHasSubP(nm, "raws")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "f64_struct")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "i64_struct")))
+      ? (bits | 256n)
+      : bits
+  );
+  const b9 = (al_truthy(xaAirRtDietHasSubP(nm, "pvec")) ? (b8 | 512n) : b8);
+  const b10 = (
+    (al_truthy(xaAirRtDietHasSubP(nm, "map")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "hnode")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "parse_lisp")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "cli_validate_flags")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "json")))
+      ? (b9 | 1024n)
+      : b9
+  );
+  const b11 = (
+    (al_truthy(stringEqAt(nm, 0n, "rt_b_pfold")) ||
+      al_truthy(stringEqAt(nm, 0n, "rt_clo_pfold")) ||
+      al_equal(nm, "rt_acr_pfold"))
+      ? (b10 | 2048n)
+      : b10
+  );
+  const b12 = (
+    (al_truthy(stringEqAt(nm, 0n, "rt_b_pmap_vec")) ||
+      al_truthy(stringEqAt(nm, 0n, "rt_clo_pmap_vec")) ||
+      al_equal(nm, "rt_acr_pmap_vec"))
+      ? (b11 | 4096n)
+      : b11
+  );
+  const b14 = (
+    (al_truthy(xaAirRtDietHasSubP(nm, "xa_jit_sandbox")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "xa_jit_compile")) ||
+      al_truthy(xaAirRtDietHasSubP(nm, "w2s_sb_common")) ||
+      al_equal(nm, "rt_sandbox_worker_main") ||
+      al_truthy(stringEqAt(nm, 0n, "rt_b_node_")) ||
+      al_truthy(stringEqAt(nm, 0n, "rt_clo_node_")) ||
+      al_truthy(stringEqAt(nm, 0n, "rt_acr_node_")) ||
+      al_truthy(stringEqAt(nm, 0n, "rt_b_recv")) ||
+      al_truthy(stringEqAt(nm, 0n, "rt_clo_recv")) ||
+      al_truthy(stringEqAt(nm, 0n, "rt_acr_recv")) ||
+      al_equal(nm, "rt_w2p_dec_val") ||
+      al_equal(nm, "rt_wire_decode"))
+      ? (b12 | 16384n)
+      : b12
+  );
+  if (al_equal(nm, "rt_cli_validate_flags")) {
+    return (b14 | 32768n);
+  } else {
+    return b14;
+  }
+}
+
+/** Scan runtime symbol list `refs` into the closed-world diet capability bitmask `bits`. */
+// local
+function xaAirRtDietScanBits(refs: unknown, bits: unknown): unknown {
+  if ((refs === null)) {
+    return bits;
+  } else {
+    const nm = head(refs);
+    return xaAirRtDietScanBits(tail(refs), (stringp(nm) ? xaAirRtDietRefBitsHi(nm, xaAirRtDietRefBitsLo(nm, bits)) : bits));
+  }
+}
+
+/**
+ * Allowlist of user runtime calls proven not to need `rt_err_vsz`, `rt_err_arity_clo`, `rt_err_depth`,
+ * `rt_err_len_type`, `rt_err_not_*` typed-vec/map/slice/f64 errors, `rt_err_io`/`rt_err_nul`, or `rt_b_reverse`.
+ */
+// local
+function xaAirRtCliMinURefOkP(nm: unknown): unknown {
+  return (
+    al_bool((!stringp(nm))) ||
+    (
+      al_equal(nm, "rt_b_print") ||
+      (
+        al_equal(nm, "rt_b_print_err") ||
+        (
+          al_equal(nm, "rt_b_cons") ||
+          (
+            al_equal(nm, "rt_b_car") ||
+            (
+              al_equal(nm, "rt_b_cdr") ||
+              (
+                al_equal(nm, "rt_b_null") ||
+                (
+                  al_equal(nm, "rt_b_not") ||
+                  (
+                    al_equal(nm, "rt_b_eq") ||
+                    (
+                      al_equal(nm, "rt_alloc") ||
+                      (
+                        al_equal(nm, "rt_alloc_slow") ||
+                        (
+                          al_equal(nm, "rt_rem_slot") ||
+                          (
+                            al_equal(nm, "rt_div_zero") ||
+                            (
+                              al_equal(nm, "rt_prim_oob") ||
+                              (
+                                al_equal(nm, "rt_b_fx_add") ||
+                                (
+                                  al_equal(nm, "rt_b_fx_sub") ||
+                                  (
+                                    al_equal(nm, "rt_b_fx_mul") ||
+                                    (
+                                      al_equal(nm, "rt_b_fx_div") ||
+                                      (al_equal(nm, "rt_b_fx_mod") || (al_equal(nm, "rt_write_all") || al_equal(nm, "rt_write_cstr")))
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** True when every symbol in `u-refs` belongs to the minimal custom-CLI allowlist. */
+// local
+function xaAirRtCliMinURefsOkP(refs: unknown): unknown {
+  if ((refs === null)) {
+    return true;
+  } else if (al_truthy(xaAirRtCliMinURefOkP(head(refs)))) {
+    return xaAirRtCliMinURefsOkP(tail(refs));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Allowlist of stock static-ELF startup roots (when `extra-roots` stays inside this set with no duplicates
+ * for `rt_b_reverse`/`rt_b_vec`, no builtin closures or quotes widened the program).
+ */
+// local
+function xaAirRtCliMinExtraOkP(nm: unknown): unknown {
+  return (
+    al_bool((!stringp(nm))) ||
+    (
+      al_equal(nm, "rt_gc_run") ||
+      (
+        al_equal(nm, "rt_intern_buf") ||
+        (
+          al_equal(nm, "rt_err_notfn") ||
+          (
+            al_equal(nm, "rt_err_arity") ||
+            (
+              al_equal(nm, "rt_err_arity_clo") ||
+              (
+                al_equal(nm, "rt_err_type") ||
+                (
+                  al_equal(nm, "rt_err_i64_val") ||
+                  (
+                    al_equal(nm, "rt_err_catch_depth") ||
+                    (
+                      al_equal(nm, "rt_err_not_vec") ||
+                      (
+                        al_equal(nm, "rt_fatal_str") ||
+                        (
+                          al_equal(nm, "rt_b_vec") ||
+                          (
+                            al_equal(nm, "rt_arena_unwind_to") ||
+                            (
+                              al_equal(nm, "rt_arena_unwind_to_depth") ||
+                              (
+                                al_equal(nm, "rt_sigaction_ign_pipe") ||
+                                (
+                                  al_equal(nm, "rt_init_main_stk") ||
+                                  (
+                                    al_equal(nm, "rt_w1s_init_heap") ||
+                                    (
+                                      al_equal(nm, "rt_freeze_const_globals") ||
+                                      (
+                                        al_equal(nm, "rt_find_export") ||
+                                        (
+                                          al_equal(nm, "rt_write_cstr") ||
+                                          (
+                                            al_equal(nm, "rt_write_all") ||
+                                            (
+                                              al_equal(nm, "rt_w1s_str_from_cstr") ||
+                                              (
+                                                al_equal(nm, "rt_b_cons") ||
+                                                (
+                                                  al_equal(nm, "rt_b_reverse") ||
+                                                  (
+                                                    al_equal(nm, "rt_prim_oob") ||
+                                                    (
+                                                      al_equal(nm, "rt_sb_stack_err") ||
+                                                      (
+                                                        al_equal(nm, "rt_alloc") ||
+                                                        (
+                                                          al_equal(nm, "rt_alloc_slow") ||
+                                                          (
+                                                            al_equal(nm, "rt_rem_slot") ||
+                                                            (al_equal(nm, "rt_cli_env_telemetry") || al_equal(nm, "rt_print_profile"))
+                                                          )
+                                                        )
+                                                      )
+                                                    )
+                                                  )
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** True when every symbol in `extra-roots` is a stock startup root and `rt_b_reverse`/`rt_b_vec` appear at most once. */
+// local
+function xaAirRtCliMinExtraOkLoop(refs: unknown, revN: unknown, vecN: unknown): unknown {
+  if ((refs === null)) {
+    return true;
+  } else if ((!al_truthy(xaAirRtCliMinExtraOkP(head(refs))))) {
+    return null;
+  } else if (al_equal(head(refs), "rt_b_reverse")) {
+    if ((revN >= 1n)) {
+      return null;
+    } else {
+      return xaAirRtCliMinExtraOkLoop(tail(refs), al_wrap((revN + 1n)), vecN);
+    }
+  } else if (al_equal(head(refs), "rt_b_vec")) {
+    if ((vecN >= 1n)) {
+      return null;
+    } else {
+      return xaAirRtCliMinExtraOkLoop(tail(refs), revN, al_wrap((vecN + 1n)));
+    }
+  } else {
+    return xaAirRtCliMinExtraOkLoop(tail(refs), revN, vecN);
+  }
+}
+
+/** Append closed-world subtype and pool-kind aliases whose capability bit is clear in `bits` onto `acc`. */
+// local
+function xaAirRtAppendSubElfAlts(bits: unknown, acc: unknown): unknown {
+  const a0 = (
+    ((bits & 4n) === 0n)
+      ? cons(
+        cons("rt_b_f64_vec_set", "rt_lib_free_perm_slabs"),
+        cons(
+          cons("rt_b_f64_vec_ref", "rt_lib_free_perm_slabs"),
+          cons(cons("rt_b_f64_vec_len", "rt_lib_free_perm_slabs"), acc)
+        )
+      )
+      : acc
+  );
+  const a1 = (
+    ((bits & 8n) === 0n)
+      ? cons(
+        cons("rt_b_f32_vec_set", "rt_lib_release_msgs"),
+        cons(
+          cons("rt_b_f32_vec_ref", "rt_lib_release_msgs"),
+          cons(cons("rt_b_f32_vec_len", "rt_lib_release_msgs"), a0)
+        )
+      )
+      : a0
+  );
+  const a2 = (
+    ((bits & 16n) === 0n)
+      ? cons(
+        cons("rt_b_i64_vec_set", "rt_lib_free_orphans_raw"),
+        cons(
+          cons("rt_b_i64_vec_ref", "rt_lib_free_orphans_raw"),
+          cons(cons("rt_b_i64_vec_len", "rt_lib_free_orphans_raw"), a1)
+        )
+      )
+      : a1
+  );
+  const a3 = (
+    ((bits & 32n) === 0n)
+      ? cons(
+        cons("rt_b_i32_vec_set", "rt_lib_wake_actors"),
+        cons(
+          cons("rt_b_i32_vec_ref", "rt_lib_wake_actors"),
+          cons(cons("rt_b_i32_vec_len", "rt_lib_wake_actors"), a2)
+        )
+      )
+      : a2
+  );
+  const a4 = (
+    ((bits & 64n) === 0n)
+      ? cons(
+        cons("rt_b_u8_vec_set", "rt_lib_evict_handshakes"),
+        cons(
+          cons("rt_b_u8_vec_ref", "rt_lib_evict_handshakes"),
+          cons(cons("rt_b_u8_vec_len", "rt_lib_evict_handshakes"), a3)
+        )
+      )
+      : a3
+  );
+  const a5 = (
+    ((bits & 128n) === 0n)
+      ? cons(
+        cons("rt_b_slice_ref", "rt_lib_reap_all"),
+        cons(
+          cons("rt_b_slice_to_string", "rt_lib_reap_all"),
+          cons(cons("rt_b_slice_to_symbol", "rt_lib_reap_all"), a4)
+        )
+      )
+      : a4
+  );
+  const a6 = (
+    ((bits & 256n) === 0n)
+      ? cons(
+        cons("rt_w1d_raws_at", "rt_lib_stop_pool"),
+        cons(cons("rt_w1d_eq_cross_struct", "rt_lib_stop_pool"), a5)
+      )
+      : a5
+  );
+  const a7 = (
+    ((bits & 512n) === 0n)
+      ? cons(
+        cons("rt_b_pvec_get", "rt_lib_thr_key_set"),
+        cons(
+          cons("rt_b_pvec_set", "rt_lib_thr_key_set"),
+          cons(cons("rt_b_pvec_len", "rt_lib_thr_key_set"), a6)
+        )
+      )
+      : a6
+  );
+  const a8 = (
+    ((bits & 1024n) === 0n)
+      ? cons(
+        cons("rt_w1d_map_put_unchecked", "rt_lib_thr_key_clear"),
+        cons(
+          cons("rt_w1d_hnode_eq", "rt_lib_thr_key_clear"),
+          cons(cons("rt_w1d_hash_hnode", "rt_lib_thr_key_clear"), a7)
+        )
+      )
+      : a7
+  );
+  const a9 = (((bits & 2048n) === 0n) ? cons(cons("rt_w2p_pfold_chunk_entry", "rt_lib_attach_tc"), a8) : a8);
+  if (((bits & 4096n) === 0n)) {
+    return cons(cons("rt_w2p_pmap_chunk_entry", "rt_lib_thread_detach"), a9);
+  } else {
+    return a9;
+  }
+}
+
+/**
+ * Build the compact standalone ELF alias list from user refs, extra roots, and compile-daemon export presence.
+ * Applies closed-world float, future, typed-vector, pool-kind and minimal-CLI pruning when provably unreachable.
+ */
 export function xaAirRtCompactElfAlts(uRefs: unknown, extraRoots: unknown, daemonP: unknown): unknown {
   const a0 = xaAirRtStandaloneJitAlts();
   const parP = al_or(xaAirRtRefsUseParP(uRefs), () => xaAirRtRefsUseParP(extraRoots));
@@ -2107,18 +2787,203 @@ export function xaAirRtCompactElfAlts(uRefs: unknown, extraRoots: unknown, daemo
       ? a1
       : cons(cons("rt_apply_list", "rt_apply_list_plain"), a1)
   );
-  if (al_truthy(daemonP)) {
-    return a2;
+  const a3 = (al_truthy(daemonP) ? a2 : cons(cons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"), a2));
+  const bits = xaAirRtDietScanBits(extraRoots, xaAirRtDietScanBits(uRefs, 0n));
+  if ((!((bits & 16384n) === 0n))) {
+    return a3;
   } else {
-    return cons(cons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"), a2);
+    const a4 = (((bits & 1n) === 0n) ? xaAppendFast(xaAirRtNoFltElfAlts(), a3) : a3);
+    const a5 = (((bits & 2n) === 0n) ? xaAppendFast(xaAirRtNoFutElfAlts(), a4) : a4);
+    const a6 = xaAirRtAppendSubElfAlts(bits, a5);
+    const cliMinP = (
+      ((bits & 32768n) === 0n)
+        ? (
+          (!al_truthy(parP))
+            ? (al_truthy(xaAirRtCliMinURefsOkP(uRefs)) ? xaAirRtCliMinExtraOkLoop(extraRoots, 0n, 0n) : null)
+            : null
+        )
+        : null
+    );
+    if (al_truthy(cliMinP)) {
+      return xaAppendFast(xaAirRtCliMinElfAlts(), a6);
+    } else {
+      return a6;
+    }
   }
 }
 
-/** Combined compact alternative list (JIT + no-par + no-closure-call arity stub) for stub emission in object backends. */
+/**
+ * Append closed-world subtype and pool-kind aliases onto `acc` for relocatable `.o`/`.obj` builds (routes dead
+ * branches directly to `rt_err_type` rather than static-only `rt_lib_*` stubs).
+ */
+// local
+function xaAirRtAppendSubObjAlts(bits: unknown, acc: unknown): unknown {
+  const a0 = (
+    ((bits & 4n) === 0n)
+      ? cons(
+        cons("rt_b_f64_vec_set", "rt_err_type"),
+        cons(cons("rt_b_f64_vec_ref", "rt_err_type"), cons(cons("rt_b_f64_vec_len", "rt_err_type"), acc))
+      )
+      : acc
+  );
+  const a1 = (
+    ((bits & 8n) === 0n)
+      ? cons(
+        cons("rt_b_f32_vec_set", "rt_err_type"),
+        cons(cons("rt_b_f32_vec_ref", "rt_err_type"), cons(cons("rt_b_f32_vec_len", "rt_err_type"), a0))
+      )
+      : a0
+  );
+  const a2 = (
+    ((bits & 16n) === 0n)
+      ? cons(
+        cons("rt_b_i64_vec_set", "rt_err_type"),
+        cons(cons("rt_b_i64_vec_ref", "rt_err_type"), cons(cons("rt_b_i64_vec_len", "rt_err_type"), a1))
+      )
+      : a1
+  );
+  const a3 = (
+    ((bits & 32n) === 0n)
+      ? cons(
+        cons("rt_b_i32_vec_set", "rt_err_type"),
+        cons(cons("rt_b_i32_vec_ref", "rt_err_type"), cons(cons("rt_b_i32_vec_len", "rt_err_type"), a2))
+      )
+      : a2
+  );
+  const a4 = (
+    ((bits & 64n) === 0n)
+      ? cons(
+        cons("rt_b_u8_vec_set", "rt_err_type"),
+        cons(cons("rt_b_u8_vec_ref", "rt_err_type"), cons(cons("rt_b_u8_vec_len", "rt_err_type"), a3))
+      )
+      : a3
+  );
+  const a5 = (
+    ((bits & 128n) === 0n)
+      ? cons(
+        cons("rt_b_slice_ref", "rt_err_type"),
+        cons(
+          cons("rt_b_slice_to_string", "rt_err_type"),
+          cons(cons("rt_b_slice_to_symbol", "rt_err_type"), a4)
+        )
+      )
+      : a4
+  );
+  const a6 = (
+    ((bits & 256n) === 0n)
+      ? cons(cons("rt_w1d_raws_at", "rt_err_type"), cons(cons("rt_w1d_eq_cross_struct", "rt_err_type"), a5))
+      : a5
+  );
+  const a7 = (
+    ((bits & 512n) === 0n)
+      ? cons(
+        cons("rt_b_pvec_get", "rt_err_type"),
+        cons(cons("rt_b_pvec_set", "rt_err_type"), cons(cons("rt_b_pvec_len", "rt_err_type"), a6))
+      )
+      : a6
+  );
+  const a8 = (
+    ((bits & 1024n) === 0n)
+      ? cons(
+        cons("rt_w1d_map_put_unchecked", "rt_err_type"),
+        cons(cons("rt_w1d_hnode_eq", "rt_err_type"), cons(cons("rt_w1d_hash_hnode", "rt_err_type"), a7))
+      )
+      : a7
+  );
+  const a9 = (((bits & 2048n) === 0n) ? cons(cons("rt_w2p_pfold_chunk_entry", "rt_err_type"), a8) : a8);
+  if (((bits & 4096n) === 0n)) {
+    return cons(cons("rt_w2p_pmap_chunk_entry", "rt_err_type"), a9);
+  } else {
+    return a9;
+  }
+}
+
+/** True when any symbol in `refs` enters an arena (`rt_arena_enter`). */
+// local
+function xaAirRtRefsUseArenaP(refs: unknown): unknown {
+  if ((refs === null)) {
+    return null;
+  } else if (al_equal(head(refs), "rt_arena_enter")) {
+    return true;
+  } else {
+    return xaAirRtRefsUseArenaP(tail(refs));
+  }
+}
+
+/**
+ * Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects (safe when C callers can
+ * only pass typed values; `all-val-p` conservatively disables subtype pruning when an FFI boundary carries raw `val`).
+ */
+export function xaAirRtCompactObjAlts(uRefs: unknown, extraRoots: unknown, libP: unknown, allValP: unknown, ffiFltP: unknown): unknown {
+  const parP = al_or(xaAirRtRefsUseParP(uRefs), () => xaAirRtRefsUseParP(extraRoots));
+  const cloP = (
+    al_truthy(libP)
+      ? al_or(xaAirRtRefsUseCloP(uRefs), () => xaAirRtRefsUseCloP(extraRoots))
+      : null
+  );
+  const arenaP = (
+    al_truthy(parP)
+      ? parP
+      : al_or(xaAirRtRefsUseArenaP(uRefs), () => xaAirRtRefsUseArenaP(extraRoots))
+  );
+  const a0 = xaAppendFast(
+    xaAirRtStandaloneJitAlts(),
+    xaAppendFast(
+      xaAirRtNonjitSbAlts(),
+      [cons("rt_ffi_sb_cap_val", "rt_err_type"), cons("rt_ffi_sb_cap_i64", "rt_err_type")]
+    )
+  );
+  const a1 = (al_truthy(parP) ? a0 : xaAppendFast(xaAirRtCompactNoparAlts(), a0));
+  const i64ErrP = al_or(
+    xaAirRtInListP("rt_err_i64_val", uRefs),
+    () => xaAirRtInListP("rt_err_i64_val", extraRoots)
+  );
+  const a2 = (
+    (al_truthy(libP) && (!al_truthy(cloP)))
+      ? cons(cons("rt_err_arity_clo", "rt_err_arity"), a1)
+      : a1
+  );
+  const a2a = (
+    (al_truthy(libP) && (!al_truthy(i64ErrP)))
+      ? cons(cons("rt_err_i64_msg", "rt_err_type"), a2)
+      : a2
+  );
+  const a2b = (
+    al_truthy(arenaP)
+      ? a2a
+      : xaAppendFast(
+        [
+          cons("rt_arena_unwind_to", "rt_aot_jit_unwind"),
+          cons("rt_arena_unwind_to_depth", "rt_aot_jit_unwind"),
+          cons("rt_w1s_sync_arenas", "rt_aot_jit_unwind"),
+          cons("rt_w1s_arena_grow", "rt_lib_stop_threads_nopar")
+        ],
+        a2a
+      )
+  );
+  const bits0 = xaAirRtDietScanBits(extraRoots, xaAirRtDietScanBits(uRefs, 0n));
+  const bits = (al_truthy(ffiFltP) ? (bits0 | 1n) : bits0);
+  if ((!((bits & 16384n) === 0n))) {
+    return a2b;
+  } else {
+    const a3 = (((bits & 2n) === 0n) ? xaAppendFast(xaAirRtNoFutElfAlts(), a2b) : a2b);
+    if (al_truthy(allValP)) {
+      return a3;
+    } else {
+      const a4 = (((bits & 1n) === 0n) ? xaAppendFast(xaAirRtNoFltElfAlts(), a3) : a3);
+      return xaAirRtAppendSubObjAlts(bits, a4);
+    }
+  }
+}
+
+/** Combined compact alternative list (JIT + no-par + non-JIT sandbox + no-closure-call arity stub) for object backends. */
 export function xaAirRtCompactAllAlts(): unknown {
   return cons(
     cons("rt_err_arity_clo", "rt_err_arity"),
-    xaAppendFast(xaAirRtStandaloneJitAlts(), xaAirRtCompactNoparAlts())
+    xaAppendFast(
+      xaAirRtStandaloneJitAlts(),
+      xaAppendFast(xaAirRtCompactNoparAlts(), xaAppendFast(xaAirRtNonjitSbAlts(), xaAirRtNoFutElfAlts()))
+    )
   );
 }
 
@@ -2231,23 +3096,53 @@ export function xaAirRtRefsUseParP(refs: unknown): unknown {
   }
 }
 
+/** True when any `(orig . alt)` edge in `alts` targets routine `tgt`. */
+// local
+function xaAirRtAltsHasTargetP(alts: unknown, tgt: unknown): unknown {
+  if ((alts === null)) {
+    return null;
+  } else if (al_equal(tail(head(alts)), tgt)) {
+    return true;
+  } else {
+    return xaAirRtAltsHasTargetP(tail(alts), tgt);
+  }
+}
+
+/** Apply raw alias edges onto `(recs . aliases)` without adding implicit non-JIT defaults. */
+// local
+function xaAirRtApplyAliasEdges(alts: unknown, recs: unknown, aliases: unknown): unknown {
+  if ((alts === null)) {
+    return cons(recs, aliases);
+  } else {
+    const edge = head(alts);
+    return xaAirRtApplyAliasEdges(tail(alts), ((recs === null) ? null : mapDel(recs, head(edge))), xaSbPut(head(edge), tail(edge), aliases));
+  }
+}
+
 /**
- * Override old entry names for the runtime dependency walk. When using template records,
- * hide the old canonical record so the existing alias lookup takes precedence.
+ * Override old entry names for the runtime dependency walk. When `alts` is non-nil (any non-JIT standalone or
+ * compact object build), also installs the unconditional non-JIT sandbox-mode-2 aliases and (when no-par is active)
+ * `rt_w1s_fut_weak_sweep -> rt_lib_actor_detach_nopar` so wave preparation and selection stay identical.
  */
 export function xaAirRtStandaloneJitAliases(alts: unknown, recs: unknown, aliases: unknown): unknown {
   if ((alts === null)) {
     return cons(recs, aliases);
   } else {
-    const edge = head(alts);
-    return xaAirRtStandaloneJitAliases(tail(alts), ((recs === null) ? null : mapDel(recs, head(edge))), xaSbPut(head(edge), tail(edge), aliases));
+    const base = xaAirRtNonjitSbAlts();
+    const base1 = (
+      al_truthy(xaAirRtAltsHasTargetP(alts, "rt_sb_unlock_locks_nopar"))
+        ? cons(cons("rt_w1s_fut_weak_sweep", "rt_lib_actor_detach_nopar"), base)
+        : base
+    );
+    const p0 = xaAirRtApplyAliasEdges(base1, recs, aliases);
+    return xaAirRtApplyAliasEdges(alts, head(p0), tail(p0));
   }
 }
 
 /**
  * Select reachable raw routines. A non-nil link mode also trims portable data; `compact` selects no-JIT
- * alternatives, and `compact-lib` additionally drops unused error/arena/concurrency roots for `--lib` objects.
- * Always preserve complete signatures and the original ABI labels.
+ * alternatives, and `compact-lib` (or `(compact-lib . alts)`) additionally drops unused error/arena/concurrency roots
+ * for `--lib` objects. Always preserve complete signatures and the original ABI labels.
  */
 export function xaAirRtShakenRawFromRefsOpts(target: unknown, uRefs: unknown, extraRoots: unknown, linkMode: unknown, index: unknown): unknown {
   const forms = xaAirRtFullMergedFormsFor(target);
@@ -2257,7 +3152,10 @@ export function xaAirRtShakenRawFromRefsOpts(target: unknown, uRefs: unknown, ex
   const sigs = nth(2n, maps);
   const errRoots = nth(3n, maps);
   const lblMap = xaAirRtAddTrampLbls(nth(4n, maps));
-  const clP = al_eq(linkMode, sym("compact-lib"));
+  const clP = (
+    al_eq(linkMode, sym("compact-lib")) ||
+    (pairp(linkMode) && al_eq(head(linkMode), sym("compact-lib")))
+  );
   const clCloP = (al_truthy(clP) ? al_or(xaAirRtRefsUseCloP(uRefs), () => xaAirRtRefsUseCloP(extraRoots)) : null);
   const coreRoots = (
     al_truthy(clP)
@@ -2273,7 +3171,8 @@ export function xaAirRtShakenRawFromRefsOpts(target: unknown, uRefs: unknown, ex
       ? xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs))
       : xaRevPrepend(errRoots, xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs)))
   );
-  const alts = ((pairp(linkMode) && al_eq(head(linkMode), sym("compact"))) ? tail(linkMode) : (al_truthy(clP) ? (() => {
+  const alts = ((pairp(linkMode) &&
+    (al_eq(head(linkMode), sym("compact")) || al_eq(head(linkMode), sym("compact-lib")))) ? tail(linkMode) : (al_truthy(clP) ? (() => {
     const a0 = (
       (al_truthy(xaAirRtRefsUseParP(uRefs)) || al_truthy(xaAirRtRefsUseParP(extraRoots)))
         ? xaAirRtStandaloneJitAlts()
