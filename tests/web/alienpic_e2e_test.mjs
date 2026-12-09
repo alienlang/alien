@@ -137,6 +137,8 @@ async function main() {
   assert.doesNotMatch(indexHtml, /am_web_dev_client/);
   const vDir = path.join(DIST, "v", gen);
   assert.ok(!fs.existsSync(path.join(vDir, "am_web_dev_client.mjs")), "dev client omitted");
+  assert.ok(fs.existsSync(path.join(vDir, "alien_touch_web.mjs")), "consolidated core bundle emitted");
+  assert.ok(!fs.existsSync(path.join(vDir, "am_web_host.mjs")), "7 split modules consolidated");
   assert.ok(fs.existsSync(path.join(DIST, ".nojekyll")), ".nojekyll present");
 
   const swSrc = fs.readFileSync(path.join(DIST, "sw.js"), "utf8");
@@ -144,7 +146,8 @@ async function main() {
   assert.ok(mMatch, "RELEASE_MANIFEST JSON embedded in sw.js");
   const manifest = JSON.parse(mMatch[1]);
   assert.equal(manifest.gen, gen);
-  assert.ok(Object.keys(manifest.files).length >= 15, "all versioned core shell files hashed");
+  assert.ok(Object.keys(manifest.files).length >= 14, "all versioned core shell files hashed");
+  assert.ok(manifest.files[`./v/${gen}/alien_touch_web.mjs`], "bundled alien_touch_web.mjs hashed");
   for (const [rel, expectSha] of Object.entries(manifest.files)) {
     const p = path.join(DIST, rel.replace(/^\.\//, ""));
     const gotSha = crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
@@ -165,7 +168,7 @@ async function main() {
 
   // 2. Boot real built Direct-Wasm32-AOT core + app Wasm + AlienPicHost!
   const { createAlienPicHost, installDeviceShell, instantiateAlienPicAot, createOfflineStore } = await import(pathToFileURL(path.join(vDir, "alienpic_web.mjs")).href);
-  const { TextMeasurer } = await import(pathToFileURL(path.join(vDir, "am_web_measure.mjs")).href);
+  const { TextMeasurer } = await import(pathToFileURL(path.join(vDir, "alien_touch_web.mjs")).href);
   // Grapheme segmenter stand-in avoids small-ICU Node crashes while preserving ZWJ clusters.
   const fakeSeg = { segment: (s) => Array.from(s.matchAll(/\P{M}\p{M}*(?:\u200D\P{M}\p{M}*)*/gu), (m) => ({ segment: m[0] })) };
   assert.ok(!fs.existsSync(path.join(vDir, "alien_touch_vm.wasm")), "AOT bundle omits AMBC VM wasm");
