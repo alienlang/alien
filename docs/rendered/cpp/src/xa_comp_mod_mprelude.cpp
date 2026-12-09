@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 193 fns, 0 structs | 35 effectful]
+// [Alien pure view (cpp) | 196 fns, 0 structs | 37 effectful]
 
 #include <any>
 #include <cstddef>
@@ -499,6 +499,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_air_prep_cmod_tail(auto mod1c, auto mres0, auto o2, auto pre_done, auto defer_gtyp);
 [[nodiscard]] AlVal xa_air_lam_owner(auto fname);
 [[nodiscard]] AlVal xa_air_lam_pair_p(auto e);
+[[nodiscard]] AlVal xa_dump_air_a64_append(auto out_path, auto chunks);
 [[nodiscard]] AlVal xa_w13_st_fn_attrs(auto variant);
 [[nodiscard]] AlVal xa_w13_st_ret_line(auto variant);
 [[nodiscard]] AlVal xa_w13_st_ops_ok_p(auto ops);
@@ -4906,8 +4907,61 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Evidence-bound variant of xa-dump-air-a64-fns-loop for a `-v2` dump with AIR-L: each function is compiled with
+/// xa-be-a64-compile-fn-ev, so its entry carries the `csp-v1` binding to the compiled AIR-L function; returns
+/// `(entry-texts-reversed . compiled-fns)`, the compiled functions in order for the dump's AIR-L section.
+[[nodiscard]] AlVal xa_dump_air_a64_fns_ev_loop(auto funcs, auto fn_lbl_map, auto data_map, auto cmod, auto target, auto sv_m, auto nhr, auto acc, auto fns) {
+  if (al_is_null(funcs)) {
+    return al_cons(acc, al_reverse(fns));
+  } else {
+    const auto afn = al_head(funcs);
+    const auto old_data = xa_cmod_xcmdata(cmod);
+    const auto res = xa_be_a64_compile_fn_ev(afn, fn_lbl_map, data_map, cmod, target, sv_m, nhr);
+    if (al_truthy(xa_air_err_p(res))) {
+      throw std::runtime_error(al_str(al_tail(res)));
+    } else {
+      const auto payload = al_tail(res);
+      const auto ir_list = al_nth(int64_t{0}, payload);
+      const auto new_cmod = al_nth(int64_t{1}, payload);
+      const auto flbl = xa_be_a64_fn_lbl(xa_air_fn_name(afn), fn_lbl_map);
+      const auto jtbls = xa_dump_air_mir_extract_jtbls(
+        xa_cmod_xcmdata(new_cmod),
+        old_data,
+        nullptr,
+        AlMap{},
+        nullptr
+      );
+      const auto entry = xa_cat5(
+        xa_cat5(
+          "(",
+          xa_ir_sexp_esc(flbl),
+          " ",
+          al_str(al_nth(int64_t{1}, al_nth(int64_t{2}, payload))),
+          " "
+        ),
+        al_str(al_nth(int64_t{2}, al_nth(int64_t{2}, payload))),
+        (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(afn), "noguard")) ? " t\n" : " nil\n"),
+        xa_dump_air_a64_insts(ir_list),
+        xa_cat4(" ", xa_dump_air_mir_jtbls_sexp(jtbls), al_nth(int64_t{3}, payload), ")\n")
+      );
+      return xa_dump_air_a64_fns_ev_loop(
+        al_tail(funcs),
+        fn_lbl_map,
+        data_map,
+        new_cmod,
+        target,
+        sv_m,
+        nhr,
+        al_cons(entry, acc),
+        al_cons(al_nth(int64_t{4}, payload), fns)
+      );
+    }
+  }
+}
+
 /// Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR, serializing all three stages into one
-/// `(xa-air-a64-mir-dump <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`.
+/// `(xa-air-a64-mir-dump-v2 <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`, returned as its text
+/// chunks in order (a large module's dump exceeds the single-string limit; xa-dump-air-a64-write writes the chunks).
 // effects: (!jit !io !try)
 [[nodiscard]] AlVal xa_dump_air_a64_mir_sexp_core(auto forms, auto o2) {
   const auto cmod0 = xa_air_prep_cmod_opts(forms, "all", true, nullptr, true, o2, nullptr, nullptr, true);
@@ -4929,8 +4983,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0);
   const auto sv_m = xa_be_a64_compute_sv_lbls(lfuncs, fn_lbl_map);
   const auto sh = xa_air_print_mod(hmod);
-  const auto sl = xa_air_print_mod(lmod);
-  const auto smir = xa_dump_air_a64_fns_loop(
+  const auto er = xa_dump_air_a64_fns_ev_loop(
     lfuncs,
     fn_lbl_map,
     data_map,
@@ -4938,32 +4991,49 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     xa_air_ra_target_a64(),
     sv_m,
     xa_be_a64_user_nhr_fns(lfuncs, cmod0b),
-    al_cons("(\n", nullptr)
+    nullptr,
+    nullptr
+  );
+  const auto sl = xa_air_print_mod(
+    xa_air_mk_mod(
+      xa_air_mod_name(lmod),
+      xa_air_mod_data(lmod),
+      al_tail(er),
+      xa_air_mod_attrs(lmod)
+    )
   );
   const auto mode_str = (al_truthy(o2) ? "\"a64-o2\"" : "\"a64\"");
-  return xa_cat5(
-    xa_cat5("(", xa_be_a64_mir_dump_root(), " ", mode_str, al_cat("\n", sh)),
-    "\n",
-    sl,
-    "\n",
-    al_cat(smir, ")\n")
-  );
+  return al_cons(xa_cat5("(", xa_be_a64_mir_dump_root(), " ", mode_str, "\n"), al_cons(sh, al_cons("\n", al_cons(sl, al_cons("\n(\n", al_reverse(al_cons("))\n", al_head(er))))))));
+}
+
+/// Write the dump text chunks `chunks` to `out-path` in order.
+// effects: (!fs-rw !io !try)
+[[nodiscard]] AlVal xa_dump_air_a64_write(auto out_path, auto chunks) {
+  [[maybe_unused]] const auto _w = al_write_file(out_path, "");
+  return xa_dump_air_a64_append(out_path, chunks);
+}
+
+/// Append each chunk of `chunks` to `out-path`, returning "OK".
+// effects: (!fs-rw !io !try)
+[[nodiscard]] AlVal xa_dump_air_a64_append(auto out_path, auto chunks) {
+  if (al_is_null(chunks)) {
+    return "OK";
+  } else {
+    [[maybe_unused]] const auto _a = append_file(out_path, al_head(chunks));
+    return xa_dump_air_a64_append(out_path, al_tail(chunks));
+  }
 }
 
 /// Dump default `-O1` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` (used by `alien-ir-verify --arch aarch64`).
 // effects: (!fs-rw !jit !io !try)
 [[nodiscard]] AlVal xa_dump_air_a64_mir_to(auto forms, auto out_path) {
-  const auto src = xa_dump_air_a64_mir_sexp_core(forms, nullptr);
-  (void)(al_write_file(out_path, src));
-  return "OK";
+  return xa_dump_air_a64_write(out_path, xa_dump_air_a64_mir_sexp_core(forms, nullptr));
 }
 
 /// Dump `-O2` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` for independent AArch64 `-O2` auditing.
 // effects: (!fs-rw !jit !io !try)
 [[nodiscard]] AlVal xa_dump_air_a64_mir_o2_to(auto forms, auto out_path) {
-  const auto src = xa_dump_air_a64_mir_sexp_core(forms, true);
-  (void)(al_write_file(out_path, src));
-  return "OK";
+  return xa_dump_air_a64_write(out_path, xa_dump_air_a64_mir_sexp_core(forms, true));
 }
 
 /// Build a direct `(name -> (name nil arity))` label map for a Typed Alien-S routine list.
