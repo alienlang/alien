@@ -914,17 +914,14 @@
     (match (funcall (rngdrbgops-tx-finish ops) tx-h (res/None))
       ((RngTxAborted st) st) ((RngTxCommitted _ st _) st)))
 
-  ;; Wipe pre-gate !u8-vec buf in place, verify all bytes are 0, and abort with zeroized DRBG state zst.
-  (def- wipe-and-abort ((b RngBroker) (l RngKernelLatch) (zst any) (buf !u8-vec) (n i64) (code str)) -> RngStepRes
+  ;; Wipe pre-gate !u8-vec buf in place first, verify zeros, then optionally call tx-finish None and abort.
+  (def- wipe-and-abort ((b RngBroker) (l RngKernelLatch) (ops-opt (res/Option RngDrbgOps)) (tx-h any)
+                        (zst any) (buf !u8-vec) (n i64) (code str)) -> RngStepRes
     (let* ((pre-nz (not (u8-buf-zero-p buf 0 n)))
            ((wbuf !u8-vec) (wipe-u8-buf buf 0 n))
-           (post-z (u8-buf-zero-p wbuf 0 n)))
-      (abort-release b l zst (if post-z code "ERR_DEV_FAULT") (and pre-nz post-z))))
-
-  ;; Wipe pre-gate !u8-vec buf in place on pre-finish abort, notify tx-finish None and zeroize DRBG.
-  (def- abort-wiped-tx ((b RngBroker) (l RngKernelLatch) (ops RngDrbgOps)
-                        (tx-h any) (buf !u8-vec) (n i64) (code str)) -> RngStepRes
-    (wipe-and-abort b l (tx-abort-st ops tx-h) buf n code))
+           (post-z (u8-buf-zero-p wbuf 0 n))
+           (st (match ops-opt ((res/Some ops) (tx-abort-st ops tx-h)) ((res/None) zst))))
+      (abort-release b l st (if post-z code "ERR_DEV_FAULT") (and pre-nz post-z))))
 
   ;; Execute one two-phase D5 release transaction under Root 17: allocate and fill pre-gate !u8-vec
   ;; before evaluating the single latch event; wipe that exact !u8-vec in place on approval and abort.
@@ -943,20 +940,20 @@
          (let* (((buf0 !u8-vec) (u8-vec-make n-bytes 0))
                 ((buf1 !u8-vec) (fill-u8-buf (rngdrbgops-tx-fill ops) tx-h buf0 0 n-bytes)))
            (match (apply-latch-event l0 obs-ev)
-             ((res/Err e) (abort-wiped-tx b l0 ops tx-h buf1 n-bytes e))
+             ((res/Err e) (wipe-and-abort b l0 (res/Some ops) tx-h nil buf1 n-bytes e))
              ((res/Ok l-live)
               (if (not (and (fx= (rngkernellatch-release-tx-seq l-live) tx0) (release-gate-ok-p b l-live)))
-                (abort-wiped-tx b l-live ops tx-h buf1 n-bytes "ERR_STALE")
+                (wipe-and-abort b l-live (res/Some ops) tx-h nil buf1 n-bytes "ERR_STALE")
                 (let ((permit (make-rngreleasepermit call-id tx0 l-live)))
                   (match (funcall (rngdrbgops-tx-finish ops) tx-h (res/Some permit))
-                    ((RngTxAborted zst) (wipe-and-abort b l-live zst buf1 n-bytes "ERR_DEV_FAULT"))
+                    ((RngTxAborted zst) (wipe-and-abort b l-live (res/None) nil zst buf1 n-bytes "ERR_DEV_FAULT"))
                     ((RngTxCommitted ret-p next-st out)
                      (cond ((not (and (rngreleasepermit-p ret-p)
                                       (eq (rngreleasepermit-call-id ret-p) call-id)
                                       (fx= (rngreleasepermit-tx-seq ret-p) tx0)))
-                            (wipe-and-abort b l-live next-st buf1 n-bytes "ERR_STATE"))
+                            (wipe-and-abort b l-live (res/None) nil next-st buf1 n-bytes "ERR_STATE"))
                            ((not (or (fx= (len out) 0) (fx= (len out) n-bytes)))
-                            (wipe-and-abort b l-live next-st buf1 n-bytes "ERR_DEV_FAULT"))
+                            (wipe-and-abort b l-live (res/None) nil next-st buf1 n-bytes "ERR_DEV_FAULT"))
                            (t (let* ((pre-nz (not (u8-buf-zero-p buf1 0 n-bytes)))
                                      (delivered (u8-buf-to-str buf1 0 n-bytes (strbuf-new n-bytes)))
                                      ((wbuf !u8-vec) (wipe-u8-buf buf1 0 n-bytes))
