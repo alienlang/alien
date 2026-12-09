@@ -1165,10 +1165,11 @@
 (def- studio-bridge-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((ampk (cat dir "/studio_tagger.ampk"))
          (aud-c (cat dir "/studio_shutter_dsp.c"))
-         (a-ok (run "AlienPic Studio v3: all 4 companion pillars (ml_mobile + db_mobile + audio_rt + mobile_media)"
+         (lim-c (cat dir "/studio_limiter_dsp.c"))
+         (a-ok (run "AlienPic Studio v5: all 4 companion pillars (ml_mobile + db_mobile AQL/live/sync + audio_rt W2 + mobile_media)"
                  (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib"
                        "examples/alienpic/studio/studio_bridges.aln"
-                       "--emit-ampk" ampk "--emit-audio-c" aud-c)))
+                       "--emit-ampk" ampk "--emit-audio-c" aud-c "--emit-limiter-c" lim-c)))
          (cc (or (find-clang) (sh/sys-which "cc"))))
     (if (null cc)
       (progn (print "[SKIP] AlienPic Studio ml_mobile+audio_rt E2E host: clang/cc not found") a-ok)
@@ -1181,16 +1182,20 @@
              (srcs (append (core-srcs)
                            (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
                                  "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c"
+                                 "ext/ml_mobile/ampk_plan_ops.c" "ext/ml_mobile/ampk_fenv.c"
                                  "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tiers.c"
-                                 "ext/ml_mobile/ampk_cpu.c"
-                                 aud-c
+                                 "ext/ml_mobile/ampk_cpu.c" "ext/ml_mobile/ampk_open.c"
+                                 "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_ops_text.c"
+                                 "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
+                                 "ext/ml_mobile/ampk_pool.c"
+                                 aud-c lim-c
                                  "examples/alienpic/studio/studio_ml_host.c")))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                         "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile" "-Iext/audio_rt"))
-             (cmp (run "Compile AlienPic Studio v3 + ext/ml_mobile + audio_rt C11 host"
+             (cmp (run "Compile AlienPic Studio v5 + ext/ml_mobile Track5 + audio_rt W2 C11 host"
                     (append cpp (append srcs (list "-lpthread" "-lm" "-o" bin)))))
              (r (if (= (+ a-ok (+ emit cmp)) 0)
-                  (run "AlienPic Studio v3 + ext/ml_mobile + audio_rt C11 E2E" (list bin bc ampk))
+                  (run "AlienPic Studio v5 + ext/ml_mobile Track5 + audio_rt W2 C11 E2E" (list bin bc ampk))
                   1)))
         (+ a-ok (+ emit (+ cmp r)))))))
 
