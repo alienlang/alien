@@ -199,9 +199,102 @@
                           (list (af/make-ampkprogram 3 0 (len ops))) views ops)))
       (fx/fc f "OK" "VAD CONV1D(128, 64, k=3) fits inside VAD per_thread_scratch (1536 B)")))
 
+  ;; Positive Whisper encoder with BOTH CONV1D layers (mel=80 -> emb=384 kernel 3, emb=384 -> emb=384 kernel 3,
+  ;; stride 2 -> 1500 frames), proving Whisper tiny's 4,608-byte second-conv scratch fits per_thread_scratch!
+  (def- whisper-conv-case () -> fx/Case !io
+    (let* ((two31 2147483648)
+           (wf (append (fx/whisper-fields) (list (cons 44 384) (cons 52 6) (cons 56 6) (cons 60 64))))
+           ;; Tensors: 0 embed Q8_0[384,300], 1 stft F32[400,1], 2 mel F32[201,80],
+           ;; 3 conv1 F32[80*3=240, 384], 4 conv2 F32[384*3=1152, 384]
+           (ts (list (fx/tensor 8 0 (list 384 300) 0) (fx/tensor 0 0 (list 400 1) 0)
+                     (fx/tensor 0 0 (list 201 80) 0) (fx/tensor 0 0 (list 240 384) 0)
+                     (fx/tensor 0 0 (list 1152 384) 0)))
+           (roles (cdr (fx/kind-sets 2 t)))
+           (probe (cat (af/zeros 640) (af/meta-section wf 0 "")))
+           (rbufs (fx/place-buffers probe roles 0 nil))
+           ;; Extra np bufs: 7 h_buf(6144), 8 pad(480800*4=1923200), 9 stft(3003*804=2414412 -> 2414464),
+           ;; 10 mel(3003*320=960960), 11 c1(3001*1536=4609536), 12 c2(1500*1536=2304000)
+           (o7 (fx/buffers-end rbufs 64)) (o8 (fx+ o7 6144)) (o9 (fx+ o8 1923200)) (o10 (fx+ o9 2414464))
+           (o11 (fx+ o10 960960)) (o12 (fx+ o11 4609536))
+           (bufs (append rbufs (list (af/make-ampkbuffer nil o7 6144 6) (af/make-ampkbuffer nil o8 1923200 6)
+                                     (af/make-ampkbuffer nil o9 2414464 6) (af/make-ampkbuffer nil o10 960960 6)
+                                     (af/make-ampkbuffer nil o11 4609536 6) (af/make-ampkbuffer nil o12 2304000 6))))
+           (views (list (af/make-ampkview (fx+ two31 0) 0 0 408 408 300) (af/make-ampkview 0 1 0 4 4 0)
+                        (af/make-ampkview 7 1 0 1536 1536 0) (af/make-ampkview 1 0 0 1920000 1920000 1)
+                        (af/make-ampkview 8 0 0 1923200 1923200 1)
+                        (af/make-ampkview (fx+ two31 1) 0 0 1600 1600 1) (af/make-ampkview 9 0 0 804 804 3003)
+                        (af/make-ampkview (fx+ two31 2) 0 0 804 804 80) (af/make-ampkview 10 0 0 320 320 3003)
+                        (af/make-ampkview (fx+ two31 3) 0 0 960 960 384) (af/make-ampkview 11 0 0 1536 1536 3001)
+                        (af/make-ampkview (fx+ two31 4) 0 0 4608 4608 384) (af/make-ampkview 12 0 0 1536 1536 1500)))
+           (s-ops (list (af/make-ampkop 1 0 (list 0 1 2) nil 0 0) (af/make-ampkop 19 0 (list 2 2) (list 0) 0 0)
+                        (af/make-ampkop 20 0 (list 2 2) (list 0 0) 1043649811 0) (af/make-ampkop 28 0 (list 2 2) (list 0) 1043649811 0)
+                        (af/make-ampkop 21 0 (list 2 0) nil 0 0) (af/make-ampkop 22 0 nil nil 0 0)))
+           (a-ops (list (af/make-ampkop 16 0 (list 3 4) (list 480000 400 400) 0 0)
+                        (af/make-ampkop 23 0 (list 4 5 6) (list 3003) 0 0) (af/make-ampkop 24 0 (list 6 7 8) (list 3003) 0 0)
+                        (af/make-ampkop 25 0 (list 8 9 10) (list 80 384 3 1 3003 3001) 0 0)
+                        (af/make-ampkop 25 0 (list 10 11 12) (list 384 384 3 2 3001 1500) 0 0)
+                        (af/make-ampkop 27 0 (list 12 12) (list 0) 0 0)))
+           (ops (append s-ops a-ops))
+           (f (custom-pkg wf ts (af/zeros 48) (fx/buffers-end bufs 64) bufs (fx/role-list roles 0)
+                          (list (af/make-ampkprogram 1 0 (len s-ops)) (af/make-ampkprogram 2 (len s-ops) (len a-ops)))
+                          views ops)))
+      (fx/fc f "OK" "Whisper tiny encoder with both CONV1D layers (4608 B scratch fits per_thread_scratch)")))
+
+  ;; Positive regressions for Sol's t3bb findings:
+  ;; (a) partial final row canonical coverage [0,20) via (off=0,st=8,rb=4,rows=3) + (off=4,st=8,rb=4,rows=2);
+  ;; (b) complementary strided writes covering VAD_STAGE (160 rows x 4 B at off 0 and off 4, stride 8 = 1280 B);
+  ;; (c) non-overlapping equal-stride COPY across different starting rows (off=0 -> off=12, st=8, rb=4, rows=3);
+  ;; (d) layout-0 F32 weight row slice in MATMUL (permitted by Section 6.2).
+  (def- extra-positive-cases () -> (list fx/Case) !io
+    (let* ((two31 2147483648) (v (fx/vad-package))
+           ;; (a) + (b): partial final row [0,20) on buf 4 AND complementary strided writes on VAD_STAGE (buf 3)
+           (f-ab (custom-plan v 4736
+                   (list (af/make-ampkbuffer t 0 2048 6) (af/make-ampkbuffer t 2048 4 6)
+                         (af/make-ampkbuffer t 2112 1280 6) (af/make-ampkbuffer t 3392 1280 6)
+                         (af/make-ampkbuffer nil 4672 64 6))
+                   (list (af/make-ampkrole 2 0) (af/make-ampkrole 6 1) (af/make-ampkrole 9 2) (af/make-ampkrole 10 3))
+                   (list (af/make-ampkprogram 3 0 6))
+                   (list (af/make-ampkview 0 0 0 8 4 3) (af/make-ampkview 4 0 0 8 4 3)
+                         (af/make-ampkview 0 0 0 8 4 2) (af/make-ampkview 4 0 4 8 4 2)
+                         (af/make-ampkview 0 0 0 8 4 160) (af/make-ampkview 3 0 0 8 4 160)
+                         (af/make-ampkview 3 0 4 8 4 160) (af/make-ampkview 4 0 0 8 4 1) (af/make-ampkview 1 0 0 4 4 1))
+                   (list (af/make-ampkop 16 0 (list 0 1) (list 1 0 0) 0 0)
+                         (af/make-ampkop 16 0 (list 2 3) (list 1 0 0) 0 0)
+                         (af/make-ampkop 16 0 (list 4 5) (list 1 0 0) 0 0)
+                         (af/make-ampkop 16 0 (list 4 6) (list 1 0 0) 0 0)
+                         (af/make-ampkop 13 0 (list 7 8) (list 1) 0 0)
+                         (af/make-ampkop 12 0 (list 7 7) (list 1) 0 0))))
+           ;; (c): non-overlapping equal-stride COPY (off=0 -> off=12, st=8, rb=4, rows=3) inside a 32-byte initialized buf 4
+           (f-c (custom-plan v 4736
+                  (list (af/make-ampkbuffer t 0 2048 6) (af/make-ampkbuffer t 2048 4 6)
+                        (af/make-ampkbuffer t 2112 1280 6) (af/make-ampkbuffer t 3392 1280 6)
+                        (af/make-ampkbuffer nil 4672 64 6))
+                  (list (af/make-ampkrole 2 0) (af/make-ampkrole 6 1) (af/make-ampkrole 9 2) (af/make-ampkrole 10 3))
+                  (list (af/make-ampkprogram 3 0 4))
+                  (list (af/make-ampkview 0 0 0 8 8 4) (af/make-ampkview 4 0 0 8 8 4)
+                        (af/make-ampkview 4 0 0 8 4 3) (af/make-ampkview 4 0 12 8 4 3)
+                        (af/make-ampkview 2 0 0 1280 640 1) (af/make-ampkview 2 0 640 1280 640 1)
+                        (af/make-ampkview 3 0 0 1280 1280 1) (af/make-ampkview 4 0 0 8 4 1) (af/make-ampkview 1 0 0 4 4 1))
+                  (list (af/make-ampkop 16 0 (list 0 1) (list 2 0 0) 0 0)
+                        (af/make-ampkop 14 0 (list 2 3) (list 4) 0 0)
+                        (af/make-ampkop 15 0 (list 4 5 6) (list 640 640) 0 0)
+                        (af/make-ampkop 13 0 (list 7 8) (list 1) 0 0))))
+           ;; (d): layout-0 F32 weight row slice in MATMUL (tensor 0 = F32 [64, 128], slice of 64 rows at row 32)
+           (b-f32 (fx/package (fx/text-fields nil) (list (fx/tensor 0 0 (list 64 128) 0)) "" nil))
+           (b6 (append (text-role-bufs) (list (af/make-ampkbuffer nil 4288 1024 6) (af/make-ampkbuffer nil 5312 1024 6))))
+           (f-d (custom-plan b-f32 6336 b6 (text-roles) (list (af/make-ampkprogram 1 0 5))
+                  (append (std-views 1) (list (af/make-ampkview (fx+ two31 0) 0 (fx* 32 256) 256 256 64)
+                                              (af/make-ampkview 5 1 0 256 256 0)))
+                  (list (car (std-ops)) (af/make-ampkop 6 0 (list 5 2 6) nil 0 0)
+                        (cadr (std-ops)) (at (std-ops) 2) (af/make-ampkop 21 0 (list 6 0) nil 0 0)))))
+      (list (fx/fc f-ab "OK" "partial final row canonical [0,20) and complementary strided VAD_STAGE writes")
+            (fx/fc f-c "OK" "non-overlapping equal-stride COPY across different starting rows (off 0 -> 12)")
+            (fx/fc f-d "OK" "layout-0 F32 weight row slice permitted in MATMUL"))))
+
   ;; All positive Track 3b plans.
   (def positive-plan-cases () -> (list fx/Case) !io
-    (list (llama-q40-case) (qwen3-case) (vision-probe-case) (vad-conv-case)))
+    (append (list (llama-q40-case) (qwen3-case) (vision-probe-case) (vad-conv-case) (whisper-conv-case))
+            (extra-positive-cases)))
 
   ;; ---- Targeted negative cases for rules 120..132 ----
 
@@ -258,6 +351,12 @@
         (fx/fcw (text-mod b-ovn b5 (append (std-views 1) (list (af/make-ampkview (fx+ two31 0) 0 0 256 256 300)))
                           (list s0 (af/make-ampkop 6 0 (list 5 2 2) nil 0 0) s1 s2 s3)) "OP_SIG" 1 "MATMUL N exceeds META cap")
         (fx/fcw (text-mod b b5 sv (list s0 (af/make-ampkop 11 0 (list 2 2) (list 64 3) 0 0) s1 s2 s3)) "OP_SIG" 1 "GELU invalid variant 3")
+        ;; Regression: quantized layout-0 Q4_0 weight row slice forbidden in MATMUL (Section 6.2)
+        (fx/fcw (text-mod b (append (text-role-bufs) (list (af/make-ampkbuffer nil 4288 1024 6) (af/make-ampkbuffer nil 5312 320 6)))
+                          (append sv (list (af/make-ampkview (fx+ two31 3) 0 36 36 36 64) (af/make-ampkview 5 1 0 72 72 0)))
+                          (list s0 (af/make-ampkop 5 1 (list 2 6) (list 64) 0 0)
+                                (af/make-ampkop 6 0 (list 5 6 2) nil 0 0) s1 s2 s3))
+                "OP_SIG" 2 "layout-0 Q4_0 weight row slice forbidden in MATMUL")
         ;; Regression: PATCH_EMBED exceeding image patch grid (224/16)^2 = 196 with T_src = 197
         (fx/fcw (let* ((f0 (custom-plan i 903424
                              (list (af/make-ampkbuffer t 0 150528 6) (af/make-ampkbuffer t 150528 256 6)

@@ -110,7 +110,11 @@ uint64_t ampk_per_thread_scratch(const ampk_prefix_info *pi) {
         uint64_t emb = ampk_meta32(pi, AMPK_M_EMBED);
         need = max_u64(need, max_u64(attn, ((emb + 31u) / 32u) * 36u));
     }
-    if (kind == AMPK_KIND_WHISPER) need = max_u64(need, 4u * max_u64(ampk_meta32(pi, AMPK_M_FFT_BINS), 400u));
+    if (kind == AMPK_KIND_WHISPER) {
+        uint64_t fft = max_u64(ampk_meta32(pi, AMPK_M_FFT_BINS), 400u);
+        uint64_t conv_ch = max_u64(ampk_meta32(pi, AMPK_M_EMBED), ampk_meta32(pi, AMPK_M_MEL_BINS));
+        need = max_u64(need, max_u64(4u * fft, 12u * conv_ch)); /* STFT + 2 encoder conv1d (kernel 3) */
+    }
     if (kind == AMPK_KIND_VAD) {
         need = max_u64(need, 4u * max_u64(ampk_meta32(pi, AMPK_M_VAD_STFT), 256u));
         for (uint32_t j = 0; j < 4u; j++) {
@@ -358,6 +362,8 @@ static int decode_core_op(const uint8_t *o, const uint8_t *v0, const uint8_t *ts
         uint32_t dt, lay, k; uint64_t nr; int whole;
         tensor_view_info(v0 + 32u * v[0], ts, &dt, &lay, &k, &nr, &whole);
         if (k < 1u || (uint64_t)k > meta_max_k(pi) || nr < 1u || nr > meta_max_n(pi)) return 0;
+        /* Section 6.2: row slices are allowed only for layout-0 F32 and F16 tensors. */
+        if (!whole && !(lay == AMPK_LAYOUT_GGUF && (dt == AMPK_DT_F32 || dt == AMPK_DT_F16))) return 0;
         if (bias && !check_f32_vec_ten(v0 + 32u * v[3], ts, (uint32_t)nr)) return 0;
         uint8_t irep = (dt == AMPK_DT_F32 || dt == AMPK_DT_F16) ? AMPK_REP_F32
                        : (dt == AMPK_DT_Q4_0 || dt == AMPK_DT_Q8_0) ? AMPK_REP_A8_32 : AMPK_REP_A8_256;
@@ -681,10 +687,34 @@ static uint64_t view_end_at(uint64_t off, uint32_t stride, uint32_t rb, uint32_t
     return end + rb;
 }
 
+/* Split an equal-stride view into 1 or 2 (row_lo, row_hi, col_lo, col_hi) rectangles on the stride grid. */
+static uint32_t split_view_rects(uint64_t off, uint32_t st, uint32_t rb, uint32_t rows,
+                                 uint64_t rlo[2], uint64_t rhi[2], uint32_t clo[2], uint32_t chi[2]) {
+    uint64_t r0 = off / st;
+    uint32_t c0 = (uint32_t)(off % st);
+    if (c0 + rb <= st) {
+        rlo[0] = r0; rhi[0] = r0 + rows; clo[0] = c0; chi[0] = c0 + rb;
+        return 1u;
+    }
+    rlo[0] = r0; rhi[0] = r0 + rows; clo[0] = c0; chi[0] = st;
+    rlo[1] = r0 + 1u; rhi[1] = r0 + 1u + rows; clo[1] = 0u; chi[1] = c0 + rb - st;
+    return 2u;
+}
+
+/* Exact byte-overlap check for two views on one buffer (exact 2D stride grid when strides match). */
 static int view_bytes_overlap(uint64_t oa, uint32_t sa, uint32_t rba, uint32_t rows_a,
                               uint64_t ob, uint32_t sb, uint32_t rbb, uint32_t rows_b) {
-    if (sa == sb && sa != 0u && oa + rba <= sa && ob + rbb <= sb) {
-        return oa < ob + rbb && ob < oa + rba;
+    if (sa == sb && sa != 0u) {
+        uint64_t ar0[2], ar1[2], br0[2], br1[2];
+        uint32_t ac0[2], ac1[2], bc0[2], bc1[2];
+        uint32_t na = split_view_rects(oa, sa, rba, rows_a, ar0, ar1, ac0, ac1);
+        uint32_t nb = split_view_rects(ob, sb, rbb, rows_b, br0, br1, bc0, bc1);
+        for (uint32_t i = 0; i < na; i++) {
+            for (uint32_t j = 0; j < nb; j++) {
+                if (ar0[i] < br1[j] && br0[j] < ar1[i] && ac0[i] < bc1[j] && bc0[j] < ac1[i]) return 1;
+            }
+        }
+        return 0;
     }
     uint64_t ea = view_end_at(oa, sa, rba, rows_a), eb = view_end_at(ob, sb, rbb, rows_b);
     return oa < eb && ob < ea;
@@ -731,8 +761,51 @@ static int spans_cover_all(span_rec *a, uint32_t n, uint64_t target_end) {
     return reach >= target_end;
 }
 
+/* Exact 2D sweep-line coverage of [0, target_end) by equal-stride views of buffer b matching mask_bit in vused.
+ * Handles complementary strided writes and valid partial final rows without expanding row counts. */
+static int check_strided_cover(uint32_t b, uint32_t st, uint64_t target_end, uint8_t mask_bit,
+                               const uint8_t *v0, uint32_t p_max, work_ctx *wc) {
+    if (target_end == 0u) return 1;
+    if (st == 0u) return 0;
+    uint64_t full_rows = target_end / st, tail = target_end % st;
+    uint64_t end_row = full_rows + (tail > 0u ? 1u : 0u);
+    /* Gather unique row boundaries inside [0, end_row] into wc->spans[].lo (<= nv views -> <= 2*nv + 2, wait: use
+     * sweep directly over consecutive candidate row boundaries starting from cur_row = 0!). */
+    uint64_t cur_row = 0u;
+    while (cur_row < end_row) {
+        uint64_t next_row = (cur_row < full_rows) ? full_rows : end_row;
+        uint32_t ns = 0u;
+        for (uint32_t vid = 0; vid < wc->nv; vid++) {
+            if ((wc->vused[vid] & mask_bit) == 0u) continue;
+            const uint8_t *v = v0 + 32u * vid;
+            if (view_is_tensor(v) || ampk_le32(v + AMPK_V_TARGET) != b) continue;
+            uint64_t off = ampk_le64(v + AMPK_V_OFFSET);
+            uint32_t rb = ampk_le32(v + AMPK_V_ROW_BYTES), r1, rN;
+            view_rows_minmax(v, p_max, &r1, &rN);
+            uint64_t rlo[2], rhi[2]; uint32_t clo[2], chi[2];
+            uint32_t nr = split_view_rects(off, st, rb, rN, rlo, rhi, clo, chi);
+            for (uint32_t k = 0; k < nr; k++) {
+                if (rlo[k] > cur_row && rlo[k] < next_row) next_row = rlo[k];
+                if (rlo[k] <= cur_row && rhi[k] > cur_row) {
+                    if (rhi[k] < next_row) next_row = rhi[k];
+                    if (ns < wc->nsp) {
+                        wc->spans[ns].lo = clo[k];
+                        wc->spans[ns].hi = chi[k];
+                        ns++;
+                    }
+                }
+            }
+        }
+        uint64_t need_cols = (cur_row < full_rows) ? (uint64_t)st : tail;
+        if (!spans_cover_all(wc->spans, ns, need_cols)) return 0;
+        cur_row = next_row;
+    }
+    return 1;
+}
+
 /* One-pass O(nv log nv) canonical-views check for all non-persistent buffers referenced in a program (Section 7.3
- * step 6). Also rejects sub-row strided views outside STEP that leave holes on later rows. */
+ * step 6); buffers with sub-row strided views outside STEP use exact 2D sweep-line coverage so partial final rows
+ * without holes are accepted and any row hole is rejected. */
 static int check_canonical_prog(uint32_t prog, const uint8_t *v0, uint32_t p_max, work_ctx *wc, ampk_diag *d) {
     for (uint32_t b = 0; b < wc->nb; b++) {
         buf_state *bs = &wc->bufs[b];
@@ -747,39 +820,21 @@ static int check_canonical_prog(uint32_t prog, const uint8_t *v0, uint32_t p_max
         if (view_is_tensor(v)) continue;
         uint32_t b = ampk_le32(v + AMPK_V_TARGET);
         buf_state *bs = &wc->bufs[b];
-        if (bs->role != 0u || bs->first_op < 0 || bs->stride == 0u || bs->prog_max_end == 0u) continue;
+        if (bs->role != 0u || bs->first_op < 0 || bs->stride == 0u || bs->prog_max_end == 0u || bs->has_subrow) continue;
         uint64_t off = ampk_le64(v + AMPK_V_OFFSET);
         uint32_t st = ampk_le32(v + AMPK_V_STRIDE), rb = ampk_le32(v + AMPK_V_ROW_BYTES), r1, rN;
         view_rows_minmax(v, p_max, &r1, &rN);
-        if (prog == AMPK_PROG_STEP) {
-            wc->spans[ns].lo = off;
-            wc->spans[ns].hi = off + rb;
-            wc->spans[ns].tag = b;
-            ns++;
-        } else if (!bs->has_subrow) {
-            wc->spans[ns].lo = off;
-            wc->spans[ns].hi = view_end_at(off, st, rb, rN);
-            wc->spans[ns].tag = b;
-            ns++;
-        } else {
-            /* Sub-row strided views outside STEP: every column slice must cover all rows [0..total_rows) with
-             * total_rows * st == prog_max_end so no later-row hole exists. */
-            if (bs->prog_max_end % st != 0u) return ampk_reject(d, AMPK_CHK_CANONICAL, b);
-            uint64_t need_rows = bs->prog_max_end / st;
-            if (off < st && (uint64_t)rN == need_rows) {
-                wc->spans[ns].lo = off;
-                wc->spans[ns].hi = off + rb;
-                wc->spans[ns].tag = b;
-                ns++;
-            }
-        }
+        wc->spans[ns].lo = off;
+        wc->spans[ns].hi = prog == AMPK_PROG_STEP ? off + rb : view_end_at(off, st, rb, rN);
+        wc->spans[ns].tag = b;
+        ns++;
     }
     sort_spans(wc->spans, ns, 1);
     uint32_t idx = 0u;
     for (uint32_t b = 0; b < wc->nb; b++) {
         buf_state *bs = &wc->bufs[b];
-        if (bs->role != 0u || bs->first_op < 0 || bs->stride == 0u || bs->prog_max_end == 0u) continue;
-        uint64_t target = (prog == AMPK_PROG_STEP || bs->has_subrow) ? (uint64_t)bs->stride : bs->prog_max_end;
+        if (bs->role != 0u || bs->first_op < 0 || bs->stride == 0u || bs->prog_max_end == 0u || bs->has_subrow) continue;
+        uint64_t target = prog == AMPK_PROG_STEP ? (uint64_t)bs->stride : bs->prog_max_end;
         uint64_t reach = 0u;
         while (idx < ns && wc->spans[idx].tag < b) idx++;
         while (idx < ns && wc->spans[idx].tag == b) {
@@ -789,11 +844,19 @@ static int check_canonical_prog(uint32_t prog, const uint8_t *v0, uint32_t p_max
         }
         if (reach < target) return ampk_reject(d, AMPK_CHK_CANONICAL, b);
     }
+    for (uint32_t b = 0; b < wc->nb; b++) {
+        buf_state *bs = &wc->bufs[b];
+        if (bs->role == 0u && bs->first_op >= 0 && bs->has_subrow) {
+            if (!check_strided_cover(b, bs->stride, bs->prog_max_end, 1u, v0, p_max, wc)) {
+                return ampk_reject(d, AMPK_CHK_CANONICAL, b);
+            }
+        }
+    }
     return AMPK_OK;
 }
 
-/* Check complete write of a view-written output role in a program (Predicate 2), using marked written views
- * (vused bit 1) and rejecting any strided multi-row write whose stride exceeds row_bytes (untouched holes). */
+/* Check complete write of a view-written output role in a program (Predicate 2) using exact 2D coverage so
+ * complementary strided writes pass while any untouched gap fails. */
 static int check_role_written(uint8_t role, const uint8_t *m, const uint8_t *v0, uint32_t p_max, work_ctx *wc) {
     uint32_t target_buf = UINT32_MAX;
     for (uint32_t b = 0; b < wc->nb; b++) {
@@ -804,6 +867,9 @@ static int check_role_written(uint8_t role, const uint8_t *m, const uint8_t *v0,
     }
     if (target_buf == UINT32_MAX) return 0;
     uint64_t bsize = ampk_le64(m + 16u + 32u * target_buf + AMPK_B_SIZE);
+    if (wc->bufs[target_buf].has_subrow) {
+        return check_strided_cover(target_buf, wc->bufs[target_buf].stride, bsize, 2u, v0, p_max, wc);
+    }
     uint32_t ns = 0u;
     for (uint32_t vid = 0; vid < wc->nv; vid++) {
         if ((wc->vused[vid] & 2u) == 0u) continue;
@@ -812,7 +878,6 @@ static int check_role_written(uint8_t role, const uint8_t *m, const uint8_t *v0,
         uint64_t off = ampk_le64(v + AMPK_V_OFFSET);
         uint32_t st = ampk_le32(v + AMPK_V_STRIDE), rb = ampk_le32(v + AMPK_V_ROW_BYTES), r1, rN;
         view_rows_minmax(v, p_max, &r1, &rN);
-        if (rN > 1u && rb < st) return 0; /* strided multi-row role write leaves holes between rows */
         wc->spans[ns].lo = off;
         wc->spans[ns].hi = view_end_at(off, st, rb, rN);
         ns++;

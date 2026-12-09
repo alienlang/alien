@@ -192,19 +192,23 @@ enum ampk_plan_check {
 uint64_t ampk_per_thread_scratch(const ampk_prefix_info *pi);
 
 /* Workspace bytes required by ampk_validate_plan_full for an accepted prefix (strictly within the Section 6.3
- * Region 1 formula 8 * programs * buffers + 256 * buffers + 32 * views, including 7 bytes of alignment slack so
- * any non-null caller pointer is safe). */
+ * Region 1 formula 8 * programs * buffers + 256 * buffers + 32 * views, including 7 bytes of alignment slack).
+ * Callers must pass storage with no declared C type (such as mmap slab Region 1, malloc or Wasm linear memory). */
 size_t ampk_plan_work_bytes(const ampk_prefix_info *pi);
 
 /* Structural PLAN and MEMPLAN validation (predicates 1 and 2: headers, programs, views, op framing, buffers and
- * roles). Preserved as the 8-argument entry point for structural-only callers; full validation is
- * ampk_validate_plan_full below. */
+ * roles) for a package whose prefix (pi) and TENSORS section (tensors, tensors_len) were already accepted by
+ * ampk_validate_prefix and ampk_validate_tensors. Preserved as the 8-argument entry point for structural-only
+ * callers; full validation is ampk_validate_plan_full below. */
 int ampk_validate_plan(const uint8_t *plan, uint64_t plan_len, const uint8_t *memplan, uint64_t memplan_len,
                        const uint8_t *tensors, uint64_t tensors_len, const ampk_prefix_info *pi, ampk_diag *diag);
 
-/* Validate PLAN and MEMPLAN completely (predicates 1 to 7 and Section 7.3 step 6 canonical/tight layouts).
- * Returns AMPK_OK, AMPK_ERR_FORMAT with diag set, or AMPK_ERR_ARG when pi lacks required sections, TENSORS
- * does not match pi, or work is null / smaller than ampk_plan_work_bytes(pi). */
+/* Validate PLAN and MEMPLAN completely (predicates 1 to 7 and Section 7.3 step 6 canonical/tight layouts) for a
+ * package whose prefix (pi) and TENSORS section (tensors, tensors_len) were already accepted by
+ * ampk_validate_prefix and ampk_validate_tensors. work must point to at least ampk_plan_work_bytes(pi) bytes of
+ * storage with no declared C type (mmap Region 1, malloc or Wasm linear memory). Returns AMPK_OK,
+ * AMPK_ERR_FORMAT with diag set, or AMPK_ERR_ARG when pi lacks required sections, TENSORS does not match pi, or
+ * work is null / smaller than ampk_plan_work_bytes(pi). */
 int ampk_validate_plan_full(const uint8_t *plan, uint64_t plan_len, const uint8_t *memplan, uint64_t memplan_len,
                             const uint8_t *tensors, uint64_t tensors_len, const ampk_prefix_info *pi,
                             void *work, size_t work_bytes, ampk_diag *diag);
