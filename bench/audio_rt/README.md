@@ -90,14 +90,64 @@ Quantum budget at 48 kHz / 128 frames = `2,666.7 us` (`RTF = 2666.7 / us_median`
 
 The shared LLVM C++ wasm32 bundle (`cpp_matched.cc` containing all 6 comparator functions) is `9,696` bytes (`cpp_wasm_bundle_bytes` in `results.json`).
 
+## Apple Silicon `[MAC]` Snapshot & Native Platform Certification (`results_mac_a64.json`)
+
+Measured on an **Apple M4 Pro (Virtual)** macOS 27.0 arm64 VM (Apple clang 21.0.0, `fused` profile, 48 kHz / 128 frames, 0-ULP across 512 frames vs `audio_rt.sched` & C++; `results_mac_a64.json`). Because this run executed inside a virtualized Apple Silicon guest under moderate host load, treat these numbers as a baseline snapshot rather than bare-metal quiet headlines.
+
+- **Boundary & cohort caveat (important):** Alien arms time the **full public `_process` ABI** (slab validation, ring drain, planar I/O copies, and W1 crossfade history), matched C++ arms time **bare DSP kernels only**, and **JUCE 8.0.6 (`Apple Accelerate vDSP`) belongs to the separate product-library cohort** (static library calls, not identical algorithm/ABI). The direct NEON arm uses the initial stack-evaluation code generator prior to linear-scan NEON register allocation.
+
+### Platform Certification Status
+
+- **`[MAC]` macOS 27.0 arm64 (run)**: PASS (direct NEON Mach-O link, 0-ULP 512-frame parity across W1/W2/W3/W6, AAPCS64 callee-saved + hostile FPCR/FPSR isolation, 10/10 unbroken `SIGPROF` frame-pointer backtraces inside direct NEON `adsp_w3_synth64_process`, live Apple CoreAudio `GenericOutput` `AudioUnitRender`, freestanding C11 `nm -u` 0 undefined symbols, plus `native_shim_test` & `native_oboe_test`).
+- **`[IOS]` iOS 17+ arm64 (link)**: PASS (`iphoneos` SDK 27.1, `LC_BUILD_VERSION` platform 2 `minos 17.0`, `libadsp_ios_cert.dylib` = `138,360 B`).
+- **`[SIM]` iOS Simulator arm64 (run)**: PASS (`iphonesimulator` SDK 27.1, `LC_BUILD_VERSION` platform 7 `minos 17.0`, live `xcrun simctl spawn` execution passed).
+- **Android API 29 NDK r27c (`aarch64-linux-android29`, link + 16 KiB + Oboe 1.9.3)**: PASS (`libadsp_android_cert.so` = `118,760 B`, `a64_android_smoke` = `129,616 B`, 0 `TEXTREL`, non-exec `GNU_STACK` `RW`, all 4 `PT_LOAD` segments `0x4000` aligned, uncompressed APK offset `16384`, Oboe 1.9.3 `-DADSP_HAS_OBOE -Werror` pass). Live `[EMU]` Android API 29/35 emulator execution remains pending on an emulator-reachable host and is reported as uncertified until executed live.
+- **Linux x86-64 sanitizer suite (`native_shim_test.aln`)**: PASS under `LD_PRELOAD` RT interposer, trap-mode UBSan, Valgrind memcheck (0 errors, 0 leaks), ASan+UBSan, and TSan (0 data races).
+
+### Native Apple M4 Pro Results (`results_mac_a64.json`, 48 kHz / 128 frames, budget `2,666.7 us`)
+
+- **W1 (`biquad8`)**
+  - Alien C11 (`-O2 -ffreestanding`, full ABI + W1 history): `1.36 us` (`1,961.7x` RT)
+  - C++ matched scalar (`-O3`, bare DSP): `1.38 us` (`1,939.4x` RT)
+  - C++ `-ffast-math` (separate cohort, bare DSP): `1.30 us` (`2,056.2x` RT)
+  - JUCE 8.0.6 (`juce::dsp::IIR::Filter`, product cohort): `3.59 us` (`742.0x` RT)
+  - Alien direct NEON Mach-O (`31,512 B`, pre-regalloc baseline): `15.52 us` (`171.9x` RT)
+- **W2 (`svf16`)**
+  - Alien C11 (`-O2 -ffreestanding`, full ABI): `0.83 us` (`3,220.1x` RT)
+  - C++ matched `<arm_neon.h>` (`-O3`, bare DSP): `0.78 us` (`3,413.3x` RT)
+  - C++ matched scalar (`-O3`, bare DSP): `1.33 us` (`2,007.8x` RT)
+  - C++ `-ffast-math` (separate cohort, bare DSP): `0.75 us` (`3,555.6x` RT)
+  - JUCE 8.0.6 (`juce::dsp::StateVariableTPTFilter`, product cohort): `2.06 us` (`1,292.9x` RT)
+  - Alien direct NEON Mach-O (`13,584 B`, pre-regalloc baseline): `4.23 us` (`629.8x` RT)
+- **W3 (`synth64`)**
+  - Alien C11 (`-O2 -ffreestanding`, full ABI): `17.25 us` (`154.6x` RT)
+  - C++ matched `<arm_neon.h>` (`-O3`, bare DSP): `16.63 us` (`160.4x` RT)
+  - C++ matched scalar (`-O3`, bare DSP): `21.94 us` (`121.6x` RT)
+  - C++ `-ffast-math` (separate cohort, bare DSP): `13.75 us` (`193.9x` RT)
+  - JUCE 8.0.6 (`ADSR` + PolyBLEP + SVF, product cohort): `17.38 us` (`153.5x` RT)
+  - Alien direct NEON Mach-O (`22,960 B`, pre-regalloc baseline): `141.94 us` (`18.8x` RT)
+- **W5 (`reverb`, JUCE product baseline)**
+  - JUCE 8.0.6 (`juce::dsp::Reverb`, product cohort): `2.19 us` (`1,219.0x` RT)
+- **W6 (`comp_lim`)**
+  - Alien C11 (`-O2 -ffreestanding`, full ABI): `3.08 us` (`866.3x` RT)
+  - C++ matched scalar (`-O3`, bare DSP): `2.83 us` (`942.9x` RT)
+  - C++ `-ffast-math` (separate cohort, bare DSP): `1.59 us` (`1,673.2x` RT)
+  - JUCE 8.0.6 (`Compressor` + `Limiter`, product cohort): `4.75 us` (`561.4x` RT)
+  - Alien direct NEON Mach-O (`18,624 B`, pre-regalloc baseline): `21.94 us` (`121.6x` RT)
+
 ## Reproducing
 
 ```bash
 # Quick 0-ULP parity gate (run by `make test-audio-rt` via tests/audio_rt/bench_parity_test.aln):
 ./build/alien --lib-dir lib --file tests/audio_rt/bench_parity_test.aln --run main
 
-# Full benchmark run (prints JSON to stdout; add --write to refresh results.json):
+# Full Linux/Wasm benchmark run (prints JSON to stdout; add --write to refresh results.json):
 ./bench/audio_rt/run_bench.aln --iters 15000 --warmup 2000 --rounds 3
+
+# Fetch pinned JUCE 8.0.6 (SHA-256 verified, never committed) and build the product comparator:
+JUCE_SRC=$(./bench/audio_rt/fetch_juce.aln /tmp/adsp_juce_cache)
+cmake -S bench/audio_rt -B /tmp/adsp_juce_build -DJUCE_DIR="$JUCE_SRC"
+# (copy or point CMakeLists.juce.txt as CMakeLists.txt in a scratch build dir)
 ```
 
 ## Subdirectories
@@ -107,7 +157,11 @@ The shared LLVM C++ wasm32 bundle (`cpp_matched.cc` containing all 6 comparator 
 ## Files
 
 - `cpp_matched.cc` -- matched-algorithm C++17 scalar & SIMD (`<immintrin.h>`, `<arm_neon.h>`, `<wasm_simd128.h>`) comparators for W1, W2, W3, and W6.
-- `bench_native.c` -- native parity verifier (`audio_rt.sched` 512-frame refs + C++ arms) and interleaved benchmark runner.
+- `bench_native.c` -- native parity verifier (`audio_rt.sched` 512-frame refs + C++ arms) and interleaved benchmark runner (`-DADSP_ALIEN_ARM_NAME=...` supports both `alien_c11` and `alien_a64_neon`).
 - `bench_wasm.mjs` -- fail-closed zero-relocation LLVM wasm32 `.o` exporter, parity verifier (`audio_rt.sched` 512-frame refs + C++ arms), and V8/JSC interleaved benchmark runner.
+- `bench_juce.cc` -- JUCE 8.0.6 product-cohort comparator (`IIR::Filter`, `StateVariableTPTFilter`, `ADSR`, `Reverb`, `Compressor`, `Limiter`).
+- `CMakeLists.juce.txt` -- headless direct-module CMake build for `bench_juce.cc` (no `juceaide`/X11/freetype).
+- `fetch_juce.aln` -- pinned SHA-256 fetcher for JUCE 8.0.6 (never committed to the repo).
 - `run_bench.aln` -- CLI driver that emits Alien kernels, audits freestanding `.o` files with `nm -u`, generates `audio_rt.sched` golden refs, compiles comparators, runs native/V8/JSC suites, and writes `results.json`.
 - `results.json` -- latest checked-in `[LINUX]` measurement snapshot.
+- `results_mac_a64.json` -- Apple Silicon `[MAC]`/`[IOS]`/`[SIM]` + Android NDK r27c certification and baseline benchmark snapshot.

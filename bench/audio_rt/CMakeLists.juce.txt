@@ -1,0 +1,66 @@
+# bench/audio_rt/CMakeLists.juce.txt -- headless direct-module CMake build for the JUCE 8.0.6
+# product-cohort comparator (avoids juceaide/GUI/X11/freetype dependencies on headless hosts).
+# Pass -DJUCE_DIR=<path-from-fetch_juce.aln> when configuring into an out-of-tree build directory.
+cmake_minimum_required(VERSION 3.22)
+project(adsp_bench_juce LANGUAGES C CXX)
+
+if(APPLE)
+  enable_language(OBJCXX)
+  set(ADSP_JUCE_EXT "mm")
+else()
+  set(ADSP_JUCE_EXT "cpp")
+endif()
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+if(NOT DEFINED JUCE_DIR)
+  message(FATAL_ERROR "Pass -DJUCE_DIR=<extracted JUCE-8.0.6 root> from fetch_juce.aln")
+endif()
+
+set(JMOD "${JUCE_DIR}/modules")
+add_executable(adsp_bench_juce
+  "${CMAKE_CURRENT_SOURCE_DIR}/bench_juce.cc"
+  "${JMOD}/juce_core/juce_core.${ADSP_JUCE_EXT}"
+  "${JMOD}/juce_core/juce_core_CompilationTime.cpp"
+  "${JMOD}/juce_audio_basics/juce_audio_basics.${ADSP_JUCE_EXT}"
+  "${JMOD}/juce_audio_formats/juce_audio_formats.${ADSP_JUCE_EXT}"
+  "${JMOD}/juce_dsp/juce_dsp.${ADSP_JUCE_EXT}"
+)
+target_include_directories(adsp_bench_juce PRIVATE "${JMOD}")
+target_compile_definitions(adsp_bench_juce PRIVATE
+  NDEBUG=1
+  JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED=1
+  JUCE_STANDALONE_APPLICATION=1
+  JUCE_USE_CURL=0
+  JUCE_MODULE_AVAILABLE_juce_core=1
+  JUCE_MODULE_AVAILABLE_juce_audio_basics=1
+  JUCE_MODULE_AVAILABLE_juce_audio_formats=1
+  JUCE_MODULE_AVAILABLE_juce_dsp=1
+  JUCE_DSP_USE_INTEL_MKL=0
+  JUCE_DSP_USE_STATIC_FFTW=0
+  JUCE_DSP_USE_SHARED_FFTW=0
+  JUCE_DSP_ENABLE_SNAP_TO_ZERO=1
+  JUCE_USE_FLAC=0
+  JUCE_USE_OGGVORBIS=0
+  JUCE_USE_MP3AUDIOFORMAT=0
+  JUCE_USE_LAME_AUDIO_FORMAT=0
+  JUCE_USE_WINDOWS_MEDIA_FORMAT=0
+)
+# Match the strict IEEE-754 benchmark policy (-ffp-contract=off -fno-fast-math); Apple Accelerate vDSP calls remain internally vectorized.
+target_compile_options(adsp_bench_juce PRIVATE -O3 -ffp-contract=off -fno-fast-math)
+
+if(APPLE)
+  target_link_libraries(adsp_bench_juce PRIVATE
+    "-framework Accelerate"
+    "-framework ApplicationServices"
+    "-framework AudioToolbox"
+    "-framework Cocoa"
+    "-framework CoreAudio"
+    "-framework Foundation"
+    "-framework IOKit"
+    "-framework Security"
+  )
+else()
+  target_link_libraries(adsp_bench_juce PRIVATE pthread dl m)
+endif()

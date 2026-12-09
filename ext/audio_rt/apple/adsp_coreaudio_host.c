@@ -89,6 +89,12 @@ static int adsp_apple_create_and_start(void *user, struct adsp_ca_ctx *ctx, uint
   OSStatus st = AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat,
                                      kAudioUnitScope_Input, 0, &asbd, (UInt32)sizeof(asbd));
   if (st != noErr) return adsp_apple_cleanup_fail(au, 0, -4);
+  if (host->use_manual_render) {
+    /* GenericOutput does not SRC; its output scope must match its input scope format. */
+    st = AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat,
+                              kAudioUnitScope_Output, 0, &asbd, (UInt32)sizeof(asbd));
+    if (st != noErr) return adsp_apple_cleanup_fail(au, 0, -4);
+  }
 
   UInt32 max_slice = (UInt32)h_max;
   st = AudioUnitSetProperty(au, kAudioUnitProperty_MaximumFramesPerSlice,
