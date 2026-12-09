@@ -2326,10 +2326,11 @@ pub fn xa_be_x64_emit_fn_body_sv_td(air_l_fn: Val, ra_res: Val, loc_map: Val, vm
         xa_be_x64_collect_fn_arities(blks, 0, xa_air_v_nblks(blks), fn_lbl_map, HashMap::new())
     };
     let isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "isr");
+    let mv_ret_p = (xa_be_x64_ret_gpr_count(xa_air_fn_rets(air_l_fn), 0) >= 2);
     let ir_peep = if al_truthy(&(isr_p)) {
         ir_raw
     } else {
-        xa_be_x64_peephole_sv(
+        xa_be_x64_peephole_sv_ex(
             ir_raw,
             fr,
             has_sw,
@@ -2338,13 +2339,14 @@ pub fn xa_be_x64_emit_fn_body_sv_td(air_l_fn: Val, ra_res: Val, loc_map: Val, vm
             nth(2, st3),
             cold_first,
             call_ar_m,
-            sv_m
+            sv_m,
+            mv_ret_p
         )
     };
     let ir_rcs = if al_truthy(&(isr_p)) {
         ir_peep
     } else {
-        xa_be_x64_remap_callee_saved(ir_peep, fr, clo_self_vids, has_fp_get, call_ar_m)
+        xa_be_x64_remap_callee_saved_ex(ir_peep, fr, clo_self_vids, has_fp_get, call_ar_m, mv_ret_p)
     };
     let ir_gcd = if al_truthy(&(isr_p)) {
         xa_be_x64_trim_frame(ir_rcs, fr)
@@ -2846,7 +2848,11 @@ pub fn xa_be_x64_sv_init_loop(funcs: Val, fn_lbl_map: Val, sv_m: Val, deps: Val)
         let fn_ = head(funcs);
         let blks = xa_air_fn_blocks(fn_);
         let flbl = xa_be_x64_fn_lbl(xa_air_fn_name(fn_), fn_lbl_map);
-        let sr = xa_be_x64_sv_scan_blks(blks, 0, xa_air_v_nblks(blks), fn_lbl_map, None);
+        let sr = if al_truthy(&(xa_air_int_fn_raw_mv_p(fn_))) {
+            cons(None, None)
+        } else {
+            xa_be_x64_sv_scan_blks(blks, 0, xa_air_v_nblks(blks), fn_lbl_map, None)
+        };
         if al_truthy(&(head(sr))) {
             xa_be_x64_sv_init_loop(tail(funcs), fn_lbl_map, map_put(sv_m, flbl, true), (if tail(sr).is_none() { deps } else { cons(cons(flbl, tail(sr)), deps) }))
         } else {

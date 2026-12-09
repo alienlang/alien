@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 220 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 225 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2753,12 +2753,64 @@ export function xaAirIpaRetSelftest(): unknown {
           "ipa-ret-thread-box-gone"
         )
       ],
-      xaAirIpaRetSelftestB(null)
+      xaAirOptLlSbSelftest(xaAirIpaRetSelftestB(null))
     );
   }
 }
 
-/** True when block parameters `ps` carry no ownership/allocation-site fact (`unique`/`young`/`consuming`/`noescape`). */
+/** AIR-L fixture for Pass E forwarding-block dominance preservation (r13 defined in `fwd` and read in `hot`). */
+// local
+function xaAirOptSbStFwdSrc(): unknown {
+  return ("(air-module st_sb_fwd\n" + "  (func f_sb ((s val ((kind string))) (i val (fix)) (n val (fix)) (f b1)) -> (val)\n" + "    (attrs (effects read trap noreturn) loop-opt)\n" + "    (block entry ((s val ((kind string))) (i val (fix)) (n val (fix)) (f b1)) (br f chk pre2))\n" + "    (block chk () (= (ib i64) (l.val.bits i)) (= (ix i64) (l.sar ib (i 3))) (= (sl i64) (l.load (type i64) s (i 6))) (= (ok b1) (l.ult ix sl)) (br ok pre1 pre2))\n" + "    (block pre1 () (= (b8 i8) (l.loadx (type i8) s ix (i 1) (i 14))) (= (bz i64) (l.zext (type i64) b8)) (jump (fwd i)))\n" + "    (block pre2 () (jump (fwd n)))\n" + "    (block fwd ((r13 val)) (jump (join r13)))\n" + "    (block join ((p0 val)) (= (pb i64) (l.val.bits p0)) (= (nb i64) (l.val.bits n)) (= (rc b1) (l.lt pb nb)) (br rc bchk (done p0)))\n" + "    (block bchk () (= (px i64) (l.sar pb (i 3))) (= (sl2 i64) (l.load (type i64) s (i 6))) (= (u2 b1) (l.ult px sl2)) (br u2 bload oob))\n" + "    (block bload () (= (l8 i8) (l.loadx (type i8) s px (i 1) (i 14))) (= (lz i64) (l.zext (type i64) l8)) (= (ls i64) (l.shl lz (i 3))) (= (eq b1) (l.eq ls (i 472))) (br eq (done p0) hot))\n" + "    (block hot () (ret r13))\n" + "    (block oob () (attrs cold) (trap (sym bounds)))\n" + "    (block done ((rv val)) (ret rv))))\n");
+}
+
+/** AIR-H fixture for Pass C relational `len-of` collision and cycle `div` effect-mask guards. */
+// local
+function xaAirOptLlStGuardSrc(): unknown {
+  return ("(air-module st_ll_guard\n" + "  (func leaf_len ((x val ((kind vec))) (n i64)) -> (val)\n" + "    (attrs (effects read div) loop-opt)\n" + "    (block h ((x val ((kind vec))) (n i64)) (attrs loop-header) (= (c b1) (l.le n (i 0))) (br c done step))\n" + "    (block step () (= (n1 i64) (l.sub n (i 1))) (jump (h x n1)))\n" + "    (block done () (= (r val) (h.const (i 0)) (facts (len-of x))) (ret r)))\n" + "  (func c_lenof ((x val ((kind vec))) (y val ((kind vec)))) -> (val)\n" + "    (attrs (effects read trap div) loop-opt)\n" + "    (block b0 ((x val ((kind vec))) (y val ((kind vec)))) (= (res val) (call (sym leaf_len) y (i 5)) (facts (len-of x))) (ret res)))\n" + "  (func leaf_tot ((n i64)) -> (val)\n" + "    (attrs (effects read) total loop-opt)\n" + "    (block h ((n i64)) (attrs loop-header) (= (c b1) (l.le n (i 0))) (br c done step))\n" + "    (block step () (= (n1 i64) (l.sub n (i 1))) (jump (h n1)))\n" + "    (block done () (= (r val) (h.const (i 0))) (ret r)))\n" + "  (func c_nodiv () -> (val)\n" + "    (attrs (effects read trap) loop-opt)\n" + "    (block b0 () (= (res val) (call (sym leaf_tot) (i 3))) (ret res))))\n");
+}
+
+/** Self-test pinning Pass C (`len-of` collision, `div` effect mask) and Pass E (`peel-fwd` dominance). */
+// local
+function xaAirOptLlSbSelftest(acc: unknown): unknown {
+  const ps = xaAirParseStr(xaAirOptSbStFwdSrc());
+  const ms = (al_truthy(head(ps)) ? tail(ps) : null);
+  const fs1 = (al_truthy(ms) ? xaAirOptLStrBypassFn(head(xaAirModFuncs(ms))) : null);
+  const ms1 = (
+    al_truthy(fs1)
+      ? xaAirMkMod(xaAirModName(ms), xaAirModData(ms), [fs1], xaAirModAttrs(ms))
+      : null
+  );
+  const pl = xaAirParseStr(xaAirOptLlStGuardSrc());
+  const ml = (al_truthy(head(pl)) ? tail(pl) : null);
+  const fl1 = (al_truthy(ml) ? xaAirOptHInlineLeafLoopsFns(xaAirModFuncs(ml), new Map()) : null);
+  const ml1 = (al_truthy(fl1) ? xaAirMkMod(xaAirModName(ml), xaAirModData(ml), fl1, xaAirModAttrs(ml)) : null);
+  const fc1 = (al_truthy(ml1) ? xaAirOptLicmStFindFn(ml1, "c_lenof") : null);
+  const fc2 = (al_truthy(ml1) ? xaAirOptLicmStFindFn(ml1, "c_nodiv") : null);
+  return xaAirOptLicmStFails(
+    [
+      xaAirOptLicmStCheck(
+        (al_bool((!(ms1 === null))) && al_bool((!(head(xaAirVerifyMod(ms1)) === null)))),
+        "sb-peel-fwd-dom"
+      ),
+      xaAirOptLicmStCheck(
+        (al_bool((!(ml1 === null))) && al_bool((!(head(xaAirVerifyMod(ml1)) === null)))),
+        "ll-guard-verify"
+      ),
+      xaAirOptLicmStCheck(
+        (al_bool((!(fc1 === null))) && al_bool((al_len(xaAirFnBlocks(fc1)) === 1n))),
+        "ll-lenof-reject"
+      ),
+      xaAirOptLicmStCheck(
+        (al_bool((!(fc2 === null))) && al_bool((!((xaAirFnEffects(fc2) & 64n) === 0n)))),
+        "ll-div-eff-prop"
+      )
+    ],
+    acc
+  );
+}
+
+/** True when block parameters `ps` carry no ownership/allocation-site or relational (`len-of`) fact. */
 // local
 function xaAirOptLlParamsOkP(ps: unknown): unknown {
   if ((ps === null)) {
@@ -2768,7 +2820,8 @@ function xaAirOptLlParamsOkP(ps: unknown): unknown {
     if ((al_truthy(xaAirVHasFactP(fs, "unique")) ||
       al_truthy(xaAirVHasFactP(fs, "young")) ||
       al_truthy(xaAirVHasFactP(fs, "consuming")) ||
-      al_truthy(xaAirVHasFactP(fs, "noescape")))) {
+      al_truthy(xaAirVHasFactP(fs, "noescape")) ||
+      al_truthy(xaAirVHasFactP(fs, "len-of")))) {
       return null;
     } else {
       return xaAirOptLlParamsOkP(tail(ps));
@@ -3246,6 +3299,45 @@ function xaAirOptLlVecSlice(insts: readonly unknown[], i: bigint, end: bigint, a
   }
 }
 
+/** Updates `fn`'s effect mask to cover inlined cyclic callee `cfn` (including cycle `div` bit 64 unless `fn` is `total`). */
+// local
+function xaAirOptLlMergeEff(fn: unknown, cfn: unknown): unknown {
+  const fe = (() => {
+    const e = xaAirFnEffects(fn);
+    if (numberp(e)) {
+      return e;
+    } else {
+      return 0n;
+    }
+  })();
+  const ce = (() => {
+    const e = xaAirFnEffects(cfn);
+    if (numberp(e)) {
+      return e;
+    } else {
+      return 0n;
+    }
+  })();
+  const dv = (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "total")) ? 0n : 64n);
+  const ne = (fe | (ce | dv));
+  if ((ne === fe)) {
+    return fn;
+  } else {
+    return xaAirMkFn(
+      xaAirFnName(fn),
+      xaAirFnParams(fn),
+      xaAirFnRets(fn),
+      ne,
+      xaAirFnCaps(fn),
+      xaAirFnBlocks(fn),
+      xaAirFnValtbl(fn),
+      xaAirFnValord(fn),
+      xaAirFnBlkidx(fn),
+      xaAirFnAttrs(fn)
+    );
+  }
+}
+
 /**
  * Finds the first eligible leaf-loop call or tailcall in block `b`'s instructions/terminator.
  * Returns `('call b idx callee-fn ninsts)` or `('tc b -1 callee-fn ninsts)` or nil.
@@ -3378,7 +3470,7 @@ function xaAirOptLlApply(fn: unknown, hit: unknown): unknown {
     const ntm = xaAirMkTerm("jump", [[sym("blk-ref"), centry, head(pa)]], tsrc, null);
     const nblk = xaAirMkBlk(-1n, xaAirBlkName(blk), xaAirBlkParams(blk), ninsts, ntm, xaAirBlkAttrs(blk));
     const cblks = xaAirOptLlCloneBlks(cblocks, 0n, cnb, vren, bren, "", tsrc, null);
-    return xaAirOptRebuildFn(fn, xaAirOptLlSpliceBlks(blocks, 0n, nb, b, nblk, cblks, null));
+    return xaAirOptLlMergeEff(xaAirOptRebuildFn(fn, xaAirOptLlSpliceBlks(blocks, 0n, nb, b, nblk, cblks, null)), cfn);
   } else {
     const ins = al_vec_ref(insts, k);
     const csrc = xaAirInstSrc(ins);
@@ -3410,10 +3502,10 @@ function xaAirOptLlApply(fn: unknown, hit: unknown): unknown {
       null
     );
     const cblks = xaAirOptLlCloneBlks(cblocks, 0n, cnb, vren, bren, postNm, csrc, null);
-    return xaAirOptRebuildFn(
+    return xaAirOptLlMergeEff(xaAirOptRebuildFn(
       fn,
       xaAirOptLlSpliceBlks(blocks, 0n, nb, b, preBlk, xaAppendFast(cblks, [postBlk]), null)
-    );
+    ), cfn);
   }
 }
 
@@ -4021,7 +4113,10 @@ function xaAirOptSbFindPre(cur: bigint, p: bigint, sNm: unknown, argNm: unknown,
   }
 }
 
-/** Resolves optional 1-param empty forwarding jump `b -> target` (such as `lb_5 ((r13 val)) (jump cdj_5 r13)`). */
+/**
+ * Resolves optional 1-param empty forwarding jump `b -> target` (such as `lb_5 ((r13 val)) (jump cdj_5 r13)`),
+ * only when its parameter has a single use (the forwarding jump itself) so bypassing `b` preserves SSA dominance.
+ */
 // local
 function xaAirOptSbPeelFwd(b: bigint, blocks: readonly unknown[], blkidx: unknown): unknown {
   const blk = al_vec_ref(blocks, b);
@@ -4037,13 +4132,17 @@ function xaAirOptSbPeelFwd(b: bigint, blocks: readonly unknown[], blkidx: unknow
     al_truthy((() => {
       const ref = head(xaAirTermArgs(tm));
       const eas = (al_truthy(xaAirOptLoopRefP(ref)) ? nth(2n, ref) : null);
+      const pnm = xaAirVParamName(head(ps));
       return (
         pairp(eas)
           ? (
             (tail(eas) === null)
               ? (
                 al_truthy(xaAirOptLicmVarP(head(eas)))
-                  ? al_equal(nth(1n, head(eas)), xaAirVParamName(head(ps)))
+                  ? (
+                    al_equal(nth(1n, head(eas)), pnm) &&
+                    al_equal(((xaAirOptLFdCountWant(blocks, 0n, al_len(blocks), mapPut(new Map(), pnm, true), new Map())).get(pnm) ?? null), 1n)
+                  )
                   : null
               )
               : null
@@ -4801,6 +4900,23 @@ function xaAirOptSbFindEdges(blocks: readonly unknown[], b: bigint, nb: bigint, 
   }
 }
 
+/** True when every param of `hot-tgt` corresponding to a rewritten `p0` or `bval` edge arg has facts covered on the bypass. */
+// local
+function xaAirOptSbHotPfactsOkP(eas: unknown, hps: unknown, p0: unknown, bval: unknown, anm: unknown, valtbl: unknown): unknown {
+  if (((eas === null) || (hps === null))) {
+    return true;
+  } else {
+    const a = head(eas);
+    const pfs = xaAirVParamFacts(head(hps));
+    const ok = ((pfs === null) ? true : ((al_truthy(xaAirOptLicmVarP(a)) && al_equal(nth(1n, a), p0)) ? xaAirOptLicmFactsSubP(pfs, xaAirOptFactsAdd(xaAirOptLicmFactsOf(anm, valtbl), "fix")) : ((al_truthy(xaAirOptLicmVarP(a)) && stringp(bval) && al_equal(nth(1n, a), bval)) ? xaAirOptLicmFactsSubP(pfs, ["fix"]) : true)));
+    if (al_truthy(ok)) {
+      return xaAirOptSbHotPfactsOkP(tail(eas), tail(hps), p0, bval, anm, valtbl);
+    } else {
+      return null;
+    }
+  }
+}
+
 /** Checks one outgoing `blk-ref` of block `b` (at arg slot `slot`) against `plan`, verifying full dominance at `b`. */
 // local
 function xaAirOptSbEdgeMatch(b: bigint, slot: bigint, ref: unknown, plan: unknown, blocks: readonly unknown[], blkidx: unknown, predsM: unknown, idom: unknown, defM: unknown, valtbl: unknown): unknown {
@@ -4817,15 +4933,17 @@ function xaAirOptSbEdgeMatch(b: bigint, slot: bigint, ref: unknown, plan: unknow
     const tgt = (numberp(rawTid) ? xaAirOptSbPeelFwd(rawTid, blocks, blkidx) : -1n);
     const se = xaAirVValEntry(sNm, valtbl);
     const le = xaAirVValEntry(limV, valtbl);
+    const anm = nth(1n, head(nth(2n, ref)));
+    const htgt = al_at(plan, 8n);
     if (((!(tgt === j)) ||
       (se === null) ||
       (le === null) ||
       (!(numberp(nth(3n, se)) && al_truthy(xaAirVDomP(nth(3n, se), b, idom)))) ||
       (!(numberp(nth(3n, le)) && al_truthy(xaAirVDomP(nth(3n, le), b, idom)))) ||
-      (!(al_truthy(xaAirOptSbArgsDomP(nth(2n, al_at(plan, 7n)), al_at(plan, 1n), al_at(plan, 9n), b, valtbl, idom)))))) {
+      (!(al_truthy(xaAirOptSbArgsDomP(nth(2n, al_at(plan, 7n)), al_at(plan, 1n), al_at(plan, 9n), b, valtbl, idom)))) ||
+      (!(al_truthy(xaAirOptSbHotPfactsOkP(nth(2n, al_at(plan, 7n)), xaAirBlkParams(al_vec_ref(blocks, htgt)), al_at(plan, 1n), al_at(plan, 9n), anm, valtbl)))))) {
       return null;
     } else {
-      const anm = nth(1n, head(nth(2n, ref)));
       const pre = xaAirOptSbFindPre(b, b, sNm, anm, blocks, blkidx, predsM, idom, defM, valtbl, 6n);
       if ((pre === null)) {
         return null;
@@ -4908,7 +5026,7 @@ function xaAirOptSbMkBypass(ed: unknown, idx: bigint, plan: unknown, pfx: unknow
   );
   if (al_truthy(needV)) {
     const iSh = xaAirMkInst([[shV, "i64"]], "l.shl", [[sym("var"), bvar], [sym("imm-i"), 3n]], null, null, null);
-    const iFv = xaAirMkInst([[fvV, "val"]], "l.fix.word", [[sym("var"), shV]], null, null, [["tag0", true]]);
+    const iFv = xaAirMkInst([[fvV, "val"]], "l.fix.word", [[sym("var"), shV]], ["fix"], null, [["tag0", true]]);
     const blk2 = xaAirMkBlk(-1n, b2Nm, null, [iSh, iFv], xaAirMkTerm("jump", [hrefNew], null, null), null);
     return cons(b0Nm, [blk0, blk1, blk2, fbBlk]);
   } else if (al_truthy(needB2)) {

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 131 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 135 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_blk_has_fp_get_p/3, xa_be_a64_fn_has_jtbl_or_fp_p/5, xa_be_a64_ins_fp_below_p/2, xa_be_a64_ir_uses_fp_below_p/2, xa_be_a64_patch_prologue_sub_sp/5, xa_be_a64_trim_frame/2, xa_be_a64_call_use_put/3, xa_be_a64_count_gpr_args_fast/3, xa_be_a64_args_gpr_mask/2, xa_be_a64_scan_blk_all/10, xa_be_a64_scan_fn_all/11, xa_be_a64_dss_scan/5, xa_be_a64_dss_any_dead_p/2, xa_be_a64_dss_filter/5, xa_be_a64_dead_slot_stores/4, xa_be_a64_rcs_build_saved/4, xa_be_a64_rcs_known_op_p/1, xa_be_a64_rcs_check/3, xa_be_a64_rcs_mask_sr/3, xa_be_a64_rcs_split_blks_ex/12, xa_be_a64_rcs_split_blks/11, xa_be_a64_rcs_blk_live_out/8, xa_be_a64_rcs_live_sweep/6, xa_be_a64_rcs_live_solve/6, xa_be_a64_rcs_ban_entry_live/3, xa_be_a64_rcs_upd_interf/7, xa_be_a64_rcs_interf_blk/5, xa_be_a64_rcs_interf_blks/7, xa_be_a64_rcs_pick_free/2, xa_be_a64_rcs_assign/5, xa_be_a64_rcs_r/2, xa_be_a64_rcs_subst_ins/2, xa_be_a64_rcs_rewrite/4, xa_be_a64_rcs_uses_fp_sp_lr_p/1, xa_be_a64_rcs_skip_subsp/1, xa_be_a64_rcs_can_strip_frame_p/2, xa_be_a64_rcs_strip_frame/3, xa_be_a64_remap_callee_saved_ex/6, xa_be_a64_remap_callee_saved/5, xa_be_a64_sw_nil_quad_p/1, xa_be_a64_sw_x16_pro_store_p/1, xa_be_a64_sw_take_nil_quads/2, xa_be_a64_sw_split_pro/8, xa_be_a64_sw_pure_info/1, xa_be_a64_sw_in_fn_lbl_p/1, xa_be_a64_sw_br_info/1, xa_be_a64_sw_map_src/3, xa_be_a64_sw_subst_r6/4, xa_be_a64_sw_cs_reads_ok_r6/4, xa_be_a64_sw_cs_reads_ok_p/3, xa_be_a64_sw_pick_ren/2, xa_be_a64_sw_ren_restores/3, xa_be_a64_sw_prefix_cands/8, xa_be_a64_sw_parse_epi/5, xa_be_a64_sw_collect_epi_lbls/2, xa_be_a64_sw_parse_exit_body/4, xa_be_a64_sw_scratch_dead_bl_p/3, xa_be_a64_sw_lbl_scratch_dead_p/3, xa_be_a64_sw_parse_split_exit/5, xa_be_a64_sw_collect_all_exits/3, xa_be_a64_sw_parse_exit2/7, xa_be_a64_sw_collect_exit2s/4, xa_be_a64_sw_parse_inv_split/7, xa_be_a64_sw_scan_exits/12, xa_be_a64_sw_srcs_unclob_r6/5, xa_be_a64_sw_ren_tr_mask/3, xa_be_a64_sw_exit_ren_restores/4, xa_be_a64_sw_ren_del_dst/3, xa_be_a64_sw_subst_body_r6/7, xa_be_a64_sw_subst_body_ex/6, xa_be_a64_sw_subst_exit_body/5, xa_be_a64_sw_cs_srcs_unclob_p/4, xa_be_a64_sw_build_direct_stub/5, xa_be_a64_sw_build_flat_steps/5, xa_be_a64_sw_build_steps/5, xa_be_a64_sw_build_stub_r6/6, xa_be_a64_sw_build_stub/5, xa_be_a64_sw_scratch_dead_p/3, xa_be_a64_sw_scan_prefix_r6/15, xa_be_a64_sw_emit_flat_steps/4, xa_be_a64_sw_emit_steps/6, xa_be_a64_sw_retarget_br/2, xa_be_a64_neon_w256_fn/1, xa_be_a64_neon_f32_quiet_fn/1]).
 
@@ -3673,6 +3673,46 @@ xa_be_a64_w256_exits_match_p(As4, As2, H4vs, H2vs) ->
         end
     end.
 
+%% Build renaming map `old-param-name -> (var new-param-name)` across parallel parameter lists `ps1` and `ps2`.
+% local
+xa_be_a64_w256_param_vren(Ps1, Ps2, M) ->
+    case ((Ps1 =:= nil orelse Ps1 =:= []) orelse (Ps2 =:= nil orelse Ps2 =:= [])) of
+        true -> M;
+        false ->
+            xa_be_a64_w256_param_vren(
+                al_cdr(Ps1),
+                al_cdr(Ps2),
+                al_put(M, xa_air_v_param_name(al_car(Ps1)), [var, xa_air_v_param_name(al_car(Ps2))])
+            )
+    end.
+
+%% True when `h4`'s parameter facts cover `h2`'s parameter facts (modulo `h2 -> h4` parameter renaming).
+% local
+xa_be_a64_w256_pfacts_ok_p(P4s, P2s, Vren) ->
+    case ((P4s =:= nil orelse P4s =:= []) andalso (P2s =:= nil orelse P2s =:= [])) of
+        true -> true;
+        false -> case ((P4s =:= nil orelse P4s =:= []) orelse (P2s =:= nil orelse P2s =:= [])) of
+            true -> nil;
+            false -> F4 = xa_air_v_param_facts(al_car(P4s)),
+            F2 = xa_air_opt_bw_ren_facts(xa_air_v_param_facts(al_car(P2s)), Vren, nil),
+            case al_truthy(xa_air_opt_licm_facts_sub_p(F2, F4)) of
+                true -> xa_be_a64_w256_pfacts_ok_p(al_cdr(P4s), al_cdr(P2s), Vren);
+                false -> nil
+            end
+        end
+    end.
+
+%% Remove `"lv-avx2"` from block attribute list `attrs`, preserving any other attributes.
+% local
+xa_be_a64_w256_drop_avx2_attr(Attrs, Acc) ->
+    case (Attrs =:= nil orelse Attrs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_car(Attrs) =:= "lv-avx2") of
+            true -> xa_be_a64_w256_drop_avx2_attr(al_cdr(Attrs), Acc);
+            false -> xa_be_a64_w256_drop_avx2_attr(al_cdr(Attrs), al_cons(al_car(Attrs), Acc))
+        end
+    end.
+
 %% Validate one `lv-avx2` select block `b` (either preheader-based `p4`/`p2` or CFG-threaded directly to `h4`/`h2`):
 %% returns `(list b ent4 p2i h2i vzi h0nm hv h4vars mode)` (`mode`: `'direct`, `'pre2`, or `'hdr2`) or nil.
 % local
@@ -3825,8 +3865,10 @@ xa_be_a64_w256_one_sel(B, Blocks, Blkidx, PredsM) ->
                     Lim4 = xa_be_a64_w256_hdr_lim(xa_air_blk_insts(H4), 0, al_len(xa_air_blk_insts(H4)), nil),
                     Lim2 = xa_be_a64_w256_hdr_lim(xa_air_blk_insts(H2), 0, al_len(xa_air_blk_insts(H2)), nil),
                     SameLim = ((not (Lim4 =:= nil orelse Lim4 =:= [])) andalso (Lim4 =:= Lim2)),
-                    H4vs = xa_air_opt_loop_param_vars(xa_air_blk_params(H4), nil),
-                    H2vs = xa_air_opt_loop_param_vars(xa_air_blk_params(H2), nil),
+                    H4ps = xa_air_blk_params(H4),
+                    H2ps = xa_air_blk_params(H2),
+                    H4vs = xa_air_opt_loop_param_vars(H4ps, nil),
+                    H2vs = xa_air_opt_loop_param_vars(H2ps, nil),
                     ExOk = case (not (Ex2 =:= nil orelse Ex2 =:= [])) of
                         true ->
                             case (al_car(Jvz) =:= al_nth(1, Ex2)) of
@@ -3840,7 +3882,11 @@ xa_be_a64_w256_one_sel(B, Blocks, Blkidx, PredsM) ->
                         true ->
                             case (E4 =:= E2) of
                                 true ->
-                                    xa_be_a64_w256_ptys_eq_p(xa_air_blk_params(H4), xa_air_blk_params(H2));
+                                    case al_truthy(xa_be_a64_w256_ptys_eq_p(H4ps, H2ps)) of
+                                        true ->
+                                            xa_be_a64_w256_pfacts_ok_p(H4ps, H2ps, xa_be_a64_w256_param_vren(H2ps, H4ps, #{}));
+                                        false -> nil
+                                    end;
                                 false -> nil
                             end;
                         false -> nil
@@ -3927,7 +3973,7 @@ xa_be_a64_w256_apply_cfg(Sels, Blocks, Valtbl, Bmap, Taken) ->
                 xa_air_blk_params(Sblk),
                 xa_air_blk_insts(Sblk),
                 xa_air_opt_loop_jump(Ent4),
-                nil
+                xa_be_a64_w256_drop_avx2_attr(xa_air_blk_attrs(Sblk), nil)
             ),
             Vref = case (Mode =:= pre2) of
                 true -> ['blk-ref', xa_air_blk_name(al_at(Blocks, P2i)), H4vs];
@@ -3965,19 +4011,29 @@ xa_be_a64_w256_apply_cfg(Sels, Blocks, Valtbl, Bmap, Taken) ->
             end
     end.
 
-%% Allocate fresh parameter names matching parameter list `ps`: returns `(new-params . taken)`.
+%% Allocate fresh parameter names matching parameter list `ps`, renaming intra-list `len-of` facts: returns `(new-params . taken)`.
 % local
 xa_be_a64_w256_fresh_params(Ps, Valtbl, Taken, Acc) ->
+    R = xa_be_a64_w256_fresh_names(Ps, Valtbl, Taken, #{}, nil),
+    Vren = al_nth(0, R),
+    Rps = xa_air_opt_bw_ren_defs(Ps, Vren, nil),
+    al_cons(Rps, al_nth(1, R)).
+
+%% Allocate one fresh `a64w_p_*` name per param in `ps`, populating `vren` (`old -> (var new)`): returns `(vren taken)`.
+% local
+xa_be_a64_w256_fresh_names(Ps, Valtbl, Taken, Vren, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
-        true -> al_cons(lists:reverse(Acc), Taken);
+        true -> [Vren, Taken];
         false ->
             P = al_car(Ps),
             Nm = xa_air_opt_licm_fresh("a64w_p", "_", 0, Valtbl, Taken),
-            Np = case al_pairp(al_cdr(al_cdr(P))) of
-                true -> [Nm, al_nth(1, P), al_nth(2, P)];
-                false -> [Nm, al_nth(1, P)]
-            end,
-            xa_be_a64_w256_fresh_params(al_cdr(Ps), Valtbl, al_put(Taken, Nm, true), al_cons(Np, Acc))
+            xa_be_a64_w256_fresh_names(
+                al_cdr(Ps),
+                Valtbl,
+                al_put(Taken, Nm, true),
+                al_put(Vren, xa_air_v_param_name(P), [var, Nm]),
+                al_cons(Nm, Acc)
+            )
     end.
 
 %% Emit or reuse `off + 16` for a paired 128-bit load/store: returns `(list off2 insts-rev offm taken)`.
@@ -4345,6 +4401,7 @@ xa_be_a64_fq_bin_p(Op) ->
     ((Op =:= "v.add") orelse
         (Op =:= "v.sub") orelse
         (Op =:= "v.mul") orelse
+        (Op =:= "v.div") orelse
         (Op =:= "v.min") orelse
         (Op =:= "v.max")).
 

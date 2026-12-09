@@ -23,6 +23,9 @@
 /* Pinned QEMU virt-8.2 MMIO & GICv3 INTIDs (INTID = 32 + SPI) */
 #define A64_GICD_BASE        0x08000000ULL
 #define A64_GICR_BASE        0x080a0000ULL
+#define A64_GICR_STRIDE      0x00020000ULL
+#define A64_GICR_STRIDE_V4   0x00040000ULL
+#define A64_GICR_REGION_LEN  ((uint64_t)A64_MAX_CPUS * A64_GICR_STRIDE_V4)
 #define A64_PL011_BASE       0x09000000ULL
 #define A64_VIRTIO_BASE      0x0a000000ULL
 #define A64_VIRTIO_STRIDE    0x00000200ULL
@@ -183,12 +186,30 @@ int  cut1_end_locked(uint32_t slot, uint64_t expected_gen);
 int64_t a64_alloc_dom_gen(void);
 
 /* GICv3 (gicv3_a64.c) */
-void a64_gicv3_init(void);
-void a64_gicv3_bind_spi(uint32_t intid, int32_t owner_slot);
+int  a64_gicv3_init(void);
+int  a64_gicv3_init_secondary(void);
+int  a64_gicv3_bind_spi(uint32_t intid, int32_t owner_slot);
 void a64_gicv3_send_sgi0(uint64_t target_mask);
 uint32_t a64_gicv3_ack(void);
 void a64_gicv3_eoi(uint32_t intid);
 int  a64_gicv3_intid_allowed(uint32_t caller_slot, uint32_t intid);
+
+/* Compiled Typed Alien-S HW-HAL AArch64 leaves (a64_hal_leaves.aln -> a64_hal_leaves.o) */
+extern int64_t hal_a64_gic_redist_wake(uint8_t *gicr_ptr, uint64_t gicr_len, int64_t aff32);
+extern int64_t hal_a64_gic_dist_enable(uint8_t *gicd_ptr, uint64_t gicd_len);
+extern int64_t hal_a64_gic_spi_enable(uint8_t *gicd_ptr, uint64_t gicd_len, int64_t intid);
+extern int64_t hal_a64_gic_intid_allowed(const uint8_t *owners_ptr, uint64_t owners_len,
+                                         int64_t caller_slot, int64_t intid);
+extern int64_t hal_a64_gic_cpu_init(void);
+extern int64_t hal_a64_gic_send_sgi0(int64_t target_mask);
+extern int64_t hal_a64_gic_ack(void);
+extern int64_t hal_a64_gic_eoi(int64_t intid);
+extern int64_t hal_a64_gic_mpidr_aff(void);
+extern int64_t hal_a64_virtio_probe_slot(const uint8_t *mmio_ptr, uint64_t mmio_len);
+extern int64_t hal_a64_virtio_role_classify(int64_t sector0_magic_le);
+extern int64_t hal_a64_virtio_reset_slot(uint8_t *mmio_ptr, uint64_t mmio_len);
+extern int64_t hal_a64_virtio_io_admit(int64_t caller_slot, int64_t op, int64_t mmio_base,
+                                       int64_t owner_slot, int64_t dma_quarantined);
 
 /* VirtIO-MMIO (virtio_mmio_a64.c) */
 int  a64_virtio_probe_all(void);

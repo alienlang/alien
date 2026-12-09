@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 114 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 115 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -210,6 +210,16 @@ def xa_be_x64_load_imm_typed_args(items, loc_map, vmap, fr, data_map, st):
             return xa_be_x64_load_imm_typed_args(tail(items), loc_map, vmap, fr, data_map, xa_be_x64_load_op_xmm_typed(op, ety, xid, loc_map, vmap, fr, data_map, st))
 
 # Split `ret` operands into GPR return items and FP/SIMD return items while preserving vector types.
+# Count GPR return lanes of `rets` (FP/SIMD reps return in XMM regs), matching `xa-be-x64-partition-ret-args`.
+def xa_be_x64_ret_gpr_count(rets, n):
+    if (rets is None):
+        return n
+    else:
+        r0 = head(rets)
+        rty = ("val" if (r0 is None) else (r0 if pairp(r0) else str(r0)))
+        rk = xa_air_ra_rep_kind(xa_air_ra_norm_rep(rty))
+        return xa_be_x64_ret_gpr_count(tail(rets), (n if (al_eq(rk, sym("fp")) or al_eq(rk, sym("simd"))) else al_wrap((n + 1))))
+
 def xa_be_x64_partition_ret_args(args, rets, valtbl, gacc, facc):
     if (args is None):
         return cons(reverse(gacc), reverse(facc))
@@ -378,19 +388,23 @@ def xa_be_x64_emit_ret(args, air_fn, ctx, st):
         )
         st3 = xa_be_x64_load_imm_typed_args(imm_items, loc_map, vmap, fr, data_map, st2)
         frameless_p = xa_be_x64_fr_frameless_p(fr)
-        st4 = (st3 if al_truthy(no_tc_p) else (xa_be_x64_emit([70, 11, 224], st3) if al_truthy(raw_mv_p) else (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        xa_be_x64_emit([71, 224, 11], __th_4)
-                                )(xa_be_x64_emit(([14, 11, 4, 8] if al_truthy(frameless_p) else [14, 11, 5, 16]), __th_3))
-                        )(xa_be_x64_emit([71, 216, 11], __th_2))
-                )(xa_be_x64_emit([4, 11, ng], __th_1))
-        )(st3)))
+        st4 = (
+            st3
+            if (al_truthy(no_tc_p) or al_truthy(raw_mv_p))
+            else (
+                lambda __th_1:
+                    (
+                        lambda __th_2:
+                            (
+                                lambda __th_3:
+                                    (
+                                        lambda __th_4:
+                                            xa_be_x64_emit([71, 224, 11], __th_4)
+                                    )(xa_be_x64_emit(([14, 11, 4, 8] if al_truthy(frameless_p) else [14, 11, 5, 16]), __th_3))
+                            )(xa_be_x64_emit([71, 216, 11], __th_2))
+                    )(xa_be_x64_emit([4, 11, ng], __th_1))
+            )(st3)
+        )
         __th_1 = st4
         __th_2 = xa_be_x64_emit_prof_exit(fr, __th_1)
         __th_3 = xa_be_x64_emit_epilogue(fr, __th_2)

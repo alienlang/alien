@@ -175,7 +175,7 @@
     },
     "lean4_formal_verification": {
       "module": "lib/touch/verify_touch_theorems.lean",
-      "theorems_verified": 325,
+      "theorems_verified": 350,
       "sorry_count": 0,
       "init_only": true
     },
@@ -225,7 +225,7 @@
     },
     "lean4_formal_verification": {
       "module": "lib/touch/verify_touch_theorems.lean",
-      "theorems_verified": 325,
+      "theorems_verified": 350,
       "sorry_count": 0,
       "init_only": true
     }
@@ -671,6 +671,46 @@
     "wave20e_lean325_and_docs_sync": {
       "lean4_public_theorems_verified": 325,
       "lean4_total_theorems_verified": 335
+    }
+  },
+  "wave21_android_split_sub69kib_shell_3provider_audit_studio_v8_and_lean350": {
+    "wave21a_android_sdk_modular_split": {
+      "android_view_backend_loc_before": 3493,
+      "android_view_backend_loc_after": 1912,
+      "max_touch_source_file_loc": 1975
+    },
+    "wave21b_sub69kib_cold_shell_and_playground_compaction": {
+      "alienpic_aot_wasm_raw_bytes": 46417,
+      "alienpic_aot_wasm_gz9_bytes": 13840,
+      "alien_touch_web_mjs_gz9_bytes": 17926,
+      "alien_touch_core_wasm_raw_bytes": 69998,
+      "alien_touch_core_wasm_gz9_bytes": 32440,
+      "cold_ui_shell_gz9_bytes": 70106,
+      "playground_total_raw_savings_bytes": 556771,
+      "playground_total_gz9_savings_bytes": 257192,
+      "wasm32_aot_adversarial_parity_cases": 50
+    },
+    "wave21c_3provider_audit": {
+      "confirmed_fixes_landed": 14,
+      "c11_ubsan_core_checks_passed": 6906
+    },
+    "wave21d_studio_v8": {
+      "ml_mobile_text_families_live": ["llama3.2", "qwen3", "smollm2-sparse-bpe"],
+      "db_mobile_admf_admd_admv_hnsw_rrf_verified": true,
+      "audio_rt_wasm32_vs_c11_bit_exact_frames": 64,
+      "core_bloat_bytes": 0
+    },
+    "wave21e_arm64_vec1_vec2_and_lean350": {
+      "arm64_alienpic_ios_obj_bytes": 84493,
+      "arm64_alienpic_android_obj_bytes": 97856,
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_p50_us": 9.92,
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_p99_us": 12.96,
+      "apple_silicon_m4_pro_alienpic22_clang_o2_pinch_p50_us": 10.96,
+      "apple_silicon_m4_pro_alienpic22_clang_o2_pinch_p99_us": 14.33,
+      "speedup_vs_clang_o2_pinch_p50": 1.1,
+      "speedup_vs_clang_o2_pinch_p99": 1.11,
+      "lean4_public_theorems_verified": 350,
+      "lean4_total_theorems_verified": 361
     }
   }
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 81 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 82 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2872,5 +2872,107 @@ function xaBeX64Avx2DualSelftest() {
     ),
     __th_7
   );
+}
+
+/**
+ * Verify x86-64 `raw-mv` / multi-return liveness and callee-saved remapping invariants: with `mv-ret-p = t` and zero
+ * TC ops, `liveness-opt-r3` preserves `rdx`/`rcx`/`r8` defs before `ret` and `remap-callee-saved-ex` refuses to remap
+ * `rbx` onto a live `r8` return value (while `mv-ret-p = nil` drops/remaps them, keeping the check non-vacuous).
+ */
+function xaBeX64RawMvPeepSelftest() {
+  const lvIr = [[0n, "xfn_rmv_lv"], [4n, 0n, 8n], [4n, 2n, 16n], [4n, 1n, 24n], [4n, 8n, 32n], [21n]];
+  const lvMv = xaBeX64LivenessOptR3(lvIr, null, null, null, null, true);
+  const lvSv = xaBeX64LivenessOptR3(lvIr, null, null, null, null, null);
+  const frCs = [
+    sym("x64-frame"),
+    null,
+    null,
+    0n,
+    0n,
+    0n,
+    1n,
+    null,
+    [cons("rbx", -16n)],
+    new Map(),
+    -32n,
+    -48n,
+    -64n,
+    -80n,
+    96n,
+    96n,
+    new Map(),
+    null,
+    new Map(),
+    null,
+    0n,
+    0n,
+    new Map(),
+    0n,
+    0n,
+    new Map()
+  ];
+  const rcsIr = [
+    [0n, "xfn_rmv_rcs"],
+    [18n, 5n],
+    [1n, 5n, 4n],
+    [20n, 0n],
+    [12n, 4n, 8n],
+    [3n, 5n, -16n, 3n],
+    [4n, 8n, 7n],
+    [4n, 10n, 1n],
+    [4n, 9n, 2n],
+    [4n, 0n, 3n],
+    [4n, 1n, 4n],
+    [4n, 2n, 5n],
+    [1n, 3n, 7n],
+    [23n, 0n, 6n],
+    [23n, 0n, 7n],
+    [23n, 0n, 9n],
+    [23n, 0n, 10n],
+    [23n, 1n, 2n],
+    [23n, 0n, 1n],
+    [23n, 0n, 2n],
+    [1n, 2n, 3n],
+    [2n, 3n, 5n, -16n],
+    [1n, 4n, 5n],
+    [19n, 5n],
+    [21n]
+  ];
+  const rcsMv = xaBeX64RemapCalleeSavedEx(rcsIr, frCs, null, null, null, true);
+  const rcsSv = xaBeX64RemapCalleeSavedEx(rcsIr, frCs, null, null, null, null);
+  const ok = (
+    al_truthy(xaBeX64IrHasExactOpP(lvMv, [4n, 2n, 16n]))
+      ? (
+        al_truthy(xaBeX64IrHasExactOpP(lvMv, [4n, 1n, 24n]))
+          ? (
+            al_truthy(xaBeX64IrHasExactOpP(lvMv, [4n, 8n, 32n]))
+              ? (
+                (!(al_truthy(xaBeX64IrHasExactOpP(lvSv, [4n, 8n, 32n]))))
+                  ? (
+                    al_truthy(xaBeX64IrHasExactOpP(rcsMv, [3n, 5n, -16n, 3n]))
+                      ? (
+                        (!(al_truthy(xaBeX64IrHasExactOpP(rcsMv, [1n, 8n, 7n]))))
+                          ? (
+                            (!(al_truthy(xaBeX64IrHasExactOpP(rcsSv, [3n, 5n, -16n, 3n]))))
+                              ? xaBeX64IrHasExactOpP(rcsSv, [1n, 8n, 7n])
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  if (al_truthy(ok)) {
+    return true;
+  } else {
+    throw new Error("x64 raw-mv peephole/RCS selftest failed");
+  }
 }
 

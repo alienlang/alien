@@ -3675,18 +3675,8 @@ def xa_air_rt_w1s_los_routines():
             [sym("attrs"), sym("noguard"), sym("no-tc")],
             [
                 sym("let"),
-                [[sym("bytes"), sym("i64"), 65536]],
-                [
-                    sym("while"),
-                    [sym("and"), [sym("u<"), sym("bytes"), sym("need")], [sym("u<"), sym("bytes"), 16777216]],
-                    [sym("set!"), sym("bytes"), [sym("shl"), sym("bytes"), 2]]
-                ],
-                [sym("if"), [sym("u>="), sym("bytes"), sym("need")], [sym("ret"), sym("bytes")]],
-                [
-                    sym("let"),
-                    [[sym("mask"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1], 16383, 4095]]],
-                    [sym("ret"), [sym("and"), [sym("+"), sym("need"), sym("mask")], [sym("xor"), sym("mask"), -1]]]
-                ]
+                [[sym("mask"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1], 16383, 4095]]],
+                [sym("ret"), [sym("and"), [sym("+"), sym("need"), sym("mask")], [sym("xor"), sym("mask"), -1]]]
             ]
         ],
         [

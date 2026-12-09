@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 131 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 135 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3003,6 +3003,46 @@ fn xa_be_a64_w256_exits_match_p(as4: Val, as2: Val, h4vs: Val, h2vs: Val) -> Val
     }
 }
 
+/// Build renaming map `old-param-name -> (var new-param-name)` across parallel parameter lists `ps1` and `ps2`.
+// local
+fn xa_be_a64_w256_param_vren(ps1: Val, ps2: Val, m: Val) -> Val {
+    if (ps1.is_none() || ps2.is_none()) {
+        m
+    } else {
+        xa_be_a64_w256_param_vren(tail(ps1), tail(ps2), map_put(m, xa_air_v_param_name(head(ps1)), vec![sym("var"), xa_air_v_param_name(head(ps2))]))
+    }
+}
+
+/// True when `h4`'s parameter facts cover `h2`'s parameter facts (modulo `h2 -> h4` parameter renaming).
+// local
+fn xa_be_a64_w256_pfacts_ok_p(p4s: Val, p2s: Val, vren: Val) -> Val {
+    if (p4s.is_none() && p2s.is_none()) {
+        true
+    } else if (p4s.is_none() || p2s.is_none()) {
+        None
+    } else {
+        let f4 = xa_air_v_param_facts(head(p4s));
+        let f2 = xa_air_opt_bw_ren_facts(xa_air_v_param_facts(head(p2s)), vren, None);
+        if al_truthy(&(xa_air_opt_licm_facts_sub_p(f2, f4))) {
+            xa_be_a64_w256_pfacts_ok_p(tail(p4s), tail(p2s), vren)
+        } else {
+            None
+        }
+    }
+}
+
+/// Remove `"lv-avx2"` from block attribute list `attrs`, preserving any other attributes.
+// local
+fn xa_be_a64_w256_drop_avx2_attr(attrs: Val, acc: Val) -> Val {
+    if attrs.is_none() {
+        reverse(acc)
+    } else if (head(attrs) == "lv-avx2") {
+        xa_be_a64_w256_drop_avx2_attr(tail(attrs), acc)
+    } else {
+        xa_be_a64_w256_drop_avx2_attr(tail(attrs), cons(head(attrs), acc))
+    }
+}
+
 /// Validate one `lv-avx2` select block `b` (either preheader-based `p4`/`p2` or CFG-threaded directly to `h4`/`h2`):
 /// returns `(list b ent4 p2i h2i vzi h0nm hv h4vars mode)` (`mode`: `'direct`, `'pre2`, or `'hdr2`) or nil.
 // local
@@ -3102,8 +3142,10 @@ fn xa_be_a64_w256_one_sel(b: i64, blocks: Val, blkidx: Val, preds_m: Val) -> Val
             let lim4 = xa_be_a64_w256_hdr_lim(xa_air_blk_insts(h4), 0, xa_air_blk_insts(h4).len(), None);
             let lim2 = xa_be_a64_w256_hdr_lim(xa_air_blk_insts(h2), 0, xa_air_blk_insts(h2).len(), None);
             let same_lim = ((!lim4.is_none()) && (lim4 == lim2));
-            let h4vs = xa_air_opt_loop_param_vars(xa_air_blk_params(h4), None);
-            let h2vs = xa_air_opt_loop_param_vars(xa_air_blk_params(h2), None);
+            let h4ps = xa_air_blk_params(h4);
+            let h2ps = xa_air_blk_params(h2);
+            let h4vs = xa_air_opt_loop_param_vars(h4ps, None);
+            let h2vs = xa_air_opt_loop_param_vars(h2ps, None);
             let ex_ok = if (!ex2.is_none()) {
                 if (head(jvz) == nth(1, ex2)) {
                     xa_be_a64_w256_exits_match_p(tail(jvz), nth(2, ex2), h4vs, h2vs)
@@ -3115,7 +3157,11 @@ fn xa_be_a64_w256_one_sel(b: i64, blocks: Val, blkidx: Val, preds_m: Val) -> Val
             };
             let chain_ok = if al_truthy(&(ex_ok)) {
                 if (e4 == e2) {
-                    xa_be_a64_w256_ptys_eq_p(xa_air_blk_params(h4), xa_air_blk_params(h2))
+                    if al_truthy(&(xa_be_a64_w256_ptys_eq_p(h4ps, h2ps))) {
+                        xa_be_a64_w256_pfacts_ok_p(h4ps, h2ps, xa_be_a64_w256_param_vren(h2ps, h4ps, HashMap::new()))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -3197,7 +3243,7 @@ fn xa_be_a64_w256_apply_cfg(sels: Val, blocks: Val, valtbl: Val, bmap: Val, take
             xa_air_blk_params(sblk),
             xa_air_blk_insts(sblk),
             xa_air_opt_loop_jump(ent4),
-            None
+            xa_be_a64_w256_drop_avx2_attr(xa_air_blk_attrs(sblk), None)
         );
         let vref = (if al_eq(mode, sym("pre2")) { vec![sym("blk-ref"), xa_air_blk_name(al_vec_ref(blocks, p2i)), h4vs] } else { (if al_eq(mode, sym("hdr2")) { vec![sym("blk-ref"), h2nm, h4vs] } else { vec![sym("blk-ref"), h0nm, hv] }) });
         let nvz = xa_air_mk_blk(
@@ -3230,16 +3276,24 @@ fn xa_be_a64_w256_apply_cfg(sels: Val, blocks: Val, valtbl: Val, bmap: Val, take
     }
 }
 
-/// Allocate fresh parameter names matching parameter list `ps`: returns `(new-params . taken)`.
+/// Allocate fresh parameter names matching parameter list `ps`, renaming intra-list `len-of` facts: returns `(new-params . taken)`.
 // local
 fn xa_be_a64_w256_fresh_params(ps: Val, valtbl: Val, taken: Val, acc: Val) -> Val {
+    let r = xa_be_a64_w256_fresh_names(ps, valtbl, taken, HashMap::new(), None);
+    let vren = nth(0, r);
+    let rps = xa_air_opt_bw_ren_defs(ps, vren, None);
+    cons(rps, nth(1, r))
+}
+
+/// Allocate one fresh `a64w_p_*` name per param in `ps`, populating `vren` (`old -> (var new)`): returns `(vren taken)`.
+// local
+fn xa_be_a64_w256_fresh_names(ps: Val, valtbl: Val, taken: Val, vren: Val, acc: Val) -> Val {
     if ps.is_none() {
-        cons(reverse(acc), taken)
+        vec![vren, taken]
     } else {
         let p = head(ps);
         let nm = xa_air_opt_licm_fresh("a64w_p", "_", 0, valtbl, taken);
-        let np = (if pairp(tail(tail(p))) { vec![nm, nth(1, p), nth(2, p)] } else { vec![nm, nth(1, p)] });
-        xa_be_a64_w256_fresh_params(tail(ps), valtbl, map_put(taken, nm, true), cons(np, acc))
+        xa_be_a64_w256_fresh_names(tail(ps), valtbl, map_put(taken, nm, true), map_put(vren, xa_air_v_param_name(p), vec![sym("var"), nm]), cons(nm, acc))
     }
 }
 
@@ -3566,7 +3620,10 @@ fn xa_be_a64_fq_vf32_quiet_p(op: Val) -> Val {
 fn xa_be_a64_fq_bin_p(op: Val) -> Val {
     (
         (op == "v.add") ||
-        ((op == "v.sub") || ((op == "v.mul") || ((op == "v.min") || (op == "v.max"))))
+        (
+            (op == "v.sub") ||
+            ((op == "v.mul") || ((op == "v.div") || ((op == "v.min") || (op == "v.max"))))
+        )
     )
 }
 
