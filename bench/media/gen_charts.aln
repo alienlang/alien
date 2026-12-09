@@ -1217,7 +1217,7 @@
              (g5 (jget w5 "w5_static_g5"))
              (eng (jget w5 "wasm32_engines"))
              (ms (lambda ((m any)) (f2 (f64/ (f64 (jget m "median_ns")) 1000000.0)))))
-        (cat "- **Camera pipeline (Wave 5, 1080p NV21 to 720p RGBA8):** `camera/w5_static_1080p_grade_to_720p` takes **"
+        (cat "- **Camera pipeline (1080p NV21 to 720p RGBA8):** `camera/w5_static_1080p_grade_to_720p` takes **"
              (ms (jget g5 "alien-1core")) " ms** (1 core, serial `media_pipeline`) and **"
              (ms (jget g5 "alien-4core")) " ms** (4 cores, stock `media_par`, bit-identical output SHA-256 `"
              (sub (str (jget g5 "out_sha256")) 0 12) "`).\n"
