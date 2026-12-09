@@ -780,25 +780,33 @@ static void inp_on_client_flush(void);
 static void inp_on_overlay_flush(void);
 
 static void gpu_write_ppm(const char *path, const uint32_t *px) {
-    char tmp[PATH_MAX];
-    int use_tmp = snprintf(tmp, sizeof tmp, "%s.tmp", path) < (int)sizeof tmp;
-    FILE *f = fopen(use_tmp ? tmp : path, "wb");
-    if (!f) return;
-    fprintf(f, "P6\n%u %u\n255\n", VGPU_W, VGPU_H);
-    for (uint32_t i = 0; i < VGPU_W * VGPU_H; ++i) {
-        uint8_t rgb[3] = {(uint8_t)(px[i] >> 16), (uint8_t)(px[i] >> 8), (uint8_t)(px[i])};
-        fwrite(rgb, 1, 3, f);
+    char tmp[PATH_MAX + 32];
+    int tn = snprintf(tmp, sizeof tmp, "%s.tmp.%d", path, (int)getpid());
+    if (tn < 0 || (size_t)tn >= sizeof tmp) return;
+    (void)unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    FILE *f = fdopen(fd, "wb");
+    if (!f) {
+        close(fd);
+        (void)unlink(tmp);
+        return;
     }
-    fflush(f);
-    fclose(f);
-    if (use_tmp && rename(tmp, path) != 0) unlink(tmp);
+    int ok = fprintf(f, "P6\n%u %u\n255\n", VGPU_W, VGPU_H) > 0;
+    for (uint32_t i = 0; ok && i < VGPU_W * VGPU_H; ++i) {
+        uint8_t rgb[3] = {(uint8_t)(px[i] >> 16), (uint8_t)(px[i] >> 8), (uint8_t)(px[i])};
+        if (fwrite(rgb, 1, 3, f) != 3) ok = 0;
+    }
+    if (ok && fflush(f) != 0) ok = 0;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok || rename(tmp, path) != 0) (void)unlink(tmp);
 }
 
 static void gpu_notify(Vdev *v, unsigned qi) {
     Gpu *g = (Gpu *)v;
     if (qi != 0) return;
     Vq *q = &v->q[0];
-    int head, done = 0;
+    int head, done = 0, need_ppm = 0;
     while ((head = vd_pop(v, q)) >= 0) {
         uint64_t ca, ra;
         uint32_t cl, rl;
@@ -882,7 +890,7 @@ static void gpu_notify(Vdev *v, unsigned qi) {
             uint32_t rid = 0;
             memcpy(&rid, cmd + 40, 4);
             ++g->flushes;
-            if (opt.scanout_ppm) gpu_write_ppm(opt.scanout_ppm, g->scanout);
+            if (opt.scanout_ppm) need_ppm = 1;
             if (opt.capstone && opt.inject_gpu_stall_ms > 0 && !g->stall_pending &&
                 !atomic_exchange(&gpu_stall_injected, 1)) {
                 g->stall_pending = 1;
@@ -907,7 +915,18 @@ static void gpu_notify(Vdev *v, unsigned qi) {
         ++v->requests;
         ++done;
     }
+    uint32_t *ppm_snap = NULL;
+    if (need_ppm && opt.scanout_ppm) {
+        ppm_snap = malloc(sizeof g->scanout);
+        if (ppm_snap) memcpy(ppm_snap, g->scanout, sizeof g->scanout);
+    }
     if (done) vd_interrupt(v);
+    if (ppm_snap) {
+        pthread_mutex_unlock(&v->lock);
+        gpu_write_ppm(opt.scanout_ppm, ppm_snap);
+        free(ppm_snap);
+        pthread_mutex_lock(&v->lock);
+    }
 }
 
 static void gpu_reset(Vdev *v) {
@@ -1028,6 +1047,9 @@ static void inp_on_client_flush(void) {
             inp.next_group = 1;
         }
         inp_deliver(&inp);
+    } else if (opt.input_delay_ms == 0 && !inp.timer_active && inp.next_group < inp.ngroups) {
+        inp.armed_end = inp.group_end[inp.next_group++];
+        inp_deliver(&inp);
     }
     pthread_mutex_unlock(&inp.dev.lock);
 }
@@ -1058,7 +1080,7 @@ static void *capstone_timer_thread(void *arg) {
     while (!atomic_load(&vm.stop)) {
         uint64_t now = now_ns();
         pthread_mutex_lock(&gpu.dev.lock);
-        if (gpu.stall_pending && now >= gpu.stall_deadline_ns) {
+        if (!atomic_load(&vm.stop) && gpu.stall_pending && now >= gpu.stall_deadline_ns) {
             gpu.stall_pending = 0;
             if (gpu.dev.reset_gen == gpu.stall_gen && vd_live(&gpu.dev, 0)) {
                 uint8_t *resp = vd_gpa(&gpu.dev, gpu.stall_resp_gpa, 4);
@@ -1070,7 +1092,7 @@ static void *capstone_timer_thread(void *arg) {
         pthread_mutex_unlock(&gpu.dev.lock);
 
         pthread_mutex_lock(&inp.dev.lock);
-        if (inp.timer_active && now >= inp.timer_deadline_ns) {
+        if (!atomic_load(&vm.stop) && inp.timer_active && now >= inp.timer_deadline_ns) {
             inp.timer_active = 0;
             if (inp.next_group < inp.ngroups) {
                 inp.armed_end = inp.group_end[inp.next_group++];

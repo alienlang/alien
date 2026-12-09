@@ -1745,4 +1745,252 @@ theorem vinp_poll_event_total_and_bounded_on_valid_ring (q : Slice)
       · exact ⟨(1 : W), q2, rfl, hq2len, Or.inr (Or.inr rfl)⟩
       · exact ⟨(-2 : W), q2, rfl, hq2len, Or.inl rfl⟩
 
+/-- C6a consent-mint admission soundness: whenever `capstone_consent_mint_admit args = some 1`,
+the caller is `files` (`dom_id = 3`), caller equals owner and differs from requester, the consent
+record is confirmed and allowed for a live requester and window, all generations, boot ID,
+display/egress/metadata/space epochs match live state, `picker_space_ep` is even (quiescent),
+the ticket is armed and uncancelled, `now_ms` lies within `[confirm_ms, deadline_ms]` and
+`confirm_ms + owner_limit_ms`, and the display is visible, non-read-only, and not quarantined. -/
+theorem capstone_consent_mint_admit_sound (args : Slice)
+    (h : capstone_consent_mint_admit args = some (1 : W)) :
+    (288 : Int) ≤ args.len.toInt ∧
+    ∃ caller_dom owner_dom req_dom kind state decision req_live req_gen live_req_gen
+      req_boot live_boot owner_gen live_owner_gen req_win_live obj_id bound_match eligible
+      now_ms deadline_ms confirm_ms owner_limit_ms page_visible framed_ro quarantined
+      ticket_armed cancelled display_dom_gen live_display_dom_gen ev_m_gen live_ev_m_gen
+      presented_egress_ep live_egress_ep picker_space_ep live_space_ep
+      ticket_obj_meta_ep req_obj_meta_ep : W,
+      args.load (0 : W) 0 8 = some caller_dom ∧
+      args.load (8 : W) 0 8 = some owner_dom ∧
+      args.load (16 : W) 0 8 = some req_dom ∧
+      args.load (24 : W) 0 8 = some kind ∧
+      args.load (32 : W) 0 8 = some state ∧
+      args.load (40 : W) 0 8 = some decision ∧
+      args.load (48 : W) 0 8 = some req_live ∧
+      args.load (56 : W) 0 8 = some req_gen ∧
+      args.load (64 : W) 0 8 = some live_req_gen ∧
+      args.load (72 : W) 0 8 = some req_boot ∧
+      args.load (80 : W) 0 8 = some live_boot ∧
+      args.load (88 : W) 0 8 = some owner_gen ∧
+      args.load (96 : W) 0 8 = some live_owner_gen ∧
+      args.load (104 : W) 0 8 = some req_win_live ∧
+      args.load (112 : W) 0 8 = some obj_id ∧
+      args.load (120 : W) 0 8 = some bound_match ∧
+      args.load (128 : W) 0 8 = some eligible ∧
+      args.load (136 : W) 0 8 = some now_ms ∧
+      args.load (144 : W) 0 8 = some deadline_ms ∧
+      args.load (152 : W) 0 8 = some confirm_ms ∧
+      args.load (160 : W) 0 8 = some owner_limit_ms ∧
+      args.load (168 : W) 0 8 = some page_visible ∧
+      args.load (176 : W) 0 8 = some framed_ro ∧
+      args.load (184 : W) 0 8 = some quarantined ∧
+      args.load (192 : W) 0 8 = some ticket_armed ∧
+      args.load (200 : W) 0 8 = some cancelled ∧
+      args.load (208 : W) 0 8 = some display_dom_gen ∧
+      args.load (216 : W) 0 8 = some live_display_dom_gen ∧
+      args.load (224 : W) 0 8 = some ev_m_gen ∧
+      args.load (232 : W) 0 8 = some live_ev_m_gen ∧
+      args.load (240 : W) 0 8 = some presented_egress_ep ∧
+      args.load (248 : W) 0 8 = some live_egress_ep ∧
+      args.load (256 : W) 0 8 = some picker_space_ep ∧
+      args.load (264 : W) 0 8 = some live_space_ep ∧
+      args.load (272 : W) 0 8 = some ticket_obj_meta_ep ∧
+      args.load (280 : W) 0 8 = some req_obj_meta_ep ∧
+      caller_dom = (3 : W) ∧ owner_dom = (3 : W) ∧ req_dom ≠ (3 : W) ∧
+      (kind = (1 : W) ∨ kind = (2 : W) ∨ kind = (4 : W)) ∧
+      state = (3 : W) ∧ decision = (1 : W) ∧ req_live = (1 : W) ∧ req_win_live = (1 : W) ∧
+      req_gen = live_req_gen ∧ req_boot = live_boot ∧ owner_gen = live_owner_gen ∧
+      (kind = (1 : W) → (1 : Int) ≤ obj_id.toInt ∧ bound_match = (1 : W) ∧ eligible = (1 : W)) ∧
+      (kind ≠ (1 : W) → obj_id = (0 : W)) ∧
+      confirm_ms.toInt ≤ now_ms.toInt ∧ now_ms.toInt ≤ deadline_ms.toInt ∧
+      now_ms.toInt ≤ (confirm_ms + owner_limit_ms).toInt ∧
+      (1 : Int) ≤ owner_limit_ms.toInt ∧ owner_limit_ms.toInt ≤ (60000 : Int) ∧
+      page_visible = (1 : W) ∧ framed_ro = (0 : W) ∧ quarantined = (0 : W) ∧
+      ticket_armed = (1 : W) ∧ cancelled = (0 : W) ∧
+      display_dom_gen = live_display_dom_gen ∧ ev_m_gen = live_ev_m_gen ∧
+      presented_egress_ep = live_egress_ep ∧
+      (picker_space_ep &&& (1 : W)) = (0 : W) ∧ picker_space_ep = live_space_ep ∧
+      ticket_obj_meta_ep = req_obj_meta_ep := by
+  unfold capstone_consent_mint_admit at h
+  split at h
+  · cases h
+  · rename_i hlen
+    have hlen_ge : (288 : Int) ≤ args.len.toInt := by
+      have hff : BitVec.slt args.len (288 : W) = false := Bool.eq_false_iff.mpr hlen
+      have := (slt_eq_false_iff args.len (288 : W)).mp hff; simpa using this
+    rw [option_bind_eq_some] at h; rcases h with ⟨v0, h0, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v1, h1, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v2, h2, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v3, h3, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v4, h4, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v5, h5, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v6, h6, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v7, h7, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v8, h8, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v9, h9, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v10, h10, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v11, h11, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v12, h12, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v13, h13, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v14, h14, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v15, h15, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v16, h16, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v17, h17, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v18, h18, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v19, h19, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v20, h20, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v21, h21, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v22, h22, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v23, h23, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v24, h24, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v25, h25, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v26, h26, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v27, h27, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v28, h28, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v29, h29, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v30, h30, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v31, h31, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v32, h32, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v33, h33, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v34, h34, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨v35, h35, h⟩
+    dsimp only at h
+    split at h
+    · cases h
+    · rename_i g1
+      split at h
+      · cases h
+      · rename_i g2
+        split at h
+        · cases h
+        · rename_i g3
+          split at h
+          · cases h
+          · rename_i g4
+            split at h
+            · cases h
+            · rename_i g5
+              split at h
+              · cases h
+              · rename_i g6
+                have g1 := Bool.eq_false_iff.mpr g1
+                have g2 := Bool.eq_false_iff.mpr g2
+                have g3 := Bool.eq_false_iff.mpr g3
+                have g4 := Bool.eq_false_iff.mpr g4
+                have g5 := Bool.eq_false_iff.mpr g5
+                have g6 := Bool.eq_false_iff.mpr g6
+                rcases Bool.or_eq_false_iff.mp g1 with ⟨_, g1⟩
+                rcases Bool.or_eq_false_iff.mp g1 with ⟨_, g1⟩
+                rcases Bool.or_eq_false_iff.mp g1 with ⟨_, g1⟩
+                rcases Bool.or_eq_false_iff.mp g1 with ⟨_, g1⟩
+                rcases Bool.or_eq_false_iff.mp g1 with ⟨_, g1⟩
+                rcases Bool.or_eq_false_iff.mp g1 with ⟨_, g1⟩
+                rcases Bool.or_eq_false_iff.mp g1 with ⟨hc3_f, g1⟩
+                rcases Bool.or_eq_false_iff.mp g1 with ⟨hco_f, hcr_f⟩
+                rcases Bool.or_eq_false_iff.mp g2 with ⟨hk_f, g2⟩
+                rcases Bool.or_eq_false_iff.mp g2 with ⟨hst_f, g2⟩
+                rcases Bool.or_eq_false_iff.mp g2 with ⟨hdec_f, g2⟩
+                rcases Bool.or_eq_false_iff.mp g2 with ⟨hrl_f, hwl_f⟩
+                rcases Bool.or_eq_false_iff.mp g3 with ⟨_, g3⟩
+                rcases Bool.or_eq_false_iff.mp g3 with ⟨_, g3⟩
+                rcases Bool.or_eq_false_iff.mp g3 with ⟨hrg_f, g3⟩
+                rcases Bool.or_eq_false_iff.mp g3 with ⟨_, g3⟩
+                rcases Bool.or_eq_false_iff.mp g3 with ⟨_, g3⟩
+                rcases Bool.or_eq_false_iff.mp g3 with ⟨hrb_f, g3⟩
+                rcases Bool.or_eq_false_iff.mp g3 with ⟨_, g3⟩
+                rcases Bool.or_eq_false_iff.mp g3 with ⟨_, hog_f⟩
+                rcases Bool.or_eq_false_iff.mp g4 with ⟨_, g4⟩
+                rcases Bool.or_eq_false_iff.mp g4 with ⟨_, g4⟩
+                rcases Bool.or_eq_false_iff.mp g4 with ⟨ho0_f, g4⟩
+                rcases Bool.or_eq_false_iff.mp g4 with ⟨ho1_f, _⟩
+                rcases Bool.or_eq_false_iff.mp g5 with ⟨_, g5⟩
+                rcases Bool.or_eq_false_iff.mp g5 with ⟨_, g5⟩
+                rcases Bool.or_eq_false_iff.mp g5 with ⟨_, g5⟩
+                rcases Bool.or_eq_false_iff.mp g5 with ⟨_, g5⟩
+                rcases Bool.or_eq_false_iff.mp g5 with ⟨_, g5⟩
+                rcases Bool.or_eq_false_iff.mp g5 with ⟨_, g5⟩
+                rcases Bool.or_eq_false_iff.mp g5 with ⟨hlo_f, g5⟩
+                rcases Bool.or_eq_false_iff.mp g5 with ⟨hhi_f, g5⟩
+                rcases Bool.or_eq_false_iff.mp g5 with ⟨hdl_f, g5⟩
+                rcases Bool.or_eq_false_iff.mp g5 with ⟨hcf_f, g5⟩
+                rcases Bool.or_eq_false_iff.mp g5 with ⟨hnc_f, g5⟩
+                rcases Bool.or_eq_false_iff.mp g5 with ⟨hpv_f, g5⟩
+                rcases Bool.or_eq_false_iff.mp g5 with ⟨hfr_f, hq_f⟩
+                rcases Bool.or_eq_false_iff.mp g6 with ⟨hta_f, g6⟩
+                rcases Bool.or_eq_false_iff.mp g6 with ⟨hcan_f, g6⟩
+                rcases Bool.or_eq_false_iff.mp g6 with ⟨_, g6⟩
+                rcases Bool.or_eq_false_iff.mp g6 with ⟨_, g6⟩
+                rcases Bool.or_eq_false_iff.mp g6 with ⟨hdg_f, g6⟩
+                rcases Bool.or_eq_false_iff.mp g6 with ⟨_, g6⟩
+                rcases Bool.or_eq_false_iff.mp g6 with ⟨_, g6⟩
+                rcases Bool.or_eq_false_iff.mp g6 with ⟨hev_f, g6⟩
+                rcases Bool.or_eq_false_iff.mp g6 with ⟨_, g6⟩
+                rcases Bool.or_eq_false_iff.mp g6 with ⟨_, g6⟩
+                rcases Bool.or_eq_false_iff.mp g6 with ⟨heg_f, g6⟩
+                rcases Bool.or_eq_false_iff.mp g6 with ⟨_, g6⟩
+                rcases Bool.or_eq_false_iff.mp g6 with ⟨_, g6⟩
+                rcases Bool.or_eq_false_iff.mp g6 with ⟨hpe_f, g6⟩
+                rcases Bool.or_eq_false_iff.mp g6 with ⟨hps_f, g6⟩
+                rcases Bool.or_eq_false_iff.mp g6 with ⟨_, g6⟩
+                rcases Bool.or_eq_false_iff.mp g6 with ⟨_, hme_f⟩
+                have hc3 : v0 = (3 : W) := of_decide_eq_true (by simpa [bne] using hc3_f)
+                have hco : v0 = v1 := of_decide_eq_true (by simpa [bne] using hco_f)
+                have ho3 : v1 = (3 : W) := hco.symm.trans hc3
+                have hr3 : v2 ≠ (3 : W) := fun heq => by
+                  have : (v0 == v2) = true := beq_iff_eq.mpr (hc3.trans heq.symm)
+                  rw [this] at hcr_f; cases hcr_f
+                have hkind : v3 = (1 : W) ∨ v3 = (2 : W) ∨ v3 = (4 : W) := by
+                  have hkt : ((v3 == (1 : W)) || ((v3 == (2 : W)) || (v3 == (4 : W)))) = true := by
+                    cases hb : ((v3 == (1 : W)) || ((v3 == (2 : W)) || (v3 == (4 : W))))
+                    · rw [hb] at hk_f; cases hk_f
+                    · rfl
+                  rcases Bool.or_eq_true_iff.mp hkt with h1k | h24k
+                  · exact Or.inl (beq_iff_eq.mp h1k)
+                  · rcases Bool.or_eq_true_iff.mp h24k with h2k | h4k
+                    · exact Or.inr (Or.inl (beq_iff_eq.mp h2k))
+                    · exact Or.inr (Or.inr (beq_iff_eq.mp h4k))
+                have hobj1 : v3 = (1 : W) → (1 : Int) ≤ v14.toInt ∧ v15 = (1 : W) ∧ v16 = (1 : W) := by
+                  intro hk1
+                  have hk1b : (v3 == (1 : W)) = true := beq_iff_eq.mpr hk1
+                  rw [hk1b, Bool.true_and] at ho1_f
+                  rcases Bool.or_eq_false_iff.mp ho1_f with ⟨ho1a, ho1b⟩
+                  rcases Bool.or_eq_false_iff.mp ho1b with ⟨hbm_f, hel_f⟩
+                  exact ⟨by simpa using (slt_eq_false_iff v14 (1 : W)).mp ho1a,
+                    of_decide_eq_true (by simpa [bne] using hbm_f),
+                    of_decide_eq_true (by simpa [bne] using hel_f)⟩
+                have hobj0 : v3 ≠ (1 : W) → v14 = (0 : W) := by
+                  intro hnk1
+                  have hnk1b : (v3 != (1 : W)) = true := bne_iff_ne.mpr hnk1
+                  rw [hnk1b, Bool.true_and] at ho0_f
+                  exact of_decide_eq_true (by simpa [bne] using ho0_f)
+                refine ⟨hlen_ge, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14,
+                  v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30,
+                  v31, v32, v33, v34, v35, h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12,
+                  h13, h14, h15, h16, h17, h18, h19, h20, h21, h22, h23, h24, h25, h26, h27, h28,
+                  h29, h30, h31, h32, h33, h34, h35, hc3, ho3, hr3, hkind,
+                  of_decide_eq_true (by simpa [bne] using hst_f),
+                  of_decide_eq_true (by simpa [bne] using hdec_f),
+                  of_decide_eq_true (by simpa [bne] using hrl_f),
+                  of_decide_eq_true (by simpa [bne] using hwl_f),
+                  of_decide_eq_true (by simpa [bne] using hrg_f),
+                  of_decide_eq_true (by simpa [bne] using hrb_f),
+                  of_decide_eq_true (by simpa [bne] using hog_f),
+                  hobj1, hobj0,
+                  (slt_eq_false_iff v17 v19).mp hcf_f,
+                  (slt_eq_false_iff v18 v17).mp hdl_f,
+                  (slt_eq_false_iff (v19 + v20) v17).mp hnc_f,
+                  by simpa using (slt_eq_false_iff v20 (1 : W)).mp hlo_f,
+                  by simpa using (slt_eq_false_iff (60000 : W) v20).mp hhi_f,
+                  of_decide_eq_true (by simpa [bne] using hpv_f),
+                  of_decide_eq_true (by simpa [bne] using hfr_f),
+                  of_decide_eq_true (by simpa [bne] using hq_f),
+                  of_decide_eq_true (by simpa [bne] using hta_f),
+                  of_decide_eq_true (by simpa [bne] using hcan_f),
+                  of_decide_eq_true (by simpa [bne] using hdg_f),
+                  of_decide_eq_true (by simpa [bne] using hev_f),
+                  of_decide_eq_true (by simpa [bne] using heg_f),
+                  of_decide_eq_true (by simpa [bne] using hpe_f),
+                  of_decide_eq_true (by simpa [bne] using hps_f),
+                  of_decide_eq_true (by simpa [bne] using hme_f)⟩
+
 end AlienOSUnifiedExtract
