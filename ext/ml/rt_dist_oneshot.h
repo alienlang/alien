@@ -908,6 +908,17 @@ static bool rt_os_engine_default(RtState *st, const RtDistGroup *pg, int64_t byt
  * value. Payload: the DIST_PG_INFO one-shot fields. */
 static int rt_os_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks, char *payload, size_t payload_sz,
                               char *errcode, char *errbuf, size_t errsz) {
+    if (strcmp(verb, "DIST_TS_CAP") == 0) {
+        int cap = 0;
+        if (ntoks != 4 || !rt_parse_int(toks[3], &cap) || cap < 0 || cap > 32) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "DIST_TS_CAP expects cap in 0..32");
+            return -1;
+        }
+        st->cu.ts_cap = (unsigned)cap;
+        snprintf(payload, payload_sz, "%u", st->cu.ts_cap);
+        return 1;
+    }
     if (strcmp(verb, "DIST_TWOSHOT") == 0) {
         /* Wave 6: DIST_TWOSHOT <pg> <bytes|-1>: this rank's two-shot crossover for pg (0 = never, -1 = follow
          * ALIEN_ML_DIST_TWOSHOT_BYTES). Takes effect at the next capture; ranks that disagree fail CGRAPH_END. */

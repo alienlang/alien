@@ -557,6 +557,7 @@ typedef struct {
     CUresult (*cuStreamBeginCapture_v2)(CUstream, CUstreamCaptureMode);
     CUresult (*cuStreamEndCapture)(CUstream, CUgraph *);
     CUresult (*cuStreamIsCapturing)(CUstream, int *);
+    CUresult (*cuStreamGetCaptureInfo_v2)(CUstream, int *, uint64_t *, void **, void *const **, size_t *);
     CUresult (*cuGraphInstantiateWithFlags)(CUgraphExec *, CUgraph, unsigned long long);
     CUresult (*cuGraphLaunch)(CUgraphExec, CUstream);
     CUresult (*cuGraphExecDestroy)(CUgraphExec);
@@ -575,6 +576,10 @@ typedef struct {
     CUevent ev_stop;
     bool has_batch_events;
     bool is_capturing;
+    CUstream cap_origin_stream;
+    int cap_origin_sid;
+    uint64_t cap_origin_id;
+    CUevent cap_rejoin_ev;
     bool is_mock;
     int capturing_gid;  /* slot index in [1, RT_MAX_CGRAPHS-1] while capturing */
     int cgraph_serial;  /* monotonic serial counter for non-reusable graph IDs */
