@@ -700,7 +700,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
 </p>
 
 - **AlienDW vs. DuckDB, Polars, DataFusion & SQLite** ([raw JSON](../bench/dw/results.json), [AlienDW Guide](ALIEN-DW-GUIDE.md#5-benchmarks)):
-  - In a separate [6M-row direct-on-disk Parquet sweep](../bench/dw/bench_w8b_parquet_lake.aln) (20 interleaved runs on CPUs 0–7, exact cell and scan parity across all 5 queries), Snappy PQ4 runs in **33.51 ms** (down from 37.85 ms, `-11.4%`).
+  - In the [6M-row direct-on-disk `io_uring` Parquet sweep](../bench/dw/bench_w8b_parquet_lake.aln) (pinned quiet Genoa cores, exact cell and scan parity across all 5 queries), Snappy PQ4 runs in **20.50 ms** (down from `37.85 ms`, `-45.8%`; beating DuckDB `24.84 ms`) and PQ3 runs in **5.15 ms**. Full 22-query TPC-H SF1 Dynamic AQL (`T=8`) completes in **489.1 ms** (**2.57x** faster than DuckDB `1,258 ms`, **1.35x** faster than DataFusion `660 ms`).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/dw-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/dw-1-light.svg"><img src="assets/bench/dw-1-light.svg" alt="AlienDW Q1: Filtered Scan and Agg (ms)" width="390"></picture>
