@@ -968,7 +968,7 @@
     ((or (eq h 'u8-vec-set) (eq h 'u8-vec-set-u16) (eq h 'u8-vec-set-u32) (eq h 'u8-vec-set-u56) (eq h 'u8-vec-find))
      '(u8-vec i64 i64))
     ((eq h 'u8-vec-fill) '(u8-vec i64 i64 i64))
-    ((eq h 'u8-vec-copy) '(u8-vec i64 u8-vec i64 i64))
+    ((or (eq h 'u8-vec-copy) (eq h 'u8-vec-eq-range)) '(u8-vec i64 u8-vec i64 i64))
     ((eq h 'u8-vec-copy-str) '(u8-vec i64 str))
     ((eq h 'u8-vec-copy-str-2d) '(u8-vec i64 i64 i64 str))
     ((eq h 'u8-vec-blit-2d) '(u8-vec i64 i64 u8-vec i64 i64 i64 i64))

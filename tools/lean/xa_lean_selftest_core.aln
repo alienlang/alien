@@ -1655,7 +1655,10 @@
                                (cat sh "(u8-vec-set-u56 (u8-vec-make 8 0) 0 1))")
                                (cat sh "(u8-vec-copy (u8-vec-make 8 0) 0 (u8-vec-make 8 0) 0 0))")
                                (cat sh "(u8-vec-fill (u8-vec-make 8 0) 0 0 0))"))
-                         "Trait error: return in constrained generic bad expected a, got u8-vec")))
+                         "Trait error: return in constrained generic bad expected a, got u8-vec")
+                       (xal-st-all-rejected-with-p
+                         (list (cat sh "(u8-vec-eq-range (u8-vec-make 8 0) 0 (u8-vec-make 8 0) 0 0))"))
+                         "Trait error: return in constrained generic bad expected a, got bool")))
          (pass (and call-rej val-rej good-ok t9c-rej)))
     (xal-st-report "native-primitive-fail-closed" pass
       (if pass
