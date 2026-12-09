@@ -189,7 +189,8 @@ fun xaBeA64RtNogcP(rtName: String): Boolean {
                     rtName == "rt_b_map_has_sym_raw" ||
                     rtName == "rt_b_bytes_find_byte" ||
                     rtName == "rt_b_recv_stash_take" ||
-                    rtName == "rt_b_shm_ring_attach")
+                    rtName == "rt_b_shm_ring_attach" ||
+                    rtName == "rt_sha1_blocks_shani")
             }
             22L -> {
                 return rtName == "rt_sha256_blocks_shani"
@@ -683,7 +684,8 @@ private fun xaBeA64RtFixedArity1G2(rtName: Any?): Any? {
                 }
                 (rtName == "rt_b_bytes_find_byte" ||
                     rtName == "rt_b_bytes_patch_u32" ||
-                    rtName == "rt_ffi_f64_dot_ptr_u") -> {
+                    rtName == "rt_ffi_f64_dot_ptr_u" ||
+                    rtName == "rt_sha1_blocks_shani") -> {
                     return 3L
                 }
                 rtName == "rt_map_get_str_range" -> {

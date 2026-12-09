@@ -2646,6 +2646,7 @@ function xavFuzzGenSymNeg(i: bigint, s: bigint): [boolean, readonly unknown[]] {
     "rt_pal_mprotect",
     "rt_gc_run",
     "rt_sha256_blocks_shani",
+    "rt_sha1_blocks_shani",
     "rt_crc32c_hw",
     "rt_cstr_to_num",
     "rt_acr_tcp_read_core",
