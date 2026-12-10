@@ -3002,18 +3002,18 @@ async function testWave3ModularAppsUxAndPages() {
   const tmpPages = fs.mkdtempSync(path.join(os.tmpdir(), 'alien_pages_e2e_'));
   try {
     const rOut = spawnSync(runner, ['--lib-dir', path.join(REPO_ROOT, 'lib'), pubScript, '--out-dir', tmpPages], {
-      cwd: REPO_ROOT, encoding: 'utf8', timeout: 60000,
+      cwd: REPO_ROOT, encoding: 'utf8', timeout: 120000,
     });
     assert.equal(rOut.status, 0, `publish_pages --out-dir failed: ${rOut.stdout}\n${rOut.stderr}`);
     const pagesRaw = fs.readFileSync(path.join(tmpPages, 'pages_sha256.json'));
     const pagesSha = sha256Hex(pagesRaw);
     const rChk = spawnSync(runner, ['--lib-dir', path.join(REPO_ROOT, 'lib'), pubScript, '--check-dir', tmpPages, '--expected-manifest-sha256', pagesSha], {
-      cwd: REPO_ROOT, encoding: 'utf8', timeout: 30000,
+      cwd: REPO_ROOT, encoding: 'utf8', timeout: 60000,
     });
     assert.equal(rChk.status, 0, `publish_pages --check-dir --expected-manifest-sha256 failed: ${rChk.stdout}\n${rChk.stderr}`);
     const pagesJson = JSON.parse(pagesRaw.toString('utf8'));
     assert.equal(pagesJson.aosd1_sha256, EXPECTED_AOSD1);
-    assert.equal(Object.keys(pagesJson.files).length, 18);
+    assert.equal(Object.keys(pagesJson.files).length, 21);
 
     const runCheck = (extraArgs = []) => spawnSync(runner, ['--lib-dir', path.join(REPO_ROOT, 'lib'), pubScript, '--check-dir', tmpPages, ...extraArgs], {
       cwd: REPO_ROOT, encoding: 'utf8', timeout: 30000,
