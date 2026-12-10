@@ -598,7 +598,7 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
   - **Signature:** `(map k1 v1 ...)`
   - **Cap:** `pure`
   - **Description:** Special-form constructor for a HAMT map (`(map)` for empty). Non-empty literals whose keys are all distinct quoted keywords (`':k`) infer a closed literal-mode [`record`](language-guide.md#typed-structural-records-record) type (checked bidirectionally against an expected record type); `(map)` / `make-map` never infer a record. As a first-class value (`(apply map kvs)`, `(funcall map k v)`) it is the variadic constructor, raising `map expects even number of key/value arguments` on an odd argument count.
-- **[`make-map`](../src/xa_air_rt_w1_data_hamt_a.aln#L1525):**
+- **[`make-map`](../src/xa_air_rt_w1_data_hamt_a.aln#L1521):**
   - **Signature:** `(make-map)`
   - **Cap:** `pure`
   - **Description:** Construct an empty HAMT map.

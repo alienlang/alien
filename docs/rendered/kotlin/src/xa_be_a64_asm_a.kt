@@ -2518,7 +2518,7 @@ private fun xaBeA64PeepPairCopy16(xs: Any?, x17Ok: Any?): Any? {
                 val dlo = if (dfwd != null) d0 else d1
                 val sq = if ((slo % 8L) == 0L) slo / 8L else 999L
                 val dq = if ((dlo % 8L) == 0L) dlo / 8L else 999L
-                if (sq >= -64L && sq <= 63L && dq >= -64L && dq <= 63L) {
+                if (sq >= -64L && sq <= 63L && dq >= -64L && dq <= 63L && (!(nth(3L, m1) == 28L) || dlo >= 232L)) {
                     val lr0 = if (sfwd != null) 16L else 17L
                     val lr1 = if (sfwd != null) 17L else 16L
                     val sr0 = if (dfwd != null) 16L else 17L
@@ -2818,7 +2818,7 @@ private fun xaBeA64PeepFpinitFind(xs: Any?, off: Any?, fuel: Any?, writtenM: Any
     }
 }
 
-// Fold straight-line dead nil-init `stp-off` halves (`x16` at `[x29, off]`, `off != -8`) directly with a subsequent
+// Fold straight-line dead nil-init `stp-off` halves (`x16` at `[x29, off]`, `off < -8`) directly with a subsequent
 // `stur-x`/`str-x rv, [x29, off]`, eliminating redundant prologue argument-spill stores before the first branch/call.
 private fun xaBeA64PeepFoldDeadFpInit(xs: Any?, acc: Any?): Any? {
     if (xs == null) {
@@ -2855,10 +2855,10 @@ private fun xaBeA64PeepFoldDeadFpInit(xs: Any?, acc: Any?): Any? {
                 val q = nth(4L, ins)
                 val o1 = q * 8L
                 val o2 = o1 + 8L
-                val h1 = if (rt1 == 16L && !(o1 == -8L)) xaBeA64PeepFpinitFind(r1, o1, 16L, emptyMap(), null) else null
+                val h1 = if (rt1 == 16L && o1 < -8L) xaBeA64PeepFpinitFind(r1, o1, 16L, emptyMap(), null) else null
                 val rt1n = if (h1 == null) rt1 else h1.first
                 val r1a = if (h1 == null) r1 else h1.second
-                val h2 = if (rt2 == 16L && !(o2 == -8L)) xaBeA64PeepFpinitFind(r1a, o2, 16L, emptyMap(), null) else null
+                val h2 = if (rt2 == 16L && o2 < -8L) xaBeA64PeepFpinitFind(r1a, o2, 16L, emptyMap(), null) else null
                 val rt2n = if (h2 == null) rt2 else h2.first
                 val r1b = if (h2 == null) r1a else h2.second
                 if (h1 == null && h2 == null) {

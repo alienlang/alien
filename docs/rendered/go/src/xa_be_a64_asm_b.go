@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 100 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 102 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1637,6 +1637,33 @@ func xaBeA64PeepTrapNonbrRefs(xs any, m any) any {
 	}
 }
 
+// True when `lbl` is a verified noreturn trap target safe inside a deduplicated cold `(brk ...)` stub.
+// local
+func xaBeA64PeepTrapBlOkP(lbl any) any {
+	return alAnd(
+		stringp(lbl),
+		func() any {
+			return alOr(
+				xaBeA64PeepNoreturnTrapP(lbl),
+				func() any {
+					return alOr(
+						xaBeA64StrPfxP(lbl, "rt_err_"),
+						func() any {
+							return (alEqual(lbl, "rt_b_error") ||
+								alEqual(lbl, "rt_fatal_str") ||
+								alEqual(lbl, "rt_fx_ovf") ||
+								alEqual(lbl, "rt_type_err") ||
+								alEqual(lbl, "rt_bad_ret") ||
+								alEqual(lbl, "rt_error") ||
+								alEqual(lbl, "rt_unwind_return"))
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Extract a short (`1..6` insns) branch-free noreturn trap body ending in `(brk ...)` starting at `xs`; returns `(body . after)` or nil.
 // local
 func xaBeA64PeepTrapTake(xs any, acc any, n any) any {
@@ -1661,7 +1688,9 @@ func xaBeA64PeepTrapTake(xs any, acc any, n any) any {
 			alEq(op, alSym("tbz-far")) ||
 			alEq(op, alSym("tbnz-far")) ||
 			alEq(op, alSym("ret")) ||
-			alEq(op, alSym("br"))) {
+			alEq(op, alSym("br")) ||
+			alEq(op, alSym("blr")) ||
+			(alEq(op, alSym("bl")) && (!(alTruthy(xaBeA64PeepTrapBlOkP(nth(1, ins))))))) {
 			return nil
 		} else {
 			return xaBeA64PeepTrapTake(alTail(xs), alCons(ins, acc), alWrap((n + 1)))
@@ -1756,20 +1785,60 @@ func xaBeA64PeepTrapRw(xs any, dupM any, acc any) any {
 	}
 }
 
-// Deduplicate identical local-labeled cold `(brk ...)` trap stubs inside a function (zero-alloc when <2 `brk`s or no dups).
+// True when store `ins` writes any byte of the TC catch-record top `[x28 + 208, x28 + 216)`.
+// local
+func xaBeA64PeepCtopStoreP(ins any) any {
+	op := alHead(ins)
+	w := func() any {
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("str-x"), alSym("stur-x"), alSym("str-d"), alSym("stur-d"):
+			return 8
+		case alSym("str-w"), alSym("stur-w"), alSym("str-s"), alSym("stur-s"):
+			return 4
+		case alSym("str-h"), alSym("stur-h"):
+			return 2
+		case alSym("str-b"), alSym("stur-b"):
+			return 1
+		case alSym("str-q"), alSym("stur-q"), alSym("stp-off"), alSym("stp-d-off"):
+			return 16
+		case alSym("stp-q-off"):
+			return 32
+		default:
+			return 0
+		}
+	}()
+	pp := (alEq(op, alSym("stp-off")) || alEq(op, alSym("stp-d-off")) || alEq(op, alSym("stp-q-off")))
+	o := func() any {
+		if (w == 0) {
+			return 0
+		} else if (!alTruthy(pp)) {
+			return nth(3, ins)
+		} else if alEq(op, alSym("stp-q-off")) {
+			return alWrap((nth(4, ins) * 16))
+		} else {
+			return alWrap((nth(4, ins) * 8))
+		}
+	}()
+	return ((w > 0) &&
+		alEqual(func() any { if alTruthy(pp) { return nth(3, ins) }; return nth(2, ins) }(), 28) &&
+		(o < 216) &&
+		(alWrap((o + w)) > 208))
+}
+
+// True when `xs` writes the TC catch-record top `[x28 + 208]`, disabling trap deduplication across handler depths.
 // local
 func xaBeA64PeepHasCatchTopP(xs any) any {
 	if (xs == nil) {
 		return nil
-	} else if (alEq(alHead(alHead(xs)), alSym("str-x")) &&
-		alEqual(nth(2, alHead(xs)), 28) &&
-		alEqual(nth(3, alHead(xs)), 208)) {
+	} else if alTruthy(xaBeA64PeepCtopStoreP(alHead(xs))) {
 		return true
 	} else {
 		return xaBeA64PeepHasCatchTopP(alTail(xs))
 	}
 }
 
+// Deduplicate identical local-labeled cold `(brk ...)` trap stubs inside a function (zero-alloc when <2 `brk`s or no dups).
 func xaBeA64PeepDedupTraps(xs any) any {
 	if ((xaBeA64IrCountOpLoop(xs, alSym("brk"), 0) < 2) || alTruthy(xaBeA64PeepHasCatchTopP(xs))) {
 		return xs
