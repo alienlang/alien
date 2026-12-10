@@ -59,17 +59,19 @@ def configure_torch() -> None:
 
 
 def det_rand(numel: int, seed: int, scale: float, dtype: torch.dtype, dev: torch.device) -> torch.Tensor:
-    """Bit-exact match for Alien FILL_RAND (Murmur3 fmix32 bijection -> uniform [-scale, scale]), chunked for low peak VRAM."""
+    """Bit-exact match for Alien FILL_RAND (two-stage seed-mixed fmix32 -> uniform [-scale, scale]), chunked for low peak VRAM."""
     out = torch.empty(numel, device=dev, dtype=dtype)
     chunk = 16_777_216
     s32 = seed & 0xFFFFFFFF
+    s1 = (s32 * 0x9E3779B9) & 0xFFFFFFFF
+    s2 = (s32 * 0xC2B2AE35) & 0xFFFFFFFF
     fac = 4.656612873077393e-10 * scale
     for off in range(0, numel, chunk):
         end = min(off + chunk, numel)
         i = torch.arange(off, end, device=dev, dtype=torch.int64)
-        x = ((i ^ s32) * 0x9E3779B1) & 0xFFFFFFFF
+        x = (((i + s1) & 0xFFFFFFFF) * 0x9E3779B1) & 0xFFFFFFFF
         x = ((x ^ (x >> 16)) * 0x85EBCA6B) & 0xFFFFFFFF
-        x = ((x ^ (x >> 13)) * 0xC2B2AE35) & 0xFFFFFFFF
+        x = (((x ^ (x >> 13)) ^ s2) * 0xC2B2AE35) & 0xFFFFFFFF
         x = (x ^ (x >> 16)) & 0xFFFFFFFF
         s = torch.where(x >= 0x80000000, x - 0x100000000, x).to(torch.float32) * fac
         if dtype == torch.float8_e4m3fn:
@@ -423,9 +425,10 @@ def run_suite1_kernels(repo_root: str, lib_so: str) -> Dict[str, Any]:
     xh = upload_torch(xp, DT_BF16)
     rh = upload_torch(rp, DT_BF16)
     wh = upload_torch(wp, DT_BF16)
+    xsh = int(rpc(f"V1 1 ALLOC bf16 {M * D}"))
     yh = int(rpc(f"V1 1 ALLOC bf16 {M * D}"))
-    r_rrn_a = bench_cg_aln_3x(lambda: rpc(f"V1 1 XFORM_RESIDUAL_RMSNORM_FWD {xh} {rh} 0 {wh} {rh} {yh} 0 {M} {D} 1e-5"))
-    for h in [xh, rh, wh, yh]:
+    r_rrn_a = bench_cg_aln_3x(lambda: rpc(f"V1 1 XFORM_RESIDUAL_RMSNORM_FWD {xh} {rh} 0 {wh} {xsh} {yh} 0 {M} {D} 1e-5"))
+    for h in [xh, rh, wh, xsh, yh]:
         lib.alien_ml_ffi_free(st, h)
     fn_rrn = torch.compile(lambda x, r, w: (x + r, F.rms_norm(x + r, (D,), w, 1e-5)))
     r_rrn_p = bench_cg_pt_3x(lambda: fn_rrn(xp, rp, wp))
@@ -1070,7 +1073,6 @@ def main() -> None:
             "cuda_version": torch.version.cuda,
             "pytorch_nccl_version": pt_nccl_ver,
             "alien_nccl_version": aln_nccl_ver,
-            "nccl_version": pt_nccl_ver,
             "alien_dist_pg_info": aln["dist_pg_info"],
         },
         "provenance": {
