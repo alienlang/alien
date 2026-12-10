@@ -1262,7 +1262,47 @@
                       1)))
            (cons (+ c1 (+ l1 q1)) (= (+ c1 (+ l1 q1)) 0))))))))
 
-(def- studio-bridge-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro)
+;; Wave 23D Studio v10 gate: runs Native C11 POSIX shell smoke + touch.bridge.db.v1 (UBSan-trap)
+;; whenever clang is present, and Web OPFS SDK CRC32C/ADMF cross-language wire parity + JS ADMQ/ADMR
+;; codec tests whenever node is present (independently skippable per optional tool).
+(def- studio-db-v10-gate ((dir str) (clang (? str)) (node (? str))) -> i64 (!io !exec !fs-ro !fs !try)
+  (let* ((db-dir (cat dir "/studio_db_v10"))
+         (db-root (cat db-dir "/store"))
+         (_ (sh/mkdir-p db-root))
+         (bin (cat db-dir "/studio_db_v10_parity"))
+         (out-txt (cat db-dir "/native_crc.txt"))
+         (nat-rc
+           (if (null clang)
+             (progn (print "[SKIP] AlienPic Studio v10 db_mobile native C11 shell smoke: clang not found") 0)
+             (let* ((c1 (run "Compile AlienPic Studio v10 db_mobile Native C11 shell smoke (UBSan-trap)"
+                          (list clang "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
+                                "-fsanitize=undefined" "-fsanitize-trap=undefined" "-pthread"
+                                "-DADM_NO_NATIVE_ENGINE" "-Iext/db_mobile/core"
+                                "examples/alienpic/studio/studio_db_v10_parity.c"
+                                "ext/db_mobile/core/adm_core.c"
+                                "ext/db_mobile/core/adm_store_posix.c"
+                                "ext/db_mobile/core/adm_crc32c.c"
+                                "-o" bin)))
+                    (r1 (if (= c1 0)
+                          (let ((rr (sh/exec-cmd (list bin db-root) "")))
+                            (if (= (at rr 0) 0)
+                              (progn (sh/write-atomic out-txt (at rr 1) 420) 0)
+                              (progn (print-err (cat "[FAIL] studio_db_v10_parity rc=" (str (at rr 0)) ": " (at rr 2))) 1)))
+                          1)))
+               (+ c1 r1))))
+         (node-rc
+           (if (null node)
+             (progn (print "[SKIP] AlienPic Studio v10 db_mobile Web OPFS SDK checks: node not found") 0)
+             (if (and (not (null clang)) (= nat-rc 0))
+               (run "AlienPic Studio v10 db_mobile Native/Web CRC32C+ADMF wire parity & JS ADMQ/ADMR codec (Node)"
+                 (list node "examples/alienpic/studio/studio_db_opfs_parity.mjs"
+                       "ext/db_mobile/web/admp_codec.mjs" out-txt))
+               (run "AlienPic Studio v10 db_mobile Web OPFS JS-only ADMQ/ADMR/ADMF codec checks (Node)"
+                 (list node "examples/alienpic/studio/studio_db_opfs_parity.mjs"
+                       "ext/db_mobile/web/admp_codec.mjs"))))))
+    (+ nat-rc node-rc)))
+
+(def- studio-bridge-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro !try)
   (let* ((ampk (cat dir "/studio_tagger.ampk"))
          (cap-ampk (cat dir "/studio_captioner.ampk"))
          (qwen3-ampk (cat dir "/studio_qwen3.ampk"))
@@ -1347,8 +1387,11 @@
                   0))
              (mlw-ok (if (= (+ a-ok r) 0)
                        (studio-ml-wasm-gate dir clang node ml-golden cap-ampk qwen3-ampk smol-ampk)
-                       1)))
-        (+ a-ok (+ emit (+ cmp (+ r (+ w-ok (+ a64-ok mlw-ok))))))))))
+                       1))
+             (db10-ok (if (= (+ a-ok r) 0)
+                        (studio-db-v10-gate dir clang node)
+                        1)))
+        (+ a-ok (+ emit (+ cmp (+ r (+ w-ok (+ a64-ok (+ mlw-ok db10-ok)))))))))))
 
 (def- ambp-stream-alien () -> (list str)
   (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/test_ambp_stream.aln"))
