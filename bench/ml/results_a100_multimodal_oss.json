@@ -3,7 +3,7 @@
   "suite": "a100_multimodal_oss_benchmark",
   "provenance": {
     "generated_by": "bench/ml/bench_a100_multimodal_oss.py merge",
-    "date_utc": "2026-12-09T11:19:28Z",
+    "date_utc": "2026-12-10T00:43:32Z",
     "host": "a100-80gb",
     "script_sha256": {
       "bench_a100_multimodal_oss.py": "7787fd954af61f46ea2ad788ba906218c9653c6f3d158b5575a2e014070c40a1",
@@ -11,7 +11,7 @@
     },
     "tie_rule": "winner=tie unless median gap > 3%",
     "timing_protocol": {
-      "alien_ml": "CUDA Graph capture + VIT_GEMM autotuning + vlm_flash_fwd_bf16_d80; median of N replays",
+      "alien_ml": "CUDA Graph capture + dual-stream overlap + strided QKV FA2 + BK=64 VAE iGEMM + VIT_GEMM autotuning + vlm_flash_fwd_bf16_d80; median of 3 runs x N replays",
       "pytorch": "torch.compile(mode=reduce-overhead) with precomputed GPU-resident pos/rope; TF32 disabled; median of N iters"
     }
   },
@@ -39,14 +39,14 @@
     {
       "model": "whisper_large_v3",
       "config": "B1_tot",
-      "alien_ms": 195.82,
+      "alien_ms": 196.15,
       "pt_compile_ms": 4443.35,
-      "speedup": 22.69,
+      "speedup": 22.65,
       "winner": "alien",
       "alien_reps_ms": [
-        196.06,
-        195.76,
-        195.82
+        196.65,
+        196.15,
+        195.75
       ],
       "pt_reps_ms": [
         4543.47,
@@ -57,14 +57,14 @@
     {
       "model": "whisper_large_v3",
       "config": "B4_tot",
-      "alien_ms": 317.43,
+      "alien_ms": 318.09,
       "pt_compile_ms": 4696.61,
-      "speedup": 14.8,
+      "speedup": 14.77,
       "winner": "alien",
       "alien_reps_ms": [
-        316.73,
-        317.43,
-        318.03
+        318.09,
+        317.84,
+        319.07
       ],
       "pt_reps_ms": [
         4696.61,
@@ -75,14 +75,14 @@
     {
       "model": "whisper_large_v3",
       "config": "B8_tot",
-      "alien_ms": 422.73,
+      "alien_ms": 424.15,
       "pt_compile_ms": 4884.95,
-      "speedup": 11.56,
+      "speedup": 11.52,
       "winner": "alien",
       "alien_reps_ms": [
-        421.56,
-        422.73,
-        423.22
+        422.01,
+        424.15,
+        424.92
       ],
       "pt_reps_ms": [
         4884.95,
@@ -93,14 +93,14 @@
     {
       "model": "flux1_schnell",
       "config": "512_e2e",
-      "alien_ms": 386.49,
+      "alien_ms": 377.98,
       "pt_compile_ms": 451.72,
-      "speedup": 1.17,
+      "speedup": 1.2,
       "winner": "alien",
       "alien_reps_ms": [
-        385.0,
-        386.49,
-        388.93
+        375.23,
+        377.98,
+        378.57
       ],
       "pt_reps_ms": [
         452.02,
@@ -111,14 +111,14 @@
     {
       "model": "flux1_schnell",
       "config": "1024_e2e",
-      "alien_ms": 1461.6,
+      "alien_ms": 1419.06,
       "pt_compile_ms": 1524.93,
-      "speedup": 1.04,
+      "speedup": 1.07,
       "winner": "alien",
       "alien_reps_ms": [
-        1455.44,
-        1461.6,
-        1470.42
+        1412.74,
+        1419.06,
+        1423.98
       ],
       "pt_reps_ms": [
         1527.49,
@@ -129,14 +129,14 @@
     {
       "model": "qwen3_vl_8b_vit",
       "config": "224x224",
-      "alien_ms": 4.25,
+      "alien_ms": 4.24,
       "pt_compile_ms": 7.5,
-      "speedup": 1.76,
+      "speedup": 1.77,
       "winner": "alien",
       "alien_reps_ms": [
-        4.25,
-        4.25,
-        4.22
+        4.31,
+        4.21,
+        4.24
       ],
       "pt_reps_ms": [
         8.04,
@@ -160,14 +160,14 @@
     {
       "model": "qwen3_vl_8b_vit",
       "config": "448x448",
-      "alien_ms": 7.0,
+      "alien_ms": 7.05,
       "pt_compile_ms": 11.62,
-      "speedup": 1.66,
+      "speedup": 1.65,
       "winner": "alien",
       "alien_reps_ms": [
-        7.0,
-        6.99,
-        8.23
+        8.36,
+        7.04,
+        7.05
       ],
       "pt_reps_ms": [
         12.13,
@@ -191,14 +191,14 @@
     {
       "model": "qwen3_vl_8b_vit",
       "config": "768x512",
-      "alien_ms": 11.76,
+      "alien_ms": 11.71,
       "pt_compile_ms": 15.43,
-      "speedup": 1.31,
+      "speedup": 1.32,
       "winner": "alien",
       "alien_reps_ms": [
-        11.61,
-        11.76,
-        11.79
+        11.71,
+        11.67,
+        11.76
       ],
       "pt_reps_ms": [
         16.42,
@@ -222,14 +222,14 @@
     {
       "model": "qwen3_vl_8b_vit",
       "config": "1024x1024",
-      "alien_ms": 38.9,
+      "alien_ms": 39.15,
       "pt_compile_ms": 44.31,
-      "speedup": 1.14,
+      "speedup": 1.13,
       "winner": "alien",
       "alien_reps_ms": [
-        38.79,
-        38.9,
-        39.16
+        38.86,
+        39.15,
+        39.23
       ],
       "pt_reps_ms": [
         44.84,

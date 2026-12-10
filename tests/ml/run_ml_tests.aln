@@ -1794,6 +1794,9 @@
       (run-marker-check repo-dir "SET_TF32 + plan-level CUDAGraph + fused multi-tensor ADAMW_MULTI_STEP (GPU / CPU-SKIP)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_tf32_plan_adamw_test.aln") nil
         "m15_tf32_plan_adamw_test")
+      (run-marker-check repo-dir "FFI + DLPack TF32 & ADAMW_MULTI_STEP C regression suite (GPU / CPU-SKIP)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_tf32_adamw_dlpack_test.aln") nil
+        "m15_tf32_adamw_dlpack_test")
       (run-marker-check repo-dir "oblivious & leaf-wise histogram GBDT, NaN routing, bounds & extreme-scale hardening (--caps try)"
         (list "build/alien" "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/ml/m22_gbdt_test.aln" "--run" "main") nil
         "M22_GBDT_OK")
