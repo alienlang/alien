@@ -91,7 +91,7 @@
 
 ;; Quoted leaf section definitions extracted from capstone_v21_leaves.aln, in dependency order.
 (def- capstone-v21-section-defs () -> (list str)
-  (list "xa-cap-v21-leaves-src"))
+  (list "xa-cap-v21-leaves-src" "xa-cap-v21-audit-leaves-src"))
 
 ;; Quoted leaf section definitions extracted from a64_platform_leaves.aln.
 (def- a64-platform-section-defs () -> (list str)
@@ -111,6 +111,7 @@
         "os_net_zone_v4" "os_net_zone_ok" "os_net_prov_ok" "os_net_dial_allowed_core"
         "os_net_tx_chunk_ok" "os_net_rx_chunk_ok" "capstone_export_tx_ok" "capstone_export_admit"
         "cap_ks_op_admit" "cap_aosk_fresh_admit" "cap_hybrid_sig_count" "cap_classical_sig_count"
+        "cap_v21_afs_flow_admit" "cap_aosw1_snap_admit" "cap_a64_boot_admit" "cap_a64_quarantine_latch"
         "elf_hdr_check_a64" "a64_pte_encode" "a64_pte_tombstone" "a64_pte_classify"))
 
 ;;; --- Lean prelude: Typed Alien-S + MMIO operational semantics ---
@@ -1092,7 +1093,7 @@
            "  - " (default-gpu-src) "\n"
            "  - " (default-capstone-src) " (C6a capstone_consent_mint_admit leaf)\n"
            "  - " (default-capstone-net-src) " (Wave-3 AlienNet + C6b export leaves)\n"
-           "  - " (default-capstone-v21-src) " (Capstone V2.1 C8/C9/C10a/C10b decision leaves)\n"
+           "  - " (default-capstone-v21-src) " (Capstone V2.1 C8..C13 decision leaves)\n"
            "  - " (default-a64-platform-src) " (Class (c) AArch64 platform leaves)\n"
            "  - " (default-s1-src) " (shared S1 layouts + helper leaves)\n"
            "  - " (default-smp-src) " (shared K-* scheduler constants)\n"
