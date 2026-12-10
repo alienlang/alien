@@ -11,7 +11,7 @@
 
 ;; The suites this runner implements, in report order; the manifest's suites: line must list exactly these.
 (def- suite-ids () -> (list str)
-  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format" "plan" "runtime" "packer" "tokenizer" "mobile" "wasm" "metal_emu" "metal_host"))
+  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format" "plan" "runtime" "packer" "tokenizer" "mobile" "wasm" "metal_emu" "metal_host" "speech"))
 
 ;; The results each suite must report: every entry is a family of checks, satisfied by a [PASS...] or [SKIP] line
 ;; containing one of its alternatives (case-insensitive), so a child that exits 0 without doing its work, or that
@@ -68,6 +68,11 @@
     ((equal id "metal_host")
      (list (list "metal host clang") (list "metal host gcc") (list "metal host trapping ubsan")
            (list "metal host asan+ubsan") (list "metal host:")))
+    ((equal id "speech")
+     (list (list "speech ggml negatives") (list "speech diff-ops") (list "whisper-state")
+           (list "speech silero vad e2e") (list "speech whisper e2e parity")
+           (list "speech aarch64 e2e parity") (list "speech wasm32 e2e")
+           (list "speech:")))
     (t (list (list "no such suite")))))
 
 ;; The lowercased [PASS...] and [SKIP] lines of a suite's output.
@@ -113,6 +118,7 @@
     ((equal id "wasm") "tests/ml_mobile/test_wasm.aln")
     ((equal id "metal_emu") "tests/ml_mobile/test_metal_emu.aln")
     ((equal id "metal_host") "tests/ml_mobile/test_metal_host.aln")
+    ((equal id "speech") "tests/ml_mobile/test_speech.aln")
     (t nil)))
 
 ;; The directories this program owns (Section 13); the fmt and size suites walk them.

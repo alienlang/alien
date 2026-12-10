@@ -113,16 +113,23 @@
   (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
         "tests/ml_mobile/format_harness.c" "tests/ml_mobile/harness_hosted.c"))
 
-;; The ml_mobile text runtime units and runtime harness (Section 10.2).
-(def- mlm-runtime-srcs () -> (list str)
+;; The ml_mobile text and speech runtime units shared by runtime_harness and speech_harness (Section 10.2).
+(def- mlm-rt-common-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
         "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
-        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_validate.c"
-        "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
+        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_speech.c"
+        "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
         "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c"
         "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_ffi.c"
-        "ext/ml_mobile/ampk_metal_meta.c"
-        "tests/ml_mobile/runtime_harness.c"))
+        "ext/ml_mobile/ampk_metal_meta.c" "ext/ml_mobile/ampk_whisper.c"))
+
+;; The ml_mobile text runtime units and runtime harness (Section 10.2).
+(def- mlm-runtime-srcs () -> (list str)
+  (append (mlm-rt-common-srcs) (list "tests/ml_mobile/runtime_harness.c")))
+
+;; The ml_mobile speech runtime units and Wave 5 speech harness (Section 10.2).
+(def- mlm-speech-srcs () -> (list str)
+  (append (mlm-rt-common-srcs) (list "tests/ml_mobile/speech_harness.c")))
 
 ;; The ml_mobile tokenizer harness sources (Section 7.8 & Section 10.2).
 (def- mlm-tok-srcs () -> (list str)
@@ -133,7 +140,7 @@
   (list "ext/db_mobile/core/adm_crc32c.c" "ext/db_mobile/core/adm_store_posix.c"
         "ext/db_mobile/core/adm_core.c" "tests/db_mobile/c_store_conformance_test.c"))
 
-;; Write the container, plan, runtime and tokenizer fixtures into wd/mlm-{format,plan,runtime,tok};
+;; Write the container, plan, runtime, tokenizer and speech fixtures into wd/mlm-{format,plan,runtime,tok,speech};
 ;; returns 0, or non-zero after [FAIL] lines when any emission fails.
 (def- mlm-format-emit ((wd str)) -> i64 (!io !exec)
   (let* ((r1 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_format.aln" "--emit" (cat wd "/mlm-format")) ""))
@@ -143,52 +150,82 @@
          (r3 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_runtime.aln" "--emit" (cat wd "/mlm-runtime")) ""))
          (ok3 (and (fx= (at r3 0) 0) (s/contains (at r3 1) "[PASS] runtime fixtures written")))
          (r4 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_tokenizer.aln" "--emit" (cat wd "/mlm-tok")) ""))
-         (ok4 (and (fx= (at r4 0) 0) (s/contains (at r4 1) "[PASS] tokenizer fixtures written"))))
+         (ok4 (and (fx= (at r4 0) 0) (s/contains (at r4 1) "[PASS] tokenizer fixtures written")))
+         (r5 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_speech.aln" "--emit" (cat wd "/mlm-speech")) ""))
+         (ok5 (and (fx= (at r5 0) 0) (s/contains (at r5 1) "[PASS] speech fixtures written"))))
     (fx+ (if ok1 0 (progn (print (cat "[FAIL] ml_mobile format fixtures: " (cat (at r1 1) (at r1 2)))) 1))
          (fx+ (if ok2 0 (progn (print (cat "[FAIL] ml_mobile plan fixtures: " (cat (at r2 1) (at r2 2)))) 1))
               (fx+ (if ok3 0 (progn (print (cat "[FAIL] ml_mobile runtime fixtures: " (cat (at r3 1) (at r3 2)))) 1))
-                   (if ok4 0 (progn (print (cat "[FAIL] ml_mobile tokenizer fixtures: " (cat (at r4 1) (at r4 2)))) 1)))))))
+                   (fx+ (if ok4 0 (progn (print (cat "[FAIL] ml_mobile tokenizer fixtures: " (cat (at r4 1) (at r4 2)))) 1))
+                        (if ok5 0 (progn (print (cat "[FAIL] ml_mobile speech fixtures: " (cat (at r5 1) (at r5 2)))) 1))))))))
 
-;; The run checks of one tier's format and runtime harnesses over container, plan and full text runtime paths.
+;; The run checks of one tier's speech harness (diff-ops, Whisper E2E, Whisper state/negatives, Silero VAD).
+(def- mlm-speech-checks ((wd str) (t0 Tier)) -> (list Check)
+  (let ((sp (art wd t0 "ampk_speech_harness"))
+        (sdir (cat wd "/mlm-speech")))
+    (list (make-check (vec (cat (tier-name t0) " ml_mobile speech_harness (diff-ops)")
+                           (list sp "diff-ops" (cat sdir "/diff_vectors.txt")) (san-env) nil 120)
+                      "[PASS] speech diff-ops")
+          (make-check (vec (cat (tier-name t0) " ml_mobile speech_harness (whisper en 2t)")
+                           (list sp "whisper-e2e" (cat sdir "/whisper_en_f16kv.ampk") "2") (san-env) nil 120)
+                      "[PASS] whisper-e2e")
+          (make-check (vec (cat (tier-name t0) " ml_mobile speech_harness (whisper multi 2t)")
+                           (list sp "whisper-e2e" (cat sdir "/whisper_multi_q8kv.ampk") "2") (san-env) nil 120)
+                      "[PASS] whisper-e2e")
+          (make-check (vec (cat (tier-name t0) " ml_mobile speech_harness (whisper state)")
+                           (list sp "whisper-state" (cat sdir "/whisper_en_f16kv.ampk") (cat sdir "/whisper_multi_q8kv.ampk")
+                                 (cat sdir "/whisper_30s.ampk") (cat sdir "/whisper_enc_fault.ampk")
+                                 (cat sdir "/bad_wmeta_1.ampk") (cat sdir "/bad_wmeta_2.ampk") (cat sdir "/bad_wmeta_3.ampk")
+                                 (cat sdir "/bad_wmeta_4.ampk") (cat sdir "/bad_wmeta_5.ampk") (cat sdir "/bad_wmeta_6.ampk"))
+                           (san-env) nil 120)
+                      "[PASS] whisper-state")
+          (make-check (vec (cat (tier-name t0) " ml_mobile speech_harness (vad 200 steps)")
+                           (list sp "vad-e2e" (cat sdir "/vad_biased.ampk") (cat sdir "/vad_unbiased.ampk")
+                                 (cat sdir "/vad_ovf.ampk") "200" "0") (san-env) nil 120)
+                      "[PASS] vad-e2e"))))
+
+;; The run checks of one tier's format, runtime, tokenizer and speech harnesses.
 (def- mlm-format-checks ((wd str) (t0 Tier)) -> (list Check)
   (let ((rt (art wd t0 "ampk_runtime_harness"))
         (rdir (cat wd "/mlm-runtime")))
-    (list (make-check (vec (cat (tier-name t0) " ml_mobile format_harness (format)")
-                           (list (art wd t0 "ampk_format_harness") (cat wd "/mlm-format/format_fixtures.bin") (cat wd "/mlm-format/format_expected.txt"))
-                           (san-env) nil 120)
-                      "[PASS] format harness")
-          (make-check (vec (cat (tier-name t0) " ml_mobile format_harness (plan)")
-                           (list (art wd t0 "ampk_format_harness") (cat wd "/mlm-plan/plan_fixtures.bin") (cat wd "/mlm-plan/plan_expected.txt"))
-                           (san-env) nil 120)
-                      "[PASS] format harness")
-          (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (layout1)")
-                           (list rt "layout1") (san-env) nil 120)
-                      "[PASS] layout1 parity")
-          (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (sample)")
-                           (list rt "sample" (cat rdir "/sampler_vectors.txt")) (san-env) nil 120)
-                      "[PASS] sampler oracle")
-          (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (e2e llama 4t)")
-                           (list rt "e2e" (cat rdir "/synth_llama.ampk") "4" "0" "path") (san-env) nil 120)
-                      "[PASS] e2e")
-          (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (e2e q8kv 2t)")
-                           (list rt "e2e" (cat rdir "/synth_q8kv.ampk") "2" "0" "path") (san-env) nil 120)
-                      "[PASS] e2e")
-          (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (state)")
-                           (list rt "state" (cat rdir "/synth_llama.ampk") (cat rdir "/synth_nan.ampk")) (san-env) nil 120)
-                      "[PASS] state machine")
-          (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (negatives)")
-                           (list rt "negatives" (cat rdir "/bad_tok.ampk") (cat rdir "/bad_tail.ampk")
-                                 (cat rdir "/norm_ovf.ampk") (cat rdir "/gelu_ovf.ampk")) (san-env) nil 120)
-                      "[PASS] runtime negatives")
-          (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (admission)")
-                           (list rt "admission" (cat rdir "/synth_llama.ampk")) (san-env) nil 120)
-                      "[PASS] admission")
-          (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (ffi)")
-                           (list rt "ffi" (cat rdir "/synth_llama.ampk")) (san-env) nil 120)
-                      "[PASS] ffi handle-table")
-          (make-check (vec (cat (tier-name t0) " ml_mobile tok_harness")
-                           (list (art wd t0 "ampk_tok_harness") (cat wd "/mlm-tok/tok_cases.bin")) (san-env) nil 120)
-                      "[PASS] tok_harness"))))
+    (append
+      (list (make-check (vec (cat (tier-name t0) " ml_mobile format_harness (format)")
+                             (list (art wd t0 "ampk_format_harness") (cat wd "/mlm-format/format_fixtures.bin") (cat wd "/mlm-format/format_expected.txt"))
+                             (san-env) nil 120)
+                        "[PASS] format harness")
+            (make-check (vec (cat (tier-name t0) " ml_mobile format_harness (plan)")
+                             (list (art wd t0 "ampk_format_harness") (cat wd "/mlm-plan/plan_fixtures.bin") (cat wd "/mlm-plan/plan_expected.txt"))
+                             (san-env) nil 120)
+                        "[PASS] format harness")
+            (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (layout1)")
+                             (list rt "layout1") (san-env) nil 120)
+                        "[PASS] layout1 parity")
+            (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (sample)")
+                             (list rt "sample" (cat rdir "/sampler_vectors.txt")) (san-env) nil 120)
+                        "[PASS] sampler oracle")
+            (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (e2e llama 4t)")
+                             (list rt "e2e" (cat rdir "/synth_llama.ampk") "4" "0" "path") (san-env) nil 120)
+                        "[PASS] e2e")
+            (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (e2e q8kv 2t)")
+                             (list rt "e2e" (cat rdir "/synth_q8kv.ampk") "2" "0" "path") (san-env) nil 120)
+                        "[PASS] e2e")
+            (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (state)")
+                             (list rt "state" (cat rdir "/synth_llama.ampk") (cat rdir "/synth_nan.ampk")) (san-env) nil 120)
+                        "[PASS] state machine")
+            (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (negatives)")
+                             (list rt "negatives" (cat rdir "/bad_tok.ampk") (cat rdir "/bad_tail.ampk")
+                                   (cat rdir "/norm_ovf.ampk") (cat rdir "/gelu_ovf.ampk")) (san-env) nil 120)
+                        "[PASS] runtime negatives")
+            (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (admission)")
+                             (list rt "admission" (cat rdir "/synth_llama.ampk")) (san-env) nil 120)
+                        "[PASS] admission")
+            (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (ffi)")
+                             (list rt "ffi" (cat rdir "/synth_llama.ampk")) (san-env) nil 120)
+                        "[PASS] ffi handle-table")
+            (make-check (vec (cat (tier-name t0) " ml_mobile tok_harness")
+                             (list (art wd t0 "ampk_tok_harness") (cat wd "/mlm-tok/tok_cases.bin")) (san-env) nil 120)
+                        "[PASS] tok_harness"))
+      (mlm-speech-checks wd t0))))
 
 ;; The production floating-point flags of every ml_mobile unit (Section 5.1).
 (def- mlm-flags () -> (list str)
@@ -382,8 +419,12 @@
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-tok-srcs) (list "-o" (art wd t0 "ampk_tok_harness"))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile runtime_harness build")
-                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-runtime-srcs)
-                                      (list (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-o" (art wd t0 "ampk_runtime_harness"))))))
+                              (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (append (mlm-isa "") (append (mlm-runtime-srcs)
+                                      (list (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-o" (art wd t0 "ampk_runtime_harness")))))))
+                              nil nil 300)
+                   (cons (vec (cat (tier-name t0) " ml_mobile speech_harness build")
+                              (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (append (mlm-isa "") (append (mlm-speech-srcs)
+                                      (list (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-o" (art wd t0 "ampk_speech_harness")))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-srcs) (list (art wd t0 "ampk_fenv.o")
@@ -391,7 +432,7 @@
                                                                                                   (art wd t0 "ampk_tier_i8mm.o")
                                                                                                   "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
-                         (link-specs wd t0 (touch-harnesses) nil)))))))
+                         (link-specs wd t0 (touch-harnesses) nil))))))))
                   (t (run-checks wd t0))))))))
 
 ;; Job specs of a check list, in order.

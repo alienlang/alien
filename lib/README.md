@@ -2739,15 +2739,15 @@ Run `./tests/run_pkg_test.aln pelec_motor stats pure pkg` for independent numeri
 
 ### `ml_mobile`
 
-17 opt-in modules of the [on-device ML runtime](../docs/ALIEN-ML-MOBILE-DESIGN.md) (15 pure `--caps none --strict-types` modules plus `gguf_pack_io` (`!fs,!fs-ro`) and `rt` (`!ffi`)), separate from the `ml.*` extension:
+20 opt-in modules of the [on-device ML runtime](../docs/ALIEN-ML-MOBILE-DESIGN.md) (18 pure `--caps none --strict-types` modules plus `gguf_pack_io` (`!fs,!fs-ro`) and `rt` (`!ffi`)), separate from the `ml.*` extension:
 
-- References & Unicode tables (5): [`ml_mobile.ref_numerics`](ml_mobile/ref_numerics.aln) (CPU numerics contract), [`ml_mobile.ref_layout`](ml_mobile/ref_layout.aln) (layout 1/2/3 repacking), [`ml_mobile.ref_sample`](ml_mobile/ref_sample.aln) (binary64 Philox sampler), [`ml_mobile.tok_unicode`](ml_mobile/tok_unicode.aln) (pinned Unicode category ranges), [`ml_mobile.ref_tok`](ml_mobile/ref_tok.aln) (byte-level BPE & pre-tokenizer reference).
+- References & Unicode tables (6): [`ml_mobile.ref_numerics`](ml_mobile/ref_numerics.aln) (CPU numerics contract), [`ml_mobile.ref_layout`](ml_mobile/ref_layout.aln) (layout 1/2/3 repacking), [`ml_mobile.ref_sample`](ml_mobile/ref_sample.aln) (binary64 Philox sampler), [`ml_mobile.tok_unicode`](ml_mobile/tok_unicode.aln) (pinned Unicode category ranges), [`ml_mobile.ref_tok`](ml_mobile/ref_tok.aln) (byte-level BPE & pre-tokenizer reference), [`ml_mobile.ref_speech`](ml_mobile/ref_speech.aln) (bit-exact Whisper STFT/mel/conv/attention/logit-rules & Silero VAD v5 LSTM reference).
 - AMPK container & plan validators (5): [`ml_mobile.ampk_defs`](ml_mobile/ampk_defs.aln), [`ml_mobile.ampk_format`](ml_mobile/ampk_format.aln), [`ml_mobile.ampk_check`](ml_mobile/ampk_check.aln), [`ml_mobile.ampk_plan_check`](ml_mobile/ampk_plan_check.aln), [`ml_mobile.ampk_plan_ops_check`](ml_mobile/ampk_plan_ops_check.aln).
-- Streaming GGUF packer & planner (3): [`ml_mobile.gguf_stream`](ml_mobile/gguf_stream.aln), [`ml_mobile.packer_plan`](ml_mobile/packer_plan.aln), [`ml_mobile.gguf_pack_io`](ml_mobile/gguf_pack_io.aln) (`fd-pread`/`fd-pwrite` bounded-memory streaming file packer).
+- Streaming GGUF/ggml packers & planner (5): [`ml_mobile.gguf_stream`](ml_mobile/gguf_stream.aln), [`ml_mobile.packer_plan`](ml_mobile/packer_plan.aln), [`ml_mobile.gguf_pack_io`](ml_mobile/gguf_pack_io.aln) (`fd-pread`/`fd-pwrite` bounded-memory streaming file packer), [`ml_mobile.ggml_stream`](ml_mobile/ggml_stream.aln) (streaming whisper.cpp ggml reader/writer), [`ml_mobile.packer_speech`](ml_mobile/packer_speech.aln) (Whisper + Silero VAD v5 ggml-to-AMPK packer).
 - Extracted Lean 4 contract sources (3): [`ml_mobile.verify_quant`](ml_mobile/verify_quant.aln), [`ml_mobile.verify_layout`](ml_mobile/verify_layout.aln), [`ml_mobile.verify_plan`](ml_mobile/verify_plan.aln).
 - Native FFI bindings (1): [`ml_mobile.rt`](ml_mobile/rt.aln) (generation-checked handle-table FFI over `libampk.a`, `--caps ffi`).
 
-Run `make test-ml-mobile` and `make verify-ml-mobile` for the strict compiles, bit-exact kernel/runtime/packer suites, build audits, and Lean 4 verification gate.
+Run `make test-ml-mobile` and `make verify-ml-mobile` for the strict compiles, bit-exact kernel/runtime/packer/speech suites, build audits, and Lean 4 verification gate.
 
 ### `brotli` and `inflate_stream`
 
