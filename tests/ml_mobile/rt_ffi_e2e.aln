@@ -3,8 +3,11 @@
 ;;; Exercises exact 64-bit XXH64 logits hash parity with C, atomic chunked rt-prefill, unboxed
 ;;; rt-decode-bits/rt-sample-bits, rt-reset(keep_pos), GPT-2 byte-level rt-token-bytes,
 ;;; 64->32 truncation guards, invalid/stale ABA handle rejection, and pointer-free rt-last-error.
-;;; Compiled natively by tests/ml_mobile/test_packer_rt.aln.
+;;; With --speech it instead drives the Wave 5 bindings (rt-audio-encode, rt-vad-step, rt-vad-reset) on a
+;;; Whisper and a Silero VAD package, including their error and short-buffer paths.
+;;; Compiled natively by tests/ml_mobile/test_packer_rt.aln (text) and tests/ml_mobile/test_speech.aln (speech).
 
+(import ml_mobile.ref_numerics :as rn)
 (import ml_mobile.rt :as rt)
 
 ;; Hex digit for 0..15.
@@ -151,17 +154,106 @@
                             (cat " after=" hafter))))))))))))
                 0)))))))
 
-;; Entry point: argv[1] = path to .ampk file.
+;; Binary32 bit patterns of speech_harness.c's fill_det_pcm: s = s * 1664525 + 1013904223 (mod 2^32),
+;; sample = (float)(((s >> 16) & 1023) - 512) * 0.00125f.
+(def- det-pcm-bits ((n i64) (s i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let* ((s1 (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295))
+           (v (fx- (fxand (fxshr s1 16) 1023) 512)))
+      (det-pcm-bits (fx- n 1) s1 (cons (rn/f32-bits (rn/r32 (f64* (f64 v) (rn/r32 0.00125)))) acc)))))
+
+;; Run VAD steps i .. n - 1 (seed 0x9E3779B9 + 7919 i, as speech_harness.c run_vad_seq), collecting the raw
+;; probability bit patterns; nil on any failed step.
+(def- vad-steps ((h i64) (i i64) (n i64) (acc (list i64))) -> (? (list i64)) !ffi
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((p (rt/rt-vad-step h (det-pcm-bits 512 (fxand (fx+ 2654435769 (fx* i 7919)) 4294967295) nil))))
+      (if (fx< p 0) nil (vad-steps h (fx+ i 1) n (cons p acc))))))
+
+;; 16-hex-digit XXH64 of a list of u32 words serialized little-endian (speech_harness.c v100).
+(def- u32s-xxh64-hex ((ws (list i64))) -> str
+  (let* ((bs (bytes-concat (map-u32-bytes ws nil)))
+         (d (bytes-xxh64 bs 0 (len bs) 0))
+         (lo (mod d 4294967296)))
+    (cat (hex8 (/ (- d lo) 4294967296) 28 nil) (hex8 lo 28 nil))))
+
+;; Little-endian 4-byte strings of a u32 list.
+(def- map-u32-bytes ((ws (list i64)) (acc (list str))) -> (list str)
+  (if (null ws) (reverse acc) (map-u32-bytes (cdr ws) (cons (bytes-u32 (car ws)) acc))))
+
+;; Greedy rt-decode-bits n times (temperature 0, top-p 1, repetition penalty 1, seed 0).
+(def- greedy-decodes ((h i64) (n i64) (acc (list str))) -> str !ffi
+  (if (fx<= n 0)
+    (string-join (reverse acc) ",")
+    (greedy-decodes h (fx- n 1) (cons (str (rt/rt-decode-bits h 0 0 1065353216 0 1065353216 0 0)) acc))))
+
+;; Speech bindings on a Whisper package (window aw, header [sot]); prints whisper_hash= / whisper_dec= on success.
+(def- run-speech-whisper ((path str) (aw i64) (sot i64)) -> (? str) (!io !ffi)
+  (let* ((h (rt/rt-open path 0 0 2 268435456 t))
+         (z512 (det-pcm-bits 512 7 nil))
+         (vs (rt/rt-vad-step h z512))
+         (vr (rt/rt-vad-reset h))
+         (e-nil (rt/rt-audio-encode h nil))
+         (e-long (rt/rt-audio-encode h (det-pcm-bits (fx+ aw 1) 1 nil)))
+         (e-ok (rt/rt-audio-encode h (det-pcm-bits aw 324508639 nil)))
+         (pf (if (fx= e-ok 0) (rt/rt-prefill h (list sot)) -1))
+         (v (rt/rt-vocab h))
+         (hh (if (and (fx= pf 0) (fx> v 0)) (logits-xxh64-hex h v) nil))
+         (dec (if (null hh) "" (greedy-decodes h 4 nil)))
+         (c (rt/rt-close h)))
+    (cond
+      ((fx<= h 0) (print-err "[FAIL] rt-ffi-e2e speech: Whisper open failed") nil)
+      ((or (not (fx= vs -4)) (not (fx= vr -4)))
+       (print-err "[FAIL] rt-ffi-e2e speech: rt-vad-step/rt-vad-reset on Whisper did not fail UNSUPPORTED") nil)
+      ((or (not (fx= e-nil -1)) (not (fx= e-long -1)))
+       (print-err "[FAIL] rt-ffi-e2e speech: empty or over-window rt-audio-encode accepted") nil)
+      ((or (null hh) (not (fx= c 0))) (print-err "[FAIL] rt-ffi-e2e speech: Whisper encode/prefill failed") nil)
+      (t (cat "whisper_hash=" (cat hh (cat " whisper_dec=" dec)))))))
+
+;; Speech bindings on a Silero VAD package: errors, 100 steps, reset repeatability and a NaN step; prints vad_h100=.
+(def- run-speech-vad ((path str)) -> (? str) (!io !ffi)
+  (let* ((h (rt/rt-open path 0 0 1 268435456 t))
+         (ae (rt/rt-audio-encode h (det-pcm-bits 512 3 nil)))
+         (short (rt/rt-vad-step h (det-pcm-bits 511 3 nil)))
+         (s1 (vad-steps h 0 100 nil))
+         (r (rt/rt-vad-reset h))
+         (s2 (vad-steps h 0 100 nil))
+         (nan (rt/rt-vad-step h (cons 2143289344 (det-pcm-bits 511 5 nil))))
+         (c (rt/rt-close h)))
+    (cond
+      ((fx<= h 0) (print-err "[FAIL] rt-ffi-e2e speech: VAD open failed") nil)
+      ((or (not (fx= ae -4)) (not (fx= short -1)))
+       (print-err "[FAIL] rt-ffi-e2e speech: rt-audio-encode on VAD or a 511-sample rt-vad-step accepted") nil)
+      ((or (null s1) (null s2) (not (fx= r 0)) (not (equal s1 s2)))
+       (print-err "[FAIL] rt-ffi-e2e speech: VAD steps failed or reset is not repeatable") nil)
+      ((or (not (fx= nan -5)) (not (fx= c 0))) (print-err "[FAIL] rt-ffi-e2e speech: NaN VAD step did not fail NONFINITE") nil)
+      (t (cat "vad_h100=" (u32s-xxh64-hex s1))))))
+
+;; --speech mode: Whisper (aw, sot) then VAD; returns 0 on pass.
+(def- run-speech ((wpath str) (vpath str) (aw i64) (sot i64)) -> i64 (!io !ffi)
+  (let ((w (run-speech-whisper wpath aw sot)))
+    (if (null w)
+      1
+      (let ((v (run-speech-vad vpath)))
+        (if (null v)
+          1
+          (progn (print (cat "[PASS] rt-ffi-e2e speech " (cat w (cat " " v)))) 0))))))
+
+;; Entry point: argv[1] = path to .ampk file, or --speech WHISPER.ampk VAD.ampk AUDIO_WINDOW SOT.
 (def xa-cli-main () -> i64 (!io !ffi)
   (let ((args (sys-argv)))
-    (if (fx< (len args) 2)
-      (progn (print-err "usage: rt_ffi_e2e <model.ampk>") 2)
-      (let* ((path (cadr args))
-             (fn (run-negatives path)))
-        (if (not (fx= fn 0))
-          1
-          (let ((h (rt/rt-open path 0 0 2 268435456 t)))
-            (if (fx<= h 0)
-              (let ((e (rt/rt-last-error)))
-                (print-err (cat "[FAIL] rt-ffi-e2e open: " (cat (str (car e)) (cat " " (cdr e))))) 1)
-              (run-e2e path h))))))))
+    (cond
+      ((and (fx= (len args) 6) (equal (cadr args) "--speech"))
+       (run-speech (at args 2) (at args 3) (int (at args 4)) (int (at args 5))))
+      ((fx< (len args) 2)
+       (progn (print-err "usage: rt_ffi_e2e <model.ampk> | --speech <whisper.ampk> <vad.ampk> <audio_window> <sot>") 2))
+      (t (let* ((path (cadr args))
+                (fn (run-negatives path)))
+           (if (not (fx= fn 0))
+             1
+             (let ((h (rt/rt-open path 0 0 2 268435456 t)))
+               (if (fx<= h 0)
+                 (let ((e (rt/rt-last-error)))
+                   (print-err (cat "[FAIL] rt-ffi-e2e open: " (cat (str (car e)) (cat " " (cdr e))))) 1)
+                 (run-e2e path h)))))))))
