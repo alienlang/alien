@@ -1670,7 +1670,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return int64_t{136};
   } else if (al_equal(rtn, "rt_b_f32_vec_set") || al_equal(rtn, "rt_fbip_f32_vec_set")) {
     return int64_t{88};
-  } else if (al_equal(rtn, "rt_b_i32_vec_set") || al_equal(rtn, "rt_fbip_i32_vec_set")) {
+  } else if (al_equal(rtn, "rt_b_i32_vec_set") ||
+    al_equal(rtn, "rt_fbip_i32_vec_set") ||
+    al_equal(rtn, "rt_b_u8_vec_resample_h") ||
+    al_equal(rtn, "rt_fbip_u8_vec_resample_h")) {
     return int64_t{184};
   } else if (al_equal(rtn, "rt_b_u8_vec_set") ||
     al_equal(rtn, "rt_fbip_u8_vec_set") ||
@@ -1685,7 +1688,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(rtn, "rt_b_u8_vec_fill") ||
     al_equal(rtn, "rt_fbip_u8_vec_fill") ||
     al_equal(rtn, "rt_b_secret_slot_aead_seal_into") ||
-    al_equal(rtn, "rt_fbip_secret_slot_aead_seal_into")) {
+    al_equal(rtn, "rt_fbip_secret_slot_aead_seal_into") ||
+    al_equal(rtn, "rt_b_u8_vec_lut256") ||
+    al_equal(rtn, "rt_fbip_u8_vec_lut256") ||
+    al_equal(rtn, "rt_b_u8_vec_swizzle4") ||
+    al_equal(rtn, "rt_fbip_u8_vec_swizzle4") ||
+    al_equal(rtn, "rt_b_u8_vec_deinterleave") ||
+    al_equal(rtn, "rt_fbip_u8_vec_deinterleave") ||
+    al_equal(rtn, "rt_b_u8_vec_interleave") ||
+    al_equal(rtn, "rt_fbip_u8_vec_interleave") ||
+    al_equal(rtn, "rt_b_u8_vec_macc_u8") ||
+    al_equal(rtn, "rt_fbip_u8_vec_macc_u8") ||
+    al_equal(rtn, "rt_b_u8_vec_resample_v16") ||
+    al_equal(rtn, "rt_fbip_u8_vec_resample_v16")) {
     return int64_t{248};
   } else if (al_equal(rtn, "rt_b_vec_set") || al_equal(rtn, "rt_fbip_vec_set")) {
     return int64_t{104};

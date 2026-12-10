@@ -2759,7 +2759,9 @@ inline std::string al_string_downcase(std::string s) {
       kstk,
       al_tail(r)
     );
-  } else if (al_truthy(xa_air_l_ffi_inline_p(rt_name))) {
+  } else if (al_truthy(xa_air_l_ffi_inline_p(rt_name)) &&
+    (!(al_equal(rt_name, "rt_ffi_ptr_add") &&
+      al_truthy(xa_sb_has_p(" ?wasm", xa_air_l_st_fnsigs(st1)))))) {
     const auto r = xa_air_l_emit_ffi_scalar(rt_name, vnames, st1);
     return xa_air_l_return(al_list(al_sym("ok"), al_head(r)), in_tail, want_mv, kstk, al_tail(r));
   } else {

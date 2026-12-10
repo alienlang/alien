@@ -678,6 +678,31 @@ private fun xaAirRtPalFfiErrorsAndPointers(): Any? {
                 )
             ),
             listOf(
+                "impl",
+                listOf(
+                    "wasm32",
+                    listOf(
+                        "let",
+                        listOf(listOf("top", "i64", listOf("shl", listOf("call", "rt_wasm_memory_size"), 16L))),
+                        listOf(
+                            "if",
+                            listOf(
+                                "or",
+                                listOf("u>", "p", "top"),
+                                listOf("and", listOf(">=", "off", 0L), listOf("u>", "off", listOf("-", "top", "p"))),
+                                listOf("and", listOf("<", "off", 0L), listOf("u>", listOf("-", 0L, "off"), "p"))
+                            ),
+                            listOf(
+                                "progn",
+                                listOf("call-void", "rt_ffi_trap_msg", listOf("data", "rt_d_ffi_oob")),
+                                listOf("ret", 0L)
+                            )
+                        )
+                    )
+                ),
+                listOf("portable", listOf("progn"))
+            ),
+            listOf(
                 "let",
                 listOf(listOf("res", "i64", listOf("+", "p", "off"))),
                 listOf(
@@ -709,29 +734,36 @@ private fun xaAirRtPalFfiErrorsAndPointers(): Any? {
             listOf("val"),
             listOf("attrs", "noguard"),
             listOf(
-                "let",
+                "impl",
+                listOf("wasm32", listOf("progn")),
                 listOf(
-                    listOf("wp", "i64", listOf("val->i64", "pv")),
-                    listOf("wo", "i64", listOf("val->i64", "offv"))
-                ),
-                listOf(
-                    "if",
-                    listOf(
-                        "and",
-                        listOf("==", listOf("and", listOf("or", "wp", "wo"), 7L), 0L),
-                        listOf(">", "wp", 0L)
-                    ),
+                    "portable",
                     listOf(
                         "let",
-                        listOf(listOf("sum", "i64", listOf("+", "wp", "wo"))),
+                        listOf(
+                            listOf("wp", "i64", listOf("val->i64", "pv")),
+                            listOf("wo", "i64", listOf("val->i64", "offv"))
+                        ),
                         listOf(
                             "if",
                             listOf(
                                 "and",
-                                listOf(">=", "sum", 0L),
-                                listOf("if", listOf(">=", "wo", 0L), listOf(">=", "sum", "wp"), listOf("<=", "sum", "wp"))
+                                listOf("==", listOf("and", listOf("or", "wp", "wo"), 7L), 0L),
+                                listOf(">", "wp", 0L)
                             ),
-                            listOf("ret", listOf("i64->val", "sum"))
+                            listOf(
+                                "let",
+                                listOf(listOf("sum", "i64", listOf("+", "wp", "wo"))),
+                                listOf(
+                                    "if",
+                                    listOf(
+                                        "and",
+                                        listOf(">=", "sum", 0L),
+                                        listOf("if", listOf(">=", "wo", 0L), listOf(">=", "sum", "wp"), listOf("<=", "sum", "wp"))
+                                    ),
+                                    listOf("ret", listOf("i64->val", "sum"))
+                                )
+                            )
                         )
                     )
                 )
@@ -824,57 +856,64 @@ private fun xaAirRtPalFfiBytesAndStrings(): Any? {
                 listOf("tailcall", "rt_ffi_sb_cap_val")
             ),
             listOf(
-                "let",
+                "impl",
+                listOf("wasm32", listOf("tailcall", "rt_ffi_write_bytes_slow", "pv", "capv", "b")),
                 listOf(
-                    listOf("wp", "i64", listOf("val->i64", "pv")),
-                    listOf("wc", "i64", listOf("val->i64", "capv")),
-                    listOf("wb", "i64", listOf("val->i64", "b"))
-                ),
-                listOf(
-                    "if",
-                    listOf(
-                        "and",
-                        listOf("==", listOf("and", listOf("or", "wp", "wc"), 7L), 0L),
-                        listOf(">", "wp", 0L),
-                        listOf("u<=", "wc", 2147483648L)
-                    ),
+                    "portable",
                     listOf(
                         "let",
-                        listOf(listOf("tg", "i64", listOf("and", "wb", 7L))),
+                        listOf(
+                            listOf("wp", "i64", listOf("val->i64", "pv")),
+                            listOf("wc", "i64", listOf("val->i64", "capv")),
+                            listOf("wb", "i64", listOf("val->i64", "b"))
+                        ),
                         listOf(
                             "if",
-                            listOf("==", "tg", 2L),
                             listOf(
-                                "let*",
-                                listOf(
-                                    listOf("obj", "i64", listOf("-", "wb", 2L)),
-                                    listOf("n", "i64", listOf("load", "i64", listOf("i64->ptr", "obj"), 8L))
-                                ),
-                                listOf(
-                                    "if",
-                                    listOf("u<=", "n", listOf("shr", "wc", 3L)),
-                                    listOf("tailcall", "rt_ffi_memcpy_raw", listOf("shr", "wp", 3L), listOf("+", "obj", 16L), "n")
-                                )
+                                "and",
+                                listOf("==", listOf("and", listOf("or", "wp", "wc"), 7L), 0L),
+                                listOf(">", "wp", 0L),
+                                listOf("u<=", "wc", 2147483648L)
                             ),
                             listOf(
-                                "if",
-                                listOf("==", "tg", 5L),
+                                "let",
+                                listOf(listOf("tg", "i64", listOf("and", "wb", 7L))),
                                 listOf(
-                                    "let*",
+                                    "if",
+                                    listOf("==", "tg", 2L),
                                     listOf(
-                                        listOf("obj", "i64", listOf("-", "wb", 5L)),
-                                        listOf("hdr", "i64", listOf("load", "i64", listOf("i64->ptr", "obj"), 0L))
+                                        "let*",
+                                        listOf(
+                                            listOf("obj", "i64", listOf("-", "wb", 2L)),
+                                            listOf("n", "i64", listOf("load", "i64", listOf("i64->ptr", "obj"), 8L))
+                                        ),
+                                        listOf(
+                                            "if",
+                                            listOf("u<=", "n", listOf("shr", "wc", 3L)),
+                                            listOf("tailcall", "rt_ffi_memcpy_raw", listOf("shr", "wp", 3L), listOf("+", "obj", 16L), "n")
+                                        )
                                     ),
                                     listOf(
                                         "if",
-                                        listOf("==", listOf("and", "hdr", 248L), 248L),
+                                        listOf("==", "tg", 5L),
                                         listOf(
-                                            "let",
-                                            listOf(listOf("n", "i64", listOf("load", "i64", listOf("i64->ptr", "obj"), 8L))),
+                                            "let*",
+                                            listOf(
+                                                listOf("obj", "i64", listOf("-", "wb", 5L)),
+                                                listOf("hdr", "i64", listOf("load", "i64", listOf("i64->ptr", "obj"), 0L))
+                                            ),
                                             listOf(
                                                 "if",
-                                                listOf("u<=", "n", listOf("shr", "wc", 3L)),
-                                                listOf("tailcall", "rt_ffi_memcpy_raw", listOf("shr", "wp", 3L), listOf("+", "obj", 16L), "n")
+                                                listOf("==", listOf("and", "hdr", 248L), 248L),
+                                                listOf(
+                                                    "let",
+                                                    listOf(listOf("n", "i64", listOf("load", "i64", listOf("i64->ptr", "obj"), 8L))),
+                                                    listOf(
+                                                        "if",
+                                                        listOf("u<=", "n", listOf("shr", "wc", 3L)),
+                                                        listOf("tailcall", "rt_ffi_memcpy_raw", listOf("shr", "wp", 3L), listOf("+", "obj", 16L), "n")
+                                                    )
+                                                )
                                             )
                                         )
                                     )
@@ -1076,8 +1115,26 @@ private fun xaAirRtPalFfiBytesAndStrings(): Any? {
                     "let",
                     listOf(
                         listOf("lim", "i64", listOf("if", listOf(">", "max_n", 16777216L), 16777216L, "max_n")),
+                        listOf("top", "i64", 0L),
                         listOf("n", "i64", 0L),
                         listOf("found", "i64", 0L)
+                    ),
+                    listOf(
+                        "impl",
+                        listOf(
+                            "wasm32",
+                            listOf("set!", "top", listOf("shl", listOf("call", "rt_wasm_memory_size"), 16L)),
+                            listOf(
+                                "if",
+                                listOf("u>", "p", "top"),
+                                listOf(
+                                    "progn",
+                                    listOf("call-void", "rt_ffi_trap_msg", listOf("data", "rt_d_ffi_oob")),
+                                    listOf("ret", listOf(null))
+                                )
+                            )
+                        ),
+                        listOf("portable", listOf("progn"))
                     ),
                     listOf(
                         "while",
@@ -1093,6 +1150,22 @@ private fun xaAirRtPalFfiBytesAndStrings(): Any? {
                                     listOf("call-void", "rt_ffi_trap_msg", listOf("data", "rt_d_ffi_ptr_ovf")),
                                     listOf("ret", listOf(null))
                                 )
+                            ),
+                            listOf(
+                                "impl",
+                                listOf(
+                                    "wasm32",
+                                    listOf(
+                                        "if",
+                                        listOf("u>=", "addr", "top"),
+                                        listOf(
+                                            "progn",
+                                            listOf("call-void", "rt_ffi_trap_msg", listOf("data", "rt_d_ffi_oob")),
+                                            listOf("ret", listOf(null))
+                                        )
+                                    )
+                                ),
+                                listOf("portable", listOf("progn"))
                             ),
                             listOf(
                                 "if",

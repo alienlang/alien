@@ -1116,7 +1116,10 @@ function xaVlinSvSetSubtag(rtn) {
     return 136n;
   } else if ((al_equal(rtn, "rt_b_f32_vec_set") || al_equal(rtn, "rt_fbip_f32_vec_set"))) {
     return 88n;
-  } else if ((al_equal(rtn, "rt_b_i32_vec_set") || al_equal(rtn, "rt_fbip_i32_vec_set"))) {
+  } else if ((al_equal(rtn, "rt_b_i32_vec_set") ||
+    al_equal(rtn, "rt_fbip_i32_vec_set") ||
+    al_equal(rtn, "rt_b_u8_vec_resample_h") ||
+    al_equal(rtn, "rt_fbip_u8_vec_resample_h"))) {
     return 184n;
   } else if ((al_equal(rtn, "rt_b_u8_vec_set") ||
     al_equal(rtn, "rt_fbip_u8_vec_set") ||
@@ -1131,7 +1134,19 @@ function xaVlinSvSetSubtag(rtn) {
     al_equal(rtn, "rt_b_u8_vec_fill") ||
     al_equal(rtn, "rt_fbip_u8_vec_fill") ||
     al_equal(rtn, "rt_b_secret_slot_aead_seal_into") ||
-    al_equal(rtn, "rt_fbip_secret_slot_aead_seal_into"))) {
+    al_equal(rtn, "rt_fbip_secret_slot_aead_seal_into") ||
+    al_equal(rtn, "rt_b_u8_vec_lut256") ||
+    al_equal(rtn, "rt_fbip_u8_vec_lut256") ||
+    al_equal(rtn, "rt_b_u8_vec_swizzle4") ||
+    al_equal(rtn, "rt_fbip_u8_vec_swizzle4") ||
+    al_equal(rtn, "rt_b_u8_vec_deinterleave") ||
+    al_equal(rtn, "rt_fbip_u8_vec_deinterleave") ||
+    al_equal(rtn, "rt_b_u8_vec_interleave") ||
+    al_equal(rtn, "rt_fbip_u8_vec_interleave") ||
+    al_equal(rtn, "rt_b_u8_vec_macc_u8") ||
+    al_equal(rtn, "rt_fbip_u8_vec_macc_u8") ||
+    al_equal(rtn, "rt_b_u8_vec_resample_v16") ||
+    al_equal(rtn, "rt_fbip_u8_vec_resample_v16"))) {
     return 248n;
   } else if ((al_equal(rtn, "rt_b_vec_set") || al_equal(rtn, "rt_fbip_vec_set"))) {
     return 104n;

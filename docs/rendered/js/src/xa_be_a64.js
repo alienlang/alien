@@ -2552,6 +2552,10 @@ function xaBeA64InstWordPq(op, a1, a2, a3, a4) {
     {
       return xaBeA64Dproc2Word((253776896n | al_wrap((xaBeA64ChkU(a3, 31n, "shl imm") << 16n))), a1, a2, 0n);
     }
+    case sym("raw-u32"):
+    {
+      return a1;
+    }
     default:
     {
       throw new Error(("Unknown AArch64 opcode: " + al_str(op)));

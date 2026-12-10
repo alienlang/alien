@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 148 fns, 0 structs | 8 effectful]
+// [Alien pure view (rust) | 145 fns, 0 structs | 8 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1028,74 +1028,20 @@ pub fn xa_be_a64_collect_chunks_lbls(chunks: Val, tbl: Val) -> Val {
     }
 }
 
-/// Route the original ABI entries to retained standalone alternatives using O(1) membership map `names-m`.
-// local
-fn xa_be_a64_standalone_jit_stubs_m(alts: Val, names_m: Val, acc: Val) -> Val {
-    if alts.is_none() {
-        acc
-    } else {
-        let edge = head(alts);
-        let next = if (al_truthy(&(xa_sb_has_p(tail(edge), names_m))) &&
-                (!(al_truthy(&(xa_sb_has_p(head(edge), names_m)))))) {
-            cons(vec![sym("lbl"), head(edge)], cons(vec![sym("b"), tail(edge)], acc))
-        } else {
-            acc
-        };
-        xa_be_a64_standalone_jit_stubs_m(tail(alts), names_m, next)
-    }
-}
-
-/// Unused JIT CLI stubs and standalone forwarding stubs from O(1) kept-routine map `names-m`.
-// local
-fn xa_be_a64_unused_jit_cli_stubs_m(names_m: Val) -> Val {
-    let s0 = if (!(al_truthy(&(xa_sb_has_p("rt_sandbox_worker_main", names_m))))) {
-        vec![
-            vec![sym("lbl"), "rt_sandbox_worker_main"],
-            vec![sym("movz"), 0, 1, 0],
-            vec![sym("movz"), 8, 94, 0],
-            vec![sym("svc"), 0]
-        ]
-    } else {
-        None
-    };
-    let s1 = if ((!(al_truthy(&(xa_sb_has_p("rt_w2s_jit_cli_exec", names_m))))) &&
-            (!(al_truthy(&(xa_sb_has_p("rt_aot_jit_cli_exec", names_m)))))) {
-        cons(
-            vec![sym("lbl"), "rt_w2s_jit_cli_exec"],
-            cons(vec![sym("movz"), 0, 1, 0], cons(vec![sym("movz"), 8, 94, 0], cons(vec![sym("svc"), 0], s0)))
-        )
-    } else {
-        s0
-    };
-    let s2 = if (!(al_truthy(&(xa_sb_has_p("rt_w2s_jit_cli_cleanup", names_m))))) {
-        cons(vec![sym("lbl"), "rt_w2s_jit_cli_cleanup"], cons(vec![sym("ret")], s1))
-    } else {
-        s1
-    };
-    let alts = xa_append_fast(xa_air_rt_standalone_jit_alts(), xa_air_rt_zero_stub_alts());
-    xa_be_a64_standalone_jit_stubs_m(alts, names_m, s2)
-}
-
-/// Filter label list `ks` to those registered in builtin closure table `bclo-tbl`.
-// local
-fn xa_be_a64_bclo_filter(ks: Val, bclo_tbl: Val, acc: Val) -> Val {
-    if ks.is_none() {
-        acc
-    } else {
-        xa_be_a64_bclo_filter(tail(ks), bclo_tbl, (if al_truthy(&(xa_sb_has_p(head(ks), bclo_tbl))) { cons(head(ks), acc) } else { acc }))
-    }
-}
-
 /// Compile the shaken runtime, synthesize `xa_init_program` and JIT symtab, and link user+runtime+top chunks into ELF64.
 pub fn xa_be_a64_finish_elf_from_user_opts(u_chunks: Val, top_chunks: Val, cmod0c: Val, uses_jit_p: Val, bclo_refs0: Val, rt_pr: Val, top_fn: Val, fn_lbl_map0: Val) -> Val {
     let bclo_tbl = xa_air_rt_bclo_table();
-    let raw_p = (pairp(rt_pr) && (pairp(tail(rt_pr)) && pairp(tail(tail(rt_pr)))));
-    let rt_mod = (if al_truthy(&(raw_p)) { None } else { head(rt_pr) });
-    let rt_fn_lbl_map = (if al_truthy(&(raw_p)) { nth(3, rt_pr) } else { tail(rt_pr) });
-    let rt_mod_data = (if al_truthy(&(raw_p)) { head(rt_pr) } else { xa_air_mod_data(rt_mod) });
+    let rt_mod = (if al_truthy(&(uses_jit_p)) { None } else { head(rt_pr) });
+    let rt_fn_lbl_map = (if al_truthy(&(uses_jit_p)) { nth(3, rt_pr) } else { tail(rt_pr) });
+    let bclo_refs = if al_truthy(&(uses_jit_p)) {
+        map_keys(bclo_tbl)
+    } else {
+        xa_be_a64_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0c))
+    };
+    let rt_mod_data = (if al_truthy(&(uses_jit_p)) { head(rt_pr) } else { xa_air_mod_data(rt_mod) });
     let rt_dm = xa_be_a64_build_data_map_loop(rt_mod_data, HashMap::new());
     let cmod0p = xa_air_preintern_data_loop(rt_mod_data, cmod0c);
-    let rt_res = if al_truthy(&(raw_p)) {
+    let rt_res = if al_truthy(&(uses_jit_p)) {
         xa_be_a64_compile_full_rt_packed(nth(1, rt_pr), nth(2, rt_pr), rt_fn_lbl_map, rt_dm, cmod0p)
     } else {
         xa_be_a64_compile_mod_packed_par(xa_air_mod_funcs(rt_mod), rt_fn_lbl_map, rt_dm, cmod0p, None, None)
@@ -1106,14 +1052,18 @@ pub fn xa_be_a64_finish_elf_from_user_opts(u_chunks: Val, top_chunks: Val, cmod0
     let ipr = xa_be_a64_init_program_ir(cmod1, top_fn, fn_lbl_map0);
     let modf = head(ipr);
     let init_ir = tail(ipr);
-    let jit_stubs = (if al_truthy(&(uses_jit_p)) { None } else { (if al_truthy(&(raw_p)) { xa_be_a64_unused_jit_cli_stubs_m(xa_air_rt_rform_names_map(nth(1, rt_pr), HashMap::new())) } else { xa_be_a64_unused_jit_cli_stubs(rt_mod) }) });
+    let bclo_refs_f = if al_truthy(&(uses_jit_p)) {
+        bclo_refs
+    } else {
+        xa_be_a64_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf))
+    };
+    let jit_stubs = (if al_truthy(&(uses_jit_p)) { None } else { xa_be_a64_unused_jit_cli_stubs(rt_mod) });
     let cli_main_p = (if (!al_truthy(&(uses_jit_p))) { xa_air_m4b_main_export_p(cmod0c) } else { None });
     let rt_refs = if al_truthy(&(uses_jit_p)) {
         None
     } else {
         xa_be_a64_collect_chunks_rel_lbls(rt_chunks, xa_be_a64_collect_chunks_rel_lbls(u_chunks, HashMap::new()))
     };
-    let bclo_refs_f = (if al_truthy(&(uses_jit_p)) { map_keys(bclo_tbl) } else { (if al_truthy(&(raw_p)) { xa_be_a64_merge_bclos(bclo_refs0, xa_be_a64_merge_bclos(xa_be_a64_bclo_filter(map_keys(rt_refs), bclo_tbl, None), xa_air_rt_bclo_refs_from_fn_lists(None, rt_mod_data, modf, bclo_tbl))) } else { xa_be_a64_merge_bclos(xa_be_a64_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0c)), xa_air_rt_collect_bclo_refs(None, modf)) }) });
     let shani_p = if al_truthy(&(uses_jit_p)) {
         uses_jit_p
     } else {
@@ -1194,8 +1144,7 @@ pub fn xa_be_a64_merge_top_fused(top_res: Val, mpl: Val, new_id: Val) -> Val {
 }
 
 /// Select the full raw runtime for JIT. Otherwise trim routines and data, preserving the diagnostics
-/// of unbacked JIT calls and adding a worker entry only if its launching routine is reachable, returning raw
-/// `(rt-data rforms sigs lbl-map)` so workers lower and compile in one fused parallel wave.
+/// of unbacked JIT calls and adding a worker entry only if its launching routine is reachable.
 // local
 fn xa_be_a64_elf_rt_plan(uses_jit_p: Val, refs: Val, roots: Val, bclo_refs: Val, daemon_p: Val) -> Val {
     if al_truthy(&(uses_jit_p)) {
@@ -1205,8 +1154,8 @@ fn xa_be_a64_elf_rt_plan(uses_jit_p: Val, refs: Val, roots: Val, bclo_refs: Val,
         let link_mode = cons(sym("compact"), xa_air_rt_compact_elf_alts(refs, extra_roots, daemon_p));
         let raw = xa_air_rt_shaken_raw_from_refs_opts("aarch64", refs, extra_roots, link_mode, None);
         let names = xa_air_rt_rform_names_map(nth(1, raw), HashMap::new());
-        if (al_truthy(&(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", names))) &&
-            (!(al_truthy(&(xa_sb_has_p("rt_sandbox_worker_main", names)))))) {
+        let live = if (al_truthy(&(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", names))) &&
+                (!(al_truthy(&(xa_sb_has_p("rt_sandbox_worker_main", names)))))) {
             xa_air_rt_shaken_raw_from_refs_opts(
                 "aarch64",
                 refs,
@@ -1216,7 +1165,9 @@ fn xa_be_a64_elf_rt_plan(uses_jit_p: Val, refs: Val, roots: Val, bclo_refs: Val,
             )
         } else {
             raw
-        }
+        };
+        let fns = xa_air_rt_lower_routines(nth(1, live), "aarch64", nth(2, live));
+        cons(xa_air_mk_mod("xa_rt_full", nth(0, live), fns, vec!["privileged"]), nth(3, live))
     }
 }
 
@@ -3874,7 +3825,10 @@ fn xa_a64md_adler32_ir(lbl: Val) -> Val {
 
 /// Dispatch hand-assembled AArch64 `a64-media-hw` checksum leaves by routine name.
 pub fn xa_a64_media_leaf_ir(fname: Val, lbl: Val) -> Val {
-    if (fname == "rt_media_hw_probe") {
+    let r4 = xa_a64_r4_media_leaf_ir(fname, lbl);
+    if (!r4.is_none()) {
+        r4
+    } else if (fname == "rt_media_hw_probe") {
         xa_a64md_probe_ir(lbl)
     } else if (fname == "rt_crc32_ieee_hw") {
         xa_a64md_crc32_ieee_ir(lbl)

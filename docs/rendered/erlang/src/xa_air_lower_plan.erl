@@ -1516,7 +1516,9 @@ xa_air_l_finish_args_call_rt(Data, Vnames, Kstk, St) ->
                     false -> case (al_truthy(MvRtP) andalso (EffMv > 1)) of
                         true -> R = xa_air_l_emit_mv("r", EffMv, "call.rt", CallArgs, Attrs, St1),
                         xa_air_l_return([mv, al_car(R), nil, "call"], InTail, WantMv, Kstk, al_cdr(R));
-                        false -> case al_truthy(xa_air_l_ffi_inline_p(RtName)) of
+                        false -> case (al_truthy(xa_air_l_ffi_inline_p(RtName)) andalso
+                            (not ((RtName =:= "rt_ffi_ptr_add") andalso
+                                al_truthy(xa_sb_has_p(" ?wasm", xa_air_l_st_fnsigs(St1)))))) of
                             true -> R_1 = xa_air_l_emit_ffi_scalar(RtName, Vnames, St1),
                             xa_air_l_return([ok, al_car(R_1)], InTail, WantMv, Kstk, al_cdr(R_1));
                             false -> Svr = xa_vlin_sv_try_call_rt(RtName, Vnames, St1),

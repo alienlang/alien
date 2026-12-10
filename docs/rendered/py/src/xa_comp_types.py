@@ -1424,11 +1424,63 @@ def xa_typ_builtin_vec3_arg(hn, argc, idx):
             return "u8-vec"
         else:
             return 1
+    elif (al_equal(argc, 6) and al_equal(hn, "u8-vec-lut256")):
+        if (al_equal(idx, 0) or al_equal(idx, 2) or al_equal(idx, 4)):
+            return "u8-vec"
+        else:
+            return 1
+    elif (al_equal(argc, 6) and al_equal(hn, "u8-vec-swizzle4")):
+        if (al_equal(idx, 0) or al_equal(idx, 2)):
+            return "u8-vec"
+        else:
+            return 1
+    elif (al_equal(argc, 7) and al_equal(hn, "u8-vec-deinterleave")):
+        if (al_equal(idx, 0) or al_equal(idx, 3)):
+            return "u8-vec"
+        else:
+            return 1
+    elif (al_equal(argc, 7) and al_equal(hn, "u8-vec-interleave")):
+        if (al_equal(idx, 0) or al_equal(idx, 2)):
+            return "u8-vec"
+        else:
+            return 1
     elif (al_equal(argc, 8) and al_equal(hn, "u8-vec-blit-2d")):
         if (al_equal(idx, 0) or al_equal(idx, 3)):
             return "u8-vec"
         else:
             return 1
+    elif (al_equal(argc, 8) and al_equal(hn, "u8-vec-byte-op")):
+        if al_equal(idx, 1):
+            return "u8-vec"
+        elif (al_equal(idx, 3) or al_equal(idx, 5)):
+            return 0
+        else:
+            return 1
+    elif (al_equal(argc, 8) and al_equal(hn, "u8-vec-macc-u8")):
+        if al_equal(idx, 1):
+            return 1
+        elif (al_equal(idx, 6) or al_equal(idx, 7)):
+            return "i64-vec"
+        else:
+            return "u8-vec"
+    elif (al_equal(argc, 8) and al_equal(hn, "u8-vec-resample-h")):
+        if al_equal(idx, 0):
+            return "i32-vec"
+        elif al_equal(idx, 2):
+            return "u8-vec"
+        elif (al_equal(idx, 1) or al_equal(idx, 3)):
+            return 1
+        else:
+            return "i64-vec"
+    elif (al_equal(argc, 8) and al_equal(hn, "u8-vec-resample-v16")):
+        if al_equal(idx, 0):
+            return "u8-vec"
+        elif al_equal(idx, 2):
+            return "i32-vec"
+        elif (al_equal(idx, 1) or al_equal(idx, 3)):
+            return 1
+        else:
+            return "i64-vec"
     else:
         return None
 

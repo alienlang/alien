@@ -1077,12 +1077,20 @@ func xaAirLUniqFreshBase(bn any, argc any) any {
 func xaAirLRoUpdIdx(bn any, argc any) any {
 	if ((argc == 8) && alEqual(bn, "f32-vec-dot-batch")) {
 		return 7
-	} else if ((argc == 8) && alEqual(bn, "u8-vec-blit-2d")) {
-		return 0
-	} else if ((argc == 5) && alEqual(bn, "u8-vec-copy")) {
-		return 0
-	} else if ((argc == 7) &&
-		(alEqual(bn, "secret-slot-aead-seal-into") || alEqual(bn, "secret-slot-aead-open-into"))) {
+	} else if ((argc == 8) && alEqual(bn, "u8-vec-byte-op")) {
+		return 1
+	} else if (((argc == 8) &&
+			alTruthy(xaStrIn(bn, "u8-vec-blit-2d", "u8-vec-macc-u8", "u8-vec-resample-h", "u8-vec-resample-v16"))) ||
+		((argc == 7) &&
+			alTruthy(xaStrIn(
+				bn,
+				"u8-vec-deinterleave",
+				"u8-vec-interleave",
+				"secret-slot-aead-seal-into",
+				"secret-slot-aead-open-into",
+			))) ||
+		((argc == 6) && alTruthy(xaStrIn(bn, "u8-vec-lut256", "u8-vec-swizzle4"))) ||
+		((argc == 5) && alEqual(bn, "u8-vec-copy"))) {
 		return 0
 	} else if ((argc == 7) && alEqual(bn, "f32-vec-dot-rows")) {
 		return 6
@@ -1106,12 +1114,22 @@ func xaAirLRoUpdIdx(bn any, argc any) any {
 // Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
 // `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 func xaAirLRoUpdBase(bn any) any {
-	if alEqual(bn, "f32-vec-rng-select") {
+	if alTruthy(xaStrIn(bn, "f32-vec-rng-select", "u8-vec-resample-h")) {
 		return "i32-vec"
-	} else if (alEqual(bn, "u8-vec-blit-2d") ||
-		alEqual(bn, "u8-vec-copy") ||
-		alEqual(bn, "secret-slot-aead-seal-into") ||
-		alEqual(bn, "secret-slot-aead-open-into")) {
+	} else if alTruthy(xaStrIn(
+		bn,
+		"u8-vec-blit-2d",
+		"u8-vec-copy",
+		"u8-vec-byte-op",
+		"u8-vec-lut256",
+		"u8-vec-swizzle4",
+		"u8-vec-deinterleave",
+		"u8-vec-interleave",
+		"u8-vec-macc-u8",
+		"u8-vec-resample-v16",
+		"secret-slot-aead-seal-into",
+		"secret-slot-aead-open-into",
+	)) {
 		return "u8-vec"
 	} else if (alEqual(bn, "i64-vec-ntt") || alEqual(bn, "i64-vec-pqmul") || alEqual(bn, "i64-vec-ecc")) {
 		return "i64-vec"

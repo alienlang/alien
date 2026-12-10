@@ -1642,11 +1642,71 @@ pub fn xa_typ_builtin_vec3_arg(hn: Val, argc: Val, idx: Val) -> Val {
         } else {
             1
         }
+    } else if ((argc == 6) && (hn == "u8-vec-lut256")) {
+        if ((idx == 0) || (idx == 2) || (idx == 4)) {
+            "u8-vec"
+        } else {
+            1
+        }
+    } else if ((argc == 6) && (hn == "u8-vec-swizzle4")) {
+        if ((idx == 0) || (idx == 2)) {
+            "u8-vec"
+        } else {
+            1
+        }
+    } else if ((argc == 7) && (hn == "u8-vec-deinterleave")) {
+        if ((idx == 0) || (idx == 3)) {
+            "u8-vec"
+        } else {
+            1
+        }
+    } else if ((argc == 7) && (hn == "u8-vec-interleave")) {
+        if ((idx == 0) || (idx == 2)) {
+            "u8-vec"
+        } else {
+            1
+        }
     } else if ((argc == 8) && (hn == "u8-vec-blit-2d")) {
         if ((idx == 0) || (idx == 3)) {
             "u8-vec"
         } else {
             1
+        }
+    } else if ((argc == 8) && (hn == "u8-vec-byte-op")) {
+        if (idx == 1) {
+            "u8-vec"
+        } else if ((idx == 3) || (idx == 5)) {
+            0
+        } else {
+            1
+        }
+    } else if ((argc == 8) && (hn == "u8-vec-macc-u8")) {
+        if (idx == 1) {
+            1
+        } else if ((idx == 6) || (idx == 7)) {
+            "i64-vec"
+        } else {
+            "u8-vec"
+        }
+    } else if ((argc == 8) && (hn == "u8-vec-resample-h")) {
+        if (idx == 0) {
+            "i32-vec"
+        } else if (idx == 2) {
+            "u8-vec"
+        } else if ((idx == 1) || (idx == 3)) {
+            1
+        } else {
+            "i64-vec"
+        }
+    } else if ((argc == 8) && (hn == "u8-vec-resample-v16")) {
+        if (idx == 0) {
+            "u8-vec"
+        } else if (idx == 2) {
+            "i32-vec"
+        } else if ((idx == 1) || (idx == 3)) {
+            1
+        } else {
+            "i64-vec"
         }
     } else {
         None

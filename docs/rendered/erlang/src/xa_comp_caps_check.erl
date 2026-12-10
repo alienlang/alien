@@ -1127,28 +1127,35 @@ xa_uq_fresh_ro_p(Hn, Argc) ->
 xa_uq_ro_upd_idx(Hn, Argc) ->
     case ((Argc =:= 8) andalso (Hn =:= "f32-vec-dot-batch")) of
         true -> 7;
-        false -> case ((Argc =:= 8) andalso (Hn =:= "u8-vec-blit-2d")) of
-            true -> 0;
-            false -> case ((Argc =:= 5) andalso (Hn =:= "u8-vec-copy")) of
+        false -> case ((Argc =:= 8) andalso (Hn =:= "u8-vec-byte-op")) of
+            true -> 1;
+            false -> case (((Argc =:= 8) andalso
+                    al_truthy(xa_str_in(Hn, "u8-vec-blit-2d", "u8-vec-macc-u8", "u8-vec-resample-h", "u8-vec-resample-v16"))) orelse
+                ((Argc =:= 7) andalso
+                    al_truthy(xa_str_in(
+                        Hn,
+                        "u8-vec-deinterleave",
+                        "u8-vec-interleave",
+                        "secret-slot-aead-seal-into",
+                        "secret-slot-aead-open-into"
+                    ))) orelse
+                ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "u8-vec-lut256", "u8-vec-swizzle4"))) orelse
+                ((Argc =:= 5) andalso (Hn =:= "u8-vec-copy"))) of
                 true -> 0;
-                false -> case ((Argc =:= 7) andalso
-                    al_truthy(xa_str_in(Hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into"))) of
-                    true -> 0;
-                    false -> case ((Argc =:= 7) andalso (Hn =:= "f32-vec-dot-rows")) of
-                        true -> 6;
-                        false -> case ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) of
-                            true -> 5;
-                            false -> case (((Argc =:= 4) andalso (Hn =:= "f64-beam-reset")) orelse
-                                ((Argc =:= 7) andalso (Hn =:= "f64-beam-merge")) orelse
-                                ((Argc =:= 2) andalso (Hn =:= "f64-beam-pop")) orelse
-                                ((Argc =:= 3) andalso (Hn =:= "f64-beam-sort")) orelse
-                                ((Argc =:= 10) andalso (Hn =:= "f32-vec-rng-select")) orelse
-                                ((Argc =:= 10) andalso (Hn =:= "f32-beam-step")) orelse
-                                ((Argc =:= 10) andalso (Hn =:= "f32-beam-search")) orelse
-                                ((Argc =:= 4) andalso al_truthy(xa_str_in(Hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) of
-                                true -> 0;
-                                false -> -1
-                            end
+                false -> case ((Argc =:= 7) andalso (Hn =:= "f32-vec-dot-rows")) of
+                    true -> 6;
+                    false -> case ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) of
+                        true -> 5;
+                        false -> case (((Argc =:= 4) andalso (Hn =:= "f64-beam-reset")) orelse
+                            ((Argc =:= 7) andalso (Hn =:= "f64-beam-merge")) orelse
+                            ((Argc =:= 2) andalso (Hn =:= "f64-beam-pop")) orelse
+                            ((Argc =:= 3) andalso (Hn =:= "f64-beam-sort")) orelse
+                            ((Argc =:= 10) andalso (Hn =:= "f32-vec-rng-select")) orelse
+                            ((Argc =:= 10) andalso (Hn =:= "f32-beam-step")) orelse
+                            ((Argc =:= 10) andalso (Hn =:= "f32-beam-search")) orelse
+                            ((Argc =:= 4) andalso al_truthy(xa_str_in(Hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) of
+                            true -> 0;
+                            false -> -1
                         end
                     end
                 end
@@ -1185,6 +1192,12 @@ xa_uq_ro_upd_borrows(Hn, Ro, Targ, Env) ->
             Hn,
             "u8-vec-blit-2d",
             "u8-vec-copy",
+            "u8-vec-byte-op",
+            "u8-vec-lut256",
+            "u8-vec-swizzle4",
+            "u8-vec-deinterleave",
+            "u8-vec-interleave",
+            "u8-vec-macc-u8",
             "secret-slot-aead-seal-into",
             "secret-slot-aead-open-into"
         )) andalso
