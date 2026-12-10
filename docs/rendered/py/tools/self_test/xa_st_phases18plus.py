@@ -865,9 +865,9 @@ def xat_check_p17d_rejects(cli_bin, comp, td):
             "Phase17D-rej-autoxao-shake"
         ),
         _fail(
-            cli_bin("--compiler", comp, "--file", xat_path_join(rentry, "main.aln"), "--auto-xao", "--target", "aarch64-linux", "-O2", "--bin", bad_out),
-            ("does not support -O2")(),
-            "Phase17D-rej-autoxao-a64-o2"
+            cli_bin("--compiler", comp, "--file", xat_path_join(rentry, "main.aln"), "--auto-xao", "--target", "aarch64-linux", "--acr", "--bin", bad_out),
+            "--acr"("x86-64-linux only"),
+            "Phase17D-rej-autoxao-a64-acr"
         ),
         _fail(
             cli_bin("--compiler", comp, "--file", xat_path_join(rentry, "main.aln"), "--auto-xao", "--trace", "*", "--bin", bad_out),

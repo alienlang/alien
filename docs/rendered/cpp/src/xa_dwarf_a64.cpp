@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 20 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 23 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -186,6 +186,8 @@ template <typename T> inline bool al_is_null(const T& x) {
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
+template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
   using R2 = std::decay_t<std::invoke_result_t<F2>>;
@@ -445,39 +447,106 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Classify a load/store word: the frame-record pair forms, any load or write-back into x29 (kind 14), any
-/// write-back to sp (kind 13), or nil (plain).
+/// True when AArch64 load/store word `w` (`pair` for paired forms) writes GPR `x29` (excludes FP/SIMD `V=1`
+/// accesses, covers unsigned/signed single-reg loads, PC-relative literals, `ldraa`/`ldrab`, and exclusive/atomic ops).
+[[nodiscard]] AlVal xa_dwa_ldst_writes_x29_p(auto w, auto pair) {
+  const auto rt = (w & int64_t{31});
+  const auto rt2 = (al_shr(w, int64_t{10}) & int64_t{31});
+  const auto rs = (al_shr(w, int64_t{16}) & int64_t{31});
+  const auto v = (!((w & int64_t{67108864}) == int64_t{0}));
+  const auto load = (!((w & int64_t{4194304}) == int64_t{0}));
+  if (al_truthy(v)) {
+    return nullptr;
+  } else if (al_truthy(pair)) {
+    return al_and(load, [&]() -> AlVal { return ((rt == int64_t{29}) || (rt2 == int64_t{29})); });
+  } else if ((w & int64_t{1056964608}) == int64_t{134217728}) {
+    if ((w & int64_t{10485760}) == int64_t{10485760}) {
+      return (rs == int64_t{29});
+    } else if ((w & int64_t{2157969408LL}) == int64_t{2097152}) {
+      return ((rs & int64_t{30}) == int64_t{28});
+    } else if (al_truthy(load)) {
+      return ((rt == int64_t{29}) || ((!((w & int64_t{2097152}) == int64_t{0})) && (rt2 == int64_t{29})));
+    } else {
+      return (rs == int64_t{29});
+    }
+  } else if (!(rt == int64_t{29})) {
+    return nullptr;
+  } else if ((w & int64_t{1006632960}) == int64_t{939524096}) {
+    return ((!((w & int64_t{12582912}) == int64_t{0})) ||
+      ((w & int64_t{991955968}) == int64_t{941621248}) ||
+      ((w & int64_t{991953920}) == int64_t{941622272}));
+  } else if ((w & int64_t{1056964608}) == int64_t{419430400}) {
+    return (!((w & int64_t{12582912}) == int64_t{0}));
+  } else if ((w & int64_t{1006632960}) == int64_t{402653184}) {
+    return (!(al_shr(w, int64_t{30}) == int64_t{3}));
+  } else {
+    return nullptr;
+  }
+}
+
+/// True when FP/SIMD data-processing word `w` writes a general register: FP-to-integer and FP-to-fixed-point
+/// conversions, `fmov` to a general register, `fjcvtzs`, and Advanced SIMD `smov`/`umov` (all other forms write V regs).
+[[nodiscard]] AlVal xa_dwa_fp_writes_gpr_p(auto w) {
+  const auto opc = (al_shr(w, int64_t{16}) & int64_t{7});
+  if ((w & int64_t{1595997184}) == int64_t{505413632}) {
+    return ((opc < int64_t{2}) || (opc == int64_t{4}) || (opc == int64_t{5}) || (opc == int64_t{6}));
+  } else if ((w & int64_t{1595932672}) == int64_t{503316480}) {
+    return (opc < int64_t{2});
+  } else {
+    return (((w & int64_t{3219192832LL}) == int64_t{234892288}) ||
+      ((w & int64_t{3219192832LL}) == int64_t{234896384}));
+  }
+}
+
+/// Classify a load/store word: the frame-record pair forms, simultaneous x29 + sp writes (kind 15), any load or
+/// write-back into x29 (kind 14), any write-back to sp (kind 13), or nil (plain).
 [[nodiscard]] AlVal xa_dwa_cls_ldst(auto w) {
   const auto rt = (w & int64_t{31});
   const auto rn = (al_shr(w, int64_t{5}) & int64_t{31});
   const auto rt2 = (al_shr(w, int64_t{10}) & int64_t{31});
-  const auto pair = ((w & int64_t{973078528}) == int64_t{671088640});
-  const auto load = (!((w & int64_t{4194304}) == int64_t{0}));
-  if ((w & int64_t{4290805759LL}) == int64_t{2843769853LL}) {
-    return xa_dwc_pk(
-      int64_t{4},
-      int64_t{19},
-      al_fx_mul(int64_t{-8}, xa_dwa_sext((al_shr(w, int64_t{15}) & int64_t{127}), int64_t{7}))
-    );
-  } else if ((w & int64_t{4290805759LL}) == int64_t{2831186941LL}) {
-    return xa_dwc_pk(
-      int64_t{4},
-      int64_t{20},
-      al_fx_mul(int64_t{8}, xa_dwa_sext((al_shr(w, int64_t{15}) & int64_t{127}), int64_t{7}))
-    );
-  } else if (al_truthy(pair) && al_truthy(load) && ((rt == int64_t{29}) || (rt2 == int64_t{29}))) {
-    return xa_dwc_pk(int64_t{4}, int64_t{14}, int64_t{0});
-  } else if ((!al_truthy(pair)) &&
-    (rt == int64_t{29}) &&
-    ((al_truthy(load) && ((w & int64_t{1006632960}) == int64_t{939524096})) ||
-      ((w & int64_t{991953920}) == int64_t{941622272}))) {
-    return xa_dwc_pk(int64_t{4}, int64_t{14}, int64_t{0});
-  } else if ((rn == int64_t{29}) && al_truthy(xa_dwa_ldst_wb_p(w, pair))) {
-    return xa_dwc_pk(int64_t{4}, int64_t{14}, int64_t{0});
-  } else if ((rn == int64_t{31}) && al_truthy(xa_dwa_ldst_wb_p(w, pair))) {
-    return xa_dwc_pk(int64_t{4}, int64_t{13}, int64_t{0});
-  } else {
+  const auto rs = (al_shr(w, int64_t{16}) & int64_t{31});
+  if ((!(rn == int64_t{31})) &&
+    (!(rn == int64_t{29})) &&
+    (!(rt == int64_t{29})) &&
+    (!(rt2 == int64_t{29})) &&
+    (!((rs & int64_t{30}) == int64_t{28}))) {
     return nullptr;
+  } else {
+    const auto pair = ((w & int64_t{973078528}) == int64_t{671088640});
+    const auto wb = al_if(((rn == int64_t{29}) || (rn == int64_t{31})), [&]() { return xa_dwa_ldst_wb_p(w, pair); }, [&]() { return nullptr; });
+    const auto w_fp = al_or(
+      al_and((rn == int64_t{29}), [&]() -> AlVal { return wb; }),
+      [&]() -> AlVal {
+        return al_and(
+          ((rt == int64_t{29}) || (rt2 == int64_t{29}) || ((rs & int64_t{30}) == int64_t{28})),
+          [&]() -> AlVal {
+            return xa_dwa_ldst_writes_x29_p(w, pair);
+          }
+        );
+      }
+    );
+    const auto w_sp = al_and((rn == int64_t{31}), [&]() -> AlVal { return wb; });
+    if ((w & int64_t{4290805759LL}) == int64_t{2843769853LL}) {
+      return xa_dwc_pk(
+        int64_t{4},
+        int64_t{19},
+        al_fx_mul(int64_t{-8}, xa_dwa_sext((al_shr(w, int64_t{15}) & int64_t{127}), int64_t{7}))
+      );
+    } else if ((w & int64_t{4290805759LL}) == int64_t{2831186941LL}) {
+      return xa_dwc_pk(
+        int64_t{4},
+        int64_t{20},
+        al_fx_mul(int64_t{8}, xa_dwa_sext((al_shr(w, int64_t{15}) & int64_t{127}), int64_t{7}))
+      );
+    } else if (al_truthy(w_fp) && al_truthy(w_sp)) {
+      return xa_dwc_pk(int64_t{4}, int64_t{15}, int64_t{0});
+    } else if (al_truthy(w_fp)) {
+      return xa_dwc_pk(int64_t{4}, int64_t{14}, int64_t{0});
+    } else if (al_truthy(w_sp)) {
+      return xa_dwc_pk(int64_t{4}, int64_t{13}, int64_t{0});
+    } else {
+      return nullptr;
+    }
   }
 }
 
@@ -511,12 +580,54 @@ template <typename C> inline auto al_reverse(const C& xs) {
       }
     } else if (((op0 & int64_t{7}) == int64_t{5}) && ((w & int64_t{31}) == int64_t{29})) {
       return xa_dwc_pk(int64_t{4}, int64_t{14}, int64_t{0});
+    } else if (((op0 & int64_t{7}) == int64_t{7}) &&
+      ((w & int64_t{31}) == int64_t{29}) &&
+      al_truthy(xa_dwa_fp_writes_gpr_p(w))) {
+      return xa_dwc_pk(int64_t{4}, int64_t{14}, int64_t{0});
     } else {
       if (al_shr(w, int64_t{16}) == int64_t{0}) {
         return xa_dwc_pk(int64_t{4}, int64_t{12}, int64_t{0});
       } else {
         return xa_dwc_pk(int64_t{4}, int64_t{0}, int64_t{0});
       }
+    }
+  }
+}
+
+/// Rewrite `ldp x29, x30, [sp], #16` (kind 20) to kind 22 when it immediately closes a straight-line
+/// `stp x29, x30, [sp, #-16]!; bl <ext>; ldp x29, x30, [sp], #16` call bracket (such as `qs-chk`) with no internal
+/// branch landing on the `bl` or `ldp`.
+[[nodiscard]] AlVal xa_dwa_mark_call_brackets(auto evs, auto fnlen, auto tgts, auto acc) {
+  if (al_is_null(evs)) {
+    return al_reverse(acc);
+  } else {
+    const auto e0 = al_head(evs);
+    const auto r1 = al_tail(evs);
+    const auto e1 = al_if(al_is_pair(r1), [&]() { return al_head(r1); }, [&]() { return nullptr; });
+    const auto r2 = al_if(al_is_pair(r1), [&]() { return al_tail(r1); }, [&]() { return nullptr; });
+    const auto e2 = al_if(al_is_pair(r2), [&]() { return al_head(r2); }, [&]() { return nullptr; });
+    const auto p0 = al_head(e0);
+    const auto pk0 = al_tail(e0);
+    if (al_is_pair(e1) &&
+      al_is_pair(e2) &&
+      (xa_dwc_pk_kind(pk0) == int64_t{19}) &&
+      (xa_dwc_pk_arg(pk0) == int64_t{16}) &&
+      (al_head(e1) == al_fx_add(p0, int64_t{4})) &&
+      (xa_dwc_pk_kind(al_tail(e1)) == int64_t{18}) &&
+      (xa_dwc_ev_target(e1, fnlen, true) < int64_t{0}) &&
+      (!(al_truthy(xa_dwc_cs_target_in_p(tgts, al_fx_add(p0, int64_t{4}))))) &&
+      (al_head(e2) == al_fx_add(p0, int64_t{8})) &&
+      (xa_dwc_pk_kind(al_tail(e2)) == int64_t{20}) &&
+      (xa_dwc_pk_arg(al_tail(e2)) == int64_t{16}) &&
+      (!(al_truthy(xa_dwc_cs_target_in_p(tgts, al_fx_add(p0, int64_t{8})))))) {
+      return xa_dwa_mark_call_brackets(
+        al_tail(r2),
+        fnlen,
+        tgts,
+        al_cons(al_cons(al_head(e2), xa_dwc_pk(int64_t{4}, int64_t{22}, int64_t{16})), al_cons(e1, al_cons(e0, acc)))
+      );
+    } else {
+      return xa_dwa_mark_call_brackets(r1, fnlen, tgts, al_cons(e0, acc));
     }
   }
 }
@@ -546,7 +657,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// First `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`, or nil.
+/// First prologue `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`
+/// (skipping closed `stp; bl; ldp` call brackets marked with kind 22), or nil.
 [[nodiscard]] AlVal xa_dwa_find_stp(auto evs) {
   if (al_is_null(evs)) {
     return nullptr;
@@ -556,7 +668,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
       (xa_dwc_pk_arg(pk) > int64_t{0}) &&
       ((xa_dwc_pk_arg(pk) & int64_t{7}) == int64_t{0}));
   }())) {
-    return al_head(evs);
+    const auto r1 = al_tail(evs);
+    const auto r2 = al_if(al_is_pair(r1), [&]() { return al_tail(r1); }, [&]() { return nullptr; });
+    if (al_is_pair(r2) &&
+      (xa_dwc_pk_kind(al_tail(al_head(r2))) == int64_t{22}) &&
+      (al_head(al_head(r2)) == al_fx_add(al_head(al_head(evs)), int64_t{8}))) {
+      return xa_dwa_find_stp(al_tail(r2));
+    } else {
+      return al_head(evs);
+    }
   } else {
     return xa_dwa_find_stp(al_tail(evs));
   }

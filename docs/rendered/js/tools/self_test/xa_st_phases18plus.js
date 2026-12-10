@@ -883,9 +883,9 @@ function xatCheckP17dRejects(cliBin, comp, td) {
       "Phase17D-rej-autoxao-shake"
     ),
     _fail(
-      cliBin("--compiler", comp, "--file", xatPathJoin(rentry, "main.aln"), "--auto-xao", "--target", "aarch64-linux", "-O2", "--bin", badOut),
-      ("does not support -O2")(),
-      "Phase17D-rej-autoxao-a64-o2"
+      cliBin("--compiler", comp, "--file", xatPathJoin(rentry, "main.aln"), "--auto-xao", "--target", "aarch64-linux", "--acr", "--bin", badOut),
+      "--acr"("x86-64-linux only"),
+      "Phase17D-rej-autoxao-a64-acr"
     ),
     _fail(
       cliBin("--compiler", comp, "--file", xatPathJoin(rentry, "main.aln"), "--auto-xao", "--trace", "*", "--bin", badOut),

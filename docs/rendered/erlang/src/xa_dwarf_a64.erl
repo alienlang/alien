@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 20 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 23 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_dwa_word/2, xa_dwa_sext/2, xa_dwa_branch/4, xa_dwa_addsub_imm/1, xa_dwa_cls_branch/1, xa_dwa_cls_imm/1, xa_dwa_ldst_wb_p/2, xa_dwa_cls_ldst/1, xa_dwa_decode/3, xa_dwa_cs_reg_p/1, xa_dwa_pre_clean_p/4, xa_dwa_find_stp/1, xa_dwa_cs_slot_used_p/2, xa_dwa_cs_rec/5, xa_dwa_cs_store/6, xa_dwa_cs_walk/10, xa_dwa_cs_scan/5, xa_dwa_cs_mark/3, xa_dwarf_a64_link/5, xa_compile_air_a64_elf_dbg/9]).
+-export([xa_dwa_word/2, xa_dwa_sext/2, xa_dwa_branch/4, xa_dwa_addsub_imm/1, xa_dwa_cls_branch/1, xa_dwa_cls_imm/1, xa_dwa_ldst_wb_p/2, xa_dwa_ldst_writes_x29_p/2, xa_dwa_fp_writes_gpr_p/1, xa_dwa_cls_ldst/1, xa_dwa_decode/3, xa_dwa_mark_call_brackets/4, xa_dwa_cs_reg_p/1, xa_dwa_pre_clean_p/4, xa_dwa_find_stp/1, xa_dwa_cs_slot_used_p/2, xa_dwa_cs_rec/5, xa_dwa_cs_store/6, xa_dwa_cs_walk/10, xa_dwa_cs_scan/5, xa_dwa_cs_mark/3, xa_dwarf_a64_link/5, xa_compile_air_a64_elf_dbg/9]).
 
 %% The 32-bit word at offset `i` of `s`.
 xa_dwa_word(S, I) ->
@@ -104,35 +104,105 @@ xa_dwa_ldst_wb_p(W, Pair) ->
                 ((W band 991955968) =:= 941624320))
     end.
 
-%% Classify a load/store word: the frame-record pair forms, any load or write-back into x29 (kind 14), any
-%% write-back to sp (kind 13), or nil (plain).
-xa_dwa_cls_ldst(W) ->
+%% True when AArch64 load/store word `w` (`pair` for paired forms) writes GPR `x29` (excludes FP/SIMD `V=1`
+%% accesses, covers unsigned/signed single-reg loads, PC-relative literals, `ldraa`/`ldrab`, and exclusive/atomic ops).
+xa_dwa_ldst_writes_x29_p(W, Pair) ->
     Rt = (W band 31),
-    Rn = ((W bsr 5) band 31),
     Rt2 = ((W bsr 10) band 31),
-    Pair = ((W band 973078528) =:= 671088640),
+    Rs = ((W bsr 16) band 31),
+    V = (not ((W band 67108864) =:= 0)),
     Load = (not ((W band 4194304) =:= 0)),
-    case ((W band 4290805759) =:= 2843769853) of
-        true -> xa_dwc_pk(4, 19, al_wrap((-8 * xa_dwa_sext(((W bsr 15) band 127), 7))));
-        false -> case ((W band 4290805759) =:= 2831186941) of
-            true -> xa_dwc_pk(4, 20, al_wrap((8 * xa_dwa_sext(((W bsr 15) band 127), 7))));
-            false -> case (al_truthy(Pair) andalso al_truthy(Load) andalso ((Rt =:= 29) orelse (Rt2 =:= 29))) of
-                true -> xa_dwc_pk(4, 14, 0);
-                false -> case ((not al_truthy(Pair)) andalso
-                    (Rt =:= 29) andalso
-                    ((al_truthy(Load) andalso ((W band 1006632960) =:= 939524096)) orelse
-                        ((W band 991953920) =:= 941622272))) of
-                    true -> xa_dwc_pk(4, 14, 0);
-                    false -> case ((Rn =:= 29) andalso al_truthy(xa_dwa_ldst_wb_p(W, Pair))) of
-                        true -> xa_dwc_pk(4, 14, 0);
-                        false -> case ((Rn =:= 31) andalso al_truthy(xa_dwa_ldst_wb_p(W, Pair))) of
-                            true -> xa_dwc_pk(4, 13, 0);
-                            false -> nil
+    case al_truthy(V) of
+        true -> nil;
+        false -> case al_truthy(Pair) of
+            true -> case al_truthy(Load) of true -> ((Rt =:= 29) orelse (Rt2 =:= 29)); false -> nil end;
+            false -> case ((W band 1056964608) =:= 134217728) of
+                true -> case ((W band 10485760) =:= 10485760) of
+                    true -> (Rs =:= 29);
+                    false -> case ((W band 2157969408) =:= 2097152) of
+                        true -> ((Rs band 30) =:= 28);
+                        false -> case al_truthy(Load) of
+                            true -> ((Rt =:= 29) orelse ((not ((W band 2097152) =:= 0)) andalso (Rt2 =:= 29)));
+                            false -> (Rs =:= 29)
+                        end
+                    end
+                end;
+                false -> case (not (Rt =:= 29)) of
+                    true -> nil;
+                    false -> case ((W band 1006632960) =:= 939524096) of
+                        true -> ((not ((W band 12582912) =:= 0)) orelse
+                            ((W band 991955968) =:= 941621248) orelse
+                            ((W band 991953920) =:= 941622272));
+                        false -> case ((W band 1056964608) =:= 419430400) of
+                            true -> (not ((W band 12582912) =:= 0));
+                            false -> case ((W band 1006632960) =:= 402653184) of
+                                true -> (not ((W bsr 30) =:= 3));
+                                false -> nil
+                            end
                         end
                     end
                 end
             end
         end
+    end.
+
+%% True when FP/SIMD data-processing word `w` writes a general register: FP-to-integer and FP-to-fixed-point
+%% conversions, `fmov` to a general register, `fjcvtzs`, and Advanced SIMD `smov`/`umov` (all other forms write V regs).
+xa_dwa_fp_writes_gpr_p(W) ->
+    Opc = ((W bsr 16) band 7),
+    case ((W band 1595997184) =:= 505413632) of
+        true -> ((Opc < 2) orelse (Opc =:= 4) orelse (Opc =:= 5) orelse (Opc =:= 6));
+        false -> case ((W band 1595932672) =:= 503316480) of
+            true -> (Opc < 2);
+            false -> (((W band 3219192832) =:= 234892288) orelse ((W band 3219192832) =:= 234896384))
+        end
+    end.
+
+%% Classify a load/store word: the frame-record pair forms, simultaneous x29 + sp writes (kind 15), any load or
+%% write-back into x29 (kind 14), any write-back to sp (kind 13), or nil (plain).
+xa_dwa_cls_ldst(W) ->
+    Rt = (W band 31),
+    Rn = ((W bsr 5) band 31),
+    Rt2 = ((W bsr 10) band 31),
+    Rs = ((W bsr 16) band 31),
+    case ((not (Rn =:= 31)) andalso
+        (not (Rn =:= 29)) andalso
+        (not (Rt =:= 29)) andalso
+        (not (Rt2 =:= 29)) andalso
+        (not ((Rs band 30) =:= 28))) of
+        true -> nil;
+        false ->
+            Pair = ((W band 973078528) =:= 671088640),
+            Wb = case ((Rn =:= 29) orelse (Rn =:= 31)) of
+                true -> xa_dwa_ldst_wb_p(W, Pair);
+                false -> nil
+            end,
+            WFp = case case (Rn =:= 29) of true -> Wb; false -> nil end of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case ((Rt =:= 29) orelse (Rt2 =:= 29) orelse ((Rs band 30) =:= 28)) of
+                        true ->
+                            xa_dwa_ldst_writes_x29_p(W, Pair);
+                        false -> nil
+                    end
+            end,
+            WSp = case (Rn =:= 31) of true -> Wb; false -> nil end,
+            case ((W band 4290805759) =:= 2843769853) of
+                true -> xa_dwc_pk(4, 19, al_wrap((-8 * xa_dwa_sext(((W bsr 15) band 127), 7))));
+                false -> case ((W band 4290805759) =:= 2831186941) of
+                    true -> xa_dwc_pk(4, 20, al_wrap((8 * xa_dwa_sext(((W bsr 15) band 127), 7))));
+                    false -> case (al_truthy(WFp) andalso al_truthy(WSp)) of
+                        true -> xa_dwc_pk(4, 15, 0);
+                        false -> case al_truthy(WFp) of
+                            true -> xa_dwc_pk(4, 14, 0);
+                            false -> case al_truthy(WSp) of
+                                true -> xa_dwc_pk(4, 13, 0);
+                                false -> nil
+                            end
+                        end
+                    end
+                end
+            end
     end.
 
 %% Decode the AArch64 instruction at offset `i` of `s` into a packed record (0 when it runs past `end`).
@@ -162,13 +232,62 @@ xa_dwa_decode(S, I, End) ->
                         end;
                         false -> case (((Op0 band 7) =:= 5) andalso ((W band 31) =:= 29)) of
                             true -> xa_dwc_pk(4, 14, 0);
-                            false -> case ((W bsr 16) =:= 0) of
-                                true -> xa_dwc_pk(4, 12, 0);
-                                false -> xa_dwc_pk(4, 0, 0)
+                            false -> case (((Op0 band 7) =:= 7) andalso ((W band 31) =:= 29) andalso al_truthy(xa_dwa_fp_writes_gpr_p(W))) of
+                                true -> xa_dwc_pk(4, 14, 0);
+                                false -> case ((W bsr 16) =:= 0) of
+                                    true -> xa_dwc_pk(4, 12, 0);
+                                    false -> xa_dwc_pk(4, 0, 0)
+                                end
                             end
                         end
                     end
                 end
+            end
+    end.
+
+%% Rewrite `ldp x29, x30, [sp], #16` (kind 20) to kind 22 when it immediately closes a straight-line
+%% `stp x29, x30, [sp, #-16]!; bl <ext>; ldp x29, x30, [sp], #16` call bracket (such as `qs-chk`) with no internal
+%% branch landing on the `bl` or `ldp`.
+xa_dwa_mark_call_brackets(Evs, Fnlen, Tgts, Acc) ->
+    case (Evs =:= nil orelse Evs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            E0 = al_car(Evs),
+            R1 = al_cdr(Evs),
+            E1 = case (is_list(R1) andalso R1 =/= []) of
+                true -> al_car(R1);
+                false -> nil
+            end,
+            R2 = case (is_list(R1) andalso R1 =/= []) of
+                true -> al_cdr(R1);
+                false -> nil
+            end,
+            E2 = case (is_list(R2) andalso R2 =/= []) of
+                true -> al_car(R2);
+                false -> nil
+            end,
+            P0 = al_car(E0),
+            Pk0 = al_cdr(E0),
+            case ((is_list(E1) andalso E1 =/= []) andalso
+                (is_list(E2) andalso E2 =/= []) andalso
+                (xa_dwc_pk_kind(Pk0) =:= 19) andalso
+                (xa_dwc_pk_arg(Pk0) =:= 16) andalso
+                (al_car(E1) =:= al_wrap((P0 + 4))) andalso
+                (xa_dwc_pk_kind(al_cdr(E1)) =:= 18) andalso
+                (xa_dwc_ev_target(E1, Fnlen, true) < 0) andalso
+                (not al_truthy(xa_dwc_cs_target_in_p(Tgts, al_wrap((P0 + 4))))) andalso
+                (al_car(E2) =:= al_wrap((P0 + 8))) andalso
+                (xa_dwc_pk_kind(al_cdr(E2)) =:= 20) andalso
+                (xa_dwc_pk_arg(al_cdr(E2)) =:= 16) andalso
+                (not al_truthy(xa_dwc_cs_target_in_p(Tgts, al_wrap((P0 + 8)))))) of
+                true ->
+                    xa_dwa_mark_call_brackets(
+                        al_cdr(R2),
+                        Fnlen,
+                        Tgts,
+                        [al_cons(al_car(E2), xa_dwc_pk(4, 22, 16)) | [E1 | al_cons(E0, Acc)]]
+                    );
+                false -> xa_dwa_mark_call_brackets(R1, Fnlen, Tgts, al_cons(E0, Acc))
             end
     end.
 
@@ -196,7 +315,8 @@ xa_dwa_pre_clean_p(S, Off, I, End) ->
             end
     end.
 
-%% First `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`, or nil.
+%% First prologue `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`
+%% (skipping closed `stp; bl; ldp` call brackets marked with kind 22), or nil.
 xa_dwa_find_stp(Evs) ->
     case (Evs =:= nil orelse Evs =:= []) of
         true -> nil;
@@ -206,7 +326,17 @@ xa_dwa_find_stp(Evs) ->
                 (xa_dwc_pk_arg(Pk) > 0) andalso
                 ((xa_dwc_pk_arg(Pk) band 7) =:= 0))
         end) of
-            true -> al_car(Evs);
+            true -> R1 = al_cdr(Evs),
+            R2 = case (is_list(R1) andalso R1 =/= []) of
+                true -> al_cdr(R1);
+                false -> nil
+            end,
+            case ((is_list(R2) andalso R2 =/= []) andalso
+                (xa_dwc_pk_kind(al_cdr(al_car(R2))) =:= 22) andalso
+                (al_car(al_car(R2)) =:= al_wrap((al_car(al_car(Evs)) + 8)))) of
+                true -> xa_dwa_find_stp(al_cdr(R2));
+                false -> al_car(Evs)
+            end;
             false -> xa_dwa_find_stp(al_cdr(Evs))
         end
     end.
