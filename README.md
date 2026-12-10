@@ -36,12 +36,12 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
   </tr>
   <tr>
     <td align="center" valign="middle" width="64">
-      <a href="#2-web-alienweb"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-web-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-web-icon.svg"><img src="docs/assets/alien-web-icon.svg" alt="2. Web (AlienWeb)" width="48" height="48"></picture></a>
+      <a href="#2-machine-learning-alien-ml"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-ml-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-ml-icon.svg"><img src="docs/assets/alien-ml-icon.svg" alt="2. Machine Learning (Alien-ML)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#2-web-alienweb">2. Web (AlienWeb)</a></strong> (<a href="docs/ALIEN-WEB-GUIDE.md">Web</a> · <a href="docs/ALIEN-MVC-GUIDE.md">MVC</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
-      • A zero-C, green-actor web stack and compile-time full-stack MVC framework.<br>
-      • <strong>58.1k req/s</strong> full-stack SSR (11.6x Go, 1.71x Bun), <strong>169.5k req/s</strong> MVCC writes (1.16x Go), <strong>1.33x-4.21x</strong> TechEmpower vs Bun/Go, <strong>623.1k RPC/s</strong> (1.11x C), <strong>925</strong> public Lean proofs.
+      <strong><a href="#2-machine-learning-alien-ml">2. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
+      • A unified ML stack with pure autodiff, direct PTX GPU kernels, and LLM serving.<br>
+      • Up to <strong>4.18x</strong> PyTorch on A100 Llama-3, <strong>1.49x</strong> 8xA100 70B TP8, <strong>4.69x-6.49x</strong> faster live 70B &amp; <strong>3.71x-4.36x</strong> faster 235B MoE cold start vs vLLM/SGLang, <strong>352</strong> Lean proofs.
     </td>
   </tr>
   <tr>
@@ -66,12 +66,12 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
   </tr>
   <tr>
     <td align="center" valign="middle" width="64">
-      <a href="#5-machine-learning-alien-ml"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-ml-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-ml-icon.svg"><img src="docs/assets/alien-ml-icon.svg" alt="5. Machine Learning (Alien-ML)" width="48" height="48"></picture></a>
+      <a href="#5-web-alienweb"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-web-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-web-icon.svg"><img src="docs/assets/alien-web-icon.svg" alt="5. Web (AlienWeb)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#5-machine-learning-alien-ml">5. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
-      • A unified ML stack with pure autodiff, direct PTX GPU kernels, and LLM serving.<br>
-      • Up to <strong>4.18x</strong> PyTorch on A100 Llama-3, <strong>1.49x</strong> 8xA100 70B TP8, <strong>4.69x-6.49x</strong> faster live 70B &amp; <strong>3.71x-4.36x</strong> faster 235B MoE cold start vs vLLM/SGLang, <strong>352</strong> Lean proofs.
+      <strong><a href="#5-web-alienweb">5. Web (AlienWeb)</a></strong> (<a href="docs/ALIEN-WEB-GUIDE.md">Web</a> · <a href="docs/ALIEN-MVC-GUIDE.md">MVC</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
+      • A zero-C, green-actor web stack and compile-time full-stack MVC framework.<br>
+      • <strong>58.1k req/s</strong> full-stack SSR (11.6x Go, 1.71x Bun), <strong>169.5k req/s</strong> MVCC writes (1.16x Go), <strong>1.33x-4.21x</strong> TechEmpower vs Bun/Go, <strong>623.1k RPC/s</strong> (1.11x C), <strong>925</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -261,112 +261,108 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-web-banner-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-web-banner-light.svg">
-    <img src="docs/assets/alien-web-banner-light.svg" alt="AlienWeb: Native HTTP/1.1, HTTP/2, HTTP/3 and Typed RPC" width="440">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-ml-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-ml-banner-light.svg">
+    <img src="docs/assets/alien-ml-banner-light.svg" alt="Alien-ML: Pure Autodiff, Direct PTX GPU and LLM Serving" width="440">
   </picture>
 </p>
 
-## 2. Web (AlienWeb)
+## 2. Machine Learning (Alien-ML)
 
-**AlienWeb (`lib/web/`)** is a zero-C, green-actor web stack combining HTTP/1.1, native TLS 1.3 + HTTP/2/3, typed binary RPC (`ALNR` v1 + `wasm32`), live CDC views, and XSS-immune `SafeHtml`.
+**Alien-ML (`lib/ml/`, 299 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
-- **Full-stack with AlienDB & [AlienMVC](docs/ALIEN-MVC-GUIDE.md) ([MVC benchmarks](bench/web/mvc/README.md)):**
-  - **58** AlienMVC modules with SSE/WebSocket live views and `wasm32` browser RPC
-  - **143** public Lean 4 MVC proofs ([`AlienMvcSafety.lean`](bench/verify/mvc/AlienMvcSafety.lean))
-  - Full-stack board app in **211 LOC** (**2.4x-2.5x** smaller than Go/Raw)
-  - **58.1k req/s** full-stack SSR (**11.6x** Go, **1.71x** Bun; **4.1x** lower RAM & **8.3x** lower p99 than Bun at `40.0 MB`)
-  - **168.9k req/s** Bearer JSON (**1.30x** Bun, **2.57x** Go; `397 us` p99 at `31.0 MB`)
-  - **169.5k req/s** MVCC writes (**1.16x** Go at **2.14x** lower p99, `433 us`)
-  - **270.8k req/s** `422` SSR re-renders (**2.51x** Bun, **2.65x** Go; `276 us` p99 at `22.0 MB`)
-- **TechEmpower-style 5-endpoint HTTP + AlienDB suite ([benchmarks](bench/web/techempower/README.md)):**
-  - **357.9k req/s** `/json` (**1.60x** Bun, **2.47x** Go)
-  - **276.7k req/s** `/db` (**1.45x** Bun)
-  - **215.4k req/s** `/fortunes` (**1.90x** Bun, **4.21x** Go)
-  - **174.8k req/s** `/queries` (**1.43x** Bun)
-  - **151.9k req/s** `/updates` (**1.33x** Bun & Go)
-- **Core API, RPC, SSR, CDC & TLS 1.3 throughput ([benchmarks](bench/web/README.md)):**
-  - **567.0k req/s** JSON API (**1.03x** C, **2.62x** Go, **5.01x** Node)
-  - **623.1k RPC/s** typed binary RPC (**1.11x** C, **1.27x** Go)
-  - **123.8k pages/s** escaped SSR (**1.40x** C, **19.1x** Go)
-  - **580.7k req/s** HTTP + 10k KV (**1.14x** C in sweep; `630.4k` vs C `653.3k` sustained)
-  - **773.5k patches/s** live CDC (**44%** lower p99 than Go)
-  - **105k-114k req/s** direct MVCC reader leases (**30%** less RAM than Go)
-  - Native TLS 1.3 + HTTP/2 (**1.28x** Go at **2.64x** less RAM)
-- **Injection-proof & verified:**
-  - Closed `SafeHtml` tree (zero raw-HTML escape hatch, URL allowlists) covering escaping, smuggling, TLS 1.3, RPC, CDC, and auth.
-  - **925 public Lean 4 proofs** covering escaping, smuggling, TLS 1.3, HTTP/2, RPC, CDC, caching, rate limits, and auth ([Proof Inventory](docs/verification-and-security.md#complete-lean-4-verification-inventory)).
+- **Single-GPU LLM & frontier FP4 inference (A100-80GB, full numerical parity):**
+  - **1.03x-4.18x** faster Llama-3 1B/3B/8B than PyTorch `gpt-fast` across BF16, FP32, W8A16, and W4A16
+  - **1.68x** faster real-weight `Gemma-4-31B` NVFP4 than PyTorch `CUDAGraph` at **1.95x** less VRAM ([results](bench/ml/results_msl_gemma4_31b_nvfp4_oss.json))
+  - **1.90x** faster real-weight `GPT-OSS-120B` MXFP4 (`136.1 tok/s` `B=1`) than PyTorch + Triton ([results](bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json))
+- **Multi-GPU 70B live serving, training & RL (4x/8xA100, 2xH100 NV18 & 4xB300):**
+  - Live 2xH100 NV18 `sm_90a` vs PyTorch `2.11` (**0** PyTorch wins across all 14 serving/training configs): **1.15x-1.29x** faster 70B TP2 decode (`1,682 tok/s` FP8 `B=32`), **1.04x-1.22x** 8B FSDP2 training, and **665 TF** BF16 / **751 TF** FP8 FA3 ([results](bench/ml/results_msl_2xh100_sm90a_oss.json))
+  - Live 4x NVIDIA B300 277 GiB `sm_103` + Grace aarch64 (NVLink-5) vs PyTorch `2.9` Inductor + CUDA Graphs ([results](bench/ml/results_msl_4xgb300_blackwell_oss.json)):
+    - **1.52x-1.66x** faster TP4 70B `BF16` decode (`2,576 tok/s` `B=32`) and **1.36x** faster 8B DP4 training (`203.4` vs `276.9 ms`)
+    - **2.50x** faster 70B and **2.04x** faster 405B single-GPU NVFP4 prefill (`405B` resident on one GPU; **1.01x** geomean across 38 cells)
+    - PyTorch leads ring-CP4 training (`0.24x-0.48x`), FlashAttention (`0.61x-0.71x`), `>=256 KiB` all-reduce, 405B `B=8` decode (`0.68x`), and `4096^3` NVFP4 GEMM (`0.79x`)
+  - Live 4xA100 HTTP/SSE serving vs vLLM & SGLang ([70B AWQ](bench/ml/results_msl_4gpu_live_serving_oss.json) · [235B MoE](bench/ml/results_msl_4gpu_235b_live_serving_oss.json)):
+    - **4.69x-6.49x** faster 70B cold start (**19.3 s**, **30%** less VRAM) and **3.71x-4.36x** faster 235B cold start (**43.9 s**, **46%** less VRAM)
+    - **1.02x-1.24x** higher `C=1/8` throughput (`64.4`/`288.0 tok/s` 235B; `#1` `C=8` ITL p99 `27.3 ms` 70B / `25.9 ms` 235B)
+    - **16.70x-22.09x** lower `C=32` 70B worst-request stall (**127.5 ms** vs `2.13-2.82 s`; **3.94x-5.42x** lower on 235B)
+  - **1.49x** faster 8xA100 TP8 `BF16` Llama-3 70B (**500.1 tok/s** `B=32`; [results](bench/ml/results_8gpu_70b_oss.json))
+  - **1.54x** faster 4xA100 70B lossless speculative decoding (**113.9 tok/s**; [results](bench/ml/results_msl_4gpu_70b_spec_oss.json))
+  - **1.46x** faster 8xA100 FSDP8 pre-training ([results](bench/ml/results_8gpu_train_oss.json))
+  - **1.27x** faster paired 500-step real-corpus `BF16` training (**3.17x** cold-to-500; [results](bench/ml/results_msl_real_weights_convergence_oss.json))
+  - **2.36x** faster 8xA100 16K-128K Ring Attention context-parallel training ([results](bench/ml/results_msl_8gpu_cp_ring_oss.json))
+  - **1.65x-1.67x** faster 8xA100 EP=8 Sparse MoE training ([results](bench/ml/results_msl_8gpu_ep8_moe_train_oss.json))
+  - **1.29x** faster BF16-matched 4xA100 70B GRPO RL at **1.45x** less peak VRAM (**1.39x** QLoRA; [results](bench/ml/results_msl_4gpu_70b_grpo_oss.json))
+  - **1.52x** faster 4xA100 70B Long-CoT Reasoning RL at **2.79x** less VRAM ([results](bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json))
+- **End-to-end RecSys, tabular/GBDT & multimodal (A100/H100/B300 · [full 88-chart scorecard](docs/benchmarks.md#54-nvidia-a100-40gb-recsys--16-bit-sequence-op-benchmarks)):**
+  - **145.4 us** 6-kernel (`605k req/s`, **1.73x-1.98x** serve / **2.72x-4.23x** train) and **218.0 us** 9-module HSTU+SwiGLU+AdamW (**1.82x-2.13x** serve / **1.35x-1.43x** train) RecSys pipelines ([6-kernel](bench/ml/results_a100_recsys_fullstack.json) · [9-module](bench/ml/results_a100_recsys_fullstack_v2.json))
+  - **3.05x-218.22x** faster GPU GBDT training (oblivious, leaf-wise `48.2 ms/tree` at 5M rows, and `T=4/8` multi-task) and **11.60x-73.60x** faster 100-tree inference ([oblivious](bench/ml/results_a100_gbdt_oblivious.json) · [leaf-wise](bench/ml/results_a100_gbdt_hist_leafwise.json) · [multi-task](bench/ml/results_a100_gbdt_multitask.json))
+  - **11.5x-22.7x** faster Whisper Large v3, **1.13x-1.77x** Qwen3-VL ViT, and **1.07x-1.20x** Flux.1-Schnell ([results](bench/ml/results_a100_multimodal_oss.json))
+  - Fused RecSys (`HSTU`, `EmbeddingBag`, `MMoE`, `DCN-V2`), tabular (`PLE`/`Flash-NODE`), `QKV+RoPE`, `SwiGLU`, `AdamW`, FP8 quant, and norm kernels beat PyTorch 2.8 Manual CUDAGraph by **1.2x-15.7x** ([all kernel benchmarks](docs/benchmarks.md#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards))
+- **CPU LLM serving & training:**
+  - **1.07x-2.70x** faster single-stream Llama-3 serving than PyTorch (**70.0 tok/s** `Q4_G32`)
+  - **1.08x-4.27x** faster GGUF inference than `llama.cpp` at roughly half the RAM
+  - **3.01x** faster MiniGPT training on CPU
+  - **2.79x** faster GPT-2 decode on CPU
+- **Pure models to PTX, Metal & Vulkan + machine-checked safety:**
+  - Pure `nn`, higher-order `autograd`, `.safetensors`, LoRA/QLoRA, DDP/FSDP/TP, Metal/Vulkan, and **1,380** direct zero-spill PTX kernels
+  - **352** Lean 4 GPU/ML proofs (**209** extracted + **143** hand-modeled, **0 `sorry`**; [Verification](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates))
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/mvc-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/mvc-1-light.svg"><img src="docs/assets/bench/mvc-1-light.svg" alt="AlienMVC M1: Full-Stack SSR Index (req/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/mvc-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/mvc-3-light.svg"><img src="docs/assets/bench/mvc-3-light.svg" alt="AlienMVC M3: Form POST MVCC Create (req/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/te-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/te-1-light.svg"><img src="docs/assets/bench/te-1-light.svg" alt="TechEmpower: /json (req/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/te-5-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/te-5-light.svg"><img src="docs/assets/bench/te-5-light.svg" alt="TechEmpower: /updates (req/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/web-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/web-2-light.svg"><img src="docs/assets/bench/web-2-light.svg" alt="AlienWeb W3: Typed Binary RPC (RPC/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/web-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/web-3-light.svg"><img src="docs/assets/bench/web-3-light.svg" alt="AlienWeb W4: Escaped SSR HTML (pages/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-1-light.svg"><img src="docs/assets/bench/ml-a100-1-light.svg" alt="Alien-ML A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-2-light.svg"><img src="docs/assets/bench/ml-a100-2-light.svg" alt="Alien-ML A100-80GB: Prefill S=512 (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-3-light.svg"><img src="docs/assets/bench/ml-a100-3-light.svg" alt="Alien-ML A100-80GB: Batched Decode B=8 (ms/step)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-4-light.svg"><img src="docs/assets/bench/ml-a100-4-light.svg" alt="Alien-ML 4xA100: Multi-GPU TP and FSDP Training (ms)" width="390"></picture>
 </p>
 
-**Start here:** **[Alien App Builder Guide](docs/ALIEN-APP-BUILDER-GUIDE.md)** · **[Verified Privacy Guide](docs/ALIEN-PRIVACY-GUIDE.md)** · **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md)** · **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md)** · **[4-Platform AlienPic MVC Sample](examples/alienpic/mvc/README.md)**
+**Start here:** **[Alien-ML User Guide](docs/ML-GUIDE.md)**
 
-**Alien** (checked with `--strict-types --caps none`):
+**Alien** (pure `--caps none` model block & reverse-mode AD from [`examples/ml/guide/guide_02_autograd.aln`](examples/ml/guide/guide_02_autograd.aln)):
 
 ```lisp
-(import result :as res)
-(import web.types :as web)
-(import web.router :as route)
-(import web.html :as html)
+(import ml.ops :as F)
+(import ml.nn :as nn)
+(import ml.autograd :as ag)
 
-;; Renders an XSS-safe HTML greeting (all dynamic text is escaped by construction).
-(def greet-page ((name str)) -> web/WebResp
-  (web/resp-html-safe 200 nil
-    (html/html-render-safe
-      (html/h-el 'h1 nil (list (html/h-text (cat "Hello, " name)))))))
+;; Pure forward pass: RMSNorm -> SwiGLU -> residual -> MSE loss (immutable PyTrees).
+(def block-loss (params x target)
+  (let* ((mlp (get params "mlp"))
+         (h (nn/rmsnorm-fwd (get params "norm") 1e-5 x))
+         (out (F/t-add x (nn/swiglu-fwd (get mlp "w_gate") (get mlp "w_up") (get mlp "w_down") h)))
+         (diff (F/t-sub out target)))
+    (F/t-mean (F/t-mul diff diff) nil nil)))
 
-;; Dispatches matched routes to escaped HTML or a digit-checked JSON API.
-(def handle-hit ((m route/RouteMatch)) -> web/WebResp
-  (if (fx= (route/routematch-id m) 1)
-    (greet-page "<AlienWeb>")
-    (web/resp-json 200 (cat "{\"id\":\"" (cdr (at (route/routematch-params m) 0)) "\"}"))))
-
-;; Compiles static and typed-parameter routes once at startup.
-(def app-routes () -> (res/Result route/Router web/WebErr)
-  (route/router-build
-    (list (route/make-routespec "GET" "/" 1)
-          (route/make-routespec "GET" "/api/users/:id<i64>" 2))))
+;; Pure reverse-mode autodiff over nested PyTrees (zero .grad mutation).
+(def loss-and-grads (params x target)
+  (ag/value-and-grad (lambda (p) (block-loss p x target)) params))
 ```
 
-**Rendered Python** (live output of `build/alien-render --lang py`, semantics helpers elided):
+**Rendered Python** (live output of `build/alien-render --lang py`):
 
 ```python
-# [Alien pure view (python) | 3 fns, 0 structs | 0 effectful]
-import result as res
-import web.types as web
-import web.router as route
-import web.html as html
+# [Alien pure view (python) | 2 fns, 0 structs | 0 effectful]
 
-# Renders an XSS-safe HTML greeting (all dynamic text is escaped by construction).
-def greet_page(name: str) -> web.Webresp:
-    return web.resp_html_safe(
-        200,
-        None,
-        html.html_render_safe(html.h_el(sym("h1"), None, [html.h_text(("Hello, " + name))]))
-    )
+import ml.ops as f
 
-# Dispatches matched routes to escaped HTML or a digit-checked JSON API.
-def handle_hit(m: route.Routematch) -> web.Webresp:
-    if al_num_eq(route.routematch_id(m), 1):
-        return greet_page("<AlienWeb>")
-    else:
-        return web.resp_json(200, ("{\"id\":\"" + tail(al_at(route.routematch_params(m), 0)) + "\"}"))
+import ml.nn as nn
 
-# Compiles static and typed-parameter routes once at startup.
-def app_routes() -> res.Result[route.Router, web.Weberr]:
-    return route.router_build([route.make_routespec("GET", "/", 1), route.make_routespec("GET", "/api/users/:id<i64>", 2)])
+import ml.autograd as ag
+
+# Pure forward pass: RMSNorm -> SwiGLU -> residual -> MSE loss (immutable PyTrees).
+def block_loss(params, x, target):
+    mlp = params.get("mlp")
+    h = nn.rmsnorm_fwd(params.get("norm"), 1.0e-5, x)
+    out = f.t_add(x, nn.swiglu_fwd(mlp.get("w_gate"), mlp.get("w_up"), mlp.get("w_down"), h))
+    diff = f.t_sub(out, target)
+    return f.t_mean(f.t_mul(diff, diff), None, None)
+
+# Pure reverse-mode autodiff over nested PyTrees (zero .grad mutation).
+def loss_and_grads(params, x, target):
+    return ag.value_and_grad((lambda p: block_loss(p, x, target)), params)
 ```
 
-**Deep links:** [Quickstart](docs/ALIEN-WEB-GUIDE.md#quick-start-http11-json-and-html) · [Typed Routing](docs/ALIEN-WEB-GUIDE.md#typed-routing-and-canonical-paths) · [Safe HTML](docs/ALIEN-WEB-GUIDE.md#safe-server-rendered-html) ·
-[TLS 1.3 & HTTP/2](docs/ALIEN-WEB-GUIDE.md#native-tls-13-and-http2) · [Typed RPC & `wasm32`](docs/ALIEN-WEB-GUIDE.md#pure-alien-typed-rpc) · [AlienMVC Guide](docs/ALIEN-MVC-GUIDE.md) ·
-[MVC Benchmarks](bench/web/mvc/README.md) · [14-Stack & Core Benchmarks](bench/web/README.md) · [TechEmpower-Style Suite](bench/web/techempower/README.md)
+**Deep links:** [60-Second Quickstart](docs/ML-GUIDE.md#60-second-quickstart) · [PyTorch Developers](docs/ML-GUIDE.md#track-1-for-pytorch-developers) · [GPU Kernel Hackers](docs/ML-GUIDE.md#track-2-for-gpu-kernel-hackers) ·
+[Distributed Training](docs/ML-GUIDE.md#track-3-for-distributed-systems-engineers) · [Verification & Caught Bugs](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates) ·
+[Quantized Inference](docs/ML-GUIDE.md#measured-cpu-benchmarks-amd-epyc-genoa-avx-512f) · [CPU ANN](docs/ML-ANN.md)
 
 ---
 
@@ -592,108 +588,112 @@ export function agNextAccum(accum: bigint, dtUs: bigint, fixedDt: bigint, maxSub
 
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-ml-banner-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-ml-banner-light.svg">
-    <img src="docs/assets/alien-ml-banner-light.svg" alt="Alien-ML: Pure Autodiff, Direct PTX GPU and LLM Serving" width="440">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-web-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-web-banner-light.svg">
+    <img src="docs/assets/alien-web-banner-light.svg" alt="AlienWeb: Native HTTP/1.1, HTTP/2, HTTP/3 and Typed RPC" width="440">
   </picture>
 </p>
 
-## 5. Machine Learning (Alien-ML)
+## 5. Web (AlienWeb)
 
-**Alien-ML (`lib/ml/`, 299 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**AlienWeb (`lib/web/`)** is a zero-C, green-actor web stack combining HTTP/1.1, native TLS 1.3 + HTTP/2/3, typed binary RPC (`ALNR` v1 + `wasm32`), live CDC views, and XSS-immune `SafeHtml`.
 
-- **Single-GPU LLM & frontier FP4 inference (A100-80GB, full numerical parity):**
-  - **1.03x-4.18x** faster Llama-3 1B/3B/8B than PyTorch `gpt-fast` across BF16, FP32, W8A16, and W4A16
-  - **1.68x** faster real-weight `Gemma-4-31B` NVFP4 than PyTorch `CUDAGraph` at **1.95x** less VRAM ([results](bench/ml/results_msl_gemma4_31b_nvfp4_oss.json))
-  - **1.90x** faster real-weight `GPT-OSS-120B` MXFP4 (`136.1 tok/s` `B=1`) than PyTorch + Triton ([results](bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json))
-- **Multi-GPU 70B live serving, training & RL (4x/8xA100, 2xH100 NV18 & 4xB300):**
-  - Live 2xH100 NV18 `sm_90a` vs PyTorch `2.11` (**0** PyTorch wins across all 14 serving/training configs): **1.15x-1.29x** faster 70B TP2 decode (`1,682 tok/s` FP8 `B=32`), **1.04x-1.22x** 8B FSDP2 training, and **665 TF** BF16 / **751 TF** FP8 FA3 ([results](bench/ml/results_msl_2xh100_sm90a_oss.json))
-  - Live 4x NVIDIA B300 277 GiB `sm_103` + Grace aarch64 (NVLink-5) vs PyTorch `2.9` Inductor + CUDA Graphs ([results](bench/ml/results_msl_4xgb300_blackwell_oss.json)):
-    - **1.52x-1.66x** faster TP4 70B `BF16` decode (`2,576 tok/s` `B=32`) and **1.36x** faster 8B DP4 training (`203.4` vs `276.9 ms`)
-    - **2.50x** faster 70B and **2.04x** faster 405B single-GPU NVFP4 prefill (`405B` resident on one GPU; **1.01x** geomean across 38 cells)
-    - PyTorch leads ring-CP4 training (`0.24x-0.48x`), FlashAttention (`0.61x-0.71x`), `>=256 KiB` all-reduce, 405B `B=8` decode (`0.68x`), and `4096^3` NVFP4 GEMM (`0.79x`)
-  - Live 4xA100 HTTP/SSE serving vs vLLM & SGLang ([70B AWQ](bench/ml/results_msl_4gpu_live_serving_oss.json) · [235B MoE](bench/ml/results_msl_4gpu_235b_live_serving_oss.json)):
-    - **4.69x-6.49x** faster 70B cold start (**19.3 s**, **30%** less VRAM) and **3.71x-4.36x** faster 235B cold start (**43.9 s**, **46%** less VRAM)
-    - **1.02x-1.24x** higher `C=1/8` throughput (`64.4`/`288.0 tok/s` 235B; `#1` `C=8` ITL p99 `27.3 ms` 70B / `25.9 ms` 235B)
-    - **16.70x-22.09x** lower `C=32` 70B worst-request stall (**127.5 ms** vs `2.13-2.82 s`; **3.94x-5.42x** lower on 235B)
-  - **1.49x** faster 8xA100 TP8 `BF16` Llama-3 70B (**500.1 tok/s** `B=32`; [results](bench/ml/results_8gpu_70b_oss.json))
-  - **1.54x** faster 4xA100 70B lossless speculative decoding (**113.9 tok/s**; [results](bench/ml/results_msl_4gpu_70b_spec_oss.json))
-  - **1.46x** faster 8xA100 FSDP8 pre-training ([results](bench/ml/results_8gpu_train_oss.json))
-  - **1.27x** faster paired 500-step real-corpus `BF16` training (**3.17x** cold-to-500; [results](bench/ml/results_msl_real_weights_convergence_oss.json))
-  - **2.36x** faster 8xA100 16K-128K Ring Attention context-parallel training ([results](bench/ml/results_msl_8gpu_cp_ring_oss.json))
-  - **1.65x-1.67x** faster 8xA100 EP=8 Sparse MoE training ([results](bench/ml/results_msl_8gpu_ep8_moe_train_oss.json))
-  - **1.29x** faster BF16-matched 4xA100 70B GRPO RL at **1.45x** less peak VRAM (**1.39x** QLoRA; [results](bench/ml/results_msl_4gpu_70b_grpo_oss.json))
-  - **1.52x** faster 4xA100 70B Long-CoT Reasoning RL at **2.79x** less VRAM ([results](bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json))
-- **End-to-end RecSys, tabular/GBDT & multimodal (A100/H100/B300 · [full 88-chart scorecard](docs/benchmarks.md#54-nvidia-a100-40gb-recsys--16-bit-sequence-op-benchmarks)):**
-  - **145.4 us** 6-kernel (`605k req/s`, **1.73x-1.98x** serve / **2.72x-4.23x** train) and **218.0 us** 9-module HSTU+SwiGLU+AdamW (**1.82x-2.13x** serve / **1.35x-1.43x** train) RecSys pipelines ([6-kernel](bench/ml/results_a100_recsys_fullstack.json) · [9-module](bench/ml/results_a100_recsys_fullstack_v2.json))
-  - **3.05x-218.22x** faster GPU GBDT training (oblivious, leaf-wise `48.2 ms/tree` at 5M rows, and `T=4/8` multi-task) and **11.60x-73.60x** faster 100-tree inference ([oblivious](bench/ml/results_a100_gbdt_oblivious.json) · [leaf-wise](bench/ml/results_a100_gbdt_hist_leafwise.json) · [multi-task](bench/ml/results_a100_gbdt_multitask.json))
-  - **11.5x-22.7x** faster Whisper Large v3, **1.13x-1.77x** Qwen3-VL ViT, and **1.07x-1.20x** Flux.1-Schnell ([results](bench/ml/results_a100_multimodal_oss.json))
-  - Fused RecSys (`HSTU`, `EmbeddingBag`, `MMoE`, `DCN-V2`), tabular (`PLE`/`Flash-NODE`), `QKV+RoPE`, `SwiGLU`, `AdamW`, FP8 quant, and norm kernels beat PyTorch 2.8 Manual CUDAGraph by **1.2x-15.7x** ([all kernel benchmarks](docs/benchmarks.md#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards))
-- **CPU LLM serving & training:**
-  - **1.07x-2.70x** faster single-stream Llama-3 serving than PyTorch (**70.0 tok/s** `Q4_G32`)
-  - **1.08x-4.27x** faster GGUF inference than `llama.cpp` at roughly half the RAM
-  - **3.01x** faster MiniGPT training on CPU
-  - **2.79x** faster GPT-2 decode on CPU
-- **Pure models to PTX, Metal & Vulkan + machine-checked safety:**
-  - Pure `nn`, higher-order `autograd`, `.safetensors`, LoRA/QLoRA, DDP/FSDP/TP, Metal/Vulkan, and **1,380** direct zero-spill PTX kernels
-  - **352** Lean 4 GPU/ML proofs (**209** extracted + **143** hand-modeled, **0 `sorry`**; [Verification](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates))
+- **Full-stack with AlienDB & [AlienMVC](docs/ALIEN-MVC-GUIDE.md) ([MVC benchmarks](bench/web/mvc/README.md)):**
+  - **58** AlienMVC modules with SSE/WebSocket live views and `wasm32` browser RPC
+  - **143** public Lean 4 MVC proofs ([`AlienMvcSafety.lean`](bench/verify/mvc/AlienMvcSafety.lean))
+  - Full-stack board app in **211 LOC** (**2.4x-2.5x** smaller than Go/Raw)
+  - **58.1k req/s** full-stack SSR (**11.6x** Go, **1.71x** Bun; **4.1x** lower RAM & **8.3x** lower p99 than Bun at `40.0 MB`)
+  - **168.9k req/s** Bearer JSON (**1.30x** Bun, **2.57x** Go; `397 us` p99 at `31.0 MB`)
+  - **169.5k req/s** MVCC writes (**1.16x** Go at **2.14x** lower p99, `433 us`)
+  - **270.8k req/s** `422` SSR re-renders (**2.51x** Bun, **2.65x** Go; `276 us` p99 at `22.0 MB`)
+- **TechEmpower-style 5-endpoint HTTP + AlienDB suite ([benchmarks](bench/web/techempower/README.md)):**
+  - **357.9k req/s** `/json` (**1.60x** Bun, **2.47x** Go)
+  - **276.7k req/s** `/db` (**1.45x** Bun)
+  - **215.4k req/s** `/fortunes` (**1.90x** Bun, **4.21x** Go)
+  - **174.8k req/s** `/queries` (**1.43x** Bun)
+  - **151.9k req/s** `/updates` (**1.33x** Bun & Go)
+- **Core API, RPC, SSR, CDC & TLS 1.3 throughput ([benchmarks](bench/web/README.md)):**
+  - **567.0k req/s** JSON API (**1.03x** C, **2.62x** Go, **5.01x** Node)
+  - **623.1k RPC/s** typed binary RPC (**1.11x** C, **1.27x** Go)
+  - **123.8k pages/s** escaped SSR (**1.40x** C, **19.1x** Go)
+  - **580.7k req/s** HTTP + 10k KV (**1.14x** C in sweep; `630.4k` vs C `653.3k` sustained)
+  - **773.5k patches/s** live CDC (**44%** lower p99 than Go)
+  - **105k-114k req/s** direct MVCC reader leases (**30%** less RAM than Go)
+  - Native TLS 1.3 + HTTP/2 (**1.28x** Go at **2.64x** less RAM)
+- **Injection-proof & verified:**
+  - Closed `SafeHtml` tree (zero raw-HTML escape hatch, URL allowlists) covering escaping, smuggling, TLS 1.3, RPC, CDC, and auth.
+  - **925 public Lean 4 proofs** covering escaping, smuggling, TLS 1.3, HTTP/2, RPC, CDC, caching, rate limits, and auth ([Proof Inventory](docs/verification-and-security.md#complete-lean-4-verification-inventory)).
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-1-light.svg"><img src="docs/assets/bench/ml-a100-1-light.svg" alt="Alien-ML A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-2-light.svg"><img src="docs/assets/bench/ml-a100-2-light.svg" alt="Alien-ML A100-80GB: Prefill S=512 (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-3-light.svg"><img src="docs/assets/bench/ml-a100-3-light.svg" alt="Alien-ML A100-80GB: Batched Decode B=8 (ms/step)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-4-light.svg"><img src="docs/assets/bench/ml-a100-4-light.svg" alt="Alien-ML 4xA100: Multi-GPU TP and FSDP Training (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/mvc-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/mvc-1-light.svg"><img src="docs/assets/bench/mvc-1-light.svg" alt="AlienMVC M1: Full-Stack SSR Index (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/mvc-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/mvc-3-light.svg"><img src="docs/assets/bench/mvc-3-light.svg" alt="AlienMVC M3: Form POST MVCC Create (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/te-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/te-1-light.svg"><img src="docs/assets/bench/te-1-light.svg" alt="TechEmpower: /json (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/te-5-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/te-5-light.svg"><img src="docs/assets/bench/te-5-light.svg" alt="TechEmpower: /updates (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/web-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/web-2-light.svg"><img src="docs/assets/bench/web-2-light.svg" alt="AlienWeb W3: Typed Binary RPC (RPC/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/web-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/web-3-light.svg"><img src="docs/assets/bench/web-3-light.svg" alt="AlienWeb W4: Escaped SSR HTML (pages/s)" width="390"></picture>
 </p>
 
-**Start here:** **[Alien-ML User Guide](docs/ML-GUIDE.md)**
+**Start here:** **[Alien App Builder Guide](docs/ALIEN-APP-BUILDER-GUIDE.md)** · **[Verified Privacy Guide](docs/ALIEN-PRIVACY-GUIDE.md)** · **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md)** · **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md)** · **[4-Platform AlienPic MVC Sample](examples/alienpic/mvc/README.md)**
 
-**Alien** (pure `--caps none` model block & reverse-mode AD from [`examples/ml/guide/guide_02_autograd.aln`](examples/ml/guide/guide_02_autograd.aln)):
+**Alien** (checked with `--strict-types --caps none`):
 
 ```lisp
-(import ml.ops :as F)
-(import ml.nn :as nn)
-(import ml.autograd :as ag)
+(import result :as res)
+(import web.types :as web)
+(import web.router :as route)
+(import web.html :as html)
 
-;; Pure forward pass: RMSNorm -> SwiGLU -> residual -> MSE loss (immutable PyTrees).
-(def block-loss (params x target)
-  (let* ((mlp (get params "mlp"))
-         (h (nn/rmsnorm-fwd (get params "norm") 1e-5 x))
-         (out (F/t-add x (nn/swiglu-fwd (get mlp "w_gate") (get mlp "w_up") (get mlp "w_down") h)))
-         (diff (F/t-sub out target)))
-    (F/t-mean (F/t-mul diff diff) nil nil)))
+;; Renders an XSS-safe HTML greeting (all dynamic text is escaped by construction).
+(def greet-page ((name str)) -> web/WebResp
+  (web/resp-html-safe 200 nil
+    (html/html-render-safe
+      (html/h-el 'h1 nil (list (html/h-text (cat "Hello, " name)))))))
 
-;; Pure reverse-mode autodiff over nested PyTrees (zero .grad mutation).
-(def loss-and-grads (params x target)
-  (ag/value-and-grad (lambda (p) (block-loss p x target)) params))
+;; Dispatches matched routes to escaped HTML or a digit-checked JSON API.
+(def handle-hit ((m route/RouteMatch)) -> web/WebResp
+  (if (fx= (route/routematch-id m) 1)
+    (greet-page "<AlienWeb>")
+    (web/resp-json 200 (cat "{\"id\":\"" (cdr (at (route/routematch-params m) 0)) "\"}"))))
+
+;; Compiles static and typed-parameter routes once at startup.
+(def app-routes () -> (res/Result route/Router web/WebErr)
+  (route/router-build
+    (list (route/make-routespec "GET" "/" 1)
+          (route/make-routespec "GET" "/api/users/:id<i64>" 2))))
 ```
 
-**Rendered Python** (live output of `build/alien-render --lang py`):
+**Rendered Python** (live output of `build/alien-render --lang py`, semantics helpers elided):
 
 ```python
-# [Alien pure view (python) | 2 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 3 fns, 0 structs | 0 effectful]
+import result as res
+import web.types as web
+import web.router as route
+import web.html as html
 
-import ml.ops as f
+# Renders an XSS-safe HTML greeting (all dynamic text is escaped by construction).
+def greet_page(name: str) -> web.Webresp:
+    return web.resp_html_safe(
+        200,
+        None,
+        html.html_render_safe(html.h_el(sym("h1"), None, [html.h_text(("Hello, " + name))]))
+    )
 
-import ml.nn as nn
+# Dispatches matched routes to escaped HTML or a digit-checked JSON API.
+def handle_hit(m: route.Routematch) -> web.Webresp:
+    if al_num_eq(route.routematch_id(m), 1):
+        return greet_page("<AlienWeb>")
+    else:
+        return web.resp_json(200, ("{\"id\":\"" + tail(al_at(route.routematch_params(m), 0)) + "\"}"))
 
-import ml.autograd as ag
-
-# Pure forward pass: RMSNorm -> SwiGLU -> residual -> MSE loss (immutable PyTrees).
-def block_loss(params, x, target):
-    mlp = params.get("mlp")
-    h = nn.rmsnorm_fwd(params.get("norm"), 1.0e-5, x)
-    out = f.t_add(x, nn.swiglu_fwd(mlp.get("w_gate"), mlp.get("w_up"), mlp.get("w_down"), h))
-    diff = f.t_sub(out, target)
-    return f.t_mean(f.t_mul(diff, diff), None, None)
-
-# Pure reverse-mode autodiff over nested PyTrees (zero .grad mutation).
-def loss_and_grads(params, x, target):
-    return ag.value_and_grad((lambda p: block_loss(p, x, target)), params)
+# Compiles static and typed-parameter routes once at startup.
+def app_routes() -> res.Result[route.Router, web.Weberr]:
+    return route.router_build([route.make_routespec("GET", "/", 1), route.make_routespec("GET", "/api/users/:id<i64>", 2)])
 ```
 
-**Deep links:** [60-Second Quickstart](docs/ML-GUIDE.md#60-second-quickstart) · [PyTorch Developers](docs/ML-GUIDE.md#track-1-for-pytorch-developers) · [GPU Kernel Hackers](docs/ML-GUIDE.md#track-2-for-gpu-kernel-hackers) ·
-[Distributed Training](docs/ML-GUIDE.md#track-3-for-distributed-systems-engineers) · [Verification & Caught Bugs](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates) ·
-[Quantized Inference](docs/ML-GUIDE.md#measured-cpu-benchmarks-amd-epyc-genoa-avx-512f) · [CPU ANN](docs/ML-ANN.md)
+**Deep links:** [Quickstart](docs/ALIEN-WEB-GUIDE.md#quick-start-http11-json-and-html) · [Typed Routing](docs/ALIEN-WEB-GUIDE.md#typed-routing-and-canonical-paths) · [Safe HTML](docs/ALIEN-WEB-GUIDE.md#safe-server-rendered-html) ·
+[TLS 1.3 & HTTP/2](docs/ALIEN-WEB-GUIDE.md#native-tls-13-and-http2) · [Typed RPC & `wasm32`](docs/ALIEN-WEB-GUIDE.md#pure-alien-typed-rpc) · [AlienMVC Guide](docs/ALIEN-MVC-GUIDE.md) ·
+[MVC Benchmarks](bench/web/mvc/README.md) · [14-Stack & Core Benchmarks](bench/web/README.md) · [TechEmpower-Style Suite](bench/web/techempower/README.md)
 
 ---
 
