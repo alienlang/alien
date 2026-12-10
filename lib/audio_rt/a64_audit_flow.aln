@@ -69,11 +69,60 @@
                     (av/reg-set
                       (av/reg-set (av/reg-set r0 0 (av/AVSlab 0)) 1 (av/AVHost (av/H-IN-ARR) nil))
                       2 (av/AVHost (av/H-OUT-ARR) nil))
-                    3 (av/AVSym (av/S-FRAMES))))
+                    3 (av/AVDirty32)))
                  (t r0))))
       (av/make-BState r1 (map) (map) (av/NZNone) t nil nil nil nil nil -1 -1 nil nil nil nil nil nil nil)))
 
   ;; ---- Abstract Arithmetic & Pointer Composition ----
+
+  ;; True when `v` carries 64-bit pointer provenance (destroyed by 32-bit `sf=0` AArch64 operations).
+  (def- ptr-aval-p ((v av/AVal)) -> bool
+    (match v
+      ((av/AVSlab _) t) ((av/AVSlabDyn _ _ _ _) t) ((av/AVRo _ _ _) t)
+      ((av/AVRoDyn _ _ _ _ _) t) ((av/AVHost _ _) t) (_ nil)))
+
+  ;; True when `v` is already proven non-negative and strictly below the signed width limit (`2^31` or `2^60`).
+  (def- signed-nonneg-p ((sf i64) (v av/AVal)) -> bool
+    (let ((lim (if (fx= sf 1) 1152921504606846975 2147483648)))
+      (match v
+        ((av/AVConst c) (and (fx>= c 0) (fx< c lim)))
+        ((av/AVRange lo hi _ _) (and (fx>= lo 0) (fx< hi lim)))
+        (_ nil))))
+
+  ;; Default unknown result for a 32-bit (`sf=0` / `w<=4`) zero-extending write (upper 32 bits proven 0).
+  (def- u32-top () -> av/AVal (av/AVU32))
+
+  ;; True when `v` is `AVDirty32` (32-bit view of a register whose upper 32 bits are unproven).
+  (def- dirty32-p ((v av/AVal)) -> bool
+    (match v ((av/AVDirty32) t) (_ nil)))
+
+  ;; True when the upper 32 bits of a register holding `v` are proven zero (so its 32-bit view equals `v`). Symbols
+  ;; that 64-bit sums produce (`drain_cur + sz`, `pos + frames`, `prod + n`) and the raw `frames` argument are not.
+  (def- w32-exact-p ((v av/AVal)) -> bool
+    (match v
+      ((av/AVConst c) (and (fx>= c 0) (fx<= c 4294967295)))
+      ((av/AVRange lo hi _ _) (and (fx>= lo 0) (fx<= hi 4294967295)))
+      ((av/AVU32) t)
+      ((av/AVSym tag) (not (or (fx= tag (av/S-DRAIN-CUR)) (fx= tag (av/S-POS-F)) (fx= tag (av/S-PROD-N))
+                               (fx= tag (av/S-FRAMES)))))
+      (_ nil)))
+
+  ;; Abstract result of a 32-bit (`sf=0`) write computed as `v` on 64-bit values: truncate to the zero-extended
+  ;; low 32 bits (exact for constants, `AVU32` for ranges that may leave `[0, 2^32)`).
+  (def- w32-of ((v av/AVal)) -> av/AVal
+    (match v
+      ((av/AVConst c) (if (and (fx>= c 0) (fx<= c 4294967295)) v (av/AVConst (fxand c 4294967295))))
+      ((av/AVRange lo hi _ _) (if (and (fx>= lo 0) (fx<= hi 4294967295)) v (u32-top)))
+      ((av/AVRange32 lo hi) (if (fx>= lo 0) (av/AVRange lo hi 1 3) (u32-top)))
+      ((av/AVSym _) v) ((av/AVU32) v)
+      (_ (u32-top))))
+
+  ;; True when a planar vector index `v` is proven in `[0, maxf]` on a 4-frame stride (no 32-bit wrap at `+ 4`).
+  (def- vec-idx-ok-p ((v av/AVal) (maxf i64)) -> bool
+    (match v
+      ((av/AVConst c) (and (fx>= c 0) (fx<= c maxf) (fx= (fxand c 3) 0)))
+      ((av/AVRange lo hi st _) (and (fx>= lo 0) (fx<= hi maxf) (fx= (fxand lo 3) 0) (fx> st 0) (fx= (fxand st 3) 0)))
+      (_ nil)))
 
   ;; Shift non-negative `AVal` left by `sh` bits (`0 <= sh <= 6`).
   (def- aval-shl ((v av/AVal) (sh i64)) -> av/AVal
@@ -374,6 +423,7 @@
                         ((and (fx= a (lay/HDR-PROD-OFF)) (fx= w 4) (equal role "_ring_push_n")) (av/AVSym (av/S-PROD)))
                         ((and (fx= a (lay/HDR-CONS-OFF)) (fx= w 4)) (av/AVSym (av/S-DRAIN-CUR)))
                         ((and (fx= a (lay/HDR-POS-OFF)) (fx= w 4)) (av/AVSym (av/S-POS)))
+                        ((and (not is-fp) (fx<= w 4)) (u32-top))
                         (t (av/AVTop))))
                    (o1 (make-Obs (Obs-errs o)
                          (or (Obs-saw-hdr-magic o) (and is-ld (fx= a (lay/HDR-MAGIC-OFF))))
@@ -402,12 +452,13 @@
                                    (Obs-host-pos-wr o) (Obs-host-data-rd o) (Obs-host-coeffs-rd o) (Obs-host-evs-rd o)
                                    (or (Obs-saw-tbl-wr o) tw) (or (Obs-saw-bk-wr o) bw) (or (Obs-saw-param-wr o) pw))
                          o)))
-              (cons (av/AVTop) o1)))
+              (cons (if (and is-ld (not is-fp) (fx<= w 4)) (u32-top) (av/AVTop)) o1)))
            ((av/AVRo sym ro _) (obs-ro-load ctx o sym (fx+ ro off) is-ld is-fp w))
            ((av/AVRoDyn sym _ _ _ _) (obs-ro-load ctx o sym off is-ld is-fp w))
            ((av/AVHost hr _)
             (let ((v (cond ((and is-ld (not is-fp) (fx= w 8) (fx= hr (av/H-IN-ARR))) (av/AVHost (av/H-IN-CH) nil))
                            ((and is-ld (not is-fp) (fx= w 8) (fx= hr (av/H-OUT-ARR))) (av/AVHost (av/H-OUT-CH) nil))
+                           ((and is-ld (not is-fp) (fx<= w 4)) (u32-top))
                            (t (av/AVTop))))
                   (o1 (make-Obs (Obs-errs o) (Obs-saw-hdr-magic o) (Obs-saw-hdr-init o) (Obs-saw-hdr-hash o) (Obs-saw-hdr-size o)
                                 (Obs-prod-ld o) (Obs-prod-st o) (Obs-cons-ld o) (Obs-cons-st o) (Obs-pos-ld o) (Obs-pos-st o)
@@ -434,6 +485,7 @@
                 ((and is-pm (fx= off 24) (fx= w 4)) (av/AVSym (av/S-PARAM-OFF)))
                 ((and is-pm (fx= off 28) (fx= w 4)) (param-f32p-aval (av/auditctx-prog ctx)))
                 ((and (not (null bsz)) (fx= w 4)) (av/AVRange 0 (fx- bsz 1) 1 2))
+                ((fx<= w 4) (u32-top))
                 (t (av/AVTop))))
            (o1 (make-Obs (Obs-errs o) (Obs-saw-hdr-magic o) (Obs-saw-hdr-init o) (Obs-saw-hdr-hash o) (Obs-saw-hdr-size o)
                          (Obs-prod-ld o) (Obs-prod-st o) (Obs-cons-ld o) (Obs-cons-st o) (Obs-pos-ld o) (Obs-pos-st o)
@@ -493,17 +545,18 @@
           (kill-src-loop (cdr ks) m dst src-tag acc)
           (kill-src-loop (cdr ks) m dst src-tag (map-put acc k v))))))
 
-  ;; Central register-write state transition: invalidates `reg-src`, `seg-ok`, `ev-ok`, and `ge-pair` for modified `rd`!
+  ;; Central register-write state transition: invalidates `reg-src`, `fr-adm` (x22), `seg-ok`, `ev-ok`, and `ge-pair` for modified `rd`!
   (def- st-regs-wr ((st av/BState) (rs (vec av/AVal)) (rd i64)) -> av/BState
     (let* ((rm (if (fx< rd 0) (av/bstate-reg-src st)
                  (kill-src-loop (map-keys (av/bstate-reg-src st)) (av/bstate-reg-src st) rd rd (map))))
+           (fa (if (fx= rd 22) nil (av/bstate-fr-adm st)))
            (s-ok (if (or (fx= rd 22) (fx= rd 23)) nil (av/bstate-seg-ok st)))
            (e-ok (if (or (fx= rd 26) (fx= rd 27)) nil (av/bstate-ev-ok st)))
            (g-kill (and (fx>= rd 0) (or (fx= rd (av/bstate-ge-lhs st)) (fx= rd (av/bstate-ge-rhs st)))))
            (gl (if g-kill -1 (av/bstate-ge-lhs st)))
            (gr (if g-kill -1 (av/bstate-ge-rhs st))))
       (av/make-BState rs (av/bstate-slots st) rm (av/bstate-nz st) (av/bstate-nz-used st) (av/bstate-nz-pure st)
-                      (av/bstate-fr-adm st) (av/bstate-vec-rem st) s-ok e-ok gl gr (av/bstate-fpcr-dirty st)
+                      fa (av/bstate-vec-rem st) s-ok e-ok gl gr (av/bstate-fpcr-dirty st)
                       (av/bstate-saw-ring-wr st) (av/bstate-saw-prod-pub st) (av/bstate-saw-evs-wr st)
                       (av/bstate-saw-cons-pub st) (av/bstate-saw-pos-pub st) (av/bstate-saw-init-pub st))))
 
@@ -550,13 +603,14 @@
            (vn (av/reg-get regs rn))
            (vm (av/reg-get regs rm))
            (is-mov (and (fx= opc 1) (fx= nb 0) (fx= rn (enc/REG-ZR))))
-           (nv (cond
+           (nv0 (cond
                  (is-mov
                   (cond
-                    ((and (fx= sf 0) (equal vm (av/AVDirty32))) (av/AVTop))
+                    ((and (fx= sf 0) (or (dirty32-p vm) (ptr-aval-p vm))) (u32-top))
                     ((fx= sf 0)
                      (match vm
                        ((av/AVRange32 lo hi) (av/AVRange lo hi 1 3))
+                       ((av/AVTop) (u32-top))
                        (_ (if (and (fx= rm 27) (av/bstate-ev-ok st)) (av/AVSym (av/S-EV-HEAD)) vm))))
                     (t vm)))
                  ((and (fx= opc 0) (fx= nb 1) (equal vn (av/AVSym (av/S-FPCR))) (equal vm (av/AVConst 130596615)))
@@ -569,9 +623,11 @@
                      (match vm ((av/AVConst m) (av/AVRange 0 m 1 1)) (_ (av/AVTop))))
                     ((match vn ((av/AVConst m) (fx>= m 0)) (_ nil))
                      (match vn ((av/AVConst m) (av/AVRange 0 m 1 1)) (_ (av/AVTop))))
-                    (t (av/AVTop))))
-                 (t (av/AVTop)))))
-      (if (and is-mov (fx< rm 31) (not (equal vm (av/AVDirty32)))
+                    (t (if (fx= sf 0) (u32-top) (av/AVTop)))))
+                 (t (if (fx= sf 0) (u32-top) (av/AVTop)))))
+           (nv (if (fx= sf 0) (w32-of nv0) nv0)))
+      (if (and is-mov (fx< rm 31) (not (dirty32-p vm))
+               (or (fx= sf 1) (w32-exact-p vm))
                (match vm ((av/AVRange32 _ _) nil) (_ t))
                (not (and (fx= sf 0) (fx= rm 27) (av/bstate-ev-ok st))))
         (st-regs-alias st (av/reg-set regs rd nv) rd rm)
@@ -612,7 +668,7 @@
     (let ((regs (av/bstate-regs st)))
       (match ins
         ((dec/AINop) (cons st o))
-        ((dec/AIMovImm kd _ rd im hw)
+        ((dec/AIMovImm kd sf rd im hw)
          (let* ((nv (cond
                       ((fx= kd 0) (if (fx<= hw 2) (av/AVConst (fxshl im (fx* hw 16))) (av/AVTop)))
                       ((fx= kd 1)
@@ -620,11 +676,12 @@
                          (match (av/reg-get regs rd)
                            ((av/AVConst old)
                             (let* ((sh (fx* hw 16))
-                                   (clr (fxand old (fxxor -1 (fxshl 65535 sh)))))
+                                   (base (if (fx= sf 0) (fxand old 4294967295) old))
+                                   (clr (fxand base (fxxor -1 (fxshl 65535 sh)))))
                               (av/AVConst (fxor clr (fxshl im sh)))))
-                           (_ (av/AVTop)))
+                           (_ (if (fx= sf 0) (u32-top) (av/AVTop))))
                          (av/AVTop)))
-                      (t (av/AVTop))))
+                      (t (if (fx= sf 0) (u32-top) (av/AVTop)))))
                 (st1 (st-regs-wr st (av/reg-set regs rd nv) rd))
                 (st2 (if (and (fx= rd 2) (av/bstate-vec-rem st1))
                        (av/make-BState (av/bstate-regs st1) (av/bstate-slots st1) (av/bstate-reg-src st1)
@@ -642,7 +699,12 @@
               (cons (st-regs-wr st (av/reg-set regs rd (av/AVRo sym 0 sz)) rd) o))
             (let* ((imm (if (fx= sh 1) (fxshl im 12) im))
                    (vn (av/reg-get regs rn))
-                   (res (cond ((fx= rn (enc/REG-SP)) (av/AVTop)) ((fx= op 0) (aval-add-imm vn imm)) (t (aval-sub-imm vn imm))))
+                   (res (cond
+                          ((fx= rn (enc/REG-SP)) (av/AVTop))
+                          ((and (fx= sf 0) (ptr-aval-p vn)) (u32-top))
+                          ((fx= sf 0) (w32-of (if (fx= op 0) (aval-add-imm vn imm) (aval-sub-imm vn imm))))
+                          ((fx= op 0) (aval-add-imm vn imm))
+                          (t (aval-sub-imm vn imm))))
                    (rs1 (av/reg-set regs rd res)))
               (if (fx= sb 1)
                 (st-set-nz ctx st o rs1 rd (if (fx= op 1) (av/NZCmp sf rn vn -1 (av/AVConst imm)) (av/NZOther))
@@ -651,7 +713,11 @@
         ((dec/AIAddSubReg sf op sb rd rn rm lsl)
          (let* ((vn (av/reg-get regs rn))
                 (vm (av/reg-get regs rm))
-                (res (if (fx= op 0) (aval-add-reg ctx st rn rm lsl vn vm) (aval-sub-reg ctx st rn rm vn vm)))
+                (res (cond
+                       ((and (fx= sf 0) (or (ptr-aval-p vn) (ptr-aval-p vm))) (u32-top))
+                       ((fx= sf 0) (w32-of (if (fx= op 0) (aval-add-reg ctx st rn rm lsl vn vm) (aval-sub-reg ctx st rn rm vn vm))))
+                       ((fx= op 0) (aval-add-reg ctx st rn rm lsl vn vm))
+                       (t (aval-sub-reg ctx st rn rm vn vm))))
                 (res2 (if (and (fx= op 0) (fx= rd 26) (fx= rn 26)
                                (or (equal (av/auditctx-role ctx) "_process") (equal (av/auditctx-role ctx) "_process_interleaved")))
                         (let ((be (ir/kernel-budget-e (sc/program-kernel (av/auditctx-prog ctx)))))
@@ -673,20 +739,22 @@
                 (w (if (fx= sf 1) 64 32))
                 (nv (cond
                       ((and (fx= sf 1) sg (fx= immr 0) (fx= imms 31))
-                       (match vn ((av/AVConst c) (if (fx>= c 0) vn (av/AVTop)))
-                                 ((av/AVRange lo _ _ _) (if (fx>= lo 0) vn (av/AVTop)))
-                                 ((av/AVRange32 lo hi) (if (fx>= lo 0) (av/AVRange lo hi 1 3) (av/AVTop)))
+                       (match vn ((av/AVConst c) (if (and (fx>= c 0) (fx< c 2147483648)) vn (av/AVTop)))
+                                 ((av/AVRange lo hi _ _) (if (and (fx>= lo 0) (fx< hi 2147483648)) vn (av/AVTop)))
+                                 ((av/AVRange32 lo hi) (if (and (fx>= lo 0) (fx< hi 2147483648)) (av/AVRange lo hi 1 3) (av/AVTop)))
                                  (_ (av/AVTop))))
-                      ((and (not sg) (fx= (fx+ imms 1) immr)) (aval-shl vn (fx- w immr)))
+                      ((and (not sg) (fx= (fx+ imms 1) immr))
+                       (if (fx= sf 0) (w32-of (aval-shl vn (fx- w immr))) (aval-shl vn (fx- w immr))))
                       ((and (fx= sf 0) (not sg) (fx= immr 0) (fx= imms 15)) (av/AVRange 0 65535 1 1))
                       (t (av/AVTop)))))
            (cons (st-regs-wr st (av/reg-set regs rd nv) rd) o)))
-        ((dec/AIMulAcc _ subp rd rn rm ra)
-         (let ((nv (if subp (av/AVTop) (aval-madd (av/reg-get regs rn) (av/reg-get regs rm) (av/reg-get regs ra)))))
+        ((dec/AIMulAcc sf subp rd rn rm ra)
+         (let* ((nv0 (if subp (av/AVTop) (aval-madd (av/reg-get regs rn) (av/reg-get regs rm) (av/reg-get regs ra))))
+                (nv (if (fx= sf 0) (w32-of nv0) nv0)))
            (cons (st-regs-wr st (av/reg-set regs rd nv) rd) o)))
-        ((dec/AICsel _ rd rn rm cc)
+        ((dec/AICsel sf rd rn rm cc)
          (let* ((cr (eval-csel ctx st rd rn rm cc pc)) (o1 (obs-err o (cdr cr))))
-           (cons (st-use-nz st (av/reg-set regs rd (car cr)) rd) o1)))
+           (cons (st-use-nz st (av/reg-set regs rd (if (fx= sf 0) (w32-of (car cr)) (car cr))) rd) o1)))
         ((dec/AICset _ rd _)
          (let ((o1 (if (equal (av/bstate-nz st) (av/NZNone))
                      (obs-err o (cat (av/auditctx-nm ctx) ": cset without dominating compare at #" (str pc))) o)))
@@ -696,18 +764,20 @@
          (let ((o1 (if (equal (av/bstate-nz st) (av/NZNone))
                      (obs-err o (cat (av/auditctx-nm ctx) ": fcsel without dominating compare at #" (str pc))) o)))
            (cons (st-use-nz st regs -1) o1)))
-        ((dec/AIDp2 _ _ rd _ _) (cons (st-regs-wr st (av/reg-set regs rd (av/AVTop)) rd) o))
+        ((dec/AIDp2 sf _ rd _ _) (cons (st-regs-wr st (av/reg-set regs rd (if (fx= sf 0) (u32-top) (av/AVTop))) rd) o))
         ((dec/AIClz _ rd _) (cons (st-regs-wr st (av/reg-set regs rd (av/AVRange 0 64 1 0)) rd) o))
         ((dec/AIMulHiLong _ rd _ _) (cons (st-regs-wr st (av/reg-set regs rd (av/AVTop)) rd) o))
-        ((dec/AIFpToGpr _ rd _) (cons (st-regs-wr st (av/reg-set regs rd (av/AVTop)) rd) o))
+        ((dec/AIFpToGpr sf rd _) (cons (st-regs-wr st (av/reg-set regs rd (if (fx= sf 0) (u32-top) (av/AVTop))) rd) o))
         ((dec/AISysFp is-msr is-fpsr rt) (step-sys-fp ctx st o is-msr is-fpsr rt pc))
         ((dec/AIVecPure _) (cons st o))
         ((dec/AIPair _ _ _ _ _ _ _) (cons st o))
         ((dec/AILdrStrImm is-ld is-fp nb rt rn boff)
          (step-mem ctx st o is-ld is-fp nb rt (fx= rn (enc/REG-SP)) (av/reg-get regs rn) boff pc))
         ((dec/AILdrStrReg is-ld is-fp nb rt rn rm)
-         (let ((comb (combine-ptr-off ctx (av/reg-get regs rn) (av/reg-get regs rm))))
-           (step-mem ctx st o is-ld is-fp nb rt (fx= rn (enc/REG-SP)) comb 0 pc)))
+         (if (fx= rn (enc/REG-SP))
+           (cons st (obs-err o (cat (av/auditctx-nm ctx) ": register-offset stack access forbidden at #" (str pc))))
+           (let ((comb (combine-ptr-off ctx (av/reg-get regs rn) (av/reg-get regs rm))))
+             (step-mem ctx st o is-ld is-fp nb rt nil comb 0 pc))))
         ((dec/AIAtomic is-st rt rn) (step-atomic ctx st o is-st rt (av/reg-get regs rn) pc))
         ((dec/AIBCond _ _)
          (let ((o1 (if (equal (av/bstate-nz st) (av/NZNone))
@@ -773,7 +843,7 @@
                          (Obs-host-in-ptr o1) (Obs-host-out-ptr o1) (Obs-host-in-dir o1) (Obs-host-out-dir o1)
                          (Obs-host-pos-wr o1) (Obs-host-data-rd o1) (Obs-host-coeffs-rd o1) (Obs-host-evs-rd o1)
                          (Obs-saw-tbl-wr o1) (Obs-saw-bk-wr o1) (Obs-saw-param-wr o1)))
-           (st0 (if is-st st (st-regs-wr st (av/reg-set regs rt (av/AVTop)) rt)))
+           (st0 (if is-st st (st-regs-wr st (av/reg-set regs rt (u32-top)) rt)))
            (st1 (av/make-BState (av/bstate-regs st0) (av/bstate-slots st0) (av/bstate-reg-src st0)
                                 (av/bstate-nz st0) (av/bstate-nz-used st0) (av/bstate-nz-pure st0)
                                 (av/bstate-fr-adm st0) (av/bstate-vec-rem st0)
@@ -790,6 +860,7 @@
   (def- refine-lt ((sf i64) (regs (vec av/AVal)) (lreg i64) (lval av/AVal) (hi i64) (back-cc bool)) -> (? (vec av/AVal))
     (if (fx<= hi 0) nil
       (match lval
+        ((av/AVU32) (av/reg-set regs lreg (av/AVRange 0 (fx- hi 1) 1 3)))
         ((av/AVDirty32)
          (if (fx= sf 0) (av/reg-set regs lreg (av/AVRange32 0 (fx- hi 1))) (av/reg-set regs lreg (av/AVRange 0 (fx- hi 1) 1 3))))
         ((av/AVRange32 lo old-hi)
@@ -811,12 +882,13 @@
              (let* ((lim (fx+ lo1 (fx* (fx/ (fx- (fx- hi 1) lo1) st1) st1)))
                     (nhi (if (and (not back-cc) (fx< old-hi lim)) old-hi lim)))
                (av/reg-set regs lreg (av/AVRange lo1 nhi st1 3))))))
-        (_ (av/reg-set regs lreg (av/AVRange 0 (fx- hi 1) 1 3))))))
+        (_ (av/reg-set regs lreg (if (fx= sf 0) (av/AVRange32 0 (fx- hi 1)) (av/AVRange 0 (fx- hi 1) 1 3)))))))
 
-  ;; Refine upper bound of `lreg` under `<= hi` (`sf=0` on `AVDirty32` yields `AVRange32`).
+  ;; Refine upper bound of `lreg` under `<= hi` (`sf=0` on `AVDirty32`/`AVTop` yields `AVRange32`).
   (def- refine-le ((sf i64) (regs (vec av/AVal)) (lreg i64) (lval av/AVal) (hi i64)) -> (? (vec av/AVal))
     (if (fx< hi 0) nil
       (match lval
+        ((av/AVU32) (av/reg-set regs lreg (av/AVRange 0 hi 1 3)))
         ((av/AVDirty32)
          (if (fx= sf 0) (av/reg-set regs lreg (av/AVRange32 0 hi)) (av/reg-set regs lreg (av/AVRange 0 hi 1 3))))
         ((av/AVRange32 lo old-hi)
@@ -832,7 +904,7 @@
              (let* ((lim (fx+ lo1 (fx* (fx/ (fx- hi lo1) st1) st1)))
                     (nhi (if (fx< old-hi lim) old-hi lim)))
                (av/reg-set regs lreg (av/AVRange lo1 nhi st1 3))))))
-        (_ (av/reg-set regs lreg (av/AVRange 0 hi 1 3))))))
+        (_ (av/reg-set regs lreg (if (fx= sf 0) (av/AVRange32 0 hi) (av/AVRange 0 hi 1 3)))))))
 
   ;; Extract upper bound from `AVal` (`AVConst(h)` or `AVRange(_, h, _, _)`), or `-1` if unbounded.
   (def- upper-bound-of ((v av/AVal)) -> i64
@@ -880,14 +952,17 @@
       (match ins
         ((dec/AIBCond cc _)
           (match (av/bstate-nz st)
-            ((av/NZCmp sf lreg lval rreg rval)
-              (let ((hb (upper-bound-of rval)))
+            ((av/NZCmp sf lreg lval0 rreg rval)
+              (let ((hb (upper-bound-of rval))
+                    (lval (if (and (fx= sf 0) (not (w32-exact-p lval0))) (av/AVDirty32) lval0)))
                 (cond
                   ;; Frame admission check in `process*`: `cmp w22, max_frames; b.hi l_arg`
                   ((and is-proc (fx= lreg 22) (equal rval (av/AVConst maxf)) (not (av/bstate-fr-adm st)))
                    (cond
                      ((not (fx= cc (enc/CC-HI)))
                       (cons st (obs-err o (cat (av/auditctx-nm ctx) ": inverted frame-admission branch cc=" (str cc) " at #" (str last-pc)))))
+                     ((dirty32-p lval)
+                      (cons st (obs-err o (cat (av/auditctx-nm ctx) ": frame admission on a value not proven 32-bit at #" (str last-pc)))))
                      (taken-p (cons st o))
                      (t
                       (cons (av/make-BState (av/reg-set regs 22 (av/AVRange 0 maxf 1 3)) (av/bstate-slots st) (map)
@@ -899,7 +974,7 @@
                             o))))
                   ;; Planar 4-wide vector loop guard: `add w3, w2, #4; cmp w3, w22; b.hi l_s`
                   ((and (equal role "_process") (fx= cc (enc/CC-HI)) (fx= lreg 3) (fx= rreg 22)
-                        (fx>= last-pc 2)
+                        (fx>= last-pc 2) (av/bstate-fr-adm st) (vec-idx-ok-p (av/reg-get regs 2) maxf)
                         (match (at v (fx- last-pc 2)) ((dec/AIAddSubImm 0 0 0 3 2 4 0) t) (_ nil)))
                    (if taken-p
                      (cons (av/make-BState (av/reg-set regs 2 (av/AVRange 0 maxf 4 3)) (av/bstate-slots st) (map)
@@ -929,14 +1004,14 @@
                         (cons nil o)))))
                   ;; `ring_push_n` admission `n <= G`: `cmp w2, G; b.hi l_arg` (only after `orr w2, wzr, w2` cleared `AVDirty32`!)
                   ((and (equal role "_ring_push_n") (fx= cc (enc/CC-HI)) (fx= lreg 2) (equal rval (av/AVConst gg))
-                        (not (equal lval (av/AVDirty32))))
+                        (not (dirty32-p lval)))
                    (cons (if taken-p st (st-regs st (av/reg-set regs 2 (av/AVRange 1 gg 1 3)))) o))
                   ;; `table_set` / `bank_set` exact length equality `cmp w3, len; b.ne l_arg`
                   ((and (fx= cc (enc/CC-NE)) (not taken-p) (fx>= hb 0))
-                   (cons (apply-refined st (av/reg-set regs lreg (if (and (fx= sf 0) (equal lval (av/AVDirty32)))
+                   (cons (apply-refined st (av/reg-set regs lreg (if (and (fx= sf 0) (dirty32-p lval))
                                                                    (av/AVRange32 hb hb) (av/AVConst hb))) lreg) o))
                   ;; Relational event-unit bound: `cmp j, usz/n_mem; b.cs exit` (`S-EV-IDX` or `S-EV-MEM`)
-                  ((and (not taken-p) (fx= cc (enc/CC-CS))
+                  ((and (not taken-p) (fx= cc (enc/CC-CS)) (not (dirty32-p lval))
                         (or (equal rval (av/AVSym (av/S-EV-IDX))) (equal rval (av/AVSym (av/S-EV-MEM)))))
                    (cons (apply-refined st (av/reg-set regs lreg rval) lreg) o))
                   ;; Unsigned `>=` fallthrough of `cmp lhs, rhs; b.cc exit` (proves `lhs >= rhs` for non-wrapping `sub lhs, rhs`!)
@@ -947,22 +1022,25 @@
                    (if-some (nr (refine-le sf regs lreg lval hb))
                      (cons (apply-refined st nr lreg) o)
                      (cons nil o)))
-                  ;; Strict `< hb` refinement: (`b.cs` / `b.ge` fallthrough, or `b.cc` taken) + `seg-ok`/`ev-ok`!
+                  ;; Strict `< hb` refinement: unsigned (`b.cs` fallthrough, `b.cc` taken) or signed `b.ge` fallthrough
+                  ;; ONLY when `lval` is already proven non-negative below the signed width limit!
                   ((and (fx> hb 0)
-                        (or (and (not taken-p) (or (fx= cc (enc/CC-CS)) (fx= cc (enc/CC-GE))))
+                        (or (and (not taken-p) (fx= cc (enc/CC-CS)))
+                            (and (not taken-p) (fx= cc (enc/CC-GE)) (signed-nonneg-p sf lval))
                             (and taken-p (fx= cc (enc/CC-CC)))))
                    (if-some (nr (refine-lt sf regs lreg lval hb (and taken-p (fx= cc (enc/CC-CC)))))
                      (let* ((st1 (apply-refined st nr lreg))
-                            (set-seg (and is-proc (not taken-p) (fx= cc (enc/CC-CS)) (fx= lreg 23) (fx= rreg 22) (av/bstate-fr-adm st)))
-                            (set-ev (and is-proc (not taken-p) (fx= cc (enc/CC-CS)) (fx= lreg 27) (fx= rreg 26) (fx<= hb be))))
+                            (exact (not (dirty32-p lval)))
+                            (set-seg (and is-proc exact (not taken-p) (fx= cc (enc/CC-CS)) (fx= lreg 23) (fx= rreg 22) (av/bstate-fr-adm st)))
+                            (set-ev (and is-proc exact (not taken-p) (fx= cc (enc/CC-CS)) (fx= lreg 27) (fx= rreg 26) (fx<= hb be))))
                        (cons (st-with-rel st1 (or (av/bstate-seg-ok st1) set-seg) (or (av/bstate-ev-ok st1) set-ev)
                                           (av/bstate-ge-lhs st1) (av/bstate-ge-rhs st1))
                              o))
                      (cons nil o)))
                   (t (cons st o)))))
             (_ (cons st o))))
-        ((dec/AICbz _ nz rt _)
-         (let ((rv (av/reg-get regs rt))
+        ((dec/AICbz sf nz rt _)
+         (let ((rv (let ((r0 (av/reg-get regs rt))) (if (and (fx= sf 0) (not (w32-exact-p r0))) (av/AVDirty32) r0)))
                (nonzero-edge (or (and nz taken-p) (and (not nz) (not taken-p)))))
            (cond
              ((and (not nz) taken-p (match rv ((av/AVConst c) (not (fx= c 0))) (_ nil))) (cons nil o))
@@ -984,6 +1062,7 @@
                  (if (and (fx>= stp 1) (fx<= stp hi))
                    (cons (apply-refined st (av/reg-set regs rt (av/AVRange stp hi stp kd)) rt) o)
                    (cons st o)))
+                ((av/AVU32) (cons (apply-refined st (av/reg-set regs rt (av/AVRange 1 1073741824 1 0)) rt) o))
                 ((av/AVTop) (cons (apply-refined st (av/reg-set regs rt (av/AVRange 1 1073741824 1 0)) rt) o))
                 (_ (cons st o))))
              (t (cons st o)))))

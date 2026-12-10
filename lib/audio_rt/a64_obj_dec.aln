@@ -144,8 +144,12 @@
         (cond
           ((or (fx< fl 0) (fx< ad 0) (fx< of 0) (fx< sz 0) (fx< al 0) (fx< es 0))
            (res/Err (cat "elf64: section #" (str i) " has overflowing 64-bit field")))
-          ((and (fx= i 0) (not (fx= st 0)))
-           (res/Err "elf64: section 0 must be SHT_NULL"))
+          ((and (fx= i 0) (not (all-zero-p bs p (fx+ p 64))))
+           (res/Err "elf64: section 0 must be all-zero SHT_NULL"))
+          ((and (fx> i 0) (fx= st 0))
+           (res/Err (cat "elf64: non-zero section #" (str i) " cannot be SHT_NULL")))
+          ((and (fx= st 8) (not (fx= (fxand fl 4) 0)))
+           (res/Err (cat "elf64: executable SHT_NOBITS section #" (str i) " forbidden")))
           ((and (not (fx= st 0)) (not (fx= st 8)) (not (span-ok of sz blen)))
            (res/Err (cat "elf64: section #" (str i) " data exceeds file bounds")))
           (t (elf-parse-shdrs bs shoff (fx+ i 1) n blen
@@ -393,15 +397,24 @@
                      (match (elf-decode-all-relas bs secs sv sym-idx svec nil)
                        ((res/Err m) (res/Err m))
                        ((res/Ok rels)
-                        (let* ((ts (cdr tp))
-                               (text (sub bs (DecSec-offset ts) (fx+ (DecSec-offset ts) (DecSec-size ts))))
-                               (rodata (if (null rp) ""
-                                         (let ((rs (cdr rp)))
-                                           (sub bs (DecSec-offset rs) (fx+ (DecSec-offset rs) (DecSec-size rs))))))
-                               (ro-al (if (null rp) 16 (DecSec-align (cdr rp)))))
-                          (res/Ok (make-DecObj (OBJ-FMT-ELF) 0 0 0 eflags nil (count-undef syms 0) 0 0 0 t
-                                               secs (collect-elf-exec-secs bs secs nil) text rodata ro-al
-                                               syms rels))))))))))))))))
+                        (let ((ts (cdr tp))
+                              (blen (len bs)))
+                          (cond
+                            ((or (fx= (DecSec-stype ts) 8) (not (span-ok (DecSec-offset ts) (DecSec-size ts) blen)))
+                             (res/Err "elf64: .text cannot be SHT_NOBITS or exceed file bounds"))
+                            ((and (not (null rp))
+                                  (or (fx= (DecSec-stype (cdr rp)) 8)
+                                      (not (span-ok (DecSec-offset (cdr rp)) (DecSec-size (cdr rp)) blen))))
+                             (res/Err "elf64: .rodata cannot be SHT_NOBITS or exceed file bounds"))
+                            (t
+                             (let* ((text (sub bs (DecSec-offset ts) (fx+ (DecSec-offset ts) (DecSec-size ts))))
+                                    (rodata (if (null rp) ""
+                                              (let ((rs (cdr rp)))
+                                                (sub bs (DecSec-offset rs) (fx+ (DecSec-offset rs) (DecSec-size rs))))))
+                                    (ro-al (if (null rp) 16 (DecSec-align (cdr rp)))))
+                               (res/Ok (make-DecObj (OBJ-FMT-ELF) 0 0 0 eflags nil (count-undef syms 0) 0 0 0 t
+                                                    secs (collect-elf-exec-secs bs secs nil) text rodata ro-al
+                                                    syms rels)))))))))))))))))))
 
   ;; ---- Mach-O (`MH_OBJECT`, `arm64`) Decoder ----
 
@@ -437,6 +450,12 @@
                 (cond
                   ((or (fx< addr 0) (fx< sz 0) (fx> al-log 16))
                    (res/Err (cat "macho: section " sgnm "," snm " has invalid addr/size/align")))
+                  ((and (fx= stype 1)
+                        (or (equal (cat sgnm "," snm) "__TEXT,__text")
+                            (equal (cat sgnm "," snm) "__TEXT,__const")
+                            (not (fx= (fxand fl 2147483648) 0))
+                            (not (fx= (fxand fl 1024) 0))))
+                   (res/Err (cat "macho: executable or const section cannot be S_ZEROFILL: " sgnm "," snm)))
                   ((and (not (fx= stype 1)) (fx> sz 0) (not (span-ok foff sz blen)))
                    (res/Err (cat "macho: section " sgnm "," snm " exceeds file bounds")))
                   ((and (fx> nrel 0) (or (fx> nrel 65536) (not (span-ok reloff (fx* nrel 8) blen))))

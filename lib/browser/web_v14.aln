@@ -144,6 +144,13 @@
     (let ((m (len lit)))
       (and (fx<= (fx+ i m) n) (equal (bytes-ascii-downcase (sub s i (fx+ i m))) lit))))
 
+  ;; True when `s[i..n)` contains no ASCII whitespace or control bytes.
+  (def- no-ws-bytes? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx<= (byte s i) 32) nil)
+      (t (no-ws-bytes? s (fx+ i 1) n))))
+
   ;; Resolve `var(--name, fallback)` recursively with cycle map, depth <= 8, <= 512 B cap, and global
   ;; remaining expansion budget `rem-exp <= 64` (prevents exponential expansion DoS on empty sibling vars).
   (def- var-res-go ((s str) (i i64) (n i64) (vars (map str str)) (seen (map str bool))
@@ -154,16 +161,20 @@
       ((starts-ci? s i n "var(")
        (if (fx<= rem-exp 0)
          (cons nil 0)
-         (let ((cl (match-paren s (fx+ i 4) n 0)) (r1 (fx- rem-exp 1)))
+         (let ((cl (match-paren s (fx+ i 4) n 0))
+               (r1 (fx- rem-exp 1)))
            (if (fx< cl 0)
              (cons nil 0)
              (let* ((cm (find-comma-top s (fx+ i 4) cl 0))
                     (has-fb (fx>= cm 0))
                     (nm (trim-s (sub s (fx+ i 4) (if has-fb cm cl))))
                     (fb (if has-fb (trim-s (sub s (fx+ cm 1) cl)) ""))
-                    (valid-nm? (and (fx>= (len nm) 3) (fx= (byte nm 0) 45) (fx= (byte nm 1) 45))))
+                    (valid-nm? (and (fx>= (len nm) 3) (fx= (byte nm 0) 45) (fx= (byte nm 1) 45)
+                                    (fx> (byte nm 2) 32)
+                                    (or (fx= (len nm) 3) (no-ws-bytes? nm 3 (len nm))))))
                (cond
-                 ((or (not valid-nm?) (has seen nm) (not (has vars nm)))
+                 ((not valid-nm?) (cons nil 0))
+                 ((or (has seen nm) (not (has vars nm)))
                   (if (not has-fb)
                     (cons nil 0)
                     (let* ((rf (var-res-go fb 0 (len fb) vars seen (fx+ depth 1) r1 (strbuf-new 32)))
@@ -175,10 +186,16 @@
                   (let* ((raw-v (get vars nm))
                          (seen1 (put seen nm t))
                          (rv (var-res-go raw-v 0 (len raw-v) vars seen1 (fx+ depth 1) r1 (strbuf-new 32)))
-                         (vv0 (car rv)) (r2 (cdr rv))
-                         (rf2 (if (not (null vv0)) (cons vv0 r2)
-                                (if has-fb (var-res-go fb 0 (len fb) vars seen (fx+ depth 1) r2 (strbuf-new 32)) (cons nil 0))))
-                         (vv (car rf2)) (r3 (cdr rf2)))
+                         (vv0 (car rv))
+                         (r2 (cdr rv))
+                         (rf2
+                           (cond
+                             ((not (null vv0)) (cons vv0 r2))
+                             (has-fb
+                              (var-res-go fb 0 (len fb) vars seen (fx+ depth 1) r2 (strbuf-new 32)))
+                             (t (cons nil 0))))
+                         (vv (car rf2))
+                         (r3 (cdr rf2)))
                     (if (or (null vv) (not (v14-var-calc-guard? depth 0 0 (fx+ (strbuf-len sb) (len vv)))))
                       (cons nil 0)
                       (var-res-go s (fx+ cl 1) n vars seen depth r3 (strbuf-push-str! sb vv)))))))))))
@@ -357,18 +374,20 @@
   ;; Evaluate CSS math function (`calc(...)`, `min(...)`, `max(...)`, `clamp(...)`) to integer CSS px,
   ;; or `dflt` on syntax/budget/div-by-zero error (fail-closed, clamped to [-1000000, 1000000]).
   (def v14-eval-math-px ((raw str) (base-px i64) (pct-ref i64) (root-px i64) (vw i64) (vh i64) (dflt i64)) -> i64
-    (let* ((s (trim-s raw)) (n (len s)))
-      (if (or (fx= n 0) (not (v14-var-calc-guard? 0 0 0 n)))
-        dflt
-        (if (not (or (starts-ci? s 0 n "calc(") (starts-ci? s 0 n "min(")
-                     (starts-ci? s 0 n "max(") (starts-ci? s 0 n "clamp(")))
-          dflt
-          (let* ((r (math-add s 0 n base-px pct-ref root-px vw vh 0 0))
-                 (p1 (car (cdr r))) (v (car r)))
-            (if (or (fx< p1 0) (not (fx= (trim-l s p1 n) n)) (not (f64= v v)))
-              dflt
-              (let ((cv (cond ((f64< v -1000000.0) -1000000) ((f64> v 1000000.0) 1000000) (t (f64->int v)))))
-                (clampi cv -1000000 1000000))))))))
+    (let* ((s (trim-s raw))
+           (n (len s)))
+      (cond
+        ((or (fx= n 0) (not (v14-var-calc-guard? 0 0 0 n))) dflt)
+        ((not (or (starts-ci? s 0 n "calc(") (starts-ci? s 0 n "min(")
+                  (starts-ci? s 0 n "max(") (starts-ci? s 0 n "clamp(")))
+         dflt)
+        (t
+         (let* ((r (math-add s 0 n base-px pct-ref root-px vw vh 0 0))
+                (p1 (car (cdr r))) (v (car r)))
+           (if (or (fx< p1 0) (not (fx= (trim-l s p1 n) n)) (not (f64= v v)))
+             dflt
+             (let ((cv (cond ((f64< v -1000000.0) -1000000) ((f64> v 1000000.0) 1000000) (t (f64->int v)))))
+               (clampi cv -1000000 1000000))))))))
 
   ;; --- Bounded CSS `transform` (`translate`, `translateX`, `translateY`, `scale`, `scaleX`, `scaleY`) ---
 
@@ -491,13 +510,26 @@
   ;; --- Container-Bounded `position: sticky` Offset Clamping ---
 
   ;; Compute clamped document-space Y for a sticky element inside container bottom `parent-y1` (or `page-h` if <= 0).
-  ;; Preserves signed `top-px` for multi-strip rasterization parity with hit-testing.
+  ;; Preserves signed `top-px` for multi-strip rasterization parity with hit-testing without 61-bit fixnum wraparound.
   (def v14-sticky-clamp-y ((orig-y i64) (top-px i64) (h i64) (scroll-y i64) (parent-y1 i64) (page-h i64) (depth i64)) -> i64
     (if (not (v14-transform-sticky-guard? 0 0 100 depth))
       orig-y
       (let* ((lim-y1 (if (fx> parent-y1 0) (imin parent-y1 page-h) page-h))
-             (max-y (imax orig-y (fx- lim-y1 (imax 0 h))))
-             (want (fx+ scroll-y (clampi top-px -4096 4096))))
+             (h-pos (imax 0 h))
+             (bot
+               (cond
+                 ((fx>= lim-y1 0) (fx- lim-y1 h-pos))
+                 ((fx> h-pos (fx+ lim-y1 1152921504606846975)) orig-y)
+                 (t (fx- lim-y1 h-pos))))
+             (max-y (imax orig-y bot))
+             (tp (clampi top-px -4096 4096))
+             (want
+               (cond
+                 ((and (fx>= scroll-y -1073741824) (fx<= scroll-y 1073741824))
+                  (fx+ scroll-y tp))
+                 ((and (fx> tp 0) (fx> scroll-y (fx- 1152921504606846975 tp))) max-y)
+                 ((and (fx< tp 0) (fx< scroll-y (fx- -1152921504606846975 tp))) orig-y)
+                 (t (fx+ scroll-y tp)))))
         (clampi want orig-y max-y))))
 
   ;; --- Typography V14: `text-overflow: ellipsis` & `word-break: break-word` ---

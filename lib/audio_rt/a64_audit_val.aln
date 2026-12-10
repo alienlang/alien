@@ -13,7 +13,7 @@
     S-FR S-STAGED S-EV-IDX S-N S-PARAM-OFF S-VEC-IDX
     S-EV-MEM S-FPCR S-FPCR-CLEAN S-FPCR-MASK S-FPSR S-EV-HEAD
     ;; ADTs & structs
-    AVal AVBot AVDirty32 AVRange32 AVConst AVRange AVSlab AVSlabDyn AVRo AVRoDyn AVHost AVSym AVTop
+    AVal AVBot AVDirty32 AVU32 AVRange32 AVConst AVRange AVSlab AVSlabDyn AVRo AVRoDyn AVHost AVSym AVTop
     NZState NZNone NZCmp NZFcmp NZOther
     SlotVal make-slotval slotval-width slotval-val
     BState make-bstate bstate-regs bstate-slots bstate-reg-src bstate-nz bstate-nz-used bstate-nz-pure
@@ -79,6 +79,7 @@
   (data AVal
     (AVBot)
     (AVDirty32)
+    (AVU32)
     (AVRange32 (lo i64) (hi i64))
     (AVConst (v i64))
     (AVRange (lo i64) (hi i64) (step i64) (kind i64))
@@ -187,8 +188,14 @@
       ((or (equal a (AVTop)) (equal b (AVTop))) (AVTop))
       (t
        (match a
+         ((AVU32)
+          (match b
+            ((AVConst vb) (if (and (fx>= vb 0) (fx<= vb 4294967295)) (AVU32) (AVTop)))
+            ((AVRange lb hb _ _) (if (and (fx>= lb 0) (fx<= hb 4294967295)) (AVU32) (AVTop)))
+            (_ (AVTop))))
          ((AVConst va)
           (match b
+            ((AVU32) (if (and (fx>= va 0) (fx<= va 4294967295)) (AVU32) (AVTop)))
             ((AVConst vb)
              (if (and (fx>= va 0) (fx>= vb 0))
                (AVRange (imin va vb) (imax va vb) (gcd-pos (fx- vb va) (gcd-pos va vb)) 0)
@@ -202,6 +209,7 @@
             (_ (AVTop))))
          ((AVRange la ha sa ka)
           (match b
+            ((AVU32) (if (and (fx>= la 0) (fx<= ha 4294967295)) (AVU32) (AVTop)))
             ((AVConst vb) (aval-join (AVConst vb) a widen))
             ((AVRange lb hb sb kb)
              (let* ((nlo (imin la lb))
@@ -564,17 +572,23 @@
                (if (and (equal role "_ring_push_n") is-ld (or (fx= w 4) (fx= w 8)) bnd) ""
                  (cat nm ": invalid host evs pointer access at #" (str pc))))
               ((fx= hr (H-IN-ARR))
-               (cond
-                 ((and (equal role "_process") is-ld (fx= w 8) (BState-fr-adm st)) "")
-                 ((and (equal role "_process_interleaved") is-ld (fx= w 4) bnd (BState-fr-adm st)) "")
-                 (t (cat nm ": invalid host in-array access at #" (str pc)))))
+               (let ((ci (ir/kernel-chans-in (sc/program-kernel (AuditCtx-prog ctx)))))
+                 (cond
+                   ((and (equal role "_process") is-ld (fx= w 8) (BState-fr-adm st) (not bnd)
+                         (fx>= off 0) (fx= (fxand off 7) 0) (fx<= (fx+ off 8) (fx* ci 8)))
+                    "")
+                   ((and (equal role "_process_interleaved") is-ld (fx= w 4) bnd (BState-fr-adm st)) "")
+                   (t (cat nm ": invalid host in-array access at #" (str pc))))))
               ((fx= hr (H-OUT-ARR))
-               (cond
-                 ((and (equal role "_process") is-ld (fx= w 8) (BState-fr-adm st)) "")
-                 ((and (equal role "_process_interleaved") (not is-ld) (fx= w 4) bnd (BState-fr-adm st)
-                       (not (BState-saw-pos-pub st)))
-                  "")
-                 (t (cat nm ": invalid host out-array access at #" (str pc)))))
+               (let ((co (ir/kernel-chans-out (sc/program-kernel (AuditCtx-prog ctx)))))
+                 (cond
+                   ((and (equal role "_process") is-ld (fx= w 8) (BState-fr-adm st) (not bnd)
+                         (fx>= off 0) (fx= (fxand off 7) 0) (fx<= (fx+ off 8) (fx* co 8)))
+                    "")
+                   ((and (equal role "_process_interleaved") (not is-ld) (fx= w 4) bnd (BState-fr-adm st)
+                         (not (BState-saw-pos-pub st)))
+                    "")
+                   (t (cat nm ": invalid host out-array access at #" (str pc))))))
               ((fx= hr (H-IN-CH))
                (if (and (equal role "_process") is-ld (or (fx= w 4) (fx= w 16)) bnd (BState-fr-adm st)) ""
                  (cat nm ": invalid host planar in-channel access at #" (str pc))))
