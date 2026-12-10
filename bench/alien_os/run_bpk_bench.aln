@@ -34,30 +34,191 @@
     (let ((e (bytes-find-byte b off 0)))
       (if (or (fx< e 0) (fx>= e end)) (cons nil "") (cons t (sub b off e))))))
 
-;; Bounds-checked ELF64 section header i: (vec name-off type offset size link entsize).
+;; Bounds-checked ELF64 section header i: (vec name-off type offset size link entsize sh-addr sh-flags).
 (def- elf-shdr ((b str) (i i64)) -> (vec i64)
   (let ((shoff (rd-le b 40 8)) (shent (rd-le b 58 2)) (shnum (rd-le b 60 2)))
-    (if (or (fx< shoff 0) (fx< shent 64) (fx< i 0) (fx>= i shnum)) (vec -1 -1 -1 -1 -1 -1)
+    (if (or (fx< shoff 0) (fx< shent 64) (fx< i 0) (fx>= i shnum)) (vec -1 -1 -1 -1 -1 -1 -1 -1)
       (let ((o (fx+ shoff (fx* i shent))))
-        (if (or (fx< o 0) (fx> o (len b)) (fx> 64 (fx- (len b) o))) (vec -1 -1 -1 -1 -1 -1)
+        (if (or (fx< o 0) (fx> o (len b)) (fx> 64 (fx- (len b) o))) (vec -1 -1 -1 -1 -1 -1 -1 -1)
           (vec (rd-le b o 4) (rd-le b (fx+ o 4) 4) (rd-le b (fx+ o 24) 8)
-               (rd-le b (fx+ o 32) 8) (rd-le b (fx+ o 40) 4) (rd-le b (fx+ o 56) 8)))))))
+               (rd-le b (fx+ o 32) 8) (rd-le b (fx+ o 40) 4) (rd-le b (fx+ o 56) 8)
+               (rd-le b (fx+ o 16) 8) (rd-le b (fx+ o 8) 8)))))))
 
-;; Accumulate .text (SHT_PROGBITS) section bytes validating .shstrtab & file extents (-1 if malformed).
+;; Accumulate .text (SHT_PROGBITS, SHF_EXECINSTR) section bytes validating .shstrtab & file extents (-1 if malformed).
 (def- elf-text-loop ((b str) (strtab i64) (st-end i64) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n)
     acc
     (let ((h (elf-shdr b i)))
-      (if (or (fx< (at h 0) 0) (fx< (at h 2) 0) (fx< (at h 3) 0))
+      (if (or (fx< (at h 0) 0) (fx< (at h 2) 0) (fx< (at h 3) 0) (fx< (at h 7) 0))
         -1
         (let ((nr (cstr-strict b (fx+ strtab (at h 0)) st-end)))
           (cond
             ((not (car nr)) -1)
             ((not (equal (cdr nr) ".text"))
              (elf-text-loop b strtab st-end (fx+ i 1) n acc))
-            ((or (not (fx= (at h 1) 1)) (fx> (at h 3) (fx- (len b) (at h 2))))
+            ((or (not (fx= (at h 1) 1)) (fx= (fxand (at h 7) 4) 0) (fx> (at h 3) (fx- (len b) (at h 2))))
              -1)
             (t (elf-text-loop b strtab st-end (fx+ i 1) n (fx+ acc (at h 3))))))))))
+
+;; Validate complete ELF64 LE ET_EXEC header (e_type == 2) for tree-shaken native --out-elf footprint probes.
+(def- elf64-exec-hdr-ok-p ((b str)) -> bool
+  (and (fx>= (len b) 64)
+       (equal (sub b 0 4) (cat (bytes-byte 127) "ELF"))
+       (fx= (byte b 4) 2) (fx= (byte b 5) 1) (fx= (byte b 6) 1)
+       (fx= (rd-le b 16 2) 2)
+       (let ((m (rd-le b 18 2))) (or (fx= m 62) (fx= m 183)))
+       (fx= (rd-le b 20 4) 1)
+       (fx= (rd-le b 52 2) 64)))
+
+;; Exact .text bytes of tree-shaken ELF64 ET_EXEC binary b (-1 if malformed).
+(def- elf-exec-text-bytes ((b str)) -> i64
+  (if (not (elf64-exec-hdr-ok-p b)) -1
+    (let* ((shs (elf-shdr b (rd-le b 62 2))) (st-off (at shs 2)) (st-sz (at shs 3)))
+      (if (or (not (fx= (at shs 1) 3)) (fx< st-off 0) (fx<= st-sz 0) (fx> st-sz (fx- (len b) st-off))) -1
+        (elf-text-loop b st-off (fx+ st-off st-sz) 0 (rd-le b 60 2) 0)))))
+
+;; True iff module prefix m belongs to the AlienOS boot/pkg/keystore implementation closure.
+(def- bpk-mod-p ((m str)) -> bool
+  (or (s/starts-with m "os_boot_") (s/starts-with m "os_init") (s/starts-with m "os_keystore") (equal m "stage1")))
+
+;; Raw st_size sum of defined bpk-owned symbols in executable SHT_PROGBITS sections (SHF_EXECINSTR, overflow-guarded, exact positive anchor).
+(def- elf-exec-bpk-audit ((b str) (off i64) (end i64) (strtab i64) (st-end i64) (shnum i64)
+                          (anchor str) (acc i64) (found bool)) -> (vec any)
+  (if (fx>= off end) (vec t acc found)
+    (let* ((shndx (rd-le b (fx+ off 6) 2))
+           (noff (rd-le b off 4))
+           (val (rd-le b (fx+ off 8) 8))
+           (sz (rd-le b (fx+ off 16) 8)))
+      (cond
+        ((or (fx= shndx 0) (fx= shndx 65521) (fx= shndx 65522))
+         (elf-exec-bpk-audit b (fx+ off 24) end strtab st-end shnum anchor acc found))
+        ((or (fx< shndx 1) (fx>= shndx shnum) (fx< noff 0) (fx< val 0) (fx< sz 0)) (vec nil -1 nil))
+        (t (let* ((tsh (elf-shdr b shndx)) (t-ty (at tsh 1)) (t-off (at tsh 2)) (t-sz (at tsh 3))
+                  (t-va (at tsh 6)) (t-fl (at tsh 7))
+                  (rel (fx- val t-va))
+                  (sr (cstr-strict b (fx+ strtab noff) st-end)))
+             (if (or (fx< (at tsh 0) 0) (fx< t-sz 0) (fx< t-va 0) (fx< t-fl 0)
+                     (fx< rel 0) (fx> rel t-sz) (fx> sz (fx- t-sz rel)) (not (car sr))
+                     (and (fx= t-ty 1) (not (fx= (fxand t-fl 4) 0)) (or (fx< t-off 0) (fx> t-sz (fx- (len b) t-off)))))
+                 (vec nil -1 nil)
+               (let* ((is-exec (and (fx= t-ty 1) (not (fx= (fxand t-fl 4) 0))))
+                      (nm (strip-air-pfx (cdr sr)))
+                      (sl (if (s/starts-with nm "/") -1 (s/last-index-of nm "/")))
+                      (mod (if (fx> sl 0) (sub nm 0 sl) ""))
+                      (add (if (and is-exec (bpk-mod-p mod) (fx> sz 0)) sz 0))
+                      (f1 (or found (and is-exec (fx> sz 0) (not (equal anchor "")) (equal nm anchor)))))
+                 (if (fx> add (fx- 1152921504606846975 acc)) (vec nil -1 nil)
+                   (elf-exec-bpk-audit b (fx+ off 24) end strtab st-end shnum anchor (fx+ acc add) f1))))))))))
+
+;; Scan ET_EXEC ELF64 sections for SHT_SYMTAB and return bpk-owned symbol bytes (-1 on malformed/missing anchor).
+(def- elf-exec-bpk-loop ((b str) (i i64) (n i64) (anchor str) (has-st bool) (acc i64) (found bool)) -> (vec any)
+  (if (fx>= i n) (vec has-st acc found)
+    (let ((h (elf-shdr b i)))
+      (cond
+        ((fx< (at h 0) 0) (vec nil -1 nil))
+        ((fx= (at h 1) 2)
+         (let* ((sy-off (at h 2)) (sy-sz (at h 3)) (sy-ent (at h 5))
+                (st (elf-shdr b (at h 4))) (st-type (at st 1)) (st-off (at st 2)) (st-sz (at st 3))
+                (valid (and (fx= sy-ent 24) (fx>= sy-off 0) (fx> sy-sz 0) (fx= (fxmod sy-sz 24) 0)
+                            (fx<= sy-sz (fx- (len b) sy-off))
+                            (fx= st-type 3) (fx>= st-off 0) (fx> st-sz 0)
+                            (fx<= st-sz (fx- (len b) st-off)))))
+           (if (not valid) (vec nil -1 nil)
+             (let ((r (elf-exec-bpk-audit b sy-off (fx+ sy-off sy-sz) st-off (fx+ st-off st-sz) n anchor acc found)))
+               (if (not (at r 0)) (vec nil -1 nil)
+                 (elf-exec-bpk-loop b (fx+ i 1) n anchor t (at r 1) (at r 2)))))))
+        (t (elf-exec-bpk-loop b (fx+ i 1) n anchor has-st acc found))))))
+
+;; Compile a tree-shaken native ELF64 (--out-elf, default --shake, -O2 -g) probe: (vec total-text bpk-mod-bytes).
+(def- probe-shaken-elf ((root str) (td str) (name str) (src str) (anchor str)) -> (vec i64) (!fs !fs-ro !exec)
+  (let* ((sp (sh/path-join td (cat "shk_" name ".aln")))
+         (ep (sh/path-join td (cat "shk_" name)))
+         (_w (write-file sp src))
+         (rc (at (sh/exec-cmd (list (sh/path-join root "build/alien") "-O2" "-g" "--lib-dir"
+                                    (sh/path-join root "lib") "--file" sp "--out-elf" ep) "") 0)))
+    (if (not (and (fx= rc 0) (sh/file-p ep))) (vec -1 -1)
+      (let* ((b (read-file ep))
+             (txt (elf-exec-text-bytes b))
+             (shnum (if (elf64-exec-hdr-ok-p b) (rd-le b 60 2) -1))
+             (r (if (fx> shnum 0) (elf-exec-bpk-loop b 0 shnum anchor nil 0 (equal anchor "")) (vec nil -1 nil))))
+        (if (and (fx> txt 0) (at r 0) (at r 2)) (vec txt (at r 1)) (vec -1 -1))))))
+
+;; Run tree-shaken native ELF64 footprint probes (bare, os_boot_access, T0, T1, Stage 1, T2-noTPM): (pair ok map).
+(def- run-shaken-elf-probes ((root str) (td str)) -> (pair bool any) (!fs !fs-ro !exec)
+  (let* ((s-bare "(def main () -> i64 0)\n")
+         (s-acc (cat "(import os_boot_access :as ba)\n"
+                     "(def main () -> i64 (let ((a (if (ba/os-ba-valid-id-p 1) 1 0)) "
+                     "(b (if (ba/os-ba-slot-bootable 2 3 1) 1 0)) "
+                     "(c (if (ba/os-ba-confirm-ok 2 1 1 0 2000 1000 500) 1 0)) "
+                     "(d (ba/os-ba-svc-step 1 2 0)) (e (ba/os-ba-restart-action 1 1 1 0 1 3)) "
+                     "(f (if (ba/os-ba-launch-ok 1 1 1 2 1 0 1 1 4 4 0 0 0 0 0 5 32 1 0) 1 0))) "
+                     "(fx+ a (fx+ b (fx+ c (fx+ d (fx+ e f)))))))\n"))
+         (s-t0 (cat "(import os_boot_access :as ba)\n(import os_boot_ctl :as ctl)\n"
+                    "(import os_boot_codec :as bc)\n(import os_boot_blob :as bl)\n(import os_init :as ini)\n"
+                    "(def main () -> i64 (let ((x (list ba/os-ba-slot-bootable ctl/bpk-aosc-decode bc/bpk-aosa1-decode bl/bpk-blob-check ini/init-topo-order))) (len x)))\n"))
+         (s-t1 (cat "(import os_boot_ctl :as ctl)\n(import os_boot_codec :as bc)\n(import os_boot_blob :as bl)\n"
+                    "(import os_init :as ini)\n(import os_init_pkg :as pkg)\n"
+                    "(def main () -> i64 (let ((x (list ctl/bpk-aosc-decode bc/bpk-aosa1-decode bl/bpk-blob-check ini/init-topo-order pkg/pkg-hydrate-and-publish-meas))) (len x)))\n"))
+         (s-s1 "(import stage1 :as s1)\n(import os_keystore_tpm_s1 :as ts1)\n(def main () -> i64 (let ((x (list s1/stage1-boot ts1/tpm-s1-provision))) (len x)))\n")
+         (s-t2n (cat "(import os_boot_sig :as bs)\n(import os_boot_commit :as cm)\n(import os_init_pkg :as ip)\n"
+                     "(import os_fs_core :as fs)\n(import os_net_native_loop :as nl)\n"
+                     "(def main () -> i64 (let ((x (list bs/bpk-sig-count-doc cm/bpk-commit-init ip/pkg-launch-prepare))) (len x)))\n"))
+         (p-bare (probe-shaken-elf root td "bare" s-bare ""))
+         (p-acc (probe-shaken-elf root td "acc" s-acc "os_boot_access/os-ba-slot-bootable"))
+         (p-t0 (probe-shaken-elf root td "t0" s-t0 "os_init/init-topo-order"))
+         (p-t1 (probe-shaken-elf root td "t1" s-t1 "os_init_pkg/pkg-hydrate-and-publish-meas"))
+         (p-s1 (probe-shaken-elf root td "s1" s-s1 "stage1/stage1-boot"))
+         (p-t2n (probe-shaken-elf root td "t2n" s-t2n "os_boot_commit/bpk-commit-init"))
+         (ok (and (fx> (at p-bare 0) 0) (fx> (at p-acc 0) 0) (fx> (at p-t0 0) 0)
+                  (fx> (at p-t1 0) 0) (fx> (at p-s1 0) 0) (fx> (at p-t2n 0) 0)
+                  (fx> (at p-acc 1) 0) (fx> (at p-t0 1) 0) (fx> (at p-t1 1) 0)
+                  (fx> (at p-s1 1) 0) (fx> (at p-t2n 1) 0)))
+         (b0 (at p-bare 0))
+         (m (put (put (put (put (put (put (put (put (put (put (put (map)
+                                                                   "bare_shaken_elf_text_bytes" b0)
+                                                              "os_boot_access_bpk_exec_st_size_sum_bytes" (at p-acc 1))
+                                                         "os_boot_access_elf_text_delta_bytes" (fx- (at p-acc 0) b0))
+                                                    "t0_bpk_exec_st_size_sum_bytes" (at p-t0 1))
+                                               "t0_elf_text_delta_bytes" (fx- (at p-t0 0) b0))
+                                          "t1_bpk_exec_st_size_sum_bytes" (at p-t1 1))
+                                     "t1_elf_text_delta_bytes" (fx- (at p-t1 0) b0))
+                                "stage1_bpk_exec_st_size_sum_bytes" (at p-s1 1))
+                           "stage1_elf_text_delta_bytes" (fx- (at p-s1 0) b0))
+                      "t2_notpm_bpk_exec_st_size_sum_bytes" (at p-t2n 1))
+                 "t2_notpm_elf_text_delta_bytes" (fx- (at p-t2n 0) b0))))
+    (cons ok m)))
+
+;; Preflight gcc + OpenSSL 3.5 ML-DSA-65 support; returns (vec 'ok map) | (vec 'skip reason) | (vec 'err reason).
+(def- run-c-ref ((root str) (td str)) -> (vec any) (!fs !fs-ro !exec)
+  (let* ((gcc-p (sh/which "gcc"))
+         (c-src (sh/path-join root "bench/alien_os/bpk_c_ref.c"))
+         (probe-c (sh/path-join td "ossl_probe.c"))
+         (probe-b (sh/path-join td "ossl_probe"))
+         (c-bin (sh/path-join td "bpk_c_ref")))
+    (cond
+      ((not (sh/file-p c-src)) (vec 'err "bench/alien_os/bpk_c_ref.c missing"))
+      ((null gcc-p) (vec 'skip "gcc not found in PATH"))
+      (t (let* ((_wp (write-file probe-c (cat "#include <openssl/evp.h>\n#include <openssl/kdf.h>\n"
+                                              "int main(void){EVP_SIGNATURE *s=EVP_SIGNATURE_fetch(NULL,\"ML-DSA-65\",NULL);"
+                                              "EVP_KDF *k=EVP_KDF_fetch(NULL,\"HKDF\",NULL);int ok=(s!=NULL&&k!=NULL);"
+                                              "EVP_SIGNATURE_free(s);EVP_KDF_free(k);return ok?0:1;}\n")))
+                (pr (sh/exec-cmd (list gcc-p "-std=c11" "-o" probe-b probe-c "-lcrypto") ""))
+                (pr-run (if (fx= (at pr 0) 0) (at (sh/exec-cmd (list probe-b) "") 0) 1)))
+           (if (not (fx= pr-run 0))
+               (vec 'skip "OpenSSL 3.5+ libcrypto runtime (ML-DSA-65 + HKDF providers) unavailable")
+             (let ((cr (sh/exec-cmd (list gcc-p "-O3" "-march=native" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                          "-o" c-bin c-src "-lcrypto") "")))
+               (if (not (fx= (at cr 0) 0))
+                   (vec 'err (cat "bpk_c_ref.c compile failed: " (at cr 2)))
+                 (let* ((rr (sh/exec-cmd (list c-bin) ""))
+                        (dec (if (fx= (at rr 0) 0) (sj/decode (at rr 1)) (cons 'err (cat "bpk_c_ref exited " (str (at rr 0))))))
+                        (cm (if (eq (car dec) 'ok) (sj/jget-map (cdr dec) "c_openssl_ref" nil) nil))
+                        (specs (list (vec "roots_5_ns" "p50" "p99" 1.0) (vec "aosa1_decode_us" "p50" "p99" 1000.0)
+                                     (vec "blob_1m_ms" "p50" "p99" 1000000.0) (vec "sig_hybrid_verify_us" "p50" "p99" 1000.0)
+                                     (vec "kdf_derive_subkey_us" "p50" "p99" 1000.0) (vec "os_init_64svc_plan_us" "p50" "p99" 1000.0))))
+                   (if (and (not (null cm)) (all-scaled-ok-p cm specs))
+                       (vec 'ok cm)
+                     (vec 'err "bpk_c_ref output schema/validation failed")))))))))))
 
 ;; Validate complete ELF64 little-endian relocatable header (ELFCLASS64=2, ELFDATA2LSB=1, EV_CURRENT=1, ET_REL=1, EM_X86_64/AARCH64, e_ehsize=64).
 (def- elf64-rel-hdr-ok-p ((b str)) -> bool
@@ -515,8 +676,9 @@
                  "si.alien_lib_init();if(si.s1_entry()!==1n)process.exit(1);")))
     (fx= (at (sh/exec-cmd (list nd-p "-e" js s1-tw) "") 0) 0)))
 
-;; Assemble final JSON & SVG artifacts and write them to out-dir (preserving tracked artifacts if node absent & default dir).
-(def- emit-results ((out-dir str) (explicit-out bool) (nat-map any) (w-dec any) (w-skip bool) (w-ok bool)
+;; Assemble final JSON & SVG artifacts and write them to out-dir (preserving tracked artifacts if optional leg skipped & default dir).
+(def- emit-results ((out-dir str) (explicit-out bool) (nat-map any) (c-ref any) (c-skip bool) (c-skip-msg str) (shk-map any)
+                    (w-dec any) (w-skip bool) (w-ok bool)
                     (w-rt str) (w-gz-kib i64) (probes (vec any)) (wc (vec any)) (s1wc (vec any))
                     (roots-each-ok bool) (aosa-ns f64) (sig-ns f64) (blob-ns f64) (s1-ns f64)
                     (kdf-ns f64) (init-ns f64) (plan64-ns f64) (w-sig-ns f64) (w-blob-ns f64))
@@ -540,18 +702,19 @@
                              "t3_wasm_total_code_bytes" (at wc 1))
                         "t3_wasm_unnamed_thunk_count" (at wc 3))
                    "t3_wasm_unnamed_thunk_bytes" (at wc 4)))
-         (fp (put (put (put (put (put (put (put (put (put (put (put (map)
-                                                                    "bare_obj_text_bytes" (at p-bare 0))
-                                                               "os_boot_access_obj_text_delta_bytes" (fx- (at p-acc 0) (at p-bare 0)))
-                                                          "t0_obj_text_delta_bytes" (fx- (at p-t0 0) (at p-bare 0)))
-                                                     "t1_obj_text_delta_bytes" (fx- (at p-t1 0) (at p-bare 0)))
-                                                "t2_native_notpm_obj_text_delta_bytes" (fx- (at p-t2n 0) (at p-bare 0)))
-                                           "stage1_real_obj_text_delta_bytes" (fx- (at p-s1 0) (at p-bare 0)))
-                                      "t0_t1_defined_crypto_symbol_bytes" (if t01-zero 0 1))
-                                 "linked_crypto_bytes" lcb)
+         (fp (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                                                                         "bare_obj_text_bytes" (at p-bare 0))
+                                                                    "os_boot_access_obj_text_delta_bytes" (fx- (at p-acc 0) (at p-bare 0)))
+                                                               "t0_obj_text_delta_bytes" (fx- (at p-t0 0) (at p-bare 0)))
+                                                          "t1_obj_text_delta_bytes" (fx- (at p-t1 0) (at p-bare 0)))
+                                                     "t2_native_notpm_obj_text_delta_bytes" (fx- (at p-t2n 0) (at p-bare 0)))
+                                                "stage1_real_obj_text_delta_bytes" (fx- (at p-s1 0) (at p-bare 0)))
+                                           "t0_t1_defined_crypto_symbol_bytes" (if t01-zero 0 1))
+                                      "linked_crypto_bytes" lcb)
+                                 "shaken_elf_x64" shk-map)
                             "stage1_peak_working_memory" "not_checked: requires instrumented freestanding board allocator")
-                       "footprint_targets_status" "not_checked: un-tree-shaken relocatable .o probes (os_boot_access<=12KiB, T0/T1<=48KiB, Stage1<=320KiB, T2-noTPM<=640KiB need linker GC/XIP)")
-                  "note" "ELF64 LE ET_REL .o probes are un-tree-shaken (-O2 -g) with full SHT_SYMTAB/.strtab/extent bounds & positive anchors verified; bpk_wasm.wasm & s1_tree.wasm are tree-shaken (native-only T0/T1/T2/T3-HW have no wasm32 target); builtin sha256 lives in compiler runtime"))
+                       "footprint_targets_status" "checked_shaken_x64_full_rt: tree-shaken native ELF64 (--shake -O2 -g) module symbol bytes measured; freestanding XIP targets (<=12/48/320/640 KiB) await no-runtime XIP codegen")
+                  "note" "ELF64 LE ET_REL .o probes (unshaken) and ET_EXEC --shake probes (tree-shaken) verified with full SHT_SYMTAB/.strtab/extent bounds & positive anchors; bpk_wasm.wasm & s1_tree.wasm are tree-shaken; builtin sha256 lives in compiler runtime"))
          (hw (put (put (put (map)
                             "tpm2_hw_commands" "not run: no hardware TPM 2.0 benchmark adapter")
                        "nor_flash_readback" "not run: no physical SPI-NOR benchmark adapter")
@@ -569,11 +732,12 @@
                              "os_init_launch_le_2ms" (sj/json-bool (not (f64> init-ns 2000000.0))))
                         "os_init_64svc_plan_le_100us" (sj/json-bool (not (f64> plan64-ns 100000.0))))
                    "t0_t1_zero_crypto_bytes" (sj/json-bool t01-zero)))
-         (doc (put (put (put (put (put (put (put (put (map)
-                                                      "schema" "alien-os-bpk-bench-v1")
-                                                 "percentile_formula" "idx=(n-1)*num/den")
-                                            "compiler" "build/alien -O2")
-                                       "native_x64" nat-map)
+         (doc (put (put (put (put (put (put (put (put (put (map)
+                                                           "schema" "alien-os-bpk-bench-v1")
+                                                      "percentile_formula" "idx=(n-1)*num/den")
+                                                 "compiler" "build/alien -O2")
+                                            "native_x64" nat-map)
+                                       "c_openssl_ref" c-ref)
                                   "wasm32" (cdr w-dec))
                              "footprint" fp)
                         "hardware_legs" hw)
@@ -582,10 +746,11 @@
          (s1-ms (f64/ s1-ns 1000000.0)) (kdf-us (f64/ kdf-ns 1000.0))
          (init-us (f64/ init-ns 1000.0)) (w-sig-ms (if w-ok (f64/ w-sig-ns 1000000.0) 0.0))
          (w-short (short-node-rt w-rt)))
-    (if (and w-skip (not explicit-out))
+    (if (and (or w-skip c-skip) (not explicit-out))
         (progn
-          (print "[SKIP] run_bpk_bench wasm32 leg: node not found (leaving checked-in bench/alien_os/bpk_results.json & SVGs untouched; pass --out-dir to write partial artifacts)")
-          (print "[PASS-WITH-SKIPS] run_bpk_bench: native benchmarks & ELF64 probes passed")
+          (if w-skip (print "[SKIP] run_bpk_bench wasm32 leg: node not found") nil)
+          (if c-skip (print (cat "[SKIP] run_bpk_bench c_openssl_ref leg: " c-skip-msg)) nil)
+          (print "[PASS-WITH-SKIPS] run_bpk_bench: leaving checked-in bench/alien_os/bpk_results.json & SVGs untouched (pass --out-dir to write partial artifacts)")
           0)
       (progn
         (write-file (sh/path-join out-dir "bpk_results.json") (cat (sj/encode-pretty doc) "\n"))
@@ -593,9 +758,10 @@
                     (render-svg nil sig-us blob-ms s1-ms kdf-us init-us w-ok w-sig-ms w-short w-gz-kib))
         (write-file (sh/path-join out-dir "bpk_bench_dark.svg")
                     (render-svg t sig-us blob-ms s1-ms kdf-us init-us w-ok w-sig-ms w-short w-gz-kib))
-        (if w-skip
+        (if (or w-skip c-skip)
             (progn
-              (print "[SKIP] run_bpk_bench wasm32 leg: node not found")
+              (if w-skip (print "[SKIP] run_bpk_bench wasm32 leg: node not found") nil)
+              (if c-skip (print (cat "[SKIP] run_bpk_bench c_openssl_ref leg: " c-skip-msg)) nil)
               (print (cat "[PASS-WITH-SKIPS] run_bpk_bench: wrote partial artifacts to " out-dir))
               0)
           (progn
@@ -680,6 +846,12 @@
                                  ((fx= (at run-w 0) 0) (sj/decode (at run-w 1)))
                                  (t (cons 'err (cat "wasm32 runner failed: " (at run-w 2))))))
                         (ep (run-elf-probes root td))
+                        (shk (run-shaken-elf-probes root td))
+                        (cref (run-c-ref root td))
+                        (c-skip (eq (at cref 0) 'skip))
+                        (c-ok (or (eq (at cref 0) 'ok) c-skip))
+                        (c-map (if (eq (at cref 0) 'ok) (at cref 1) (put (map) "skipped" (at cref 1))))
+                        (c-skip-msg (if c-skip (at cref 1) ""))
                         (s1-ts (sh/path-join td "s1_tree.aln")) (s1-tw (sh/path-join td "s1_tree.wasm"))
                         (_w-s1t (write-file s1-ts "(import stage1 :as s1)\n(import os_keystore_tpm_s1 :as ts1)\n(def s1-entry () -> i64 (let ((_ s1/stage1-boot) (_2 ts1/tpm-s1-provision)) 1))\n(export-c \"s1_entry\" s1-entry () -> i64)\n"))
                         (rc-s1w (at (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"
@@ -688,7 +860,7 @@
                                   (wasm-crypto-bytes (read-file s1-tw) "stage1/stage1-boot" "os_keystore_tpm_s1/tpm-s1-provision")
                                 (vec nil -1 -1 -1 -1)))
                         (s1-nd-ok (if (null nd-p) t (and (fx= rc-s1w 0) (s1-wasm-node-ok-p nd-p s1-tw))))
-                        (probes-ok (and (car ep) (at wc 0) (at s1wc 0) strip-eq s1-nd-ok))
+                        (probes-ok (and (car ep) (car shk) c-ok (at wc 0) (at s1wc 0) strip-eq s1-nd-ok))
                         (probes (cdr ep))
                         (t01-zero (and (fx= (at (at probes 2) 1) 0) (fx= (at (at probes 3) 1) 0) (fx= (at (at probes 4) 1) 0)))
                         (nat-specs (list (vec "roots_5_ns" "p50" "p99" 1.0) (vec "root_5_ns" "p50" "p99" 1.0)
@@ -745,9 +917,10 @@
                      ((not nat-ok) (progn (print-err "[FAIL] run_bpk_bench: native benchmark build/run/schema/ordering failed") 1))
                      ((not (and (fx= rc-wa 0) (fx= rc-w 0))) (progn (print-err "[FAIL] run_bpk_bench: wasm32-web compile of bpk_wasm.aln failed") 1))
                      ((not w-valid) (progn (print-err (cat "[FAIL] run_bpk_bench: wasm32 benchmark/schema/flags failed: " (str (cdr w-dec)))) 1))
+                     ((not c-ok) (progn (print-err (cat "[FAIL] run_bpk_bench: c_openssl_ref failed: " (str (at cref 1)))) 1))
                      ((not probes-ok) (progn (print-err "[FAIL] run_bpk_bench: ELF64 .o or Wasm32 crypto-bytes probe failed") 1))
                      ((not t01-zero)
                       (progn (print-err "[FAIL] run_bpk_bench: T0/T1-offline/T1-udp linked non-zero crypto bytes") 1))
-                     (t (emit-results out-dir explicit-out nat-map w-dec w-skip w-ok w-rt w-gz-kib
+                     (t (emit-results out-dir explicit-out nat-map c-map c-skip c-skip-msg (cdr shk) w-dec w-skip w-ok w-rt w-gz-kib
                                       probes wc s1wc roots-each-ok aosa-ns sig-ns blob-ns
                                       s1-ns kdf-ns init-ns plan64-ns w-sig-ns w-blob-ns))))))))))))
