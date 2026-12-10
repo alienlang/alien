@@ -741,25 +741,25 @@
   "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
 
 ;; Audit any modification to .github/ALLOWED_SIGNERS at commit `c` strictly against pre-commit trusted `cur-signers`
-;; (or pinned TRUST-ANCHOR-SIGNERS-SHA256 when `anchor-sha` is non-empty for full-history anchor mode, BP-23/BP-31).
+;; (or pinned TRUST-ANCHOR-SIGNERS-SHA256 ONLY while pre-commit signers have ZERO active keys, BP-23/BP-31/BP-35).
 (def- audit-signers-change ((root str) (c str) (changed (list str)) (cur-signers str)
                             (anchor-sha str) (tmp-dir str))
   -> (res/Result str str) (!fs !fs-ro !exec)
   (if (not (str-member? ".github/ALLOWED_SIGNERS" changed))
     (res/Ok cur-signers)
-    (let ((new-sig (match (git-show-opt root c ".github/ALLOWED_SIGNERS") ((res/Some s) s) ((res/None) ""))))
+    (let ((new-sig (match (git-show-opt root c ".github/ALLOWED_SIGNERS") ((res/Some s) s) ((res/None) "")))
+          (cur-has-keys (has-real-signer-line? (split-lines cur-signers))))
       (cond
         ((equal new-sig cur-signers) (res/Ok cur-signers))
-        ((and (fx> (len anchor-sha) 0) (equal (bj/sha256-str new-sig) anchor-sha))
-         ;; Exact code-reviewed pinned trust anchor (bootstrap state or first-key pin).
+        ((and (not cur-has-keys) (fx> (len anchor-sha) 0) (equal (bj/sha256-str new-sig) anchor-sha))
+         ;; Exact code-reviewed pinned trust anchor ONLY while pre-commit signers have zero active keys (BP-35).
          (res/Ok new-sig))
-        ((and (not (has-real-signer-line? (split-lines cur-signers)))
-              (not (has-real-signer-line? (split-lines new-sig))))
+        ((and (not cur-has-keys) (not (has-real-signer-line? (split-lines new-sig))))
          ;; Empty/comment-only bootstrap template: zero keys before and after, stays empty (0 trusted keys).
          (res/Ok ""))
         (t
          (match (verify-commit-signed-with-text root c cur-signers tmp-dir)
-           ((res/Err e) (res/Err (cat "BP-23/BP-31 unauthorized .github/ALLOWED_SIGNERS change in " e)))
+           ((res/Err e) (res/Err (cat "BP-23/BP-31/BP-35 unauthorized .github/ALLOWED_SIGNERS change in " e)))
            ((res/Ok _) (res/Ok new-sig))))))))
 
 ;; Walk commits in topological order, diffing each commit explicitly against its first parent `<c>^1` (BP-24 merge-safe!),
@@ -856,18 +856,19 @@
     (reverse acc)
     (filter-missing-keys (cdr ks) skip (if (has skip (car ks)) acc (cons (car ks) acc)))))
 
-;; Reject uncommitted worktree tampering of .github/ALLOWED_SIGNERS that introduces real keys outside HEAD or anchor (BP-31).
+;; Reject uncommitted worktree tampering of .github/ALLOWED_SIGNERS outside HEAD (or anchor only when HEAD has 0 keys, BP-31/BP-35).
 (def- check-worktree-signers ((root str) (anchor-sha str)) -> (res/Result bool str) (!fs-ro !exec)
   (let ((sp (sh/path-join root ".github/ALLOWED_SIGNERS")))
     (if (not (sh/file-p sp))
       (res/Ok t)
-      (let ((wt (read-file sp))
-            (hd (match (git-show-opt root "HEAD" ".github/ALLOWED_SIGNERS") ((res/Some s) s) ((res/None) ""))))
+      (let* ((wt (read-file sp))
+             (hd (match (git-show-opt root "HEAD" ".github/ALLOWED_SIGNERS") ((res/Some s) s) ((res/None) "")))
+             (hd-has-keys (has-real-signer-line? (split-lines hd))))
         (cond
           ((equal wt hd) (res/Ok t))
-          ((equal (bj/sha256-str wt) anchor-sha) (res/Ok t))
-          ((not (has-real-signer-line? (split-lines wt))) (res/Ok t))
-          (t (res/Err "BP-31: uncommitted .github/ALLOWED_SIGNERS adds signer keys without matching pinned trust anchor")))))))
+          ((and (not hd-has-keys) (equal (bj/sha256-str wt) anchor-sha)) (res/Ok t))
+          ((and (not hd-has-keys) (not (has-real-signer-line? (split-lines wt)))) (res/Ok t))
+          (t (res/Err "BP-31/BP-35: uncommitted .github/ALLOWED_SIGNERS diverges from HEAD")))))))
 
 ;; Automatically run anchor-rooted git-history verification during `gen_charts.aln --check` (BP-09/BP-31).
 ;; Walks EVERY protocol commit from the earliest reachable commit touching .github/ALLOWED_SIGNERS or cohorts_*.json
@@ -1066,7 +1067,12 @@
       ((equal mode "git-history") (run-verify-git-history root target))
       ((equal mode "check-dir") (check-bench-dir target (sh/path-join target "svgs") nil fresh-rep))
       ((equal mode "render")
-       (check-bench-dir (sh/path-join root "bench/ml_mobile") (sh/path-join root "docs/assets/bench") t fresh-rep))
+       ;; BP-34: Run anchor-rooted git-history audit BEFORE writing any SVGs so tampered history refuses to render!
+       (let ((r-git (auto-verify-repo-git-history root)))
+         (if (not (fx= r-git 0))
+           1
+           (check-bench-dir (sh/path-join root "bench/ml_mobile")
+                            (sh/path-join root "docs/assets/bench") t fresh-rep))))
       ((equal mode "check")
        (let ((r1 (check-bench-dir (sh/path-join root "bench/ml_mobile")
                                   (sh/path-join root "docs/assets/bench") nil fresh-rep)))

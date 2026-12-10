@@ -122,10 +122,11 @@
                  (cons "val_a" 100.0) (cons "val_c" 120.0) (cons "unit" "ms"))))
 
 ;; Build canonical repair-invalidated verdicts[] object (BP-26: all numeric/derived fields null, zero extra keys).
-(def- mk-e2e-ri-verdict ((cid str) (sid str) (aid str) (crid str)) -> (map str any)
+;; Build exact canonical 25-key non-publishable verdicts[] projection (qual = "repair-invalidated" or "stale-pins").
+(def- mk-e2e-nonpub-verdict ((cid str) (sid str) (aid str) (crid str) (qual str)) -> (map str any)
   (fb/m-of (list (cons "metric" "decode") (cons "ampk_row_id" aid) (cons "comparator_row_id" crid)
                  (cons "session_id" sid) (cons "headline_cohort_id" cid)
-                 (cons "verdict" "insufficient") (cons "verdict_qualifier" "repair-invalidated")
+                 (cons "verdict" "insufficient") (cons "verdict_qualifier" qual)
                  (cons "win_ratio" (fb/jn)) (cons "loss_ratio" (fb/jn)) (cons "unadjusted_ratio" (fb/jn))
                  (cons "win_band" (fb/jn)) (cons "loss_band" (fb/jn))
                  (cons "ci_method" (fb/jn)) (cons "ci_k" (fb/jn))
@@ -135,6 +136,28 @@
                  (cons "max_excerpt_delta_nll" (fb/jn)) (cons "max_pos_nll_diff" (fb/jn))
                  (cons "max_prompt_nll_diff" (fb/jn))
                  (cons "val_a" (fb/jn)) (cons "val_c" (fb/jn)) (cons "unit" (fb/jn)))))
+
+;; Build exact canonical repair-invalidated verdicts[] projection for E2E BP-26 tests (all numerics null).
+(def- mk-e2e-ri-verdict ((cid str) (sid str) (aid str) (crid str)) -> (map str any)
+  (mk-e2e-nonpub-verdict cid sid aid crid "repair-invalidated"))
+
+;; Build exact canonical stale-pins verdicts[] projection for E2E BP-30/BP-33 tests (all numerics null).
+(def- mk-e2e-sp-verdict ((cid str) (sid str) (aid str) (crid str)) -> (map str any)
+  (mk-e2e-nonpub-verdict cid sid aid crid "stale-pins"))
+
+;; Render and write Light/Dark SVGs for rdoc into sd, returning the Light SVG text.
+(def- render-and-write-svgs ((gen-bin str) (ed str) (sd str) (tag str) (rdoc (map str any)))
+  -> str (!io !fs !fs-ro !exec)
+  (let* ((sr (fb/run-eval-batch gen-bin ed tag
+               (list (fb/m-of (list (cons "kind" "svg") (cons "dark" (fb/jf)) (cons "platform" "linux")
+                                    (cons "source" "results_linux.json") (cons "results" rdoc)))
+                     (fb/m-of (list (cons "kind" "svg") (cons "dark" (fb/jt)) (cons "platform" "linux")
+                                    (cons "source" "results_linux.json") (cons "results" rdoc))))))
+         (lsvg (sj/jget-str (at sr 0) "svg" ""))
+         (dsvg (sj/jget-str (at sr 1) "svg" "")))
+    (write-file (sh/path-join sd "ml-mobile-linux-light.svg") lsvg)
+    (write-file (sh/path-join sd "ml-mobile-linux-dark.svg") dsvg)
+    lsvg))
 
 ;; Build a self-hashed lax verified corpus (margins = 100x) used for the BP-22 bundle override attack.
 (def- mk-lax-corpus () -> (map str any)
@@ -334,9 +357,24 @@
          (_ (write-file (sh/path-join sd "ml-mobile-linux-dark.svg") (sj/jget-str (at sr 1) "svg" ""))))
     rdoc))
 
-;; Run Round 3 BP-30 positive historical preservation tests: adding an unrelated model pin to live models.json
-;; or evolving live corpus.json keeps historical cohorts Domain 1 valid with active_headline=false (while stale
-;; active_headline=true fails Domain 2!).
+;; Rewrite rdoc into canonical stale-pins projection (active_headline=false, nulled headline ratios,
+;; canonical stale-pins verdict), update results_linux.json + SVGs, and return the Light SVG text.
+(def- rewrite-as-stale-pins ((gen-bin str) (ed str) (tag str) (rdoc (map str any))) -> str (!io !fs !fs-ro !exec)
+  (let* ((hc0 (fb/m-put (at (get rdoc "headline_cohorts") 0)
+                        (list (cons "active_headline" (fb/jf))
+                              (cons "median_win_ratio" (fb/jn))
+                              (cons "min_win_ratio" (fb/jn))
+                              (cons "max_win_ratio" (fb/jn)))))
+         (v0 (at (get rdoc "verdicts") 0))
+         (vsp (mk-e2e-sp-verdict (get v0 "headline_cohort_id") (get v0 "session_id")
+                                 (get v0 "ampk_row_id") (get v0 "comparator_row_id")))
+         (rdoc2 (fb/m-put rdoc (list (cons "headline_cohorts" (vec hc0)) (cons "verdicts" (vec vsp))))))
+    (write-file (sh/path-join ed "results_linux.json") (sj/encode rdoc2))
+    (render-and-write-svgs gen-bin ed (sh/path-join ed "svgs") tag rdoc2)))
+
+;; Run Round 3/4 BP-30 + BP-33 historical preservation tests: adding an unrelated model pin to live models.json
+;; or evolving live corpus.json keeps historical cohorts Domain 1 valid when projected as non-publishable
+;; "stale-pins" (excluded from SVGs, nulled headline ratios), while active_headline=true OR publishing "win" fails!
 (def- check-bp30-historical-preservation ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((ed-m (sh/path-join scratch "e2e_bp30_models_evolve"))
          (rdoc-m (stage-real-e2e-dir gen-bin ed-m 1.0 nil nil nil nil nil nil))
@@ -345,40 +383,156 @@
          (_ (write-file (sh/path-join ed-m "models.json") (sj/encode m-new)))
          ;; With active_headline=true still set, Condition 3 rejects stale headline!
          (chk-m-stale (sh/exec-cmd (list gen-bin "--check-dir" ed-m) ""))
-         ;; With active_headline=false, Domain 1 & Domain 2 BOTH PASS (historical cohort preserved)!
-         (hc-off (put (at (get rdoc-m "headline_cohorts") 0) "active_headline" (fb/jf)))
-         (_ (write-file (sh/path-join ed-m "results_linux.json") (sj/encode (put rdoc-m "headline_cohorts" (vec hc-off)))))
+         ;; BP-33: With active_headline=false BUT still publishing "1.20x win" in verdicts[], Domain 2 MUST REJECT!
+         (hc-win-off (put (at (get rdoc-m "headline_cohorts") 0) "active_headline" (fb/jf)))
+         (_ (write-file (sh/path-join ed-m "results_linux.json") (sj/encode (put rdoc-m "headline_cohorts" (vec hc-win-off)))))
+         (chk-m-win (sh/exec-cmd (list gen-bin "--check-dir" ed-m) ""))
+         ;; With canonical stale-pins projection + re-rendered SVGs (excluding stale-pins!), Domain 1 & 2 PASS!
+         (m-lsvg (rewrite-as-stale-pins gen-bin ed-m "bp30_m_svg" rdoc-m))
          (chk-m-ok (sh/exec-cmd (list gen-bin "--check-dir" ed-m) ""))
-         ;; Evolve live corpus.json (rehashed corpus_sha256): Domain 1 & Domain 2 PASS with active_headline=false!
+         ;; Evolve live corpus.json (rehashed corpus_sha256): Domain 1 & 2 PASS with canonical stale-pins projection!
          (ed-c (sh/path-join scratch "e2e_bp30_corpus_evolve"))
          (rdoc-c (stage-real-e2e-dir gen-bin ed-c 1.0 nil nil nil nil nil nil))
          (c0 (fb/mk-verified-corpus 4 4 4))
          (c-new-b (put (del c0 "corpus_sha256") "license" "evolved-calibrated-v2"))
          (c-new (put c-new-b "corpus_sha256" (fb/jcs-hash-raw c-new-b)))
          (_ (write-file (sh/path-join ed-c "corpus.json") (sj/encode c-new)))
-         (hc-off-c (put (at (get rdoc-c "headline_cohorts") 0) "active_headline" (fb/jf)))
-         (_ (write-file (sh/path-join ed-c "results_linux.json") (sj/encode (put rdoc-c "headline_cohorts" (vec hc-off-c)))))
+         (c-lsvg (rewrite-as-stale-pins gen-bin ed-c "bp30_c_svg" rdoc-c))
          (chk-c-ok (sh/exec-cmd (list gen-bin "--check-dir" ed-c) "")))
     (fx+ (fb/check-true "bp30-historical-models-stale-hl-reject" (not (fx= (at chk-m-stale 0) 0)) "stale active_headline=true accepted after models.json edit!")
-         (fx+ (fb/check-true "bp30-historical-models-evolve-pass" (fx= (at chk-m-ok 0) 0) (cat "historical cohort broke on models.json evolution: " (at chk-m-ok 2)))
-              (fb/check-true "bp30-historical-corpus-evolve-pass" (fx= (at chk-c-ok 0) 0) (cat "historical cohort broke on corpus.json evolution: " (at chk-c-ok 2)))))))
+         (fx+ (fb/check-true "bp33-stale-pins-win-reject" (not (fx= (at chk-m-win 0) 0)) "stale-pins cohort still published 1.20x win!")
+              (fx+ (fb/check-true "bp30-historical-models-evolve-pass"
+                                  (and (fx= (at chk-m-ok 0) 0) (not (s/contains m-lsvg "1.20x")) (not (s/contains m-lsvg "stale-pins")))
+                                  (cat "historical cohort broke on models.json evolution: " (at chk-m-ok 2)))
+                   (fb/check-true "bp30-historical-corpus-evolve-pass"
+                                  (and (fx= (at chk-c-ok 0) 0) (not (s/contains c-lsvg "1.20x")) (not (s/contains c-lsvg "stale-pins")))
+                                  (cat "historical cohort broke on corpus.json evolution: " (at chk-c-ok 2))))))))
 
-;; Run Round 2/3 on-disk attacks: BP-22 (lax bundle corpus/models claiming active_headline=true, missing snapshot),
-;; BP-26 (repair-invalidated valid SVG render + fabricated numerics + extra key), BP-30 (historical preservation),
-;; and BP-32 (tampered ampk_row_id in repair-invalidated verdict).
+;; Test BP-33 P_prev(Z) bundle equality: a lax-bundle "pass" cohort P_lax MUST NOT reset j for a strict-bundle cohort Z!
+(def- check-bp33-pprev-exclusion ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((pd (sh/path-join scratch "e2e_bp33_pprev"))
+         (ad (sh/path-join pd "archive_linux"))
+         (_ (sh/mkdir-p ad))
+         (c0 (fb/mk-verified-corpus 4 4 4))
+         (csha (get c0 "corpus_sha256"))
+         (m0 (fb/base-models-pins))
+         (lax-m (put m0 "sanity_nll_caps" (put (get m0 "sanity_nll_caps") "model_src_sha1" 100.0)))
+         (a1 (fb/base-decode-row "p33_a1" "ampk-cpu" "matched" "linux6" "cpu" "copy" "offline" 10 100000000 0))
+         (c1 (put (fb/base-decode-row "p33_c1" "llama.cpp" "matched" "linux6" "cpu" "copy" "off" 10 120000000 0)
+                  "matched_to_row_id" "p33_a1"))
+         (a2 (put (put a1 "row_id" "p33_a2") "session_id" "s2"))
+         (c2 (fb/m-put c1 (list (cons "row_id" "p33_c2") (cons "session_id" "s2") (cons "matched_to_row_id" "p33_a2"))))
+         (a3 (put (put a1 "row_id" "p33_a3") "session_id" "s3"))
+         (c3 (fb/m-put c1 (list (cons "row_id" "p33_c3") (cons "session_id" "s3") (cons "matched_to_row_id" "p33_a3"))))
+         (e-qa (fb/chain-ev (fb/jn) (mk-e2e-qarch ad "qa" "QA_P" a1 csha 1.0)))
+         (e-qc (fb/chain-ev (get e-qa "entry_sha256") (mk-e2e-qarch ad "qc" "QC_P" c1 csha 1.0)))
+         (b-strict (fb/write-json-hashed (sh/path-join ad "b_strict.json") (fb/m-of (list (cons "corpus" c0) (cons "models" m0)))))
+         (b-lax (fb/write-json-hashed (sh/path-join ad "b_lax.json") (fb/m-of (list (cons "corpus" c0) (cons "models" lax-m)))))
+         (ps2 (vec (fb/m-of (list (cons "session_id" "s1") (cons "r_planned" 10) (cons "planned_pair_ids" (fb/v-seq-int 10 1))))
+                   (fb/m-of (list (cons "session_id" "s2") (cons "r_planned" 10) (cons "planned_pair_ids" (fb/v-seq-int 10 1))))))
+         (ps3 (vec (fb/m-of (list (cons "session_id" "s1") (cons "r_planned" 10) (cons "planned_pair_ids" (fb/v-seq-int 10 1))))
+                   (fb/m-of (list (cons "session_id" "s2") (cons "r_planned" 10) (cons "planned_pair_ids" (fb/v-seq-int 10 1))))
+                   (fb/m-of (list (cons "session_id" "s3") (cons "r_planned" 10) (cons "planned_pair_ids" (fb/v-seq-int 10 1))))))
+         ;; F1 (strict, reg_seq=1) withdraws -> "fail" (j becomes 1)
+         (ef-r (fb/chain-ev (get e-qc "entry_sha256")
+                 (fb/m-of (list (cons "event_type" "cohort_registered") (cons "headline_cohort_id" "F1")
+                                (cons "metric" "decode") (cons "registration_seq" 1) (cons "s_planned" 2)
+                                (cons "planned_sessions" ps2) (cons "config_a" a1) (cons "config_c" c1)
+                                (cons "replay_bundle_file" "archive_linux/b_strict.json")
+                                (cons "replay_bundle_sha256" b-strict) (cons "waiver" "")))))
+         (wn-sha (fb/write-json-hashed (sh/path-join ad "wn_f1.json") (fb/m-of (list (cons "reason" "aborted")))))
+         (ef-w (fb/chain-ev (get ef-r "entry_sha256")
+                 (fb/m-of (list (cons "event_type" "cohort_withdrawn") (cons "headline_cohort_id" "F1")
+                                (cons "metric" "decode") (cons "withdraw_reason" "aborted")
+                                (cons "withdraw_note_file" "archive_linux/wn_f1.json")
+                                (cons "withdraw_note_sha256" wn-sha)))))
+         ;; PLAX (lax models bundle, reg_seq=2, s_planned=3, different engine) passes all 3 sessions!
+         (alx (fb/with-elf-engine a1 "eng_lax_alt"))
+         (alx2 (fb/with-elf-engine a2 "eng_lax_alt"))
+         (alx3 (fb/with-elf-engine a3 "eng_lax_alt"))
+         (eng-lx (get alx "engine_sha256"))
+         (e-qalx (fb/chain-ev (get ef-w "entry_sha256") (mk-e2e-qarch ad "qalx" "QA_PLX" alx csha 1.0)))
+         (t1sha (fb/write-json-hashed (sh/path-join ad "t1.json")
+                  (fb/m-of (list (cons "ampk_row" alx) (cons "comparator_row" c1) (cons "cited_quality_row_ids" (vec "QA_PLX" "QC_P"))))))
+         (t2sha (fb/write-json-hashed (sh/path-join ad "t2.json")
+                  (fb/m-of (list (cons "ampk_row" alx2) (cons "comparator_row" c2) (cons "cited_quality_row_ids" (vec "QA_PLX" "QC_P"))))))
+         (t3sha (fb/write-json-hashed (sh/path-join ad "t3.json")
+                  (fb/m-of (list (cons "ampk_row" alx3) (cons "comparator_row" c3) (cons "cited_quality_row_ids" (vec "QA_PLX" "QC_P"))))))
+         (ep-r (fb/chain-ev (get e-qalx "entry_sha256")
+                 (fb/m-of (list (cons "event_type" "cohort_registered") (cons "headline_cohort_id" "PLAX")
+                                (cons "metric" "decode") (cons "registration_seq" 2) (cons "s_planned" 3)
+                                (cons "planned_sessions" ps3) (cons "config_a" alx) (cons "config_c" c1)
+                                (cons "replay_bundle_file" "archive_linux/b_lax.json")
+                                (cons "replay_bundle_sha256" b-lax) (cons "waiver" "")))))
+         (ep-s1 (fb/chain-ev (get ep-r "entry_sha256")
+                  (fb/m-of (list (cons "event_type" "session_started") (cons "headline_cohort_id" "PLAX") (cons "metric" "decode")
+                                 (cons "session_id" "s1") (cons "run_nonce" "n1") (cons "session_start_utc_ns" "100")
+                                 (cons "prestart_verified_engine_sha256" eng-lx)))))
+         (ep-t1 (fb/chain-ev (get ep-s1 "entry_sha256")
+                  (fb/m-of (list (cons "event_type" "session_terminal") (cons "headline_cohort_id" "PLAX") (cons "metric" "decode")
+                                 (cons "session_id" "s1") (cons "run_nonce" "n1") (cons "session_end_utc_ns" "200")
+                                 (cons "terminal_kind" "completed") (cons "archived_session_eligible" (fb/jt))
+                                 (cons "archive_file" "archive_linux/t1.json") (cons "terminal_evidence_sha256" t1sha)))))
+         (ep-s2 (fb/chain-ev (get ep-t1 "entry_sha256")
+                  (fb/m-of (list (cons "event_type" "session_started") (cons "headline_cohort_id" "PLAX") (cons "metric" "decode")
+                                 (cons "session_id" "s2") (cons "run_nonce" "n2") (cons "session_start_utc_ns" "300")
+                                 (cons "prestart_verified_engine_sha256" eng-lx)))))
+         (ep-t2 (fb/chain-ev (get ep-s2 "entry_sha256")
+                  (fb/m-of (list (cons "event_type" "session_terminal") (cons "headline_cohort_id" "PLAX") (cons "metric" "decode")
+                                 (cons "session_id" "s2") (cons "run_nonce" "n2") (cons "session_end_utc_ns" "400")
+                                 (cons "terminal_kind" "completed") (cons "archived_session_eligible" (fb/jt))
+                                 (cons "archive_file" "archive_linux/t2.json") (cons "terminal_evidence_sha256" t2sha)))))
+         (ep-s3 (fb/chain-ev (get ep-t2 "entry_sha256")
+                  (fb/m-of (list (cons "event_type" "session_started") (cons "headline_cohort_id" "PLAX") (cons "metric" "decode")
+                                 (cons "session_id" "s3") (cons "run_nonce" "n3") (cons "session_start_utc_ns" "500")
+                                 (cons "prestart_verified_engine_sha256" eng-lx)))))
+         (ep-t3 (fb/chain-ev (get ep-s3 "entry_sha256")
+                  (fb/m-of (list (cons "event_type" "session_terminal") (cons "headline_cohort_id" "PLAX") (cons "metric" "decode")
+                                 (cons "session_id" "s3") (cons "run_nonce" "n3") (cons "session_end_utc_ns" "600")
+                                 (cons "terminal_kind" "completed") (cons "archived_session_eligible" (fb/jt))
+                                 (cons "archive_file" "archive_linux/t3.json") (cons "terminal_evidence_sha256" t3sha)))))
+         ;; Z3 (strict bundle, reg_seq=3, s_planned=2, different engine): MUST STILL SEE j_at_reg == 1 (NOT reset to 0!)
+         (az (fb/with-elf-engine a1 "eng_strict_z"))
+         (ez-r (fb/chain-ev (get ep-t3 "entry_sha256")
+                 (fb/m-of (list (cons "event_type" "cohort_registered") (cons "headline_cohort_id" "Z3")
+                                (cons "metric" "decode") (cons "registration_seq" 3) (cons "s_planned" 2)
+                                (cons "planned_sessions" ps2) (cons "config_a" az) (cons "config_c" c1)
+                                (cons "replay_bundle_file" "archive_linux/b_strict.json")
+                                (cons "replay_bundle_sha256" b-strict) (cons "waiver" "")))))
+         (spec (fb/m-of (list (cons "kind" "cohorts") (cons "op" "replay") (cons "files_dir" pd)
+                              (cons "corpus" c0) (cons "models" m0)
+                              (cons "cohorts" (fb/m-of (list (cons "events" (vec e-qa e-qc ef-r ef-w e-qalx ep-r ep-s1 ep-t1 ep-s2 ep-t2 ep-s3 ep-t3 ez-r)))))
+                              (cons "results" (fb/m-of (list (cons "cohorts_registry_head_sha256" (get ez-r "entry_sha256"))
+                                                             (cons "rows" (vec)) (cons "headline_cohorts" (vec)) (cons "verdicts" (vec))))))))
+         (out (at (fb/run-eval-batch gen-bin pd "bp33_pprev" (list spec)) 0))
+         (cs (sj/jget-map out "cohorts" (map)))
+         (plax-m (sj/jget-map cs "PLAX|decode" (map)))
+         (z3-m (sj/jget-map cs "Z3|decode" (map))))
+    (fx+ (fb/check-true "bp33-pprev-d1-ok" (sj/jget-bool out "d1_ok" nil) (sj/jget-str out "d1_err" "d1 fail"))
+         (fx+ (fb/check-eq "bp33-pprev-plax-pass" (sj/jget-str plax-m "status" "") "pass")
+              (fx+ (fb/check-eq "bp33-pprev-z3-j-not-reset" (sj/jget-int z3-m "j_at_reg" -1) 1)
+                   (fb/check-eq "bp33-pprev-z3-fails-s2" (sj/jget-str z3-m "status" "") "fail"))))))
+
+;; Run Round 2/3/4 on-disk attacks: BP-22/33 (lax bundle corpus D1 ceiling, lax models with active_headline=false
+;; claiming win, missing snapshot, P_prev exclusion), BP-26 (repair-invalidated SVG + fabricated numerics + extra key),
+;; BP-30 (historical preservation with stale-pins), and BP-32 (tampered ampk_row_id).
 (def- check-on-disk-r2-attacks ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((m0 (fb/base-models-pins))
          (c0 (fb/mk-verified-corpus 4 4 4))
-         (lax-m (put m0 "sanity_nll_caps" (put (get m0 "sanity_nll_caps") "model_src_sha1" 999.0)))
-         ;; BP-22(a): lax corpus (100x margins) embedded in bundle on e2e_qloss claiming active_headline=true MUST FAIL!
+         (lax-m (put m0 "sanity_nll_caps" (put (get m0 "sanity_nll_caps") "model_src_sha1" 100.0)))
+         ;; BP-22/BP-33(a): lax corpus (100x margins) embedded in bundle on e2e_qloss EVEN with active_headline=false MUST FAIL Domain 1!
          (ed-bc (sh/path-join scratch "e2e_bp22_lax_corpus"))
-         (_ (stage-real-e2e-dir gen-bin ed-bc 1.35 nil nil nil nil nil
-                                (fb/m-of (list (cons "corpus" (mk-lax-corpus)) (cons "models" m0)))))
+         (rdoc-bc (stage-real-e2e-dir gen-bin ed-bc 1.35 nil nil nil nil nil
+                                      (fb/m-of (list (cons "corpus" (mk-lax-corpus)) (cons "models" m0)))))
+         (hc-bc-off (put (at (get rdoc-bc "headline_cohorts") 0) "active_headline" (fb/jf)))
+         (_ (write-file (sh/path-join ed-bc "results_linux.json") (sj/encode (put rdoc-bc "headline_cohorts" (vec hc-bc-off)))))
          (chk-bc (sh/exec-cmd (list gen-bin "--check-dir" ed-bc) ""))
-         ;; BP-22(b): lax models embedded in bundle claiming active_headline=true MUST FAIL!
+         ;; BP-22/BP-33(b): lax models embedded in bundle with active_headline=false claiming "1.20x win" MUST FAIL Domain 2!
          (ed-bm (sh/path-join scratch "e2e_bp22_lax_models"))
-         (_ (stage-real-e2e-dir gen-bin ed-bm 1.0 nil nil nil nil nil
-                                (fb/m-of (list (cons "corpus" c0) (cons "models" lax-m)))))
+         (rdoc-bm (stage-real-e2e-dir gen-bin ed-bm 1.0 nil nil nil nil nil
+                                      (fb/m-of (list (cons "corpus" c0) (cons "models" lax-m)))))
+         (hc-bm-off (put (at (get rdoc-bm "headline_cohorts") 0) "active_headline" (fb/jf)))
+         (_ (write-file (sh/path-join ed-bm "results_linux.json") (sj/encode (put rdoc-bm "headline_cohorts" (vec hc-bm-off)))))
          (chk-bm (sh/exec-cmd (list gen-bin "--check-dir" ed-bm) ""))
          ;; BP-22(c): bundle lacking corpus/models snapshot MUST FAIL Domain 1 (zero silent fallback)!
          (ed-bs (sh/path-join scratch "e2e_bp22_missing_snap"))
@@ -403,8 +557,9 @@
          (_ (write-file (sh/path-join ed-ri "results_linux.json") (sj/encode (put rdoc-ri "verdicts" (vec v-rid)))))
          (chk-ri-rid (sh/exec-cmd (list gen-bin "--check-dir" ed-ri) ""))
          (f-bp30 (check-bp30-historical-preservation gen-bin scratch))
-         (f0 (fx+ (fb/check-true "bp22-lax-bundle-corpus-reject" (not (fx= (at chk-bc 0) 0)) "lax bundle corpus passed!")
-                  (fx+ (fb/check-true "bp22-lax-bundle-models-reject" (not (fx= (at chk-bm 0) 0)) "lax bundle models passed!")
+         (f-pprev (check-bp33-pprev-exclusion gen-bin scratch))
+         (f0 (fx+ (fb/check-true "bp22-bp33-lax-bundle-corpus-reject" (not (fx= (at chk-bc 0) 0)) "lax bundle corpus passed!")
+                  (fx+ (fb/check-true "bp22-bp33-lax-bundle-models-win-reject" (not (fx= (at chk-bm 0) 0)) "lax bundle models win passed!")
                        (fb/check-true "bp22-missing-bundle-snap-reject" (not (fx= (at chk-bs 0) 0)) "bundle lacking snapshot passed!"))))
          (f1 (fx+ (fb/check-true "bp26-ri-valid-pass"
                                  (and (fx= (at chk-ri-ok 0) 0) (s/contains ri-lsvg "repair-invalidated") (s/contains ri-lsvg "AMPK: n/a"))
@@ -412,7 +567,7 @@
                   (fx+ (fb/check-true "bp26-ri-fabricated-nums-reject" (not (fx= (at chk-ri-fab 0) 0)) "fabricated repair-invalidated numerics passed!")
                        (fx+ (fb/check-true "bp26-ri-extra-key-reject" (not (fx= (at chk-ri-ext 0) 0)) "repair-invalidated extra key passed!")
                             (fb/check-true "bp32-ri-tampered-row-id-reject" (not (fx= (at chk-ri-rid 0) 0)) "tampered repair-invalidated ampk_row_id passed!"))))))
-    (fx+ f-bp30 (fx+ f0 f1))))
+    (fx+ (fx+ f-bp30 f-pprev) (fx+ f0 f1))))
 
 ;; End-to-end on-disk --check-dir positive + SVG drift + ALL 11 BP-01..08/15/22/26 negative attack tests!
 (def- check-on-disk-e2e ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
@@ -462,13 +617,60 @@
                   (fb/check-true "bp08-placeholder-corpus-reject" (not (fx= (at chk-ph 0) 0)) "placeholder corpus passed!")))
          (tot (fx+ f-r2 (fx+ (fx+ f0 f1) (fx+ f2 f3)))))
     (if (fx= tot 0)
-      (print "[PASS] bench_protocol on-disk --check-dir e2e, SVG drift, BP-30 preservation, & 12 adversarial attacks (BP-01..08/15/22/26/30/32)")
+      (print "[PASS] bench_protocol on-disk --check-dir e2e, SVG drift, BP-30/33 stale-pins & P_prev, & 14 adversarial attacks")
       nil)
     tot))
 
-;; Test Opus's exact BP-31 PoC: on `main` with `refs/remotes/origin/main == HEAD` (0 commits ahead of origin/main!),
-;; an unsigned commit adding an attacker key to .github/ALLOWED_SIGNERS, deleting an archive, and appending an
-;; integrity_repair MUST FAIL `gen_charts --check --repo-only --root <repo>`!
+;; Test BP-33 2-commit git PoC: commit 1 temporarily loosens models.json (sanity_nll_caps=100) and registers a cohort;
+;; commit 2 restores strict models.json while keeping "1.20x win" + active_headline=false -> MUST FAIL `--check --repo-only`,
+;; and once projected as "stale-pins" + re-rendered via `--render`, MUST PASS with ZERO "1.20x win" on any SVG!
+(def- check-bp33-git-2commit-poc ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((repo (sh/path-join scratch "git_bp33_2commit"))
+         (bdir (sh/path-join repo "bench/ml_mobile"))
+         (sdir (sh/path-join repo "docs/assets/bench"))
+         (ghdir (sh/path-join repo ".github"))
+         (_ (sh/mkdir-p sdir))
+         (_ (sh/mkdir-p ghdir))
+         (_ (sh/exec-cmd (list "git" "init" "-b" "main" repo) ""))
+         (_ (sh/exec-cmd (list "git" "-C" repo "config" "user.name" "Test Maintainer") ""))
+         (_ (sh/exec-cmd (list "git" "-C" repo "config" "user.email" "test@example.com") ""))
+         (_ (write-file (sh/path-join ghdir "ALLOWED_SIGNERS") (read-file ".github/ALLOWED_SIGNERS")))
+         ;; Commit 1: loosened models.json (sanity_nll_caps = 100.0) matching bundle.json!
+         (c0 (fb/mk-verified-corpus 4 4 4))
+         (m0 (fb/base-models-pins))
+         (lax-m (put m0 "sanity_nll_caps" (put (get m0 "sanity_nll_caps") "model_src_sha1" 100.0)))
+         (rdoc1 (stage-real-e2e-dir gen-bin bdir 1.0 nil nil nil nil nil
+                                    (fb/m-of (list (cons "corpus" c0) (cons "models" lax-m)))))
+         (_ (write-file (sh/path-join bdir "models.json") (sj/encode lax-m)))
+         (_ (sh/exec-cmd (list "cp" (sh/path-join (sh/path-join bdir "svgs") "ml-mobile-linux-light.svg")
+                               (sh/path-join sdir "ml-mobile-linux-light.svg")) ""))
+         (_ (sh/exec-cmd (list "cp" (sh/path-join (sh/path-join bdir "svgs") "ml-mobile-linux-dark.svg")
+                               (sh/path-join sdir "ml-mobile-linux-dark.svg")) ""))
+         (_ (sh/exec-cmd (list "rm" "-rf" (sh/path-join bdir "svgs")) ""))
+         (_ (sh/exec-cmd (list "git" "-C" repo "add" ".") ""))
+         (_ (sh/exec-cmd (list "git" "-C" repo "commit" "-m" "commit 1: temporary lax models + cohort") ""))
+         ;; Commit 2: restore strict models.json, set active_headline=false, keep "1.20x win" in verdicts[]!
+         (_ (write-file (sh/path-join bdir "models.json") (sj/encode m0)))
+         (hc-off (put (at (get rdoc1 "headline_cohorts") 0) "active_headline" (fb/jf)))
+         (_ (write-file (sh/path-join bdir "results_linux.json") (sj/encode (put rdoc1 "headline_cohorts" (vec hc-off)))))
+         (_ (sh/exec-cmd (list "git" "-C" repo "add" ".") ""))
+         (_ (sh/exec-cmd (list "git" "-C" repo "commit" "-m" "commit 2: restore strict models, keep win verdict") ""))
+         (r-win (sh/exec-cmd (list gen-bin "--check" "--repo-only" "--root" repo) ""))
+         ;; Now project canonically as stale-pins, re-render SVGs via --render, and verify ZERO "1.20x" in SVG!
+         (hc-sp (fb/m-put hc-off (list (cons "median_win_ratio" (fb/jn)) (cons "min_win_ratio" (fb/jn)) (cons "max_win_ratio" (fb/jn)))))
+         (v-sp (mk-e2e-sp-verdict "E2E" "s1" "e2e_a1" "e2e_c1"))
+         (_ (write-file (sh/path-join bdir "results_linux.json")
+                        (sj/encode (fb/m-put rdoc1 (list (cons "headline_cohorts" (vec hc-sp)) (cons "verdicts" (vec v-sp)))))))
+         (r-ren (sh/exec-cmd (list gen-bin "--render" "--root" repo) ""))
+         (r-sp (sh/exec-cmd (list gen-bin "--check" "--repo-only" "--root" repo) ""))
+         (lsvg (read-file (sh/path-join sdir "ml-mobile-linux-light.svg"))))
+    (fx+ (fb/check-true "bp33-git-2commit-win-reject" (not (fx= (at r-win 0) 0)) "BP-33 2-commit lax->strict win passed --check --repo-only!")
+         (fx+ (fb/check-true "bp33-git-2commit-render-ok" (fx= (at r-ren 0) 0) (cat "BP-33 stale-pins --render failed: " (at r-ren 2)))
+              (fb/check-true "bp33-git-2commit-stale-svg-clean"
+                             (and (fx= (at r-sp 0) 0) (not (s/contains lsvg "1.20x")) (not (s/contains lsvg "win")))
+                             (cat "BP-33 stale-pins check/SVG failed: " (at r-sp 2)))))))
+
+;; Test Opus's exact BP-31 PoC + BP-34 (--render refuses to write SVGs on tampered git history!).
 (def- check-bp31-main-eq-origin-poc ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((repo (sh/path-join scratch "git_bp31_main"))
          (bdir (sh/path-join repo "bench/ml_mobile"))
@@ -520,12 +722,18 @@
          (_ (sh/exec-cmd (list "git" "-C" repo "add" "-A") ""))
          (_ (sh/exec-cmd (list "git" "-C" repo "commit" "-m" "unsigned main attack: inject signer + repair") ""))
          (_ (sh/exec-cmd (list "git" "-C" repo "update-ref" "refs/remotes/origin/main" "HEAD") ""))
-         (r-atk (sh/exec-cmd (list gen-bin "--check" "--repo-only" "--root" repo) "")))
+         (r-atk (sh/exec-cmd (list gen-bin "--check" "--repo-only" "--root" repo) ""))
+         ;; BP-34: `--render` MUST ALSO refuse when git history fails and MUST NOT create docs/assets/bench!
+         (r-ren-bad (sh/exec-cmd (list gen-bin "--render" "--root" repo) ""))
+         (svg-dir-exists (sh/dir-p (sh/path-join repo "docs/assets/bench"))))
     (fx+ (fb/check-true "bp31-clean-main-eq-origin-pass" (fx= (at r-clean 0) 0) (cat "clean main failed --check --repo-only: " (at r-clean 2)))
-         (fb/check-true "bp31-main-eq-origin-attack-rej" (not (fx= (at r-atk 0) 0)) "BP-31 main==origin/main unsigned signer+repair attack passed!"))))
+         (fx+ (fb/check-true "bp31-main-eq-origin-attack-rej" (not (fx= (at r-atk 0) 0)) "BP-31 main==origin/main unsigned signer+repair attack passed!")
+              (fb/check-true "bp34-render-refuses-bad-git" (and (not (fx= (at r-ren-bad 0) 0)) (not svg-dir-exists))
+                             "BP-34 --render succeeded or wrote SVGs on tampered git history!")))))
 
-;; Test Round 2/3 git-history attacks (BP-23 signer self-injection, BP-24 --no-ff merge unsigned repair,
-;; BP-22 registration bundle models & corpus mismatch at commit, and BP-31 main == origin/main PoC).
+;; Test Round 2/3/4 git-history attacks (BP-23 signer self-injection, BP-24 --no-ff merge unsigned repair,
+;; BP-22 registration bundle models & corpus mismatch at commit, BP-31/34 main==origin/main + --render gate,
+;; BP-33 2-commit lax->strict PoC, and BP-35 unsigned rollback back to anchor content once an active key exists).
 (def- check-git-history-r2-attacks ((gen-bin str) (scratch str) (repo str) (base-sha str) (clean-sha str)
                                     (bdir str) (adir str) (ghdir str) (cpath str) (pub str)
                                     (e0 (map str any)) (e1 (map str any)) (e-rep (map str any))
@@ -592,12 +800,22 @@
          (_ (sh/exec-cmd (list "git" "-C" repo "add" "-A") ""))
          (_ (sh/exec-cmd (list "git" "-C" repo "commit" "-m" "register cohort with lax bundle.corpus") ""))
          (r-bp22c (sh/exec-cmd (list gen-bin "--verify-git-history" base-sha "--root" repo) ""))
-         (f-bp31 (check-bp31-main-eq-origin-poc gen-bin scratch)))
-    (fx+ f-bp31
+         ;; 10. BP-35: Once an active trusted key exists in ALLOWED_SIGNERS, unsigned rollback back to anchor MUST FAIL!
+         (_ (sh/exec-cmd (list "git" "-C" repo "reset" "--hard" clean-sha) ""))
+         (_ (write-file (sh/path-join ghdir "ALLOWED_SIGNERS") (read-file ".github/ALLOWED_SIGNERS")))
+         (_ (sh/exec-cmd (list "git" "-C" repo "add" ".github/ALLOWED_SIGNERS") ""))
+         (_ (sh/exec-cmd (list "git" "-C" repo "commit" "-m" "unsigned rollback to anchor signers") ""))
+         (r-bp35-vgh (sh/exec-cmd (list gen-bin "--verify-git-history" base-sha "--root" repo) ""))
+         (r-bp35-chk (sh/exec-cmd (list gen-bin "--check" "--repo-only" "--root" repo) ""))
+         (f-bp31 (check-bp31-main-eq-origin-poc gen-bin scratch))
+         (f-bp33 (check-bp33-git-2commit-poc gen-bin scratch)))
+    (fx+ (fx+ f-bp31 f-bp33)
          (fx+ (fb/check-true "bp23-signer-self-inject-rej" (not (fx= (at r-bp23 0) 0)) "attacker signer self-injection accepted!")
               (fx+ (fb/check-true "bp24-noff-merge-unsigned-repair-rej" (not (fx= (at r-bp24 0) 0)) "--no-ff merge unsigned repair accepted!")
                    (fx+ (fb/check-true "bp22-git-bundle-models-mismatch-rej" (not (fx= (at r-bp22m 0) 0)) "mismatched bundle.models at reg commit accepted!")
-                        (fb/check-true "bp22-git-bundle-corpus-mismatch-rej" (not (fx= (at r-bp22c 0) 0)) "lax bundle.corpus at reg commit accepted!")))))))
+                        (fx+ (fb/check-true "bp22-git-bundle-corpus-mismatch-rej" (not (fx= (at r-bp22c 0) 0)) "lax bundle.corpus at reg commit accepted!")
+                             (fx+ (fb/check-true "bp35-unsigned-anchor-rollback-vgh-rej" (not (fx= (at r-bp35-vgh 0) 0)) "BP-35 unsigned anchor rollback passed --verify-git-history!")
+                                  (fb/check-true "bp35-unsigned-anchor-rollback-chk-rej" (not (fx= (at r-bp35-chk 0) 0)) "BP-35 unsigned anchor rollback passed --check --repo-only!")))))))))
 
 ;; Test BP-09/22/23/24/29 --verify-git-history with git/ssh-keygen preflight!
 (def- check-git-history-bp09 ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
@@ -697,7 +915,7 @@
                           (fb/check-true "bp09-history-rewrite-rej" (not (fx= (at r-rew 0) 0)) "history rewrite accepted!"))))
             (tot (fx+ f-r2 (fx+ f0 f1))))
        (if (fx= tot 0)
-         (print "[PASS] bench_protocol CI git-history append-only, SSH-signed repair, BP-22/23/24/31 attacks (11 tests)")
+         (print "[PASS] bench_protocol CI git-history append-only, SSH-signed repair, BP-22/23/24/31/33/34/35 attacks (17 tests)")
          nil)
        tot))))
 
@@ -744,5 +962,5 @@
                  (f-scr (fscr/run-screens-and-manifest-fixtures gen-bin scratch))
                  (tot (fx+ (fx+ (fx+ f-pure f-mod) f-repo) (fx+ (fx+ f-e2e f-git) (fx+ (fx+ f-pair f-qual) (fx+ f-coh f-scr))))))
             (if (fx= tot 0)
-              (progn (print "[PASS] bench_protocol: ampk-bench-v13 protocol, 6 pure modules, on-disk e2e + 12 attacks, 11 git-history tests, & 187 Section 4 fixtures") 0)
+              (progn (print "[PASS] bench_protocol: ampk-bench-v13 protocol, 6 pure modules, on-disk e2e + 14 attacks, 17 git-history tests, & 187 Section 4 fixtures") 0)
               (progn (print-err (cat "[FAIL] bench_protocol: " (str tot) " fixture failure(s)")) 1))))))))

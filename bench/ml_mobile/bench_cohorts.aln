@@ -95,7 +95,9 @@
     (withdraw-at i64)
     (invalid-at i64)
     (term-inelig-at i64)
-    (void-for-k i64))
+    (void-for-k i64)
+    (pins-sha str)
+    (stale-pins bool))
 
   ;; Complete deterministic replay state across events e[0..N-1].
   (struct LogState
@@ -391,7 +393,8 @@
                           (cohortstate-has-void cs) (cohortstate-has-withdraw cs)
                           (cohortstate-void-sha cs) (cohortstate-withdraw-sha cs)
                           (cohortstate-valid-void-at cs) (cohortstate-withdraw-at cs)
-                          (cohortstate-invalid-at cs) (cohortstate-term-inelig-at cs) (cohortstate-void-for-k cs)))))
+                          (cohortstate-invalid-at cs) (cohortstate-term-inelig-at cs) (cohortstate-void-for-k cs)
+                          (cohortstate-pins-sha cs) (cohortstate-stale-pins cs)))))
 
   ;; Helper: mark an already-settled cohort repair_invalidated = true without changing its historical status.
   (def- cs-mark-repair-inv ((cs CohortState) (t-rep i64)) -> CohortState
@@ -407,21 +410,33 @@
                         (cohortstate-has-void cs) (cohortstate-has-withdraw cs)
                         (cohortstate-void-sha cs) (cohortstate-withdraw-sha cs)
                         (cohortstate-valid-void-at cs) (cohortstate-withdraw-at cs)
-                        (cohortstate-invalid-at cs) (cohortstate-term-inelig-at cs) (cohortstate-void-for-k cs))))
+                        (cohortstate-invalid-at cs) (cohortstate-term-inelig-at cs) (cohortstate-void-for-k cs)
+                        (cohortstate-pins-sha cs) (cohortstate-stale-pins cs))))
+
+  ;; Compute canonical SHA-256 of RFC 8785 JCS {"corpus": bc, "models": bm} from intact replay_bundle_file (BP-33).
+  (def- bundle-pins-jcs-sha ((bf str) (files (map str str))) -> str
+    (match (validate-bundle-snapshot bf files)
+      ((res/Err _) "")
+      ((res/Ok bctx)
+       (let ((pair-obj (put (put (map) "corpus" (bj/JObj (car (car bctx))))
+                            "models" (bj/JObj (cdr (car bctx))))))
+         (bj/jcs-sha256-or (bj/JObj pair-obj) "")))))
 
   ;; Compute P_prev(X): max registration_seq of a "pass" cohort P on key K with P.seq < max-seq that was NOT
-  ;; already repair_invalidated before x-reg-idx (returns 0 if none).
+  ;; already repair_invalidated before x-reg-idx AND whose (bundle.corpus, bundle.models) JCS-equals X's (BP-33).
   (def- find-p-prev ((cohorts (map str CohortState)) (ks (list str)) (ckey str)
-                     (x-seq i64) (x-reg-idx i64) (best i64)) -> i64
+                     (x-seq i64) (x-reg-idx i64) (x-pins-sha str) (best i64)) -> i64
     (if (null ks)
       best
       (let* ((c (get cohorts (car ks)))
+             (pins-match (and (fx> (len x-pins-sha) 0) (equal (cohortstate-pins-sha c) x-pins-sha)))
              (ok (and (equal (cohortstate-ckey c) ckey)
                       (fx< (cohortstate-reg-seq c) x-seq)
                       (equal (cohortstate-status c) "pass")
+                      pins-match
                       (or (not (cohortstate-repair-inv c))
                           (fx>= (cohortstate-repair-inv-at c) x-reg-idx)))))
-        (find-p-prev cohorts (cdr ks) ckey x-seq x-reg-idx
+        (find-p-prev cohorts (cdr ks) ckey x-seq x-reg-idx x-pins-sha
                      (if (and ok (fx> (cohortstate-reg-seq c) best)) (cohortstate-reg-seq c) best)))))
 
   ;; Count "fail" cohorts Y on key K with p-prev < Y.seq < x-seq.
@@ -528,7 +543,8 @@
         ((any-pred-incomplete? cohorts all-ids ck (cohortstate-reg-seq x))
          (cons st nil))
         ;; Step 4: settled-history evaluation (P_prev and j permanently frozen!)
-        (t (let* ((pp (find-p-prev cohorts all-ids ck (cohortstate-reg-seq x) (cohortstate-reg-idx x) 0))
+        (t (let* ((pp (find-p-prev cohorts all-ids ck (cohortstate-reg-seq x) (cohortstate-reg-idx x)
+                                   (cohortstate-pins-sha x) 0))
                   (j-now (count-j-fails cohorts all-ids ck pp (cohortstate-reg-seq x) 0))
                   (waived (fx> (len (cohortstate-waiver x)) 0))
                   (locked (and (not waived) (identical-engine-locked? cohorts all-ids x pp))))
@@ -680,14 +696,16 @@
                (ps-bad (match ps-r ((res/Err _) t) ((res/Ok p) (not (fx= (len (car p)) sp)))))
                (p-ord (match ps-r ((res/Ok p) (car p)) ((res/Err _) nil)))
                (p-map (match ps-r ((res/Ok p) (cdr p)) ((res/Err _) (map))))
-               (pp (find-p-prev cohorts (logstate-order st) ck rseq t-idx 0))
-               (j-reg (count-j-fails cohorts (logstate-order st) ck pp rseq 0))
                (bf (bj/obj-str e "replay_bundle_file" ""))
+               (pins-sha (bundle-pins-jcs-sha bf files))
+               (pp (find-p-prev cohorts (logstate-order st) ck rseq t-idx pins-sha 0))
+               (j-reg (count-j-fails cohorts (logstate-order st) ck pp rseq 0))
                (cited (bundle-cited-qshas bf files (logstate-q-by-id st)))
                (cs (make-cohortstate cid metric ck ckb (bj/obj-str rc "schedule" "") (bj/obj-str rc "arm" "")
                                      rseq t-idx (bj/obj-str e "entry_sha256" "") j-reg sp p-ord p-map ra rc bf
                                      (bj/obj-str e "waiver" "") "incomplete" -1 nil -1 nil (map) (map) cited
-                                     "" "" nil nil "" "" -1 -1 (if (or seq-bad ps-bad) t-idx -1) -1 0))
+                                     "" "" nil nil "" "" -1 -1 (if (or seq-bad ps-bad) t-idx -1) -1 0
+                                     pins-sha nil))
                (st2 (make-logstate (put cohorts id cs) (append (logstate-order st) (list id))
                                    (put mseq ck rseq) (logstate-void-by-k st) (logstate-void-total st)
                                    (logstate-first-q st) (logstate-q-by-sha st) (logstate-q-by-id st)
@@ -726,7 +744,7 @@
                       (cohortstate-has-void c) (cohortstate-has-withdraw c)
                       (cohortstate-void-sha c) (cohortstate-withdraw-sha c)
                       (cohortstate-valid-void-at c) (cohortstate-withdraw-at c) t-idx (cohortstate-term-inelig-at c)
-                      (cohortstate-void-for-k c)))
+                      (cohortstate-void-for-k c) (cohortstate-pins-sha c) (cohortstate-stale-pins c)))
 
   ;; Find session_id's previous planned session_id in planned-order (empty string if index 0).
   (def- prev-planned-sid ((ord (list str)) (want str) (prev str)) -> str
@@ -791,7 +809,8 @@
                                             (cohortstate-has-withdraw c) (cohortstate-void-sha c)
                                             (cohortstate-withdraw-sha c) (cohortstate-valid-void-at c)
                                             (cohortstate-withdraw-at c) (cohortstate-invalid-at c)
-                                            (cohortstate-term-inelig-at c) (cohortstate-void-for-k c)))
+                                            (cohortstate-term-inelig-at c) (cohortstate-void-for-k c)
+                                            (cohortstate-pins-sha c) (cohortstate-stale-pins c)))
                       (st2 (make-logstate (put cohorts id c2) (logstate-order st) (logstate-max-seq st)
                                           (logstate-void-by-k st) (logstate-void-total st)
                                           (logstate-first-q st) (logstate-q-by-sha st) (logstate-q-by-id st)
@@ -1031,7 +1050,7 @@
                                      (cohortstate-void-sha c) (cohortstate-withdraw-sha c)
                                      (cohortstate-valid-void-at c) (cohortstate-withdraw-at c)
                                      (cohortstate-invalid-at c) (if elig (cohortstate-term-inelig-at c) t-idx)
-                                     (cohortstate-void-for-k c))))
+                                     (cohortstate-void-for-k c) (cohortstate-pins-sha c) (cohortstate-stale-pins c))))
           (cons (ls-with-cohorts st (put (logstate-cohorts st) id c2)) (list (cohortstate-ckey c)))))))
 
   ;; Apply cohort_voided event e[t] (valid iff 0 started, 0 terminated, 0 withdrawn, enumerated void_reason).
@@ -1063,7 +1082,7 @@
                                            t (cohortstate-has-withdraw c) (bj/obj-str e "entry_sha256" "")
                                            (cohortstate-withdraw-sha c) t-idx (cohortstate-withdraw-at c)
                                            (cohortstate-invalid-at c) (cohortstate-term-inelig-at c)
-                                           (cohortstate-void-for-k c))))
+                                           (cohortstate-void-for-k c) (cohortstate-pins-sha c) (cohortstate-stale-pins c))))
                  (cons (ls-with-cohorts st (put cohorts id c2)) (list (cohortstate-ckey c))))
                (cons (ls-with-cohorts st (put cohorts id (cs-set-invalid c t-idx))) (list (cohortstate-ckey c)))))))))
 
@@ -1089,7 +1108,7 @@
                                         (cohortstate-has-void c) t (cohortstate-void-sha c)
                                         (bj/obj-str e "entry_sha256" "") (cohortstate-valid-void-at c) t-idx
                                         (cohortstate-invalid-at c) (cohortstate-term-inelig-at c)
-                                        (cohortstate-void-for-k c))))
+                                        (cohortstate-void-for-k c) (cohortstate-pins-sha c) (cohortstate-stale-pins c))))
              (cons (ls-with-cohorts st (put cohorts id c2)) (list (cohortstate-ckey c))))))))
 
   ;; Apply integrity_repair event e[t]: mark target quality_archived, mark settled hit cohorts repair_invalidated,
@@ -1386,6 +1405,7 @@
       acc
       (let* ((id (car ids))
              (c (get cohorts id))
+             (stale-p (not (bundle-matches-live-pins? c files corpus models)))
              (act (compute-active-headline c cohorts all-ord rows rows-by-id files corpus models))
              (vk (if (has void-by-k (cohortstate-ckey c)) (get void-by-k (cohortstate-ckey c)) 0))
              (c2 (make-cohortstate (cohortstate-cid c) (cohortstate-metric c) (cohortstate-ckey c)
@@ -1401,7 +1421,8 @@
                                    (cohortstate-has-void c) (cohortstate-has-withdraw c)
                                    (cohortstate-void-sha c) (cohortstate-withdraw-sha c)
                                    (cohortstate-valid-void-at c) (cohortstate-withdraw-at c)
-                                   (cohortstate-invalid-at c) (cohortstate-term-inelig-at c) vk)))
+                                   (cohortstate-invalid-at c) (cohortstate-term-inelig-at c) vk
+                                   (cohortstate-pins-sha c) stale-p)))
         (finalize-cohorts-pub cohorts (cdr ids) all-ord void-by-k rows rows-by-id files corpus models (put acc id c2)))))
 
   ;; Verify Domain 2: results.rows non-status equality vs archived session rows (permitting measured -> stale).
@@ -1487,7 +1508,7 @@
              ((has seen id)
               (res/Err (cat "domain2: duplicate cohort in headline_cohorts[] " id)))
              (t (let* ((c (get cohorts id))
-                       (wrs (if (cohortstate-repair-inv c) nil
+                       (wrs (if (or (cohortstate-repair-inv c) (cohortstate-stale-pins c)) nil
                               (cohort-win-ratios (cohortstate-planned-order c) (cohortstate-terminated c) nil)))
                        (sorted (bj/sort-f64-list wrs))
                        (want-med (if (null sorted) (res/None) (res/Some (bj/median-f64-list sorted))))
@@ -1572,6 +1593,7 @@
                    (dep-rep
                     ;; BP-26 / BP-32: Derive row IDs strictly from intact terminal archive (or null if archive repaired/absent)
                     ;; and require exact RFC 8785 JCS equality against canonical repair-invalidated projection!
+                    ;; Takes precedence over stale-pins when a cohort is both repair-invalidated and stale-pins (BP-33).
                     (let* ((tr (get (cohortstate-terminated c) sid))
                            (rids (derive-ri-row-ids tr files))
                            (want-ri (br/build-repair-invalidated-verdict-jobj (car rids) (cdr rids) met sid cid)))
@@ -1579,6 +1601,17 @@
                         (check-d2-verdicts vs (fx+ i 1) n cohorts rows-by-id evs files corpus models res-probes
                                            (cons want-ri acc))
                         (res/Err (cat "domain2: repair-invalidated verdict projection mismatch for " id "/" sid)))))
+                   ((cohortstate-stale-pins c)
+                    ;; BP-33: Cohort's frozen bundle differs from live corpus.json/models.json -> MUST project as
+                    ;; non-publishable ("insufficient" / "stale-pins") with all numerics null, archive-derived row IDs,
+                    ;; exact JCS match (zero extra keys), and excluded from SVG rendering!
+                    (let* ((tr (get (cohortstate-terminated c) sid))
+                           (rids (derive-ri-row-ids tr files))
+                           (want-sp (br/build-stale-pins-verdict-jobj (car rids) (cdr rids) met sid cid)))
+                      (if (bj/jcs-equal? (bj/JObj v) (bj/JObj want-sp))
+                        (check-d2-verdicts vs (fx+ i 1) n cohorts rows-by-id evs files corpus models res-probes
+                                           (cons want-sp acc))
+                        (res/Err (cat "domain2: stale-pins verdict projection mismatch for " id "/" sid)))))
                    (t (let ((tr (get (cohortstate-terminated c) sid)))
                         (match (termrec-replayed-jobj tr)
                           ((res/None) (res/Err (cat "domain2: missing replayed verdict for " id "/" sid)))
