@@ -429,46 +429,49 @@
              ((not (valid-nonce-p host-nonce)) -2)
              ((and already (not (equal (jm-str mm "host_token" "") (get prev "host_token")))) -4)
              (t
-              (let* ((prev-cam (and already (not (null (get prev "cam_live")))))
-                     (prev-mic (and already (not (null (get prev "mic_live")))))
-                     (ag0 (fx+ (if already (jm-i64 prev "auth_gen" 0) 0) 1))
-                     (now-ms (let ((t0 (jm-i64 mm "now_ms" 1000))) (if (safe-id-p t0 0) t0 1000)))
-                     (framed (or (and already (not (null (get prev "framed_ro"))))
-                                 (fx= (fxand flags 1) 1) (jm-bool mm "framed_ro" nil)))
-                     (aosd1-dg "a7a2cdab9c62b4309ab039a16e5541c587d29e4e13209cf27117991d26b4deb4")
-                     (host-tok (prof/os-ui-prof-bytes-to-hex (sha256 (cat "host-cap|" (str boot-id) "|" aosd1-dg "|" (str now-ms) "|" host-nonce))))
-                     (st0 (seed-demo-catalog (res/ok-val (svcio/os-ui-svc-new boot-id params rows nil t t t now-ms))))
-                     (sa0 (kst-sa st0)) (sa1 (if framed (con/os-consent-latch-framed-ro sa0) sa0))
-                     (st1 (kst-with-sa st0 sa1))
-                     (sv6 (bind-eps-loop (res/ok-val (uisvc/os-ui-service-k-boot (uisvc/os-ui-service-new) st1))
-                            '(("host" 999 100) ("alien-files" 3 32) ("alien-browser" 5 32)
-                              ("alien-pic" 6 32) ("sec-inspector" 11 32) ("ui-decode" 17 16))))
-                     (fr (compose-viewport st1 (jm-i64 mm "w" 512) (jm-i64 mm "h" 300) 1 ag0
-                           (if framed "Read-only embedded view" "AlienOS Locked")
-                           (if framed "Open this desktop in its own tab" "Enter fixture passphrase")
-                           framed t prev-cam prev-mic "none" 0))
-                     (g (g-with-frame
-                          (map "booted" t "boot_id" boot-id "host_token" host-tok "svc" sv6
-                               "ks" (res/ok-val (ks/os-ks-fixture-new boot-id)) "framed_ro" framed
-                               "cam_live" (eff-ind st1 (med/SENSOR-CAMERA) prev-cam) "mic_live" (eff-ind st1 (med/SENSOR-MIC) prev-mic)
-                               "overlay_mode" "none" "overlay_shown_ms" 0 "overlay_ref" 0
-                               "overlay_open_sub_id" 0 "overlay_presented_ms" 0
-                               "overlay_presented_view_epoch" 0 "overlay_presented_auth_gen" 0
-                               "overlay_last_alive_ms" now-ms "spk_chimes" 0 "photo_granted" ""
-                               "browser_subs" (map) "fb_slices" (map) "fb_slice_keys" nil
-                               "pending_handoff" (if framed "none" "lock") "handoff_sub_id" 1 "handoff_auth_gen" ag0
-                               "handoff_token" 0 "handoff_seq" 10 "roots_minted" nil "input_count" 0
-                               "host_resps" (map) "host_resp_keys" nil "next_host_rid" 1
-                               "app_handles" (map) "app_handle_keys" nil "next_app_rid" 1)
-                          1 ag0 fr))
-                     (resp (json/stringify
-                             (merge-map (frame-resp-map sa1 1 ag0 fr)
-                                        (map "ui_version" 1 "boot_id" boot-id "host_token" host-tok
-                                             "aosd1_digest" aosd1-dg "framed_ro" framed
-                                             "profile_w" (prof/uiprofparams-screen-w params)
-                                             "profile_h" (prof/uiprofparams-screen-h params))))))
-                (ffi-state-set g)
-                (write-out resp out-ptr out-cap))))))))))
+              (let ((aosd1-r (prof/os-ui-aosd1-hex params rows (prof/os-ui-prof-demo-ceils)
+                                                   (prof/os-ui-prof-demo-platform))))
+                (if (res/err-p aosd1-r) -2
+                  (let* ((aosd1-dg (res/ok-val aosd1-r))
+                         (prev-cam (and already (not (null (get prev "cam_live")))))
+                         (prev-mic (and already (not (null (get prev "mic_live")))))
+                         (ag0 (fx+ (if already (jm-i64 prev "auth_gen" 0) 0) 1))
+                         (now-ms (let ((t0 (jm-i64 mm "now_ms" 1000))) (if (safe-id-p t0 0) t0 1000)))
+                         (framed (or (and already (not (null (get prev "framed_ro"))))
+                                     (fx= (fxand flags 1) 1) (jm-bool mm "framed_ro" nil)))
+                         (host-tok (prof/os-ui-prof-bytes-to-hex (sha256 (cat "host-cap|" (str boot-id) "|" aosd1-dg "|" (str now-ms) "|" host-nonce))))
+                         (st0 (seed-demo-catalog (res/ok-val (svcio/os-ui-svc-new boot-id params rows nil t t t now-ms))))
+                         (sa0 (kst-sa st0)) (sa1 (if framed (con/os-consent-latch-framed-ro sa0) sa0))
+                         (st1 (kst-with-sa st0 sa1))
+                         (sv6 (bind-eps-loop (res/ok-val (uisvc/os-ui-service-k-boot (uisvc/os-ui-service-new) st1))
+                                '(("host" 999 100) ("alien-files" 3 32) ("alien-browser" 5 32)
+                                  ("alien-pic" 6 32) ("sec-inspector" 11 32) ("ui-decode" 17 16))))
+                         (fr (compose-viewport st1 (jm-i64 mm "w" 512) (jm-i64 mm "h" 300) 1 ag0
+                               (if framed "Read-only embedded view" "AlienOS Locked")
+                               (if framed "Open this desktop in its own tab" "Enter fixture passphrase")
+                               framed t prev-cam prev-mic "none" 0))
+                         (g (g-with-frame
+                              (map "booted" t "boot_id" boot-id "host_token" host-tok "svc" sv6
+                                   "ks" (res/ok-val (ks/os-ks-fixture-new boot-id)) "framed_ro" framed
+                                   "cam_live" (eff-ind st1 (med/SENSOR-CAMERA) prev-cam) "mic_live" (eff-ind st1 (med/SENSOR-MIC) prev-mic)
+                                   "overlay_mode" "none" "overlay_shown_ms" 0 "overlay_ref" 0
+                                   "overlay_open_sub_id" 0 "overlay_presented_ms" 0
+                                   "overlay_presented_view_epoch" 0 "overlay_presented_auth_gen" 0
+                                   "overlay_last_alive_ms" now-ms "spk_chimes" 0 "photo_granted" ""
+                                   "browser_subs" (map) "fb_slices" (map) "fb_slice_keys" nil
+                                   "pending_handoff" (if framed "none" "lock") "handoff_sub_id" 1 "handoff_auth_gen" ag0
+                                   "handoff_token" 0 "handoff_seq" 10 "roots_minted" nil "input_count" 0
+                                   "host_resps" (map) "host_resp_keys" nil "next_host_rid" 1
+                                   "app_handles" (map) "app_handle_keys" nil "next_app_rid" 1)
+                              1 ag0 fr))
+                         (resp (json/stringify
+                                 (merge-map (frame-resp-map sa1 1 ag0 fr)
+                                            (map "ui_version" 1 "boot_id" boot-id "host_token" host-tok
+                                                 "aosd1_digest" aosd1-dg "framed_ro" framed
+                                                 "profile_w" (prof/uiprofparams-screen-w params)
+                                                 "profile_h" (prof/uiprofparams-screen-h params))))))
+                    (ffi-state-set g)
+                    (write-out resp out-ptr out-cap))))))))))))
 
 ;; Handle host_unlock step 1: verify passphrase and enter UNLOCKING-DISPLAY(4).
 (def- do-host-unlock ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState) (m (map str any)))
