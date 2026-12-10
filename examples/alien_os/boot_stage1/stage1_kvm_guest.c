@@ -64,7 +64,7 @@ typedef struct {
     uint32_t mode;                   /* 1=VENDOR, 2=SELF-HOSTED */
     uint32_t force_recovery;
     uint32_t tamper_handoff;
-    uint32_t pad;
+    uint32_t tamper_dup_secret;
 } BootMedia;
 
 /* Low-level COM1 serial output (0x3F8) */
@@ -199,7 +199,7 @@ void kernel_entry(uint64_t handoff_phys, uint64_t secret_phys) {
     uint64_t pcr12_closed = (flags & 1ULL) ? 1ULL : 0ULL;
     uint64_t all_ok = (scrub_ok && crb_retired && handoff_ok && pcr12_closed && peak_mem >= 65536ULL && peak_mem <= 458752ULL);
 
-    k_puts(all_ok ? "BPK_KVM_STAGE1 status=OK mirror=" : "BPK_KVM_STAGE1 status=FAIL mirror=");
+    k_puts(all_ok ? "KERNEL_ENTERED=1 BPK_KVM_STAGE1 status=OK mirror=" : "KERNEL_ENTERED=1 BPK_KVM_STAGE1 status=FAIL mirror=");
     k_put_u64(mirror);
     k_puts(" choice=");
     k_put_u64(choice);
@@ -342,15 +342,24 @@ void stage1_main(uint64_t media_phys) {
         return;
     }
 
-    /* Step 7: Populate canonical Appendix B.13 secret_page (0x181000) & BootHandoff (0x180000) */
-    /* B.13 Secret Page: u32_le(count=1) || u32_le(kind=1 CDI_auth) || 32 B non-zero key material (40 B) */
+    /* Step 7: Populate canonical Appendix B.13 secret_page (0x181000) & BootHandoff header + fixture prefix (0x180000) */
     uint8_t *sp = (uint8_t *)(uintptr_t)ALLOW_SECRET_PAGE;
     for (int i = 0; i < 4096; i++) sp[i] = 0u;
-    wr_le32(sp + 0, 1u); /* count = 1 */
-    wr_le32(sp + 4, 1u); /* kind = 1 (CDI_auth) */
-    for (int i = 0; i < 32; i++) sp[8 + i] = rng32[i];
+    int64_t sp_len = 40;
+    if (bm->tamper_dup_secret) {
+        /* Negative test: duplicate kinds [1, 1] MUST be rejected by strictly-ascending s1_secret_page_b13_check! */
+        wr_le32(sp + 0, 2u);
+        wr_le32(sp + 4, 1u);
+        wr_le32(sp + 40, 1u);
+        for (int i = 0; i < 32; i++) { sp[8 + i] = rng32[i]; sp[44 + i] = rng32[i]; }
+        sp_len = 76;
+    } else {
+        wr_le32(sp + 0, 1u); /* count = 1 */
+        wr_le32(sp + 4, 1u); /* kind = 1 (CDI_auth) */
+        for (int i = 0; i < 32; i++) sp[8 + i] = rng32[i];
+    }
 
-    /* B.13 BootHandoff: u32_le(version=1) || u32_le(total_len=80) || fields */
+    /* B.13 BootHandoff 8-byte wire header + KVM fixture scalar prefix */
     uint8_t *h = (uint8_t *)(uintptr_t)ALLOW_HANDOFF;
     for (int i = 0; i < 256; i++) h[i] = 0u;
     wr_le32(h + 0, bm->tamper_handoff ? 99u : 1u); /* canonical B.13 version == 1 */
@@ -360,10 +369,11 @@ void stage1_main(uint64_t media_phys) {
     wr_le64(h + 24, bm->boot_count);
     wr_le64(h + 32, (uint64_t)(uintptr_t)kernel_entry);
     wr_le64(h + 40, ALLOW_SECRET_PAGE);
+    wr_le64(h + 48, 131072ULL); /* placeholder for pre-sample validation check */
     wr_le64(h + 56, 3ULL); /* bit 0 = pcr12_closed, bit 1 = crb_retired */
     wr_le64(h + 64, (uint64_t)mirror);
 
-    /* Validate SPINE-9 (m) scrub vs allowlist disjointness via compiled Alien leaf BEFORE final peak-mem sampling */
+    /* Validate SPINE-9 (m) scrub vs allowlist disjointness, B.13 header/fixture & B.13 Secret Page BEFORE sampling stack watermark */
     wr_le64(allow_tbl + 0,  S1_SCRUB_BASE);      wr_le64(allow_tbl + 8,  S1_SCRUB_LEN);
     wr_le64(allow_tbl + 16, ALLOW_KERNEL_BASE);  wr_le64(allow_tbl + 24, ALLOW_KERNEL_LEN);
     wr_le64(allow_tbl + 32, ALLOW_INIT_BASE);    wr_le64(allow_tbl + 40, ALLOW_INIT_LEN);
@@ -373,18 +383,19 @@ void stage1_main(uint64_t media_phys) {
         serial_puts("BPK_KVM_STAGE1 status=ALLOWLIST_OVERLAP\n");
         return;
     }
+    if (s1_handoff_b13_check(h, 80) != 1 || s1_secret_page_b13_check(sp, sp_len) != 1) {
+        serial_puts("BPK_KVM_STAGE1 status=HANDOFF_INVALID\n");
+        return;
+    }
 
-    /* Step 8: Sample honest complete fixture peak working memory AFTER all allocations/calls:
-     *         .data + .bss + 64 KiB S1_SALT_SCRATCH + g_arena_peak + real x86-64 stack high-water mark */
+    /* Step 8: Sample honest complete fixture peak working memory AFTER all allocations and leaf validation calls */
     uint64_t data_sz = (uint64_t)(uintptr_t)__data_end - (uint64_t)(uintptr_t)__data_start;
     uint64_t bss_sz  = (uint64_t)(uintptr_t)__bss_end  - (uint64_t)(uintptr_t)__bss_start;
     uint64_t stack_peak = measure_stack_peak();
     uint64_t peak_working_mem = data_sz + bss_sz + S1_SALT_LEN + g_arena_peak + stack_peak;
     wr_le64(h + 48, peak_working_mem);
-
-    /* Validate canonical B.13 BootHandoff & Secret Page via compiled Alien leaves BEFORE scrub-and-enter! */
-    if (s1_handoff_b13_check(h, 80) != 1 || s1_secret_page_b13_check(sp, 40) != 1) {
-        serial_puts("BPK_KVM_STAGE1 status=HANDOFF_INVALID\n");
+    if (peak_working_mem > 458752ULL) {
+        serial_puts("BPK_KVM_STAGE1 status=OVER_BUDGET\n");
         return;
     }
 
