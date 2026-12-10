@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 264 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 265 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4092,6 +4092,23 @@ func xavA64CspLastOwner(ov []any, j int64, s int64) any {
 	}
 }
 
+// Apply a mid-block AIR edge rename from `j - 1` into AIR block `bid` at `j`, clobbering any wrong-operand `csel`.
+// local
+func xavA64CspMidRen(st []any, v []any, j int64, bid int64, ax []any) []any {
+	ch := xavA64CspEdgeRen(ax, alAt(alAt(ax, 2), alWrap((j - 1))), bid, alAt(alAt(ax, 2), j))
+	if pairp(ch) {
+		return xavA64CspBadSelClobIns(
+			st,
+			xavA64CspRenameChain(st, ch, alAt(ax, 8)),
+			alAt(v, alWrap((j - 1))),
+			ch,
+			alAt(ax, 8),
+		)
+	} else {
+		return st
+	}
+}
+
 // Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner).
 // local
 func xavA64CspRunBlk(v []any, j int64, e int64, st []any, cx []any, ax []any, bstart map[any]any, s int64) []any {
@@ -4109,17 +4126,7 @@ func xavA64CspRunBlk(v []any, j int64, e int64, st []any, cx []any, ax []any, bs
 			)
 			return xavA64CspRunBlk(v, alWrap((j + 1)), e, st2, cx, ax, bstart, s)
 		} else {
-			st1 := func() any {
-				if (bid >= 0) {
-					return xavA64CspRenameChain(
-						st,
-						xavA64CspEdgeRen(ax, alAt(alAt(ax, 2), alWrap((j - 1))), bid, alAt(alAt(ax, 2), j)),
-						alAt(ax, 8),
-					)
-				} else {
-					return st
-				}
-			}()
+			st1 := func() any { if (bid >= 0) { return xavA64CspMidRen(st, v, j, bid, ax) }; return st }()
 			return xavA64CspRunBlk(v, alWrap((j + 1)), e, xavA64CspStep(st1, ins, j, cx), cx, ax, bstart, s)
 		}
 	}
@@ -4709,17 +4716,7 @@ func xavA64CspCheckRun(v []any, j int64, e int64, st []any, cx []any, ax []any, 
 		return nil
 	} else {
 		bid := func() any { if (j > s) { return alMapGetOr(bstart, j, -1) }; return -1 }()
-		st1 := func() any {
-			if (bid >= 0) {
-				return xavA64CspRenameChain(
-					st,
-					xavA64CspEdgeRen(ax, alAt(alAt(ax, 2), alWrap((j - 1))), bid, alAt(alAt(ax, 2), j)),
-					alAt(ax, 8),
-				)
-			} else {
-				return st
-			}
-		}()
+		st1 := func() any { if (bid >= 0) { return xavA64CspMidRen(st, v, j, bid, ax) }; return st }()
 		err := xavA64CspInsErr(st1, alAt(v, j), j, k)
 		st2 := func() any { if (err == nil) { return xavA64CspStep(st1, alAt(v, j), j, cx) }; return st1 }()
 		pw := func() any { if (err == nil) { return alMapGetOr(alAt(k, 4), alWrap((-2 - j)), nil) }; return nil }()

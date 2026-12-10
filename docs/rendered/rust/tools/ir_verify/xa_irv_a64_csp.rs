@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 264 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 265 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3798,6 +3798,23 @@ fn xav_a64_csp_last_owner(ov: Vec<Val>, j: i64, s: i64) -> Val {
     }
 }
 
+/// Apply a mid-block AIR edge rename from `j - 1` into AIR block `bid` at `j`, clobbering any wrong-operand `csel`.
+// local
+fn xav_a64_csp_mid_ren(st: Vec<Val>, v: Vec<Val>, j: i64, bid: i64, ax: Vec<Val>) -> Vec<Val> {
+    let ch = xav_a64_csp_edge_ren(ax, al_at(al_at(ax, 2), al_wrap((j - 1))), bid, al_at(al_at(ax, 2), j));
+    if pairp(ch) {
+        xav_a64_csp_bad_sel_clob_ins(
+            st,
+            xav_a64_csp_rename_chain(st, ch, al_at(ax, 8)),
+            al_at(v, al_wrap((j - 1))),
+            ch,
+            al_at(ax, 8)
+        )
+    } else {
+        st
+    }
+}
+
 /// Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner).
 // local
 fn xav_a64_csp_run_blk(v: Vec<Val>, j: i64, e: i64, st: Vec<Val>, cx: Vec<Val>, ax: Vec<Val>, bstart: HashMap<Val, Val>, s: i64) -> Vec<Val> {
@@ -3811,11 +3828,7 @@ fn xav_a64_csp_run_blk(v: Vec<Val>, j: i64, e: i64, st: Vec<Val>, cx: Vec<Val>, 
             let st2 = xav_a64_csp_rename_chain(st1, xav_a64_csp_edge_ren(ax, al_at(al_at(ax, 2), al_wrap((j - 1))), bid, al_at(al_at(ax, 2), j)), al_at(ax, 8));
             xav_a64_csp_run_blk(v, al_wrap((j + 1)), e, st2, cx, ax, bstart, s)
         } else {
-            let st1 = if (bid >= 0) {
-                xav_a64_csp_rename_chain(st, xav_a64_csp_edge_ren(ax, al_at(al_at(ax, 2), al_wrap((j - 1))), bid, al_at(al_at(ax, 2), j)), al_at(ax, 8))
-            } else {
-                st
-            };
+            let st1 = (if (bid >= 0) { xav_a64_csp_mid_ren(st, v, j, bid, ax) } else { st });
             xav_a64_csp_run_blk(v, al_wrap((j + 1)), e, xav_a64_csp_step(st1, ins, j, cx), cx, ax, bstart, s)
         }
     }
@@ -4331,11 +4344,7 @@ fn xav_a64_csp_check_run(v: Vec<Val>, j: i64, e: i64, st: Vec<Val>, cx: Vec<Val>
         None
     } else {
         let bid = (if (j > s) { al_map_get_or(bstart, j, -1) } else { -1 });
-        let st1 = if (bid >= 0) {
-            xav_a64_csp_rename_chain(st, xav_a64_csp_edge_ren(ax, al_at(al_at(ax, 2), al_wrap((j - 1))), bid, al_at(al_at(ax, 2), j)), al_at(ax, 8))
-        } else {
-            st
-        };
+        let st1 = (if (bid >= 0) { xav_a64_csp_mid_ren(st, v, j, bid, ax) } else { st });
         let err = xav_a64_csp_ins_err(st1, al_at(v, j), j, k);
         let st2 = (if err.is_none() { xav_a64_csp_step(st1, al_at(v, j), j, cx) } else { st1 });
         let pw = (if err.is_none() { al_map_get_or(al_at(k, 4), al_wrap((-2 - j)), None) } else { None });

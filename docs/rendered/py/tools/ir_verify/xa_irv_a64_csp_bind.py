@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 191 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 192 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2439,19 +2439,10 @@ def xav_a64_csp_pairs_wrong_sel_p(sl: int, tok, pairs: list[Any], gcs: dict[Any,
     else:
         return xav_a64_csp_pairs_wrong_sel_p(sl, tok, tail(pairs), gcs)
 
-# Clobber register `sl` in `r0` if predecessor `p`'s last non-branch instruction is `(csel sl ...)` for a pure-variable
-# heap-`val` `(sl (sel . specs) . (w . tp))` merge edge in `ch` and pre-rename `o1[sl]` holds a `(csel ...)` with a
-# definite wrong operand.
+# Clobber register `sl` in `r0` when `ins` is `(csel sl ...)` for a pure-variable heap-`val` `(sl (sel . specs) . (w . tp))`
+# merge edge in `ch` and pre-rename `o1[sl]` holds a `(csel ...)` with a definite wrong operand.
 # local
-def xav_a64_csp_bad_sel_clob(o1: list[Any], r0: list[Any], v: list[Any], cfg: list[Any], p: int, ch: list[Any], gcs: dict[Any, Any]) -> list[Any]:
-    ps = al_at(al_at(cfg, 0), p)
-    pe = al_at(al_at(cfg, 1), p)
-    k = (
-        al_wrap((pe - 2))
-        if ((pe > ps) and al_truthy(xav_a64_csp_br_p(al_at(v, al_wrap((pe - 1))))))
-        else al_wrap((pe - 1))
-    )
-    ins = (al_at(v, k) if (k >= ps) else None)
+def xav_a64_csp_bad_sel_clob_ins(o1: list[Any], r0: list[Any], ins, ch: list[Any], gcs: dict[Any, Any]) -> list[Any]:
     if (pairp(ins) and
         al_eq(head(ins), sym("csel")) and
         al_truthy(fixnump(xav_i1(ins))) and
@@ -2465,6 +2456,22 @@ def xav_a64_csp_bad_sel_clob(o1: list[Any], r0: list[Any], v: list[Any], cfg: li
             return map_put(r0, sl, sym("clob"))
         else:
             return r0
+    else:
+        return r0
+
+# Clobber register `sl` in `r0` if predecessor `p`'s last non-branch instruction is a wrong-operand `(csel sl ...)` for
+# a pure-variable heap-`val` merge edge in `ch`.
+# local
+def xav_a64_csp_bad_sel_clob(o1: list[Any], r0: list[Any], v: list[Any], cfg: list[Any], p: int, ch: list[Any], gcs: dict[Any, Any]) -> list[Any]:
+    ps = al_at(al_at(cfg, 0), p)
+    pe = al_at(al_at(cfg, 1), p)
+    k = (
+        al_wrap((pe - 2))
+        if ((pe > ps) and al_truthy(xav_a64_csp_br_p(al_at(v, al_wrap((pe - 1))))))
+        else al_wrap((pe - 1))
+    )
+    if (k >= ps):
+        return xav_a64_csp_bad_sel_clob_ins(o1, r0, al_at(v, k), ch, gcs)
     else:
         return r0
 

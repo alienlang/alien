@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 264 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 265 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_a64_csp_noreturn_p/1, xav_a64_csp_pro_p/4, xav_a64_csp_pro_end/5, xav_a64_csp_frame/1, xav_a64_csp_prep/3, xav_a64_csp_prep_form/4, xav_a64_csp_strict_tbls/1, xav_a64_csp_raw_lmod/1, xav_a64_csp_legacy_tbls/1, xav_a64_csp_legacy_p/1, xav_a64_csp_air_fn/1, xav_a64_csp_live_across/4, xav_a64_csp_air_sp/2, xav_a64_csp_eligible_p/4, xav_a64_csp_recognize/4, xav_a64_csp_check_ev/4, xav_a64_csp_check/4]).
 
@@ -3951,6 +3951,23 @@ xav_a64_csp_last_owner(Ov, J, S) ->
         end
     end.
 
+%% Apply a mid-block AIR edge rename from `j - 1` into AIR block `bid` at `j`, clobbering any wrong-operand `csel`.
+% local
+% -spec xav_a64_csp_mid_ren(list(), list(), integer(), integer(), list()) -> list().
+xav_a64_csp_mid_ren(St, V, J, Bid, Ax) ->
+    Ch = xav_a64_csp_edge_ren(Ax, al_at(al_at(Ax, 2), al_wrap((J - 1))), Bid, al_at(al_at(Ax, 2), J)),
+    case (is_list(Ch) andalso Ch =/= []) of
+        true ->
+            xav_a64_csp_bad_sel_clob_ins(
+                St,
+                xav_a64_csp_rename_chain(St, Ch, al_at(Ax, 8)),
+                al_at(V, al_wrap((J - 1))),
+                Ch,
+                al_at(Ax, 8)
+            );
+        false -> St
+    end.
+
 %% Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner).
 % local
 % -spec xav_a64_csp_run_blk(list(), integer(), integer(), list(), list(), list(), map(), integer()) -> list().
@@ -3974,12 +3991,7 @@ xav_a64_csp_run_blk(V, J, E, St, Cx, Ax, Bstart, S) ->
                     xav_a64_csp_run_blk(V, al_wrap((J + 1)), E, St2, Cx, Ax, Bstart, S);
                 false ->
                     St1_1 = case (Bid >= 0) of
-                        true ->
-                            xav_a64_csp_rename_chain(
-                                St,
-                                xav_a64_csp_edge_ren(Ax, al_at(al_at(Ax, 2), al_wrap((J - 1))), Bid, al_at(al_at(Ax, 2), J)),
-                                al_at(Ax, 8)
-                            );
+                        true -> xav_a64_csp_mid_ren(St, V, J, Bid, Ax);
                         false -> St
                     end,
                     xav_a64_csp_run_blk(V, al_wrap((J + 1)), E, xav_a64_csp_step(St1_1, Ins, J, Cx), Cx, Ax, Bstart, S)
@@ -4588,12 +4600,7 @@ xav_a64_csp_check_run(V, J, E, St, Cx, Ax, Bstart, K, S) ->
                 false -> -1
             end,
             St1 = case (Bid >= 0) of
-                true ->
-                    xav_a64_csp_rename_chain(
-                        St,
-                        xav_a64_csp_edge_ren(Ax, al_at(al_at(Ax, 2), al_wrap((J - 1))), Bid, al_at(al_at(Ax, 2), J)),
-                        al_at(Ax, 8)
-                    );
+                true -> xav_a64_csp_mid_ren(St, V, J, Bid, Ax);
                 false -> St
             end,
             Err = xav_a64_csp_ins_err(St1, al_at(V, J), J, K),

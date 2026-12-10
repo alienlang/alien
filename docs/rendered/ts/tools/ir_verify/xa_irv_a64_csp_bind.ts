@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 192 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -2845,20 +2845,11 @@ function xavA64CspPairsWrongSelP(sl: bigint, tok: unknown, pairs: readonly unkno
 }
 
 /**
- * Clobber register `sl` in `r0` if predecessor `p`'s last non-branch instruction is `(csel sl ...)` for a pure-variable
- * heap-`val` `(sl (sel . specs) . (w . tp))` merge edge in `ch` and pre-rename `o1[sl]` holds a `(csel ...)` with a
- * definite wrong operand.
+ * Clobber register `sl` in `r0` when `ins` is `(csel sl ...)` for a pure-variable heap-`val` `(sl (sel . specs) . (w . tp))`
+ * merge edge in `ch` and pre-rename `o1[sl]` holds a `(csel ...)` with a definite wrong operand.
  */
 // local
-function xavA64CspBadSelClob(o1: readonly unknown[], r0: readonly unknown[], v: readonly unknown[], cfg: readonly unknown[], p: bigint, ch: readonly unknown[], gcs: ReadonlyMap<unknown, unknown>): readonly unknown[] {
-  const ps = al_at(al_at(cfg, 0n), p);
-  const pe = al_at(al_at(cfg, 1n), p);
-  const k = (
-    ((pe > ps) && al_truthy(xavA64CspBrP(al_at(v, al_wrap((pe - 1n))))))
-      ? al_wrap((pe - 2n))
-      : al_wrap((pe - 1n))
-  );
-  const ins = ((k >= ps) ? al_at(v, k) : null);
+function xavA64CspBadSelClobIns(o1: readonly unknown[], r0: readonly unknown[], ins: unknown, ch: readonly unknown[], gcs: ReadonlyMap<unknown, unknown>): readonly unknown[] {
   if ((pairp(ins) &&
     al_eq(head(ins), sym("csel")) &&
     al_truthy(fixnump(xavI1(ins))) &&
@@ -2873,6 +2864,26 @@ function xavA64CspBadSelClob(o1: readonly unknown[], r0: readonly unknown[], v: 
     } else {
       return r0;
     }
+  } else {
+    return r0;
+  }
+}
+
+/**
+ * Clobber register `sl` in `r0` if predecessor `p`'s last non-branch instruction is a wrong-operand `(csel sl ...)` for
+ * a pure-variable heap-`val` merge edge in `ch`.
+ */
+// local
+function xavA64CspBadSelClob(o1: readonly unknown[], r0: readonly unknown[], v: readonly unknown[], cfg: readonly unknown[], p: bigint, ch: readonly unknown[], gcs: ReadonlyMap<unknown, unknown>): readonly unknown[] {
+  const ps = al_at(al_at(cfg, 0n), p);
+  const pe = al_at(al_at(cfg, 1n), p);
+  const k = (
+    ((pe > ps) && al_truthy(xavA64CspBrP(al_at(v, al_wrap((pe - 1n))))))
+      ? al_wrap((pe - 2n))
+      : al_wrap((pe - 1n))
+  );
+  if ((k >= ps)) {
+    return xavA64CspBadSelClobIns(o1, r0, al_at(v, k), ch, gcs);
   } else {
     return r0;
   }

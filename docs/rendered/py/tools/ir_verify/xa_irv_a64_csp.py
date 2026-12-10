@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 264 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 265 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3155,6 +3155,21 @@ def xav_a64_csp_last_owner(ov: list[Any], j: int, s: int) -> Any:
     else:
         return xav_a64_csp_last_owner(ov, al_wrap((j - 1)), s)
 
+# Apply a mid-block AIR edge rename from `j - 1` into AIR block `bid` at `j`, clobbering any wrong-operand `csel`.
+# local
+def xav_a64_csp_mid_ren(st: list[Any], v: list[Any], j: int, bid: int, ax: list[Any]) -> list[Any]:
+    ch = xav_a64_csp_edge_ren(ax, al_at(al_at(ax, 2), al_wrap((j - 1))), bid, al_at(al_at(ax, 2), j))
+    if pairp(ch):
+        return xav_a64_csp_bad_sel_clob_ins(
+            st,
+            xav_a64_csp_rename_chain(st, ch, al_at(ax, 8)),
+            al_at(v, al_wrap((j - 1))),
+            ch,
+            al_at(ax, 8)
+        )
+    else:
+        return st
+
 # Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner).
 # local
 def xav_a64_csp_run_blk(v: list[Any], j: int, e: int, st: list[Any], cx: list[Any], ax: list[Any], bstart: dict[Any, Any], s: int) -> list[Any]:
@@ -3168,11 +3183,7 @@ def xav_a64_csp_run_blk(v: list[Any], j: int, e: int, st: list[Any], cx: list[An
             st2 = xav_a64_csp_rename_chain(st1, xav_a64_csp_edge_ren(ax, al_at(al_at(ax, 2), al_wrap((j - 1))), bid, al_at(al_at(ax, 2), j)), al_at(ax, 8))
             return xav_a64_csp_run_blk(v, al_wrap((j + 1)), e, st2, cx, ax, bstart, s)
         else:
-            st1 = (
-                xav_a64_csp_rename_chain(st, xav_a64_csp_edge_ren(ax, al_at(al_at(ax, 2), al_wrap((j - 1))), bid, al_at(al_at(ax, 2), j)), al_at(ax, 8))
-                if (bid >= 0)
-                else st
-            )
+            st1 = (xav_a64_csp_mid_ren(st, v, j, bid, ax) if (bid >= 0) else st)
             return xav_a64_csp_run_blk(v, al_wrap((j + 1)), e, xav_a64_csp_step(st1, ins, j, cx), cx, ax, bstart, s)
 
 # Sweep budget of the token fixpoint: far above the loop nesting depth plus the lattice height that bound the sweeps
@@ -3583,11 +3594,7 @@ def xav_a64_csp_check_run(v: list[Any], j: int, e: int, st: list[Any], cx: list[
         return None
     else:
         bid = (al_map_get_or(bstart, j, -1) if (j > s) else -1)
-        st1 = (
-            xav_a64_csp_rename_chain(st, xav_a64_csp_edge_ren(ax, al_at(al_at(ax, 2), al_wrap((j - 1))), bid, al_at(al_at(ax, 2), j)), al_at(ax, 8))
-            if (bid >= 0)
-            else st
-        )
+        st1 = (xav_a64_csp_mid_ren(st, v, j, bid, ax) if (bid >= 0) else st)
         err = xav_a64_csp_ins_err(st1, al_at(v, j), j, k)
         st2 = (xav_a64_csp_step(st1, al_at(v, j), j, cx) if (err is None) else st1)
         pw = (al_map_get_or(al_at(k, 4), al_wrap((-2 - j)), None) if (err is None) else None)

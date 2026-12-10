@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 264 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 265 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -4227,6 +4227,23 @@ function xavA64CspLastOwner(ov: readonly unknown[], j: bigint, s: bigint): unkno
   }
 }
 
+/** Apply a mid-block AIR edge rename from `j - 1` into AIR block `bid` at `j`, clobbering any wrong-operand `csel`. */
+// local
+function xavA64CspMidRen(st: readonly unknown[], v: readonly unknown[], j: bigint, bid: bigint, ax: readonly unknown[]): readonly unknown[] {
+  const ch = xavA64CspEdgeRen(ax, al_at(al_at(ax, 2n), al_wrap((j - 1n))), bid, al_at(al_at(ax, 2n), j));
+  if (pairp(ch)) {
+    return xavA64CspBadSelClobIns(
+      st,
+      xavA64CspRenameChain(st, ch, al_at(ax, 8n)),
+      al_at(v, al_wrap((j - 1n))),
+      ch,
+      al_at(ax, 8n)
+    );
+  } else {
+    return st;
+  }
+}
+
 /** Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner). */
 // local
 function xavA64CspRunBlk(v: readonly unknown[], j: bigint, e: bigint, st: readonly unknown[], cx: readonly unknown[], ax: readonly unknown[], bstart: ReadonlyMap<unknown, unknown>, s: bigint): readonly unknown[] {
@@ -4240,11 +4257,7 @@ function xavA64CspRunBlk(v: readonly unknown[], j: bigint, e: bigint, st: readon
       const st2 = xavA64CspRenameChain(st1, xavA64CspEdgeRen(ax, al_at(al_at(ax, 2n), al_wrap((j - 1n))), bid, al_at(al_at(ax, 2n), j)), al_at(ax, 8n));
       return xavA64CspRunBlk(v, al_wrap((j + 1n)), e, st2, cx, ax, bstart, s);
     } else {
-      const st1 = (
-        (bid >= 0n)
-          ? xavA64CspRenameChain(st, xavA64CspEdgeRen(ax, al_at(al_at(ax, 2n), al_wrap((j - 1n))), bid, al_at(al_at(ax, 2n), j)), al_at(ax, 8n))
-          : st
-      );
+      const st1 = ((bid >= 0n) ? xavA64CspMidRen(st, v, j, bid, ax) : st);
       return xavA64CspRunBlk(v, al_wrap((j + 1n)), e, xavA64CspStep(st1, ins, j, cx), cx, ax, bstart, s);
     }
   }
@@ -4791,11 +4804,7 @@ function xavA64CspCheckRun(v: readonly unknown[], j: bigint, e: bigint, st: read
     return null;
   } else {
     const bid = ((j > s) ? al_map_get_or(bstart, j, -1n) : -1n);
-    const st1 = (
-      (bid >= 0n)
-        ? xavA64CspRenameChain(st, xavA64CspEdgeRen(ax, al_at(al_at(ax, 2n), al_wrap((j - 1n))), bid, al_at(al_at(ax, 2n), j)), al_at(ax, 8n))
-        : st
-    );
+    const st1 = ((bid >= 0n) ? xavA64CspMidRen(st, v, j, bid, ax) : st);
     const err = xavA64CspInsErr(st1, al_at(v, j), j, k);
     const st2 = ((err === null) ? xavA64CspStep(st1, al_at(v, j), j, cx) : st1);
     const pw = ((err === null) ? al_map_get_or(al_at(k, 4n), al_wrap((-2n - j)), null) : null);

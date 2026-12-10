@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 192 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3007,15 +3007,10 @@ func xavA64CspPairsWrongSelP(sl int64, tok any, pairs []any, gcs map[any]any) bo
 	}
 }
 
-// Clobber register `sl` in `r0` if predecessor `p`'s last non-branch instruction is `(csel sl ...)` for a pure-variable
-// heap-`val` `(sl (sel . specs) . (w . tp))` merge edge in `ch` and pre-rename `o1[sl]` holds a `(csel ...)` with a
-// definite wrong operand.
+// Clobber register `sl` in `r0` when `ins` is `(csel sl ...)` for a pure-variable heap-`val` `(sl (sel . specs) . (w . tp))`
+// merge edge in `ch` and pre-rename `o1[sl]` holds a `(csel ...)` with a definite wrong operand.
 // local
-func xavA64CspBadSelClob(o1 []any, r0 []any, v []any, cfg []any, p int64, ch []any, gcs map[any]any) []any {
-	ps := alAt(alAt(cfg, 0), p)
-	pe := alAt(alAt(cfg, 1), p)
-	k := func() any { if ((pe > ps) && alTruthy(xavA64CspBrP(alAt(v, alWrap((pe - 1)))))) { return alWrap((pe - 2)) }; return alWrap((pe - 1)) }()
-	ins := func() any { if (k >= ps) { return alAt(v, k) }; return nil }()
+func xavA64CspBadSelClobIns(o1 []any, r0 []any, ins any, ch []any, gcs map[any]any) []any {
 	if (pairp(ins) &&
 		alEq(alHead(ins), alSym("csel")) &&
 		alTruthy(fixnump(xavI1(ins))) &&
@@ -3030,6 +3025,20 @@ func xavA64CspBadSelClob(o1 []any, r0 []any, v []any, cfg []any, p int64, ch []a
 		} else {
 			return r0
 		}
+	} else {
+		return r0
+	}
+}
+
+// Clobber register `sl` in `r0` if predecessor `p`'s last non-branch instruction is a wrong-operand `(csel sl ...)` for
+// a pure-variable heap-`val` merge edge in `ch`.
+// local
+func xavA64CspBadSelClob(o1 []any, r0 []any, v []any, cfg []any, p int64, ch []any, gcs map[any]any) []any {
+	ps := alAt(alAt(cfg, 0), p)
+	pe := alAt(alAt(cfg, 1), p)
+	k := func() any { if ((pe > ps) && alTruthy(xavA64CspBrP(alAt(v, alWrap((pe - 1)))))) { return alWrap((pe - 2)) }; return alWrap((pe - 1)) }()
+	if (k >= ps) {
+		return xavA64CspBadSelClobIns(o1, r0, alAt(v, k), ch, gcs)
 	} else {
 		return r0
 	}

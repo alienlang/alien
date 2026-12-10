@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 264 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 265 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4748,6 +4748,28 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// Apply a mid-block AIR edge rename from `j - 1` into AIR block `bid` at `j`, clobbering any wrong-operand `csel`.
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_csp_mid_ren(std::vector<AlVal> st, std::vector<AlVal> v, int64_t j, int64_t bid, std::vector<AlVal> ax) {
+  const auto ch = xav_a64_csp_edge_ren(
+    ax,
+    al_at(al_at_c<2>(ax), al_fx_sub(j, int64_t{1})),
+    bid,
+    al_at(al_at_c<2>(ax), j)
+  );
+  if (al_is_pair(ch)) {
+    return xav_a64_csp_bad_sel_clob_ins(
+      st,
+      xav_a64_csp_rename_chain(st, ch, al_at_c<8>(ax)),
+      al_at(v, al_fx_sub(j, int64_t{1})),
+      ch,
+      al_at_c<8>(ax)
+    );
+  } else {
+    return st;
+  }
+}
+
 /// Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner).
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_run_blk(std::vector<AlVal> v, int64_t j, int64_t e, std::vector<AlVal> st, std::vector<AlVal> cx, std::vector<AlVal> ax, AlMap bstart, int64_t s) {
@@ -4770,22 +4792,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       );
       return xav_a64_csp_run_blk(v, al_fx_add(j, int64_t{1}), e, st2, cx, ax, bstart, s);
     } else {
-      const auto st1 = [&]() -> AlVal {
-        if (bid >= int64_t{0}) {
-          return xav_a64_csp_rename_chain(
-            st,
-            xav_a64_csp_edge_ren(
-              ax,
-              al_at(al_at_c<2>(ax), al_fx_sub(j, int64_t{1})),
-              bid,
-              al_at(al_at_c<2>(ax), j)
-            ),
-            al_at_c<8>(ax)
-          );
-        } else {
-          return st;
-        }
-      }();
+      const auto st1 = al_if((bid >= int64_t{0}), [&]() { return xav_a64_csp_mid_ren(st, v, j, bid, ax); }, [&]() { return st; });
       return xav_a64_csp_run_blk(
         v,
         al_fx_add(j, int64_t{1}),
@@ -5436,22 +5443,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return std::nullopt;
   } else {
     const auto bid = al_if((j > s), [&]() { return al_map_get_or(bstart, j, int64_t{-1}); }, [&]() { return int64_t{-1}; });
-    const auto st1 = [&]() -> AlVal {
-      if (bid >= int64_t{0}) {
-        return xav_a64_csp_rename_chain(
-          st,
-          xav_a64_csp_edge_ren(
-            ax,
-            al_at(al_at_c<2>(ax), al_fx_sub(j, int64_t{1})),
-            bid,
-            al_at(al_at_c<2>(ax), j)
-          ),
-          al_at_c<8>(ax)
-        );
-      } else {
-        return st;
-      }
-    }();
+    const auto st1 = al_if((bid >= int64_t{0}), [&]() { return xav_a64_csp_mid_ren(st, v, j, bid, ax); }, [&]() { return st; });
     const auto err = xav_a64_csp_ins_err(st1, al_at(v, j), j, k);
     const auto st2 = al_if(al_is_null(err), [&]() { return xav_a64_csp_step(st1, al_at(v, j), j, cx); }, [&]() { return st1; });
     const auto pw = al_if(al_is_null(err), [&]() { return al_map_get_or(al_at_c<4>(k), al_fx_sub(int64_t{-2}, j), nullptr); }, [&]() { return nullptr; });
