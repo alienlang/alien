@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 241 fns, 0 structs | 35 effectful]
+# [Alien pure view (python) | 244 fns, 0 structs | 37 effectful]
 # effects: sys-exec=6, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2870,6 +2870,16 @@ def xal_macho_file_meta(src: str) -> tuple[XalStrList, XalStrList]:
     else:
         return cons(None, None)
 
+# Return true when `xs` is a proper list containing only strings.
+# local
+def xal_macho_str_list_p(xs: Any) -> bool:
+    if (xs is None):
+        return True
+    elif (pairp(xs) and stringp(head(xs))):
+        return xal_macho_str_list_p(tail(xs))
+    else:
+        return None
+
 # Read a cached per-module metadata entry `(mod-names . import-names)` from `cache-dir`, or nil on miss/corruption.
 # local
 # !caps: (!fs-ro !try)
@@ -2892,7 +2902,11 @@ def xal_macho_read_meta_cache(path: str, mkey: str) -> Any:
                 pairp(al_at(pr, 1)) and
                 (tail(al_at(pr, 1)) is None) and
                 pairp(head(al_at(pr, 1)))):
-                return head(al_at(pr, 1))
+                rec = head(al_at(pr, 1))
+                if (al_truthy(xal_macho_str_list_p(head(rec))) and al_truthy(xal_macho_str_list_p(tail(rec)))):
+                    return rec
+                else:
+                    return None
             else:
                 return None
 
@@ -3203,10 +3217,83 @@ def xal_macho_ensure_obj(topo_idxs: list[int], fvec: list[Any], ordered_hashes: 
                         else:
                             dig = xal_sha256_hex(("MACHO-OBJ-V2\n" + okey + "\n" + bs))
                             tmp_sha = (sha_path + ".tmp." + tmp_tag)
-                            sys_rename(tmp_obj, obj_path)
-                            bytes_write_file(dig, tmp_sha, 384)
-                            sys_rename(tmp_sha, sha_path)
-                            return (obj_path, bs, None, None)
+                            pub_ok = (
+                                (sys_rename(tmp_sha, sha_path) if al_truthy(sys_rename(tmp_obj, obj_path)) else None)
+                                if al_truthy(bytes_write_file(dig, tmp_sha, 384))
+                                else None
+                            )
+                            if al_truthy(pub_ok):
+                                return (obj_path, bs, None, None)
+                            else:
+                                xa_try((lambda : sys_unlink(tmp_obj)))
+                                xa_try((lambda : sys_unlink(tmp_sha)))
+                                return (None, None, None, ("Cannot publish cached Mach-O object: " + obj_path))
+
+# Validate Darwin `.darwin-link.json` sidecar path against symlinks, directories, cache aliasing, and input aliasing.
+# local
+# !caps: (!fs-ro !exec !try)
+def xal_macho_plan_safe_err(plan_p: str, cache_dir: str, key_path: Any, staging_dir: Any, compiler_label: str, manifest_path: str, user_paths: XalStrList) -> Any:
+    if al_truthy(xal_lstat_symlink_p(plan_p)):
+        return ("Refusing symlinked Darwin link plan output: " + plan_p)
+    elif al_truthy((lambda st: (nth(3, st) if pairp(st) else None))(xal_lstat_or_err(plan_p))):
+        return ("Darwin link plan output is a directory: " + plan_p)
+    else:
+        calias, cerr = xal_output_cache_alias(plan_p, cache_dir, key_path, None, staging_dir)
+        if al_truthy(cerr):
+            return cerr
+        elif al_truthy(calias):
+            return calias
+        else:
+            ialias, ierr = xal_output_input_alias(plan_p, cons(compiler_label, cons(manifest_path, user_paths)))
+            if al_truthy(ierr):
+                return ierr
+            elif al_truthy(ialias):
+                return ("Darwin link plan output aliases a build input: " + ialias)
+            else:
+                return None
+
+# Publish Mach-O archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
+# from temp names inside the preflight-verified private output directory ('priv, zero forks, like xal-publish-elf-with-stage).
+# local
+# !caps: (!io !fs !exec !try)
+def xal_macho_publish_pair(out_path: str, ar_bytes: str, plan_p: str, plan_json: str, stage_info: Any) -> Any:
+    have_stage = (al_eq(al_at(stage_info, 0), sym("stage")) if al_truthy(stage_info) else None)
+    priv = (al_eq(al_at(stage_info, 0), sym("priv")) if al_truthy(stage_info) else None)
+    st_res = (cons(al_at(stage_info, 1), None) if al_truthy(have_stage) else (cons(al_at(stage_info, 1), None) if al_truthy(priv) else (lambda d, e: cons(d, e))(*(xal_output_staging(out_path)))))
+    staging = head(st_res)
+    serr = tail(st_res)
+    if al_truthy(serr):
+        return serr
+    else:
+        odir = (staging if al_truthy(priv) else xal_path_dirname(staging))
+        ts = str(sys_time_ns())
+        ar_tmp = (
+            xal_path_join(odir, (".tmp_mar_" + ts + "_" + al_sub(xal_hash16(out_path), 0, 8)))
+            if al_truthy(priv)
+            else xal_path_join(staging, "archive.a")
+        )
+        pl_tmp = (
+            xal_path_join(odir, (".tmp_mpl_" + ts + "_" + al_sub(xal_hash16(plan_p), 0, 8)))
+            if al_truthy(priv)
+            else xal_path_join(staging, "plan.json")
+        )
+        ar_dst = xal_path_join(odir, xal_path_basename(out_path))
+        pl_dst = xal_path_join(odir, xal_path_basename(plan_p))
+        w_ar = xa_try((lambda : bytes_write_file(ar_bytes, ar_tmp, 420)))
+        w_pl = (
+            xa_try((lambda : bytes_write_file(plan_json, pl_tmp, 420)))
+            if (al_eq(al_at(w_ar, 0), sym("ok")) and al_truthy(al_at(w_ar, 1)))
+            else [sym("err"), None]
+        )
+        err = (("Cannot write Mach-O archive: " + out_path) if (not (al_eq(al_at(w_ar, 0), sym("ok")) and al_truthy(al_at(w_ar, 1)))) else (("Cannot write Darwin link plan: " + plan_p) if (not (al_eq(al_at(w_pl, 0), sym("ok")) and al_truthy(al_at(w_pl, 1)))) else (("Cannot publish Mach-O archive: " + out_path) if (not al_truthy(sys_rename(ar_tmp, ar_dst))) else (("Cannot publish Darwin link plan: " + plan_p) if (not al_truthy(sys_rename(pl_tmp, pl_dst))) else None))))
+        if al_truthy(err):
+            xa_try((lambda : sys_unlink(ar_tmp)))
+            xa_try((lambda : sys_unlink(pl_tmp)))
+        if (al_truthy(have_stage) or al_truthy(priv)):
+            None
+        else:
+            xal_rm_empty_stage(staging)
+        return err
 
 # Incremental Mach-O frontend + object cache builder for `--target aarch64-apple-darwin`.
 # Caches per-module metadata/parse results + whole-program Mach-O `.o` object, and emits a valid
@@ -3216,6 +3303,8 @@ def xal_build_macho_manifest(manifest_path: str, out_path: str, compiler: list[A
     nw = (4 if (head(wb_pair) <= 0) else head(wb_pair))
     comp_key = al_at(compiler, 1)
     compiler_label = al_at(compiler, 2)
+    key_path = al_vec_get_or(compiler, 5, None)
+    staging_dir = al_vec_get_or(compiler, 6, None)
     stage_info = al_vec_get_or(compiler, 8, None)
     pre_upaths = al_vec_get_or(compiler, 9, None)
     tc_mode = al_vec_get_or(compiler, 10, "")
@@ -3231,92 +3320,86 @@ def xal_build_macho_manifest(manifest_path: str, out_path: str, compiler: list[A
         if al_truthy(merr):
             return xal_fail_staged(stage_info, merr)
         else:
-            fstats, src_map, ferr = xal_hash_all_sources_with_srcs(user_paths, nw)
-            if al_truthy(ferr):
-                return xal_fail_staged(stage_info, ferr)
+            is_ar_out = (
+                al_bool((al_len(out_path) >= 2)) and
+                al_equal(al_sub(out_path, al_wrap((al_len(out_path) - 2)), al_len(out_path)), ".a")
+            )
+            use_darwin_ld = (al_bool((not al_truthy(is_ar_out))) if al_truthy(xal_host_darwin_p()) else None)
+            plan_p = (out_path + ".darwin-link.json")
+            plan_err = (
+                None
+                if al_truthy(use_darwin_ld)
+                else xal_macho_plan_safe_err(plan_p, cache_dir, key_path, staging_dir, compiler_label, manifest_path, user_paths)
+            )
+            if al_truthy(plan_err):
+                return xal_fail_staged(stage_info, plan_err)
             else:
-                fvec = vec(*fstats)
-                n_user = al_len(fvec)
-                metas, mod_owner, parse_hits, parse_misses = xal_macho_load_metas_loop(0, n_user, fvec, src_map, comp_key, cache_dir, None, {}, 0, 0)
-                scan_ns = al_wrap((sys_time_ns() - t_scan0))
-                t_comp0 = sys_time_ns()
-                topo_idxs = xal_macho_topo_all(0, n_user, metas, mod_owner, {}, None)
-                ord_hashes = xal_macho_idx_field(topo_idxs, fvec, 4, None)
-                obj_path, obj_bytes, obj_hit, oerr = xal_macho_ensure_obj(topo_idxs, fvec, ord_hashes, src_map, compiler, tc_mode, cache_dir)
-                if al_truthy(oerr):
-                    return xal_fail_staged(stage_info, oerr)
+                fstats, src_map, ferr = xal_hash_all_sources_with_srcs(user_paths, nw)
+                if al_truthy(ferr):
+                    return xal_fail_staged(stage_info, ferr)
                 else:
-                    comp_ns = al_wrap((sys_time_ns() - t_comp0))
-                    t_lnk0 = sys_time_ns()
-                    is_ar_out = (
-                        al_bool((al_len(out_path) >= 2)) and
-                        al_equal(al_sub(out_path, al_wrap((al_len(out_path) - 2)), al_len(out_path)), ".a")
-                    )
-                    use_darwin_ld = (al_bool((not al_truthy(is_ar_out))) if al_truthy(xal_host_darwin_p()) else None)
-                    plan_p = (out_path + ".darwin-link.json")
-                    link_err = (
-                        (
-                            lambda lx:
-                                (None if al_num_eq(head(lx), 0) else ("clang arm64 link failed: " + nth(2, lx)))
-                        )(sys_exec(["clang", "-arch", "arm64", "-Wl,-dead_strip", obj_path, "-o", out_path], ""))
-                        if al_truthy(use_darwin_ld)
-                        else (
-                            lambda ar_bytes:
-                                (
-                                    lambda tmp_ar:
-                                        (
-                                            lambda plan_json:
-                                                (
-                                                    lambda tmp_pl:
-                                                        (
-                                                            (
-                                                                None
-                                                                if (al_truthy(bytes_write_file(plan_json, tmp_pl, 420)) and al_truthy(sys_rename(tmp_pl, plan_p)))
-                                                                else (sys_unlink(tmp_pl), ("Cannot write Darwin link plan: " + plan_p))[-1]
-                                                            )
-                                                            if (al_truthy(bytes_write_file(ar_bytes, tmp_ar, 420)) and al_truthy(sys_rename(tmp_ar, out_path)))
-                                                            else (sys_unlink(tmp_ar), ("Cannot write Mach-O archive: " + out_path))[-1]
-                                                        )
-                                                )((plan_p + ".tmp." + str(sys_time_ns())))
-                                        )(xal_macho_link_plan_json(out_path, obj_path, parse_hits, parse_misses, obj_hit))
-                                )((out_path + ".tmp." + str(sys_time_ns())))
-                        )(xal_bsd_ar_pack("app.o", obj_bytes))
-                    )
-                    if al_truthy(link_err):
-                        return xal_fail_staged(stage_info, link_err)
+                    fvec = vec(*fstats)
+                    n_user = al_len(fvec)
+                    metas, mod_owner, parse_hits, parse_misses = xal_macho_load_metas_loop(0, n_user, fvec, src_map, comp_key, cache_dir, None, {}, 0, 0)
+                    scan_ns = al_wrap((sys_time_ns() - t_scan0))
+                    t_comp0 = sys_time_ns()
+                    topo_idxs = xal_macho_topo_all(0, n_user, metas, mod_owner, {}, None)
+                    ord_hashes = xal_macho_idx_field(topo_idxs, fvec, 4, None)
+                    obj_path, obj_bytes, obj_hit, oerr = xal_macho_ensure_obj(topo_idxs, fvec, ord_hashes, src_map, compiler, tc_mode, cache_dir)
+                    if al_truthy(oerr):
+                        return xal_fail_staged(stage_info, oerr)
                     else:
-                        lnk_ns = al_wrap((sys_time_ns() - t_lnk0))
-                        tot_ns = al_wrap((sys_time_ns() - t_tot0))
-                        out_bs = al_or(xal_read_input(out_path), lambda: "")
-                        out_sz = al_len(out_bs)
-                        xal_cleanup_stage_info(stage_info)
-                        return ([
-                            out_path,
-                            manifest_path,
-                            compiler_label,
-                            cache_dir,
-                            n_user,
-                            n_user,
-                            None,
-                            parse_hits,
-                            parse_misses,
-                            parse_hits,
-                            parse_misses,
-                            obj_hit,
-                            None,
-                            al_wrap((al_wrap((scan_ns + 50000)) // 100000)),
-                            al_wrap((al_wrap((comp_ns + 50000)) // 100000)),
-                            0,
-                            al_wrap((al_wrap((lnk_ns + 50000)) // 100000)),
-                            al_wrap((al_wrap((tot_ns + 50000)) // 100000)),
-                            out_sz,
-                            al_len(obj_bytes),
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            "aarch64-apple-darwin",
-                            ("" if al_truthy(use_darwin_ld) else plan_p)
-                        ], None)
+                        comp_ns = al_wrap((sys_time_ns() - t_comp0))
+                        t_lnk0 = sys_time_ns()
+                        link_err = (
+                            (
+                                lambda lx:
+                                    (None if al_num_eq(head(lx), 0) else ("clang arm64 link failed: " + nth(2, lx)))
+                            )(sys_exec(["clang", "-arch", "arm64", "-Wl,-dead_strip", obj_path, "-o", out_path], ""))
+                            if al_truthy(use_darwin_ld)
+                            else (
+                                lambda ar_bytes:
+                                    (
+                                        lambda plan_json:
+                                            xal_macho_publish_pair(out_path, ar_bytes, plan_p, plan_json, stage_info)
+                                    )(xal_macho_link_plan_json(out_path, obj_path, parse_hits, parse_misses, obj_hit))
+                            )(xal_bsd_ar_pack("app.o", obj_bytes))
+                        )
+                        if al_truthy(link_err):
+                            return xal_fail_staged(stage_info, link_err)
+                        else:
+                            lnk_ns = al_wrap((sys_time_ns() - t_lnk0))
+                            tot_ns = al_wrap((sys_time_ns() - t_tot0))
+                            out_bs = al_or(xal_read_input(out_path), lambda: "")
+                            out_sz = al_len(out_bs)
+                            xal_cleanup_stage_info(stage_info)
+                            return ([
+                                out_path,
+                                manifest_path,
+                                compiler_label,
+                                cache_dir,
+                                n_user,
+                                n_user,
+                                None,
+                                parse_hits,
+                                parse_misses,
+                                parse_hits,
+                                parse_misses,
+                                obj_hit,
+                                None,
+                                al_wrap((al_wrap((scan_ns + 50000)) // 100000)),
+                                al_wrap((al_wrap((comp_ns + 50000)) // 100000)),
+                                0,
+                                al_wrap((al_wrap((lnk_ns + 50000)) // 100000)),
+                                al_wrap((al_wrap((tot_ns + 50000)) // 100000)),
+                                out_sz,
+                                al_len(obj_bytes),
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                "aarch64-apple-darwin",
+                                ("" if al_truthy(use_darwin_ld) else plan_p)
+                            ], None)
 

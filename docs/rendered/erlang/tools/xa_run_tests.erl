@@ -3011,6 +3011,14 @@ xrt_mt_ml_jobs(Cfg) ->
             Env,
             Wd,
             180
+        ),
+        xrt_cmd_job(
+            "lib-bss-gc-cap",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/lib_bss_gc_cap_test.aln", nil),
+            Env,
+            Wd,
+            180
         )
     ].
 
