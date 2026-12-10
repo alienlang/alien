@@ -781,7 +781,7 @@ fn xa_obj_coff_as_str(payload: Val) -> Val {
     }
 }
 
-/// Map logical DWARF relocation target symbol to its COFF section symbol table index (sections 7..13 = syms 12..24).
+/// Map logical DWARF relocation target symbol to its COFF section symbol table index (sections 7..14 = syms 12..26).
 // local
 fn xa_obj_coff_dw_target_sym(k: Val) -> Val {
     if al_eq(k, sym("text")) {
@@ -798,6 +798,8 @@ fn xa_obj_coff_dw_target_sym(k: Val) -> Val {
         22
     } else if al_eq(k, sym("loc")) {
         24
+    } else if al_eq(k, sym("str")) {
+        26
     } else {
         panic!("{}", concat("xa-obj-coff-emit-dbg: unknown DWARF reloc target: ", k.to_string()));
     }
@@ -836,11 +838,12 @@ pub fn xa_obj_coff_dw_rels_check(rels: Val, sec_sz: Val) -> Val {
     xa_obj_coff_proc_dw_rels(rels, sec_sz, HashMap::new(), None)
 }
 
-/// Build all 7 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols and `-g` spec.
-/// Returns a list of 7 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_loc`.
+/// Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols, `-g` spec
+/// and optional `extra` (`#(xdbg-tbl dctx funs ftypes)` for locals, statement lines, inlined frames and structs).
+/// Returns a list of 8 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_str`.
 // local
 // !caps: (!fs-ro !try)
-fn xa_obj_coff_build_dwarf(text_s: Val, data_s: Val, locals: Val, globals: Val, dbg: Val, funs: Val, ftypes: Val) -> Val {
+fn xa_obj_coff_build_dwarf(text_s: Val, data_s: Val, locals: Val, globals: Val, dbg: Val, extra: Val) -> Val {
     let bs = xa_dwo_m_bundle_syms(append(locals, globals), data_s, HashMap::new(), HashMap::new(), None);
     let lmap = al_at(bs, 0);
     let usrcs = nth(1, dbg);
@@ -862,38 +865,46 @@ fn xa_obj_coff_build_dwarf(text_s: Val, data_s: Val, locals: Val, globals: Val, 
     let ufs = xa_dw_filter_user(fs, true, None);
     let rfs = xa_dw_filter_user(fs, None, None);
     let disp = xa_dw_display(dbg);
-    let ppr = if funs.is_none() {
-        cons(HashMap::new(), "")
-    } else {
-        xa_dwl_cu_params(ufs, funs, ftypes, text_s, 0, HashMap::new(), 0, None, None)
-    };
-    let pm = head(ppr);
-    let loc_s = tail(ppr);
-    let l1 = xa_dwo_line(ufs, al_at(disp, 1), None, 0);
+    let ex = xa_dwo_build_extra(ufs, text_s, sc, extra, None, None, xa_dw_scan_structs(usrcs));
+    let uss = head(ex);
+    let uext = tail(ex);
+    let loc_s = (if vecp(uext) { al_at(uext, 4) } else { "" });
+    let l1 = xa_dwo_line(ufs, al_at(disp, 1), uss, 0);
     let l1b = xa_dwo_bytes(l1);
     let l2 = xa_dwo_line(rfs, append(al_at(disp, 3), vec!["<alien-runtime>"]), None, l1b.len());
     let line_s = concat(l1b, xa_dwo_bytes(l2));
     let rg1 = xa_dw_ranges(xa_dwo_rel_runs(ufs), None);
     let rg_s = concat(rg1, xa_dw_ranges(xa_dwo_rel_runs(rfs), None));
-    let i1 = xa_dwo_cu_info_pm(
+    let i1 = xa_dwo_cu_info(
         ufs,
         (if (al_at(disp, 1)).is_none() { "<unknown>" } else { head(al_at(disp, 1)) }),
         al_at(disp, 0),
         0,
         0,
         0,
-        pm
+        uext,
+        xa_dw_strtab_new()
     );
-    let i1b = xa_dwo_bytes(i1);
-    let i2 = xa_dwo_cu_info_pm(rfs, "<alien-runtime>", al_at(disp, 2), rg1.len(), l1b.len(), i1b.len(), None);
-    let info_s = concat(i1b, xa_dwo_bytes(i2));
+    let i1b = al_at(i1, 0);
+    let i2 = xa_dwo_cu_info(
+        rfs,
+        "<alien-runtime>",
+        al_at(disp, 2),
+        rg1.len(),
+        l1b.len(),
+        i1b.len(),
+        None,
+        al_at(i1, 1)
+    );
+    let info_s = concat(i1b, al_at(i2, 0));
+    let str_s = xa_dw_strtab_bytes(al_at(i2, 1));
     let a1 = xa_dwo_aranges(xa_dw_runs(ufs, 0, None, None), 0, 0);
     let a1b = xa_dwo_bytes(a1);
     let a2 = xa_dwo_aranges(xa_dw_runs(rfs, 0, None, None), i1b.len(), a1b.len());
     let ar_s = concat(a1b, xa_dwo_bytes(a2));
     let fr = xa_dwc_debug_frame(text_s, 0, xa_dw_cfi_funcs(fs, 0, None), None);
     let fr_s = al_at(fr, 0);
-    let ir = xa_obj_coff_proc_dw_rels(append(tail(i1), tail(i2)), info_s.len(), HashMap::new(), None);
+    let ir = xa_obj_coff_proc_dw_rels(append(al_at(i1, 2), al_at(i2, 2)), info_s.len(), HashMap::new(), None);
     let lr = xa_obj_coff_proc_dw_rels(append(tail(l1), tail(l2)), line_s.len(), HashMap::new(), None);
     let ar = xa_obj_coff_proc_dw_rels(append(tail(a1), tail(a2)), ar_s.len(), HashMap::new(), None);
     let frr = xa_obj_coff_proc_dw_rels(xa_dwo_frame_rel(al_at(fr, 3), None), fr_s.len(), HashMap::new(), None);
@@ -906,7 +917,8 @@ fn xa_obj_coff_build_dwarf(text_s: Val, data_s: Val, locals: Val, globals: Val, 
         vec![".debug_ranges", rg_s, HashMap::new(), None, c1],
         vec![".debug_aranges", ar_s, tail(ar), head(ar), c1],
         vec![".debug_frame", fr_s, tail(frr), head(frr), c8],
-        vec![".debug_loc", loc_s, HashMap::new(), None, c1]
+        vec![".debug_loc", loc_s, HashMap::new(), None, c1],
+        vec![".debug_str", str_s, HashMap::new(), None, c1]
     ]
 }
 
@@ -980,12 +992,12 @@ fn xa_obj_coff_push_dw_bodies(dsecs: Val, lays: Val, acc: Val) -> Val {
     }
 }
 
-/// Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_loc`) and 0-byte
+/// Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_str`) and 0-byte
 /// `.text`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
 // !caps: (!fs-ro !try)
-pub fn xa_obj_coff_emit_dbg(bundle0: Val, dbg: Val, funs: Val, ftypes: Val) -> Val {
+pub fn xa_obj_coff_emit_dbg(bundle0: Val, dbg: Val, extra: Val) -> Val {
     let bundle = xa_obj_prune_bss_bundle(bundle0);
-    let dsecs = xa_obj_coff_build_dwarf(xa_obj_coff_as_str(xa_obj_b_text(bundle)), xa_obj_coff_as_str(xa_obj_b_data(bundle)), xa_obj_b_locals(bundle), xa_obj_b_globals(bundle), dbg, funs, ftypes);
+    let dsecs = xa_obj_coff_build_dwarf(xa_obj_coff_as_str(xa_obj_b_text(bundle)), xa_obj_coff_as_str(xa_obj_b_data(bundle)), xa_obj_b_locals(bundle), xa_obj_b_globals(bundle), dbg, extra);
     xa_obj_coff_emit_with_dsecs(bundle, dsecs)
 }
 

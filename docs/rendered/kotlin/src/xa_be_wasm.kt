@@ -5346,6 +5346,7 @@ fun xaBeWasmCompileModOpts(cmod: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, 
     val shkFns = shk.first
     val remap = if (dbg == null) shk.second else nth(1L, shk)
     val dbgRows = if (dbg == null) null else nth(2L, shk)
+    val dbgLmaps = if (dbg == null) null else nth(3L, shk)
     val exports = xaBeWasmRemapExports(exports0, remap, null)
     val allNms = xaAppendFast(xaBeWasmImportNames(imports, null), nth(2L, fin))
     val types = xaObjWasmPpTypes(reverse(mc6["typelist"]), impR.first, shkFns)
@@ -5363,7 +5364,19 @@ fun xaBeWasmCompileModOpts(cmod: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, 
         Pair("elems", if (nthunk == 0L) null else listOf(listOf(1L, xaBeWasmRemapIdxs(tslots, remap, null)))),
         Pair("datas", segs),
         Pair("names", if (xaBeWasmO(mc6, "strip") != null) null else xaBeWasmKeepNames(allNms, 0L, remap, null)),
-        Pair("customs", xaBeWasmDwarfCustoms(nth(2L, types), allNms, dbgRows, nimp, r0.second, r1.second, remap, dbg))
+        Pair("customs", xaObjWasmDwarfCustoms(
+            nth(2L, types),
+            allNms,
+            dbgRows,
+            dbgLmaps,
+            nimp,
+            r0.second,
+            r1.second,
+            remap,
+            dbg,
+            cmod,
+            mc6["dbg-vmaps"]
+        ))
     )
     return xaObjWasmEmit(spec)
 }

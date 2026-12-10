@@ -3747,7 +3747,7 @@ def xa_be_wasm_emit_insts(insts, i, n, bi, fx, mc, acc):
             src = xa_air_inst_src(ins)
             acc0 = (
                 cons([sym("dbg"), src], acc)
-                if (numberp(src) and (not (xa_be_wasm_o(mc, "dbg") is None)))
+                if ((not (src is None)) and (not (xa_be_wasm_o(mc, "dbg") is None)))
                 else acc
             )
             r = xa_be_wasm_lower_inst(ins, bi, i, fx, mc, acc0)
@@ -3910,7 +3910,8 @@ def xa_be_wasm_compile_fn(fn00, dm, flm, rt_p, mc):
                 else True
             )
             r = xa_be_wasm_emit_body(fn, fx, mc)
-            return cons([nm, pv, fx.get("res"), reverse(fx.get("ltypes")), head(r)], tail(r))
+            mc1 = xa_obj_wasm_rec_dbg_vmap(tail(r), rt_p, nm, fn, fx, pv)
+            return cons([nm, pv, fx.get("res"), reverse(fx.get("ltypes")), head(r)], mc1)
 
 # Add one reference to each of names in the count map m.
 def xa_be_wasm_ns_bump(names, m):

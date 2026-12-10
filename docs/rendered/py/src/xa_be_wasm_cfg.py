@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 157 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 159 fns, 0 structs | 4 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -3121,23 +3121,39 @@ def xa_be_wasm_clr_rewrite(rev, np, cmap, acc):
         else:
             return xa_be_wasm_clr_rewrite(tail(rev), np, cmap, cons(x, acc))
 
-# Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`.
-def xa_be_wasm_color_locals(body_rev, np, locals):
+# Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`, returning `(crev . cmap)`.
+# local
+def xa_be_wasm_color_locals_map(body_rev, np, locals):
     if ((locals is None) or (tail(locals) is None)):
-        return body_rev
+        return cons(body_rev, None)
     else:
         lvt = xa_be_wasm_clr_lvt_map(locals, np, {})
         sc = xa_be_wasm_clr_scan(reverse(body_rev), np, 0, [[0, 0, -1]], 1, map_put({}, 0, -1), map_put({}, 0, 0), None, {})
         linfo = tail(sc)
         if (al_len(linfo) <= 1):
-            return body_rev
+            return cons(body_rev, None)
         else:
             by_vt = xa_be_wasm_clr_group_ivs(map_keys(linfo), linfo, head(sc), lvt, {})
             asgn = xa_be_wasm_clr_assign_all([127, 126, 125, 124, 123], by_vt, {}, None)
             if (not al_truthy(tail(asgn))):
-                return body_rev
+                return cons(body_rev, None)
             else:
-                return xa_be_wasm_clr_rewrite(body_rev, np, head(asgn), None)
+                return cons(xa_be_wasm_clr_rewrite(body_rev, np, head(asgn), None), head(asgn))
+
+# Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`.
+def xa_be_wasm_color_locals(body_rev, np, locals):
+    return head(xa_be_wasm_color_locals_map(body_rev, np, locals))
+
+# Compose coloring map `cmap` (`old -> colored`) into relocal map `lmap` (`colored -> final`) for `-g` local lookup.
+# local
+def xa_be_wasm_clr_compose_lmap(ks, cmap, lmap):
+    if (ks is None):
+        return lmap
+    else:
+        k = head(ks)
+        c = cmap.get(k)
+        f = (None if (c is None) else lmap.get(c))
+        return xa_be_wasm_clr_compose_lmap(tail(ks), cmap, (lmap if (f is None) else map_put(lmap, k, f)))
 
 # Finish one live function record through resolve, peepholes, `pp-body-rw`, local coloring, and relocal.
 # local
@@ -3146,9 +3162,12 @@ def xa_be_wasm_finish_one(r, tidx, amap, thunks, trap_fn):
     res0 = xa_be_wasm_resolve_body(nth(4, r), amap, thunks, None)
     res1 = xa_be_wasm_peep_opt(res0, np)
     rw = xa_obj_wasm_pp_body_rw(res1, np, nth(3, r), nth(2, r), trap_fn)
-    crev = xa_be_wasm_color_locals(head(rw), np, nth(3, r))
+    cp = xa_be_wasm_color_locals_map(head(rw), np, nth(3, r))
+    crev = head(cp)
+    cmap = tail(cp)
     lr = xa_obj_wasm_pp_relocal(crev, np, nth(3, r))
-    return [tidx, head(lr), crev, tail(rw), tail(lr)]
+    lmap = (xa_be_wasm_clr_compose_lmap(map_keys(cmap), cmap, tail(lr)) if mapp(cmap) else tail(lr))
+    return [tidx, head(lr), crev, tail(rw), lmap]
 
 # Pre-intern function types sequentially and tag live records as `(weight . (pos tidx rec))` for LPT finishing.
 # local
