@@ -3027,29 +3027,26 @@ inline std::string al_string_downcase(std::string s) {
         _x_th_18
       );
       [[maybe_unused]] const auto _x_th_20 = xa_be_a64_emit(al_list(al_sym("lbl"), lnoa), _x_th_19);
-      [[maybe_unused]] const auto _x_th_21 = xa_be_a64_emit(
-        al_list(al_sym("ldp-off"), int64_t{17}, int64_t{29}, int64_t{9}, int64_t{0}),
-        _x_th_20
-      );
+      [[maybe_unused]] const auto _x_th_21 = xa_be_a64_emit_imm64(int64_t{16}, m, _x_th_20);
       [[maybe_unused]] const auto _x_th_22 = xa_be_a64_emit(
-        al_list(al_sym("str-x"), int64_t{17}, int64_t{28}, int64_t{208}),
+        al_list(al_sym("str-x"), int64_t{16}, int64_t{28}, int64_t{216}),
         _x_th_21
       );
-      [[maybe_unused]] const auto _x_th_23 = xa_be_a64_emit_imm64(int64_t{16}, m, _x_th_22);
+      [[maybe_unused]] const auto _x_th_23 = xa_be_a64_emit(al_list(al_sym("ldr-x"), int64_t{16}, int64_t{9}, int64_t{8}), _x_th_22);
       [[maybe_unused]] const auto _x_th_24 = xa_be_a64_emit(
-        al_list(al_sym("str-x"), int64_t{16}, int64_t{28}, int64_t{216}),
+        al_list(al_sym("str-x"), int64_t{16}, int64_t{28}, int64_t{224}),
         _x_th_23
       );
-      [[maybe_unused]] const auto _x_th_25 = xa_be_a64_emit(
-        al_list(al_sym("str-x"), int64_t{29}, int64_t{28}, int64_t{224}),
-        _x_th_24
-      );
+      [[maybe_unused]] const auto _x_th_25 = xa_be_a64_emit(al_list(al_sym("ldr-x"), int64_t{16}, int64_t{9}, int64_t{0}), _x_th_24);
       [[maybe_unused]] const auto _x_th_26 = xa_be_a64_emit(
-        al_list(al_sym("ldp-off"), int64_t{16}, int64_t{17}, int64_t{9}, int64_t{2}),
+        al_list(al_sym("str-x"), int64_t{16}, int64_t{28}, int64_t{208}),
         _x_th_25
       );
-      [[maybe_unused]] const auto _x_th_27 = xa_be_a64_emit(al_list(al_sym("mov-rr"), int64_t{31}, int64_t{16}), _x_th_26);
-      return xa_be_a64_emit(al_list(al_sym("br"), int64_t{17}), _x_th_27);
+      [[maybe_unused]] const auto _x_th_27 = xa_be_a64_emit(al_list(al_sym("ldr-x"), int64_t{29}, int64_t{9}, int64_t{8}), _x_th_26);
+      [[maybe_unused]] const auto _x_th_28 = xa_be_a64_emit(al_list(al_sym("ldr-x"), int64_t{16}, int64_t{9}, int64_t{16}), _x_th_27);
+      [[maybe_unused]] const auto _x_th_29 = xa_be_a64_emit(al_list(al_sym("mov-rr"), int64_t{31}, int64_t{16}), _x_th_28);
+      [[maybe_unused]] const auto _x_th_30 = xa_be_a64_emit(al_list(al_sym("ldr-x"), int64_t{16}, int64_t{9}, int64_t{24}), _x_th_29);
+      return xa_be_a64_emit(al_list(al_sym("br"), int64_t{16}), _x_th_30);
     }
   } else if (al_equal(opstr, "trap")) {
     const auto kind = xa_be_a64_op_str(xa_air_v_op_arg1(al_head(args)));

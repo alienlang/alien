@@ -2136,7 +2136,7 @@ function xaAirRtTrampDeps(key, rest) {
         )
       )
     );
-  } else if (al_equal(key, "rt_unwind_return")) {
+  } else if ((al_equal(key, "rt_unwind_return") || al_equal(key, "rt_bad_ret"))) {
     return cons("rt_err_catch_depth", cons("rt_arena_unwind_to", cons("rt_fatal_str", rest)));
   } else if (al_equal(key, "rt_catch_barrier")) {
     return cons("rt_err_catch_depth", cons("rt_arena_unwind_to", cons("rt_fatal_str", rest)));
