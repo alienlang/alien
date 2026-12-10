@@ -1124,9 +1124,18 @@ func xaBeX64RtFixedArity2(rtName any) any {
 			alEqual(rtName, "rt_ffi_alloc_buf") ||
 			alEqual(rtName, "rt_ffi_state_set") ||
 			alEqual(rtName, "rt_ffi_secret_alloc") ||
+			alEqual(rtName, "rt_ffi_handle_new") ||
+			alEqual(rtName, "rt_ffi_handle_get") ||
+			alEqual(rtName, "rt_ffi_handle_take") ||
+			alEqual(rtName, "rt_ffi_handle_poison") ||
+			alEqual(rtName, "rt_ffi_handle_free") ||
+			alEqual(rtName, "rt_ffi_handle_valid_p") ||
 			alEqual(rtName, "rt_ffi_bmi2_probe")) {
 			return 1
-		} else if (alEqual(rtName, "rt_ffi_free_buf") || alEqual(rtName, "rt_ffi_zeroize")) {
+		} else if (alEqual(rtName, "rt_ffi_free_buf") ||
+			alEqual(rtName, "rt_ffi_zeroize") ||
+			alEqual(rtName, "rt_ffi_handle_set") ||
+			alEqual(rtName, "rt_ffi_handle_put")) {
 			return 2
 		} else if (alEqual(rtName, "rt_fbip_vec_set") ||
 			alEqual(rtName, "rt_fbip_map_put") ||

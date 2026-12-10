@@ -502,6 +502,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
     ),
     al_list(
       al_sym("data"),
+      "rt_d_ffi_handle_thread",
+      "string",
+      "FFI: ffi-handle-* is not supported on ACR green actors or par-pool workers\n"
+    ),
+    al_list(
+      al_sym("data"),
       "rt_d_ffi_bmi2_flags",
       "raw",
       sexp(

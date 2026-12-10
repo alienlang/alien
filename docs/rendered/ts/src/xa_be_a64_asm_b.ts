@@ -2376,7 +2376,10 @@ export function xaBeA64PeepAligned8LblP(lbl: unknown): unknown {
               }
               case 102n:
               {
-                return (al_bool((n === 17n)) && al_equal(lbl, "rt_ffi_state_root"));
+                return (
+                  (al_bool((n === 17n)) && al_equal(lbl, "rt_ffi_state_root")) ||
+                  (al_bool((n === 22n)) && al_equal(lbl, "rt_ffi_handle_next_gen"))
+                );
               }
               case 104n:
               {

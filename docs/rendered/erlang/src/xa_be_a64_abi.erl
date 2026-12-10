@@ -516,6 +516,8 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
             (RtName =:= "rt_b_unix_connect") orelse
             (RtName =:= "rt_b_write_stdout") orelse
             (RtName =:= "rt_f64_to_str_raw") orelse
+            (RtName =:= "rt_ffi_handle_new") orelse
+            (RtName =:= "rt_ffi_handle_get") orelse
             (RtName =:= "rt_val_to_raw_i64")) of
             true -> 1;
             false -> case ((RtName =:= "rt_b_bytes_i64_at") orelse
@@ -525,7 +527,9 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
                 (RtName =:= "rt_b_char_code_at") orelse
                 (RtName =:= "rt_b_f32_vec_make") orelse
                 (RtName =:= "rt_b_i32_vec_make") orelse
-                (RtName =:= "rt_b_i64_vec_make")) of
+                (RtName =:= "rt_b_i64_vec_make") orelse
+                (RtName =:= "rt_ffi_handle_set") orelse
+                (RtName =:= "rt_ffi_handle_put")) of
                 true -> 2;
                 false -> case ((RtName =:= "rt_b_f64_vec_axpy") orelse
                     (RtName =:= "rt_b_node_connect") orelse
@@ -539,7 +543,9 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
             (RtName =:= "rt_b_recv_deadline") orelse
             (RtName =:= "rt_b_recv_mbox_raw") orelse
             (RtName =:= "rt_b_string_length") orelse
-            (RtName =:= "rt_b_f64_vec_sum_u")) of
+            (RtName =:= "rt_b_f64_vec_sum_u") orelse
+            (RtName =:= "rt_ffi_handle_free") orelse
+            (RtName =:= "rt_ffi_handle_take")) of
             true -> 1;
             false -> case ((RtName =:= "rt_arena_unwind_to") orelse
                 (RtName =:= "rt_b_bytes_skip_ws") orelse
@@ -578,7 +584,8 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
                 (RtName =:= "rt_b_slice_to_string") orelse
                 (RtName =:= "rt_b_slice_to_symbol") orelse
                 (RtName =:= "rt_b_string_downcase") orelse
-                (RtName =:= "rt_b_f64_vec_scale_u")) of
+                (RtName =:= "rt_b_f64_vec_scale_u") orelse
+                (RtName =:= "rt_ffi_handle_poison")) of
                 true -> 1;
                 false -> case ((RtName =:= "rt_b_bytes_scan_atom") orelse
                     (RtName =:= "rt_b_map_get_sym_raw") orelse
@@ -603,7 +610,8 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
                 (RtName =:= "rt_b_string_to_number") orelse
                 (RtName =:= "rt_b_string_to_symbol") orelse
                 (RtName =:= "rt_b_symbol_to_string") orelse
-                (RtName =:= "rt_b_u8_vec_from_list")) of
+                (RtName =:= "rt_b_u8_vec_from_list") orelse
+                (RtName =:= "rt_ffi_handle_valid_p")) of
                 true -> 1;
                 false -> case (RtName =:= "rt_b_bytes_write_file") of
                     true -> 3;

@@ -919,9 +919,18 @@ xa_be_x64_rt_fixed_arity_2(RtName) ->
                 (RtName =:= "rt_ffi_alloc_buf") orelse
                 (RtName =:= "rt_ffi_state_set") orelse
                 (RtName =:= "rt_ffi_secret_alloc") orelse
+                (RtName =:= "rt_ffi_handle_new") orelse
+                (RtName =:= "rt_ffi_handle_get") orelse
+                (RtName =:= "rt_ffi_handle_take") orelse
+                (RtName =:= "rt_ffi_handle_poison") orelse
+                (RtName =:= "rt_ffi_handle_free") orelse
+                (RtName =:= "rt_ffi_handle_valid_p") orelse
                 (RtName =:= "rt_ffi_bmi2_probe")) of
                 true -> 1;
-                false -> case ((RtName =:= "rt_ffi_free_buf") orelse (RtName =:= "rt_ffi_zeroize")) of
+                false -> case ((RtName =:= "rt_ffi_free_buf") orelse
+                    (RtName =:= "rt_ffi_zeroize") orelse
+                    (RtName =:= "rt_ffi_handle_set") orelse
+                    (RtName =:= "rt_ffi_handle_put")) of
                     true -> 2;
                     false -> case ((RtName =:= "rt_fbip_vec_set") orelse
                         (RtName =:= "rt_fbip_map_put") orelse

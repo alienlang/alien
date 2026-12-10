@@ -3370,6 +3370,32 @@ private func xaAirRtW1sGcArenaRoutinesBPart05() -> Any? {
             ],
             [
                 "let",
+                [["hmask", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 73696]], 0]]],
+                [
+                    "if",
+                    ["!=", "hmask", 0],
+                    [
+                        "let",
+                        [["hi", "i64", 0]],
+                        [
+                            "while",
+                            ["<", "hi", 62],
+                            [
+                                "if",
+                                ["!=", ["and", ["shr", "hmask", "hi"], 1], 0],
+                                [
+                                    "let",
+                                    [["hslot", "i64", ["+", ["+", "tc", 72704], ["shl", "hi", 4]]]],
+                                    ["call-void", "rt_w1s_gc_scan_range_minor", "hslot", ["+", "hslot", 8], "ns", "nsz", "to_slot"]
+                                ]
+                            ],
+                            ["set!", "hi", ["+", "hi", 1]]
+                        ]
+                    ]
+                ]
+            ],
+            [
+                "let",
                 [
                     ["rcnt", "i64", ["tc-load", "remset-count"]],
                     ["rbuf", "i64", ["tc-load", "remset-buf"]],
@@ -3970,6 +3996,43 @@ private func xaAirRtW1sGcArenaRoutinesBPart07() -> Any? {
                                 ]
                             ],
                             ["set!", "ri", ["+", "ri", 1]]
+                        ]
+                    ]
+                ]
+            ],
+            [
+                "let",
+                [["hmask", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 73696]], 0]]],
+                [
+                    "if",
+                    ["!=", "hmask", 0],
+                    [
+                        "let",
+                        [["hi", "i64", 0]],
+                        [
+                            "while",
+                            ["<", "hi", 62],
+                            [
+                                "if",
+                                ["!=", ["and", ["shr", "hmask", "hi"], 1], 0],
+                                [
+                                    "let",
+                                    [["hslot", "i64", ["+", ["+", "tc", 72704], ["shl", "hi", 4]]]],
+                                    [
+                                        "call-void",
+                                        "rt_w1s_gc_scan_range_2gen",
+                                        "hslot",
+                                        ["+", "hslot", 8],
+                                        "ns",
+                                        "ne",
+                                        "os",
+                                        "oe",
+                                        "to_slot",
+                                        "is_maj"
+                                    ]
+                                ]
+                            ],
+                            ["set!", "hi", ["+", "hi", 1]]
                         ]
                     ]
                 ]
@@ -5025,6 +5088,32 @@ private func xaAirRtW1sGcArenaRoutinesBPart13() -> Any? {
                         ],
                         ["if", ["u<", "sr_s", "sr_e"], ["call-void", "rt_w1s_fwd_range", "sr_s", "sr_e"]],
                         ["if", ["u<", "mg_s", "mg_e"], ["call-void", "rt_w1s_fwd_range", "mg_s", "mg_e"]]
+                    ]
+                ],
+                [
+                    "let",
+                    [["hmask", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 73696]], 0]]],
+                    [
+                        "if",
+                        ["!=", "hmask", 0],
+                        [
+                            "let",
+                            [["hi", "i64", 0]],
+                            [
+                                "while",
+                                ["<", "hi", 62],
+                                [
+                                    "if",
+                                    ["!=", ["and", ["shr", "hmask", "hi"], 1], 0],
+                                    [
+                                        "let",
+                                        [["hslot", "i64", ["+", ["+", "tc", 72704], ["shl", "hi", 4]]]],
+                                        ["call-void", "rt_w1s_fwd_range", "hslot", ["+", "hslot", 8]]
+                                    ]
+                                ],
+                                ["set!", "hi", ["+", "hi", 1]]
+                            ]
+                        ]
                     ]
                 ],
                 [

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 262 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 263 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2654,12 +2654,29 @@ pub fn xa_be_wasm_host_return_body(mc: Val) -> Val {
     xa_be_wasm_asm(None, call_fn("rt_wasm_sync_memlim", mc), xa_be_wasm_restore_imp_rec(mc), lget(0), mem(41, 3, 40), op(167), gset(xa_be_wasm_g_act()), lget(0), mem(41, 3, 0), gset(xa_be_wasm_g_imp_rec()), lget(0), op(173), i64(xa_be_wasm_host_rec_size()), op(124), gset(xa_be_wasm_g_ssp()))
 }
 
+/// Poison any busy R1 library handles (TC+73704 != 0) when the module links rt_ffi_handle_poison_busy.
+pub fn xa_be_wasm_poison_busy_handles(mc: Val, acc: Val) -> Val {
+    let info = xa_be_wasm_fn_info("rt_ffi_handle_poison_busy", mc);
+    if info.is_none() {
+        acc
+    } else {
+        let __th_1 = acc;
+        let __th_2 = xa_obj_wasm_i32_const(al_wrap((xa_be_wasm_tc_base() + 73704)), __th_1);
+        let __th_3 = xa_obj_wasm_mem(41, 3, 0, __th_2);
+        let __th_4 = xa_obj_wasm_i64_const(0, __th_3);
+        let __th_5 = xa_obj_wasm_op(82, __th_4);
+        let __th_6 = xa_obj_wasm_if(64, __th_5);
+        let __th_7 = xa_obj_wasm_call(nth(0, info), __th_6);
+        xa_obj_wasm_end(__th_7)
+    }
+}
+
 /// Body of rt_wasm_reset_state, run when a host entry finds the in-wasm flag still set (an uncatchable trap killed the
 /// previous activation): with no suspended host import return to the idle baseline, else roll back to the innermost
-/// import record, whose caller may still be live. Clears the flag.
+/// import record, whose caller may still be live. Poisons any busy R1 handles and clears the flag.
 pub fn xa_be_wasm_reset_state_body(mc: Val) -> Val {
     let zero = xa_obj_wasm_i64_const(0, None);
-    xa_be_wasm_asm(None, gget(xa_be_wasm_g_imp_rec()), op(80), if_(64), i64(xa_be_wasm_shadow_hi(mc)), gset(xa_be_wasm_g_ssp()), i64(0), gset(xa_be_wasm_g_fp()), xa_be_wasm_unwind_arena_to(zero, mc), xa_be_wasm_unwind_ffi_to(zero, mc), xa_be_wasm_set_cstr_top(zero), else_(), xa_be_wasm_restore_imp_rec(mc), end(), i32(0), gset(xa_be_wasm_g_act()))
+    xa_be_wasm_asm(None, gget(xa_be_wasm_g_imp_rec()), op(80), if_(64), i64(xa_be_wasm_shadow_hi(mc)), gset(xa_be_wasm_g_ssp()), i64(0), gset(xa_be_wasm_g_fp()), xa_be_wasm_unwind_arena_to(zero, mc), xa_be_wasm_unwind_ffi_to(zero, mc), xa_be_wasm_set_cstr_top(zero), else_(), xa_be_wasm_restore_imp_rec(mc), end(), xa_be_wasm_poison_busy_handles(mc), i32(0), gset(xa_be_wasm_g_act()))
 }
 
 /// Root a variadic tail handoff before calling code that can allocate or enter another closure.
@@ -3478,7 +3495,7 @@ pub fn xa_be_wasm_helper_guard(sv: Val, bt: Val, body: Val, dflt: Val, mc: Val) 
     if al_truthy(&(xa_be_wasm_o(mc, "no-eh"))) {
         xa_be_wasm_asm(None, xa_be_wasm_enter(mc), xa_be_wasm_save_state(sv), xa_be_wasm_acc_append(body), xa_be_wasm_restore_state(sv, mc), xa_be_wasm_leave())
     } else {
-        xa_be_wasm_asm(None, xa_be_wasm_enter(mc), xa_be_wasm_save_state(sv), try_(bt), xa_be_wasm_acc_append(body), catch(xa_be_wasm_exit_tag()), xa_be_wasm_acc_append(dflt), catch_all(), xa_be_wasm_restore_state(sv, mc), xa_be_wasm_leave(), rethrow(0), end(), xa_be_wasm_restore_state(sv, mc), xa_be_wasm_leave())
+        xa_be_wasm_asm(None, xa_be_wasm_enter(mc), xa_be_wasm_save_state(sv), try_(bt), xa_be_wasm_acc_append(body), catch(xa_be_wasm_exit_tag()), xa_be_wasm_poison_busy_handles(mc), xa_be_wasm_acc_append(dflt), catch_all(), xa_be_wasm_poison_busy_handles(mc), xa_be_wasm_restore_state(sv, mc), xa_be_wasm_leave(), rethrow(0), end(), xa_be_wasm_restore_state(sv, mc), xa_be_wasm_leave())
     }
 }
 
@@ -4143,7 +4160,8 @@ pub fn xa_be_wasm_compile_mod_opts(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map
     } else {
         lmod
     };
-    let lmod2 = xa_be_wasm_spec_print_mod(lmod1, data_map);
+    let lmod2a = xa_be_wasm_spec_print_mod(lmod1, data_map);
+    let lmod2 = xa_be_wasm_spec_f64_mod(lmod2a, cmod);
     let bclo_tbl = xa_air_rt_bclo_table();
     let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod2, cmod);
     let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
