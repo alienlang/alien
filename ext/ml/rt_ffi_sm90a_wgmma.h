@@ -257,7 +257,8 @@ static inline double ffi_wgmma_sigmoid_d(double x) {
 
 static inline double ffi_wgmma_apply_epilogue(double y, uint32_t ep) {
     if (ep == RT_FFI_WGMMA_EP_NONE) return y;
-    if (ep == RT_FFI_WGMMA_EP_RELU) return (y > 0.0) ? y : 0.0;
+    /* NaN-propagating like the GPU epilogue's max.NaN.f32 (sm_90a / sm_89 / sm_80), so CPU and CUDA sessions agree. */
+    if (ep == RT_FFI_WGMMA_EP_RELU) return (y > 0.0 || isnan(y)) ? y : 0.0;
     if (ep == RT_FFI_WGMMA_EP_SILU) return y * ffi_wgmma_sigmoid_d(y);
     /* Tanh-approx GELU: x * sigmoid(2 * sqrt(2/pi) * (x + 0.044715 * x^3)) */
     const double k_two_sqrt_2_over_pi = 1.5957691216057308;

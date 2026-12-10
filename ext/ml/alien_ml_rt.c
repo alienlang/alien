@@ -3956,6 +3956,17 @@ static bool rt_fp8_nonexact_overlap(const RtSlot *a, int64_t a_off, int64_t a_le
     return !(a_off == b_off && a_len == b_len);
 }
 
+static bool rt_fp8_ptr_ranges_overlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen) {
+    if (alen == 0u || blen == 0u) return false;
+    if (alen > UINT64_MAX - a || blen > UINT64_MAX - b) return true;
+    return a < b + blen && b < a + alen;
+}
+
+static bool rt_fp8_ptr_nonexact_overlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen) {
+    if (!rt_fp8_ptr_ranges_overlap(a, alen, b, blen)) return false;
+    return !(a == b && alen == blen);
+}
+
 /* Daemon RPC bridge for Hopper/Ada cuBLASLt FP8 GEMM & BF16->E4M3 quantization (rt_cublaslt_fp8.h):
  *   FP8_LT_PREPARE [scratch_bytes]
  *   FP8_LT_GEMM a[+off] b[+off] d[+off] scale_a_h scale_b_h M N K [fast_accum]
@@ -3998,21 +4009,30 @@ static int rt_cuda_fp8_rpc_try_dispatch(RtState *st, const char *verb, char **to
             strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale FP8_LT_GEMM scale handle"); return -1;
         }
         size_t d_eb = (sd_s->dtype == DT_BF16) ? 2u : ((sd_s->dtype == DT_F32) ? 4u : 1u);
+        uint64_t a_ptr = sa_s->dev_ptr + (uint64_t)a_off;
+        uint64_t b_ptr = sb_s->dev_ptr + (uint64_t)b_off;
+        uint64_t d_ptr = sd_s->dev_ptr + (uint64_t)d_off * (uint64_t)d_eb;
+        uint64_t d_bytes = 0;
         if (!sa_s->is_cuda || !sb_s->is_cuda || !sd_s->is_cuda || sa_s->dtype != DT_U8 || sb_s->dtype != DT_U8 ||
             (sd_s->dtype != DT_BF16 && sd_s->dtype != DT_F32 && sd_s->dtype != DT_U8) ||
             (sca && (!sca->is_cuda || sca->dtype != DT_F32 || sca->numel < 1)) ||
             (scb && (!scb->is_cuda || scb->dtype != DT_F32 || scb->numel < 1)) ||
             sa_s->numel - a_off < mk || sb_s->numel - b_off < nk || sd_s->numel - d_off < mn ||
-            sd_s == sa_s || sd_s == sb_s) {
+            __builtin_mul_overflow((uint64_t)mn, (uint64_t)d_eb, &d_bytes) ||
+            sd_s == sa_s || sd_s == sb_s || (sca && sd_s == sca) || (scb && sd_s == scb) ||
+            rt_fp8_ptr_ranges_overlap(d_ptr, d_bytes, a_ptr, (uint64_t)mk) ||
+            rt_fp8_ptr_ranges_overlap(d_ptr, d_bytes, b_ptr, (uint64_t)nk) ||
+            (sca && rt_fp8_ptr_ranges_overlap(d_ptr, d_bytes, sca->dev_ptr, 4u)) ||
+            (scb && rt_fp8_ptr_ranges_overlap(d_ptr, d_bytes, scb->dev_ptr, 4u))) {
             strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "invalid FP8_LT_GEMM slot dtype/shape/alias"); return -1;
         }
         RtFp8LtEngine *eng = rt_daemon_fp8_lt_ensure(st, 0, errcode, errbuf, errsz);
         if (!eng) return -1;
         RtFp8GemmDesc gd;
         memset(&gd, 0, sizeof(gd));
-        gd.a_ptr = sa_s->dev_ptr + (uint64_t)a_off;
-        gd.b_ptr = sb_s->dev_ptr + (uint64_t)b_off;
-        gd.d_ptr = sd_s->dev_ptr + (uint64_t)d_off * (uint64_t)d_eb;
+        gd.a_ptr = a_ptr;
+        gd.b_ptr = b_ptr;
+        gd.d_ptr = d_ptr;
         gd.scale_a_ptr = sca ? sca->dev_ptr : 0; gd.scale_b_ptr = scb ? scb->dev_ptr : 0;
         gd.m = m; gd.n = n; gd.k = k; gd.alpha = 1.0f; gd.beta = 0.0f;
         gd.a_dtype = RT_FP8_DT_E4M3; gd.b_dtype = RT_FP8_DT_E4M3;
@@ -4043,16 +4063,21 @@ static int rt_cuda_fp8_rpc_try_dispatch(RtState *st, const char *verb, char **to
         if (scih && !scs) {
             strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale FP8_QUANT_BF16 scale handle"); return -1;
         }
+        uint64_t s_ptr = ss->dev_ptr + (uint64_t)s_off * 2u;
+        uint64_t d_ptr = ds->dev_ptr + (uint64_t)d_off;
         if (!ss->is_cuda || !ds->is_cuda || ss->dtype != DT_BF16 || ds->dtype != DT_U8 ||
             (scs && (!scs->is_cuda || scs->dtype != DT_F32 || scs->numel < 1)) ||
-            ss->numel - s_off < rc || ds->numel - d_off < rc || ss == ds) {
+            ((ss->dev_ptr & 1ULL) != 0ULL) || (scs && ((scs->dev_ptr & 3ULL) != 0ULL)) ||
+            ss->numel - s_off < rc || ds->numel - d_off < rc ||
+            ss == ds || (scs && ds == scs) ||
+            rt_fp8_ptr_ranges_overlap(d_ptr, (uint64_t)rc, s_ptr, (uint64_t)rc * 2u) ||
+            (scs && rt_fp8_ptr_ranges_overlap(d_ptr, (uint64_t)rc, scs->dev_ptr, 4u))) {
             strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "invalid FP8_QUANT_BF16 slot dtype/shape"); return -1;
         }
         RtFp8LtEngine *eng = rt_daemon_fp8_lt_ensure(st, 0, errcode, errbuf, errsz);
         if (!eng) return -1;
         return rt_fp8_launch_quant_bf16_vec(st, eng, st->cu.stream,
-                                            ss->dev_ptr + (uint64_t)s_off * 2u,
-                                            ds->dev_ptr + (uint64_t)d_off,
+                                            s_ptr, d_ptr,
                                             scs ? scs->dev_ptr : 0, rc,
                                             errcode, errbuf, errsz) ? 1 : -1;
     }
@@ -4076,6 +4101,10 @@ static int rt_cuda_fp8_rpc_try_dispatch(RtState *st, const char *verb, char **to
             __builtin_mul_overflow(rows, cols, &rc)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad FP8_RESIDUAL_RMSNORM_BF16 args"); return -1;
         }
+        uint64_t rr_x = xs->dev_ptr + (uint64_t)x_off * 2u, rr_xb = (uint64_t)rc * 2u, rr_yb = (uint64_t)rc;
+        uint64_t rr_r = rs ? rs->dev_ptr + (uint64_t)r_off * 2u : 0, rr_w = ws->dev_ptr + (uint64_t)w_off * 2u;
+        uint64_t rr_wb = (uint64_t)cols * 2u, rr_s = xss ? xss->dev_ptr + (uint64_t)xs_off * 2u : 0;
+        uint64_t rr_y = ys->dev_ptr + (uint64_t)y_off;
         if (!xs->is_cuda || !ws->is_cuda || !ys->is_cuda ||
             xs->dtype != DT_BF16 || ws->dtype != DT_BF16 || ys->dtype != DT_U8 ||
             (rs && (!rs->is_cuda || rs->dtype != DT_BF16 || rs->numel - r_off < rc)) ||
@@ -4084,7 +4113,13 @@ static int rt_cuda_fp8_rpc_try_dispatch(RtState *st, const char *verb, char **to
             ys == xs || ys == rs || ys == ws || ys == xss ||
             (xss && (rt_fp8_ranges_overlap(xss, xs_off, rc, ws, w_off, cols) ||
                      rt_fp8_nonexact_overlap(xss, xs_off, rc, xs, x_off, rc) ||
-                     (rs && rt_fp8_nonexact_overlap(xss, xs_off, rc, rs, r_off, rc))))) {
+                     (rs && rt_fp8_nonexact_overlap(xss, xs_off, rc, rs, r_off, rc)))) ||
+            /* byte ranges, so distinct handles (e.g. DLPack views) of one buffer cannot alias an output either */
+            rt_fp8_ptr_ranges_overlap(rr_y, rr_yb, rr_x, rr_xb) || rt_fp8_ptr_ranges_overlap(rr_y, rr_yb, rr_w, rr_wb) ||
+            (rs && rt_fp8_ptr_ranges_overlap(rr_y, rr_yb, rr_r, rr_xb)) ||
+            (xss && (rt_fp8_ptr_ranges_overlap(rr_y, rr_yb, rr_s, rr_xb) || rt_fp8_ptr_ranges_overlap(rr_s, rr_xb, rr_w, rr_wb) ||
+                     rt_fp8_ptr_nonexact_overlap(rr_s, rr_xb, rr_x, rr_xb) ||
+                     (rs && rt_fp8_ptr_nonexact_overlap(rr_s, rr_xb, rr_r, rr_xb))))) {
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "invalid FP8_RESIDUAL_RMSNORM_BF16 slot dtype/shape/alias");
             return -1;
@@ -4119,10 +4154,14 @@ static int rt_cuda_fp8_rpc_try_dispatch(RtState *st, const char *verb, char **to
             __builtin_mul_overflow(rows, cols, &out_ext)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad FP8_SWIGLU_BF16 args"); return -1;
         }
+        uint64_t sw_g = gs->dev_ptr + (uint64_t)g_off * 2u, sw_u = us->dev_ptr + (uint64_t)u_off * 2u;
+        uint64_t sw_y = ys->dev_ptr + (uint64_t)y_off, sw_ib = (uint64_t)in_ext * 2u;
         if (!gs->is_cuda || !us->is_cuda || !ys->is_cuda ||
             gs->dtype != DT_BF16 || us->dtype != DT_BF16 || ys->dtype != DT_U8 ||
             gs->numel - g_off < in_ext || us->numel - u_off < in_ext || ys->numel - y_off < out_ext ||
-            ys == gs || ys == us) {
+            ys == gs || ys == us ||
+            rt_fp8_ptr_ranges_overlap(sw_y, (uint64_t)out_ext, sw_g, sw_ib) ||
+            rt_fp8_ptr_ranges_overlap(sw_y, (uint64_t)out_ext, sw_u, sw_ib)) {
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "invalid FP8_SWIGLU_BF16 slot dtype/shape/alias");
             return -1;
