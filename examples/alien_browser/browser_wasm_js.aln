@@ -19,6 +19,8 @@
 (import browser.js_compile :as jc)
 (import browser.js_dom_v13 :as d13)
 (import browser.js_dom_v15 :as d15)
+(import browser.js_dom_v16 :as d16)
+(import browser.web_canvas2d :as c2d)
 
 ;; Maximum HTML/state input bytes accepted by Wasm JS FFI entrypoints (4 MiB).
 (def- max-js-input-bytes () -> i64 4194304)
@@ -285,7 +287,7 @@
 ;; --- Exported Wasm32 C-ABI Entrypoints ---
 
 ;; Return the AlienBrowser lazy JS-DOM worker ABI version (14).
-(def browser-js-version () -> i64 15)
+(def browser-js-version () -> i64 16)
 
 ;; Split optional `"kind:val"` event spec into `(pair kind val)`.
 (def- split-event-spec ((s str)) -> (pair str str)
@@ -545,7 +547,32 @@
 (def- nav-exhausted? ((nr d15/NavQuotaReg)) -> bool
   (fx>= (d15/navquotareg-fuel nr) (d15/V15-MAX-TAB-FUEL)))
 
-;; Initialize live V15 realm with O(1) navigation quota check, CSP enforcement, monotonic incarnation, and rev-0 snapshot.
+(def- parse-init-v16-promises? ((raw str)) -> bool
+  (let ((t0 (trim-ws-s raw)))
+    (if (and (fx>= (len t0) 2) (fx= (byte t0 0) 123))
+      (let ((pr (if (json-depth-ok? t0 0 (len t0) 0 16 nil nil) (json/parse t0) (cons nil nil))))
+        (and (car pr) (mapp (cdr pr)) (json/get-bool (cdr pr) "v16_promises" nil)))
+      nil)))
+
+(def- realm-v16-promises? ((r js/JsRealm)) -> bool
+  (match (get-or (js/jsrealm-vars r) " __v16_promises" (js/JNull))
+    ((js/JBool b) b)
+    (_ nil)))
+
+(def- realm-with-v16-promises ((r js/JsRealm) (en bool)) -> js/JsRealm
+  (if (not en) r
+    (let* ((lims (lim/browser-default-limits))
+           (pr (js/js-exec-source-no-flush "var __v16_raf_q = []; var __v16_fetch_cbs = {}; function requestAnimationFrame(cb) { if (__v16_raf_q.length < 8) { __v16_raf_q.push(cb); return __v16_raf_q.length; } return -1; }" r lims)))
+      (match pr
+        ((res/Ok p)
+         (let ((r1 (cdr p)))
+           (js/make-jsrealm (put (js/jsrealm-vars r1) " __v16_promises" (js/JBool t))
+             (js/jsrealm-dom r1) (js/jsrealm-logs r1) (js/jsrealm-effects r1)
+             (js/jsrealm-fuel-used r1) (js/jsrealm-heap-bytes r1) (js/jsrealm-dom-mutations r1)
+             (js/jsrealm-listeners r1))))
+        ((res/Err _) r)))))
+
+;; Initialize live V15/V16 realm with O(1) navigation quota check, CSP enforcement, opt-in v16_promises, monotonic incarnation, and rev-0 snapshot.
 (def browser-js-realm-init-v15 ((html-ptr any) (html-len i64) (url-ptr any) (url-len i64)
                                 (nav-seq i64) (ntok-ptr any) (ntok-len i64) (realm-gen i64)
                                 (pol-ptr any) (pol-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -561,14 +588,17 @@
          ((res/Ok nav1)
           (let* ((html (read-opt-str html-ptr html-len))
                  (doc-url (read-opt-str url-ptr url-len))
-                 (csp-c (parse-init-csp (read-opt-str pol-ptr pol-len)))
+                 (pol-raw (read-opt-str pol-ptr pol-len))
+                 (csp-c (parse-init-csp pol-raw))
+                 (v16-en (parse-init-v16-promises? pol-raw))
                  (lims (lim/browser-default-limits))
                  (prep (prepare-realm html doc-url "" "" csp-c lims))
-                 (r0 (at prep 0))
+                 (r0 (realm-with-v16-promises (at prep 0) v16-en))
                  (out (cat "{\"ok\":true,\"realm_incarnation\":" (str inc1)
                            ",\"nav_seq\":" (str nav-seq)
                            ",\"nav_token\":" (json/quote-str ntok)
                            ",\"realm_gen\":" (str realm-gen)
+                           ",\"v16_promises\":" (if (realm-v16-promises? r0) "true" "false")
                            ",\"dom_rev\":0,\"dom_changed\":true,\"dom_tree\":" (dom-tree-json r0)
                            ",\"tab_fetches\":" (str (d15/navquotareg-fetches nav1)) "}")))
             (if (fx> (len out) (max-v15-out-bytes))
@@ -748,14 +778,61 @@
                         (commit-live-out sl1 (cat "{\"ok\":false,\"settled_consumed\":true,\"stale\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap)))
                      ((res/Ok ok-body)
                       (let* ((tid (liveslotv15-next-turn sl)) (pend1 (del pend key))
-                             (r1 (realm-merge-fetch-cache (liveslotv15-realm sl) rurl ok-body))
-                             (sl1 (make-liveslotv15 (liveslotv15-incarnation sl) (liveslotv15-nav-reg sl)
-                                                    (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
-                                                    t (liveslotv15-fatigued sl) r1 (fx+ tid 1) (liveslotv15-next-req sl)
-                                                    (liveslotv15-dom-rev sl) pend1 "" nil))
-                             (out (cat "{\"ok\":true,\"settled_consumed\":true,\"stale\":false,\"turn_id\":" (str tid)
-                                       ",\"dom_rev\":" (str (liveslotv15-dom-rev sl)) ",\"dom_changed\":false}")))
-                        (commit-live-out sl1 out out-buf out-cap))))))))))))))
+                             (r-base (realm-merge-fetch-cache (liveslotv15-realm sl) rurl ok-body)))
+                        (if (not (realm-v16-promises? r-base))
+                          (let* ((sl1 (make-liveslotv15 (liveslotv15-incarnation sl) (liveslotv15-nav-reg sl)
+                                                        (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
+                                                        t (liveslotv15-fatigued sl) r-base (fx+ tid 1) (liveslotv15-next-req sl)
+                                                        (liveslotv15-dom-rev sl) pend1 "" nil))
+                                 (out (cat "{\"ok\":true,\"settled_consumed\":true,\"stale\":false,\"turn_id\":" (str tid)
+                                           ",\"dom_rev\":" (str (liveslotv15-dom-rev sl)) ",\"dom_changed\":false}")))
+                            (commit-live-out sl1 out out-buf out-cap))
+                          ;; V16 opt-in live Promise settlement continuation with transactional r_work rollback!
+                          (let* ((lims (lim/browser-default-limits))
+                                 (f0 (js/jsrealm-fuel-used r-base)) (mut0 (js/jsrealm-dom-mutations r-base))
+                                 (eff0 (len (js/jsrealm-effects r-base)))
+                                 (cb-src (cat "if (typeof __v16_on_fetch === 'function') { __v16_on_fetch("
+                                              (json/quote-str rurl) ", " (json/quote-str ok-body) "); }")))
+                            (match (js/js-exec-source-no-flush cb-src r-base lims)
+                              ((res/Err ce)
+                               ;; Terminal failure rollback: ticket consumed + fuel charged, DOM/fetches rolled back!
+                               (let* ((pen (lim/browserlimits-max-vm-fuel lims))
+                                      (nr-res (d15/v15-nav-charge-fuel (liveslotv15-nav-reg sl) pen))
+                                      (nav-f (match nr-res ((res/Ok n1) n1) ((res/Err _) (nav-saturate-fuel (liveslotv15-nav-reg sl)))))
+                                      (sl-rb (make-liveslotv15 (liveslotv15-incarnation sl) nav-f (liveslotv15-realm-gen sl)
+                                               (liveslotv15-doc-url sl) t (nav-exhausted? nav-f) r-base (fx+ tid 1) (liveslotv15-next-req sl)
+                                               (liveslotv15-dom-rev sl) pend1 "" nil)))
+                                 (commit-live-out sl-rb (cat "{\"ok\":false,\"settled_consumed\":true,\"stale\":false,\"rolled_back\":true,\"error\":"
+                                                             (json/quote-str ce) "}") out-buf out-cap)))
+                              ((res/Ok pr)
+                               (let* ((r1 (cdr pr))
+                                      (df (let ((d (fx- (js/jsrealm-fuel-used r1) f0))) (if (fx> d 0) d 1))))
+                                 (match (d15/v15-nav-charge-fuel (liveslotv15-nav-reg sl) df)
+                                   ((res/Err fe)
+                                    (let ((sl-rb (make-liveslotv15 (liveslotv15-incarnation sl) (nav-saturate-fuel (liveslotv15-nav-reg sl))
+                                                   (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl) t t r-base (fx+ tid 1)
+                                                   (liveslotv15-next-req sl) (liveslotv15-dom-rev sl) pend1 "" nil)))
+                                      (commit-live-out sl-rb (cat "{\"ok\":false,\"settled_consumed\":true,\"rolled_back\":true,\"error\":"
+                                                                  (json/quote-str fe) "}") out-buf out-cap)))
+                                   ((res/Ok nav1)
+                                    (let* ((ad (admit-fetches-go (reverse (js/jsrealm-effects r1)) eff0 sl nav1 tid
+                                                 (liveslotv15-next-req sl) pend1 t (strbuf-push-byte! (strbuf-new 64) 91)))
+                                           (nav2 (at ad 0)) (nreq2 (at ad 1)) (pend2 (at ad 2)) (pf-json (at ad 3))
+                                           (chg? (not (fx= (js/jsrealm-dom-mutations r1) mut0)))
+                                           (drev1 (if chg? (fx+ (liveslotv15-dom-rev sl) 1) (liveslotv15-dom-rev sl)))
+                                           (out (cat "{\"ok\":true,\"settled_consumed\":true,\"stale\":false,\"turn_id\":" (str tid)
+                                                     ",\"dom_rev\":" (str drev1) ",\"dom_changed\":" (if chg? "true" "false")
+                                                     (if chg? (cat ",\"dom_tree\":" (dom-tree-json r1)) "")
+                                                     ",\"pending_fetches\":" pf-json "}")))
+                                      (if (fx> (len out) (max-v15-out-bytes))
+                                        (let ((sl-rb (make-liveslotv15 (liveslotv15-incarnation sl) nav1 (liveslotv15-realm-gen sl)
+                                                       (liveslotv15-doc-url sl) t (nav-exhausted? nav1) r-base (fx+ tid 1)
+                                                       (liveslotv15-next-req sl) (liveslotv15-dom-rev sl) pend1 "" nil)))
+                                          (commit-live-out sl-rb "{\"ok\":false,\"settled_consumed\":true,\"rolled_back\":true,\"error\":\"ERR_RESULT_TOO_LARGE\"}" out-buf out-cap))
+                                        (commit-live-out (make-liveslotv15 (liveslotv15-incarnation sl) nav2 (liveslotv15-realm-gen sl)
+                                                           (liveslotv15-doc-url sl) t (nav-exhausted? nav2) r1 (fx+ tid 1) nreq2
+                                                           drev1 pend2 "" nil)
+                                                         out out-buf out-cap)))))))))))))))))))))))
 
 ;; Live-realm timer tick: checks REAL `" timers"` queue, respects `now-ms`, admits timer fetches, mints ZERO turn_ids when idle!
 (def browser-js-realm-timer-v15 ((now-ms i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -849,3 +926,89 @@
   ((out-buf c-ptr) (out-cap i64)) -> i64)
 
 (export-c "browser_js_realm_reset_v15" browser-js-realm-reset-v15 () -> i64)
+
+;; Host-side cap & clear helpers for V16 rAF queue (enforces <= 8 callbacks strictly in host code regardless of guest tampering!).
+(def- raf-cap8-go ((xs (vec js/JsVal)) (i i64) (lim i64) (acc (list js/JsVal))) -> (vec js/JsVal)
+  (if (fx>= i lim) (apply vec (reverse acc)) (raf-cap8-go xs (fx+ i 1) lim (cons (at xs i) acc))))
+
+(def- realm-clear-raf ((r js/JsRealm)) -> js/JsRealm
+  (js/make-jsrealm (put (js/jsrealm-vars r) "__v16_raf_q" (js/JArr (vec)))
+    (js/jsrealm-dom r) (js/jsrealm-logs r) (js/jsrealm-effects r)
+    (js/jsrealm-fuel-used r) (js/jsrealm-heap-bytes r) (js/jsrealm-dom-mutations r)
+    (js/jsrealm-listeners r)))
+
+;; V16 explicit host-scheduled requestAnimationFrame tick:
+;; - Returns -3 busy lock if `last_out_pending == true`;
+;; - Requires explicit `v16_promises: true` opt-in (zero V15 behavioral change!);
+;; - Host snapshots at most 8 callbacks (`#70 raf <= 8`) into an internal key `" __v16_raf_snap"` BEFORE invoking
+;;   guest code AND clears `__v16_raf_q` on BOTH error AND `ERR_RESULT_TOO_LARGE`!
+(def browser-js-raf-v16-json ((ts-ms i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((sl (live-slot)))
+    (cond
+      ((liveslotv15-last-pending sl) -3)
+      ((or (fx< ts-ms 0) (fx< out-cap 0)) -1)
+      ((liveslotv15-fatigued sl)
+       (commit-live-out sl "{\"ok\":false,\"error\":\"ERR_LIMIT_TAB_FUEL\",\"fired\":0,\"dom_changed\":false}" out-buf out-cap))
+      ((or (not (liveslotv15-has-realm sl)) (not (realm-v16-promises? (liveslotv15-realm sl))))
+       (commit-live-out sl "{\"ok\":true,\"fired\":0,\"dom_changed\":false}" out-buf out-cap))
+      (t
+       (let* ((r0 (liveslotv15-realm sl))
+              (rq0 (match (get-or (js/jsrealm-vars r0) "__v16_raf_q" (js/JNull)) ((js/JArr xs) xs) (_ (vec))))
+              (n-cap (let ((ln (len rq0))) (if (fx> ln 8) 8 ln))))
+         (if (fx= n-cap 0)
+           (commit-live-out sl "{\"ok\":true,\"fired\":0,\"dom_changed\":false}" out-buf out-cap)
+           (if (not (d15/v15-headroom-enter-ok? (liveslotv15-next-turn sl) (len (liveslotv15-pending sl))))
+             -1
+             (let* ((tid (liveslotv15-next-turn sl)) (f0 (js/jsrealm-fuel-used r0)) (mut0 (js/jsrealm-dom-mutations r0))
+                    (eff0 (len (js/jsrealm-effects r0))) (lims (lim/browser-default-limits))
+                    (rq-snap (raf-cap8-go rq0 0 n-cap nil))
+                    ;; Host-enforced snapshot & clear BEFORE running a single guest callback!
+                    (r-pre (js/make-jsrealm (put (put (js/jsrealm-vars r0) "__v16_raf_q" (js/JArr (vec)))
+                                                 "__v16_raf_run" (js/JArr rq-snap))
+                             (js/jsrealm-dom r0) (js/jsrealm-logs r0) (js/jsrealm-effects r0)
+                             (js/jsrealm-fuel-used r0) (js/jsrealm-heap-bytes r0) (js/jsrealm-dom-mutations r0)
+                             (js/jsrealm-listeners r0)))
+                    (r-clr (realm-clear-raf r0))
+                    (src (cat "(function(snap, ts){ var n = 0; var lim = snap.length < 8 ? snap.length : 8; for (var i = 0; i < lim; i++) { var fn = snap[i]; if (typeof fn === 'function') { fn(ts); n++; } } return n; })(__v16_raf_run, " (str ts-ms) ");")))
+               (match (js/js-exec-source-no-flush src r-pre lims)
+                 ((res/Err e)
+                  (let* ((pen (lim/browserlimits-max-vm-fuel lims))
+                         (nr (d15/v15-nav-charge-fuel (liveslotv15-nav-reg sl) pen))
+                         (nav1 (match nr ((res/Ok n1) n1) ((res/Err _) (nav-saturate-fuel (liveslotv15-nav-reg sl)))))
+                         (sl-f (make-liveslotv15 (liveslotv15-incarnation sl) nav1 (liveslotv15-realm-gen sl)
+                                 (liveslotv15-doc-url sl) t (nav-exhausted? nav1) r-clr (fx+ tid 1) (liveslotv15-next-req sl)
+                                 (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil)))
+                    (commit-live-out sl-f (cat "{\"ok\":false,\"error\":" (json/quote-str e) ",\"rolled_back\":true}") out-buf out-cap)))
+                 ((res/Ok pr)
+                  (let* ((fired-v (car pr))
+                         (fired (match fired-v ((js/JNum k) (let ((ki (f64->int k))) (if (fx< ki 0) 0 (if (fx> ki 8) 8 ki)))) (_ n-cap)))
+                         (r1 (cdr pr))
+                         (df (let ((d (fx- (js/jsrealm-fuel-used r1) f0))) (if (fx> d 0) d 1))))
+                    (match (d15/v15-nav-charge-fuel (liveslotv15-nav-reg sl) df)
+                      ((res/Err fe)
+                       (let ((sl-f (make-liveslotv15 (liveslotv15-incarnation sl) (nav-saturate-fuel (liveslotv15-nav-reg sl))
+                                     (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl) t t r-clr (fx+ tid 1) (liveslotv15-next-req sl)
+                                     (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil)))
+                         (commit-live-out sl-f (cat "{\"ok\":false,\"error\":" (json/quote-str fe) ",\"rolled_back\":true}") out-buf out-cap)))
+                      ((res/Ok nav1)
+                       (let* ((ad (admit-fetches-go (reverse (js/jsrealm-effects r1)) eff0 sl nav1 tid
+                                    (liveslotv15-next-req sl) (liveslotv15-pending sl) t (strbuf-push-byte! (strbuf-new 64) 91)))
+                              (nav2 (at ad 0)) (nreq2 (at ad 1)) (pend2 (at ad 2)) (pf-json (at ad 3))
+                              (chg? (not (fx= (js/jsrealm-dom-mutations r1) mut0)))
+                              (drev1 (if chg? (fx+ (liveslotv15-dom-rev sl) 1) (liveslotv15-dom-rev sl)))
+                              (out (cat "{\"ok\":true,\"fired\":" (str fired) ",\"turn_id\":" (str tid)
+                                        ",\"dom_rev\":" (str drev1) ",\"dom_changed\":" (if chg? "true" "false")
+                                        (if chg? (cat ",\"dom_tree\":" (dom-tree-json r1)) "")
+                                        ",\"pending_fetches\":" pf-json "}")))
+                         (if (fx> (len out) (max-v15-out-bytes))
+                           (let ((sl-rb (make-liveslotv15 (liveslotv15-incarnation sl) nav1 (liveslotv15-realm-gen sl)
+                                          (liveslotv15-doc-url sl) t (nav-exhausted? nav1) r-clr (fx+ tid 1) (liveslotv15-next-req sl)
+                                          (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil)))
+                             (commit-live-out sl-rb "{\"ok\":false,\"error\":\"ERR_RESULT_TOO_LARGE\",\"rolled_back\":true}" out-buf out-cap))
+                           (commit-live-out (make-liveslotv15 (liveslotv15-incarnation sl) nav2 (liveslotv15-realm-gen sl)
+                                              (liveslotv15-doc-url sl) t (nav-exhausted? nav2) r1 (fx+ tid 1) nreq2
+                                              drev1 pend2 "" nil)
+                                            out out-buf out-cap))))))))))))))))
+
+(export-c "browser_js_raf_v16_json" browser-js-raf-v16-json
+  ((ts-ms i64) (out-buf c-ptr) (out-cap i64)) -> i64)
