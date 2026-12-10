@@ -87,7 +87,8 @@
          (pure-mods (list "lib/os_vault_access.aln"
                           "lib/os_vault_ui_abi.aln"
                           "lib/os_vault_abi.aln"
-                          "lib/os_vault_profiles.aln"))
+                          "lib/os_vault_profiles.aln"
+                          "lib/os_vault_store.aln"))
          (b1 (check-pure-modules-loop pure-mods b0))
          ;; 0 B transitive vault closure across Stage1, T0/T1/T1-Enc/T1-TLS/T1-UDP, and Browser-Cold.
          (b2 (check-zero-vault-entry b1 "examples/alien_os/boot_stage1/stage1.aln" "Stage1"))
