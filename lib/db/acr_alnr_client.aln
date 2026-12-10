@@ -140,9 +140,10 @@
   (def- close-slot ((sl Slot)) -> bool !io
     (match sl ((SNone) t) ((SPlain fd) (let ((_ (net/acr-tcp-close fd))) t)) ((STls c) (tls/acr-tls-close c))))
 
-  ;; Open a pool of n slots, connecting (and authenticating) every slot eagerly; failed slots retry on first use.
+  ;; Open a pool of n slots (clamped to >= 1), connecting (and authenticating) every slot eagerly; failed slots retry on first use.
   (def alnr-pool-open ((cfg AlnrPoolCfg) (n i64)) -> AlnrPool (!io !fs-ro)
-    (open-slots (make-alnrpool cfg (map) n 0 0 0 0) 0))
+    (let ((sz (if (fx< n 1) 1 n)))
+      (open-slots (make-alnrpool cfg (map) sz 0 0 0 0) 0)))
 
   ;; Connect slots i.. of p.
   (def- open-slots ((p AlnrPool) (i i64)) -> AlnrPool (!io !fs-ro)
@@ -168,10 +169,24 @@
             (not (fx= (bytes-u32-at f 4) (fx- (len f) 13))))
       nil (sub f 13 (len f))))
 
+  ;; Write all bytes of data[off..n) to plaintext TCP fd under a monotonic deadline, looping across partial writes.
+  (def- plain-write-all ((fd i64) (data str) (off i64) (n i64) (deadline i64)) -> bool !io
+    (if (fx>= off n)
+      t
+      (let ((ms (remaining deadline)))
+        (if (fx<= ms 0)
+          nil
+          (let ((w (net/acr-tcp-write-opt fd (if (fx= off 0) data (sub data off n)) ms)))
+            (if (or (null w) (fx<= w 0))
+              nil
+              (plain-write-all fd data (fx+ off w) n deadline)))))))
+
   ;; One plaintext exchange.
   (def- ex-plain ((fd i64) (op i64) (id i64) (body str)) -> Ex !io
-    (let* ((frame (rpc/alnr-frame op id body)) (n (if (fx= (len frame) 0) nil (net/acr-tcp-write-opt fd frame 5000))))
-      (if (or (null n) (not (fx= n (len frame)))) (let ((_ (net/acr-tcp-close fd))) (make-ex (SNone) nil t))
+    (let* ((frame (rpc/alnr-frame op id body))
+           (fl (len frame))
+           (ok (and (fx> fl 0) (plain-write-all fd frame 0 fl (fx+ (net/acr-monotonic-ns) 5000000000)))))
+      (if (not ok) (let ((_ (net/acr-tcp-close fd))) (make-ex (SNone) nil t))
         (let ((f (rpc/alnr-read-frame fd 30000)))
           (if (null f) (let ((_ (net/acr-tcp-close fd))) (make-ex (SNone) nil nil))
             (let ((r (frame-body f op id))) (if (null r) (let ((_ (net/acr-tcp-close fd))) (make-ex (SNone) nil nil)) (make-ex (SPlain fd) r nil))))))))
@@ -208,7 +223,8 @@
   ;; outcome is unknown or the server is unreachable. Broken sessions reconnect: a provably unexecuted request (or an
   ;; idempotent one) is retried once on a fresh connection.
   (def alnr-pool-call ((p AlnrPool) (slot i64) (op i64) (id i64) (body str)) -> (pair AlnrPool (? str)) (!io !fs-ro)
-    (let* ((i (fxmod slot (alnrpool-n p))) (cfg (alnrpool-cfg p)) (sl (get-or (alnrpool-slots p) i (SNone)))
+    (let* ((pn (alnrpool-n p)) (r0 (fxmod slot pn)) (i (if (fx< r0 0) (fx+ r0 pn) r0))
+           (cfg (alnrpool-cfg p)) (sl (get-or (alnrpool-slots p) i (SNone)))
            (x (exchange cfg sl op id body)) (e (car x)))
       (if (or (not (null (ex-reply e))) (alnrpoolcfg-fresh cfg) (not (or (ex-unsent e) (idempotent-p op))))
         (cons (with-slot p i (ex-slot e) (cdr x) 0 1 (if (null (ex-reply e)) 1 0)) (ex-reply e))
