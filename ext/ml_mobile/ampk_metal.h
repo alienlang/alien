@@ -221,6 +221,7 @@ void ampk_metal_fill_stats(ampk_metal_open_stats *st, uint32_t active, uint32_t 
 uint64_t ampk_metal_test_get_max_buf_hook(void);
 int ampk_metal_test_consume_cmd_err(uint32_t target);
 void ampk_metal_test_notify_create(void);
+int ampk_metal_test_has_footprint_hook(void);
 int ampk_metal_test_measure_footprint(uint64_t *out_bytes);
 int ampk_metal_test_skip_msl_hash(void);
 
