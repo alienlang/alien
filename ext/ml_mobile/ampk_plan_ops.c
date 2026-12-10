@@ -49,6 +49,7 @@ typedef struct {
     uint8_t used_ever;
     uint8_t role;
     uint8_t has_subrow;
+    uint8_t row_end_ovf;
 } buf_state;
 
 typedef struct {
@@ -83,10 +84,6 @@ static uint32_t a8_bytes(uint32_t k, uint8_t rep) {
 
 static int f32_finite_pos(uint32_t bits) {
     return bits != 0u && bits < 0x7F800000u;
-}
-
-static uint32_t max_u32(uint32_t a, uint32_t b) {
-    return a > b ? a : b;
 }
 
 static uint64_t max_u64(uint64_t a, uint64_t b) {
@@ -709,12 +706,13 @@ static uint32_t split_view_rects(uint64_t off, uint32_t st, uint32_t rb, uint32_
                                  uint64_t rlo[2], uint64_t rhi[2], uint32_t clo[2], uint32_t chi[2]) {
     uint64_t r0 = off / st;
     uint32_t c0 = (uint32_t)(off % st);
-    if (c0 + rb <= st) {
-        rlo[0] = r0; rhi[0] = r0 + rows; clo[0] = c0; chi[0] = c0 + rb;
+    uint64_t cend = (uint64_t)c0 + (uint64_t)rb;
+    if (cend <= (uint64_t)st) {
+        rlo[0] = r0; rhi[0] = r0 + rows; clo[0] = c0; chi[0] = (uint32_t)cend;
         return 1u;
     }
     rlo[0] = r0; rhi[0] = r0 + rows; clo[0] = c0; chi[0] = st;
-    rlo[1] = r0 + 1u; rhi[1] = r0 + 1u + rows; clo[1] = 0u; chi[1] = c0 + rb - st;
+    rlo[1] = r0 + 1u; rhi[1] = r0 + 1u + rows; clo[1] = 0u; chi[1] = (uint32_t)(cend - (uint64_t)st);
     return 2u;
 }
 
@@ -766,16 +764,20 @@ static void sort_spans(span_rec *a, uint32_t n, int by_tag) {
     }
 }
 
-static int spans_cover_all(span_rec *a, uint32_t n, uint64_t target_end) {
-    if (target_end == 0u) return 1;
+static int spans_cover_range(span_rec *a, uint32_t n, uint64_t start, uint64_t target_end) {
+    if (start >= target_end) return 1;
     sort_spans(a, n, 0);
-    uint64_t reach = 0u;
+    uint64_t reach = start;
     for (uint32_t i = 0; i < n; i++) {
         if (a[i].lo > reach) return 0;
         if (a[i].hi > reach) reach = a[i].hi;
         if (reach >= target_end) return 1;
     }
     return reach >= target_end;
+}
+
+static int spans_cover_all(span_rec *a, uint32_t n, uint64_t target_end) {
+    return spans_cover_range(a, n, 0u, target_end);
 }
 
 /* Exact 2D sweep-line coverage of [0, target_end) by equal-stride views of buffer b matching mask_bit in vused.
@@ -786,11 +788,11 @@ static int check_strided_cover(uint32_t b, uint32_t st, uint64_t target_end, uin
     if (st == 0u) return 0;
     uint64_t full_rows = target_end / st, tail = target_end % st;
     uint64_t end_row = full_rows + (tail > 0u ? 1u : 0u);
-    /* Gather unique row boundaries inside [0, end_row] into wc->spans[].lo (<= nv views -> <= 2*nv + 2, wait: use
-     * sweep directly over consecutive candidate row boundaries starting from cur_row = 0!). */
     uint64_t cur_row = 0u;
     while (cur_row < end_row) {
         uint64_t next_row = (cur_row < full_rows) ? full_rows : end_row;
+        uint64_t need_cols = (cur_row < full_rows) ? (uint64_t)st : tail;
+        uint64_t prefix_hi = 0u, suffix_lo = need_cols;
         uint32_t ns = 0u;
         for (uint32_t vid = 0; vid < wc->nv; vid++) {
             if ((wc->vused[vid] & mask_bit) == 0u) continue;
@@ -805,16 +807,23 @@ static int check_strided_cover(uint32_t b, uint32_t st, uint64_t target_end, uin
                 if (rlo[k] > cur_row && rlo[k] < next_row) next_row = rlo[k];
                 if (rlo[k] <= cur_row && rhi[k] > cur_row) {
                     if (rhi[k] < next_row) next_row = rhi[k];
-                    if (ns < wc->nsp) {
-                        wc->spans[ns].lo = clo[k];
-                        wc->spans[ns].hi = chi[k];
+                    if (nr == 2u) {
+                        /* Split rects are suffix [clo[0], st) and prefix [0, chi[1]); collapse directly
+                         * so wc->spans stores at most one interior rect per view (ns <= nv <= wc->nsp). */
+                        if (k == 0u) {
+                            if ((uint64_t)clo[0] < suffix_lo) suffix_lo = (uint64_t)clo[0];
+                        } else if ((uint64_t)chi[1] > prefix_hi) {
+                            prefix_hi = (uint64_t)chi[1];
+                        }
+                    } else {
+                        wc->spans[ns].lo = clo[0];
+                        wc->spans[ns].hi = chi[0];
                         ns++;
                     }
                 }
             }
         }
-        uint64_t need_cols = (cur_row < full_rows) ? (uint64_t)st : tail;
-        if (!spans_cover_all(wc->spans, ns, need_cols)) return 0;
+        if (!spans_cover_range(wc->spans, ns, prefix_hi, suffix_lo)) return 0;
         cur_row = next_row;
     }
     return 1;
@@ -826,7 +835,7 @@ static int check_strided_cover(uint32_t b, uint32_t st, uint64_t target_end, uin
 static int check_canonical_prog(uint32_t prog, const uint8_t *v0, uint32_t p_max, work_ctx *wc, ampk_diag *d) {
     for (uint32_t b = 0; b < wc->nb; b++) {
         buf_state *bs = &wc->bufs[b];
-        if (bs->role == 0u && bs->first_op >= 0 && bs->stride != 0u && bs->prog_max_end != 0u && bs->stride != bs->max_row_end) {
+        if (bs->role == 0u && bs->first_op >= 0 && bs->stride != 0u && bs->prog_max_end != 0u && (bs->row_end_ovf || bs->stride != bs->max_row_end)) {
             return ampk_reject(d, AMPK_CHK_CANONICAL, b);
         }
     }
@@ -975,8 +984,12 @@ static int check_op_operands(uint32_t i, uint32_t op, uint32_t prog, const op_de
         bs->rep = sl->rep;
         bs->stride = st;
         if (prog != AMPK_PROG_STEP && vrN > 1u && rb < st) bs->has_subrow = 1u;
-        uint32_t row_end = prog == AMPK_PROG_STEP ? (uint32_t)off + rb : (vrN == 1u ? rb : (uint32_t)(off % st) + rb);
-        bs->max_row_end = max_u32(bs->max_row_end, row_end);
+        uint64_t row_end = prog == AMPK_PROG_STEP ? off + (uint64_t)rb : (vrN == 1u ? (uint64_t)rb : (off % st) + (uint64_t)rb);
+        if (row_end > 0xFFFFFFFFull) {
+            bs->row_end_ovf = 1u;
+        } else if ((uint32_t)row_end > bs->max_row_end) {
+            bs->max_row_end = (uint32_t)row_end;
+        }
         bs->prog_max_end = max_u64(bs->prog_max_end, endN);
         bs->global_max_end = max_u64(bs->global_max_end, endN);
 
@@ -1099,6 +1112,7 @@ static int check_one_program(uint32_t prog, uint32_t first, uint32_t count, cons
         wc->bufs[b].ref_count = 0u;
         wc->bufs[b].stride = 0u;
         wc->bufs[b].max_row_end = 0u;
+        wc->bufs[b].row_end_ovf = 0u;
         wc->bufs[b].prog_max_end = 0u;
         wc->bufs[b].wcount = 0u;
         wc->bufs[b].rep = 0u;
