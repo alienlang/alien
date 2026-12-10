@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 154 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -57,6 +57,7 @@ func alEqual(a, b any) bool { // structural equality
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -155,7 +156,7 @@ func alDel(m any, k any) map[any]any {
 }
 func alApply(fn any, args any) any { _ = args; return fn }
 
-// Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list.
+// Lookup integer key `k` in peephole alist `al`, returning its cdr or nil.
 func xaBeX64PeepAlGet(k any, al any) any {
 	if (al == nil) {
 		return nil
@@ -183,11 +184,11 @@ func xaBeX64PeepAlDelCopyLoop(r any, al any, acc any) any {
 		return acc
 	} else {
 		p := alHead(al)
-		if ((alHead(p) == r) || (alTail(p) == r)) {
-			return xaBeX64PeepAlDelCopyLoop(r, alTail(al), acc)
-		} else {
-			return xaBeX64PeepAlDelCopyLoop(r, alTail(al), alCons(p, acc))
-		}
+		return xaBeX64PeepAlDelCopyLoop(
+			r,
+			alTail(al),
+			func() any { if ((alHead(p) == r) || (alTail(p) == r)) { return acc }; return alCons(p, acc) }(),
+		)
 	}
 }
 
@@ -217,11 +218,11 @@ func xaBeX64PeepAlDelAndLoop(r any, al any, acc any) any {
 		return acc
 	} else {
 		p := alHead(al)
-		if ((alHead(p) == r) || (alHead(alTail(p)) == r)) {
-			return xaBeX64PeepAlDelAndLoop(r, alTail(al), acc)
-		} else {
-			return xaBeX64PeepAlDelAndLoop(r, alTail(al), alCons(p, acc))
-		}
+		return xaBeX64PeepAlDelAndLoop(
+			r,
+			alTail(al),
+			func() any { if ((alHead(p) == r) || (alHead(alTail(p)) == r)) { return acc }; return alCons(p, acc) }(),
+		)
 	}
 }
 
@@ -251,11 +252,11 @@ func xaBeX64PeepAlDelSlotRegLoop(r any, al any, acc any) any {
 		return acc
 	} else {
 		p := alHead(al)
-		if (alTail(p) == r) {
-			return xaBeX64PeepAlDelSlotRegLoop(r, alTail(al), acc)
-		} else {
-			return xaBeX64PeepAlDelSlotRegLoop(r, alTail(al), alCons(p, acc))
-		}
+		return xaBeX64PeepAlDelSlotRegLoop(
+			r,
+			alTail(al),
+			func() any { if (alTail(p) == r) { return acc }; return alCons(p, acc) }(),
+		)
 	}
 }
 
@@ -285,11 +286,11 @@ func xaBeX64PeepAlDelSlotOffLoop(off any, al any, acc any) any {
 		return acc
 	} else {
 		p := alHead(al)
-		if (alHead(p) == off) {
-			return xaBeX64PeepAlDelSlotOffLoop(off, alTail(al), acc)
-		} else {
-			return xaBeX64PeepAlDelSlotOffLoop(off, alTail(al), alCons(p, acc))
-		}
+		return xaBeX64PeepAlDelSlotOffLoop(
+			off,
+			alTail(al),
+			func() any { if (alHead(p) == off) { return acc }; return alCons(p, acc) }(),
+		)
 	}
 }
 
@@ -758,20 +759,21 @@ func xaBeX64PeepBaseFlagsOnDef(lf any, d any) any {
 	if ((lf == nil) || alEq(alHead(lf), alSym("logic"))) {
 		return nil
 	} else {
-		tag := alHead(lf)
-		if (alEq(tag, alSym("cmp-ri")) || alEq(tag, alSym("test-ri"))) {
+		__xar_case_k := alHead(lf)
+		switch __xar_case_k {
+		case alSym("cmp-ri"), alSym("test-ri"):
 			if (nth(1, lf) == d) {
 				return nil
 			} else {
 				return lf
 			}
-		} else if (alEq(tag, alSym("cmp-rr")) || alEq(tag, alSym("test-rr"))) {
+		case alSym("cmp-rr"), alSym("test-rr"):
 			if ((nth(1, lf) == d) || (nth(2, lf) == d)) {
 				return nil
 			} else {
 				return lf
 			}
-		} else {
+		default:
 			return nil
 		}
 	}
@@ -805,96 +807,109 @@ func xaBeX64PeepConstSet(r any, v any, constM any) any {
 
 // Statically evaluate `(5 cc tgt)` against `last-flags` and `const-m`; returns `'taken`, `'not-taken`, or nil.
 func xaBeX64PeepStaticJcc(cc any, lastFlags any, constM any) any {
-	if ((lastFlags == nil) || (constM == nil)) {
+	lf := func() any {
+		if ((lastFlags == nil) || (constM == nil)) {
+			return nil
+		} else if alEq(alHead(lastFlags), alSym("setcc")) {
+			return nth(1, lastFlags)
+		} else {
+			return lastFlags
+		}
+	}()
+	if (lf == nil) {
 		return nil
 	} else {
-		lf := func() any { if alEq(alHead(lastFlags), alSym("setcc")) { return nth(1, lastFlags) }; return lastFlags }()
-		if (lf == nil) {
-			return nil
-		} else {
-			tag := alHead(lf)
-			if ((alEq(tag, alSym("test-rr")) && (nth(1, lf) == nth(2, lf))) || alEq(tag, alSym("logic"))) {
-				r := func() any { if alEq(tag, alSym("logic")) { return alTail(lf) }; return nth(1, lf) }()
-				k := xaBeX64PeepAlGet(r, constM)
-				if (k == nil) {
-					return nil
-				} else if alEqual(k, 0) {
-					if alEqual(cc, "e") {
-						return alSym("taken")
-					} else if alEqual(cc, "ne") {
-						return alSym("not-taken")
-					} else {
-						return nil
-					}
-				} else if (alEq(k, alSym("nz")) || (numberp(k) && (!(alEqual(k, 0))))) {
-					if alEqual(cc, "e") {
-						return alSym("not-taken")
-					} else if alEqual(cc, "ne") {
-						return alSym("taken")
-					} else {
-						return nil
-					}
-				} else {
+		tag := alHead(lf)
+		if ((alEq(tag, alSym("test-rr")) && (nth(1, lf) == nth(2, lf))) || alEq(tag, alSym("logic"))) {
+			k := xaBeX64PeepAlGet(
+				func() any { if alEq(tag, alSym("logic")) { return alTail(lf) }; return nth(1, lf) }(),
+				constM,
+			)
+			if (k == nil) {
+				return nil
+			} else if alEqual(k, 0) {
+				__xar_case_k := cc
+				switch __xar_case_k {
+				case "e":
+					return alSym("taken")
+				case "ne":
+					return alSym("not-taken")
+				default:
 					return nil
 				}
-			} else if alEq(tag, alSym("cmp-ri")) {
-				r := nth(1, lf)
-				imm := nth(2, lf)
-				k := xaBeX64PeepAlGet(r, constM)
-				if (alEq(k, alSym("nz")) && alEqual(imm, 0)) {
-					if alEqual(cc, "e") {
-						return alSym("not-taken")
-					} else if alEqual(cc, "ne") {
-						return alSym("taken")
-					} else {
-						return nil
-					}
-				} else if (numberp(k) && alTruthy(xaBeX64I32Fits(k)) && alTruthy(xaBeX64I32Fits(imm))) {
-					if alEqual(cc, "e") {
-						if alEqual(k, imm) {
-							return alSym("taken")
-						} else {
-							return alSym("not-taken")
-						}
-					} else if alEqual(cc, "ne") {
-						if alEqual(k, imm) {
-							return alSym("not-taken")
-						} else {
-							return alSym("taken")
-						}
-					} else if alEqual(cc, "l") {
-						if (k < imm) {
-							return alSym("taken")
-						} else {
-							return alSym("not-taken")
-						}
-					} else if alEqual(cc, "le") {
-						if (k <= imm) {
-							return alSym("taken")
-						} else {
-							return alSym("not-taken")
-						}
-					} else if alEqual(cc, "g") {
-						if (k > imm) {
-							return alSym("taken")
-						} else {
-							return alSym("not-taken")
-						}
-					} else if alEqual(cc, "ge") {
-						if (k >= imm) {
-							return alSym("taken")
-						} else {
-							return alSym("not-taken")
-						}
-					} else {
-						return nil
-					}
-				} else {
+			} else if (alEq(k, alSym("nz")) || (numberp(k) && (!(alEqual(k, 0))))) {
+				__xar_case_k := cc
+				switch __xar_case_k {
+				case "e":
+					return alSym("not-taken")
+				case "ne":
+					return alSym("taken")
+				default:
 					return nil
 				}
 			} else {
 				return nil
 			}
+		} else if alEq(tag, alSym("cmp-ri")) {
+			imm := nth(2, lf)
+			k := xaBeX64PeepAlGet(nth(1, lf), constM)
+			if (alEq(k, alSym("nz")) && alEqual(imm, 0)) {
+				__xar_case_k := cc
+				switch __xar_case_k {
+				case "e":
+					return alSym("not-taken")
+				case "ne":
+					return alSym("taken")
+				default:
+					return nil
+				}
+			} else if (numberp(k) && alTruthy(xaBeX64I32Fits(k)) && alTruthy(xaBeX64I32Fits(imm))) {
+				__xar_case_k := cc
+				switch __xar_case_k {
+				case "e":
+					if alEqual(k, imm) {
+						return alSym("taken")
+					} else {
+						return alSym("not-taken")
+					}
+				case "ne":
+					if alEqual(k, imm) {
+						return alSym("not-taken")
+					} else {
+						return alSym("taken")
+					}
+				case "l":
+					if (k < imm) {
+						return alSym("taken")
+					} else {
+						return alSym("not-taken")
+					}
+				case "le":
+					if (k <= imm) {
+						return alSym("taken")
+					} else {
+						return alSym("not-taken")
+					}
+				case "g":
+					if (k > imm) {
+						return alSym("taken")
+					} else {
+						return alSym("not-taken")
+					}
+				case "ge":
+					if (k >= imm) {
+						return alSym("taken")
+					} else {
+						return alSym("not-taken")
+					}
+				default:
+					return nil
+				}
+			} else {
+				return nil
+			}
+		} else {
+			return nil
 		}
 	}
 }
@@ -1274,11 +1289,11 @@ func xaBeX64PeepAlDelConstLoop(r any, al any, acc any) any {
 		return acc
 	} else {
 		p := alHead(al)
-		if (alHead(p) == r) {
-			return xaBeX64PeepAlDelConstLoop(r, alTail(al), acc)
-		} else {
-			return xaBeX64PeepAlDelConstLoop(r, alTail(al), alCons(p, acc))
-		}
+		return xaBeX64PeepAlDelConstLoop(
+			r,
+			alTail(al),
+			func() any { if (alHead(p) == r) { return acc }; return alCons(p, acc) }(),
+		)
 	}
 }
 
@@ -1366,7 +1381,6 @@ func xaBeX64PeepFoldLeasibLoad(ins any, ins1 any) any {
 	base := nth(2, ins)
 	idx := nth(3, ins)
 	sc := nth(4, ins)
-	disp := nth(5, ins)
 	op1 := alHead(ins1)
 	sop := func() any {
 		if ((op1 == 2) && (sc == 3)) {
@@ -1385,7 +1399,7 @@ func xaBeX64PeepFoldLeasibLoad(ins any, ins1 any) any {
 		(nth(1, ins1) == r) &&
 		(nth(2, ins1) == r) &&
 		alTruthy(xaBeX64SibRegsOkP(base, idx))) {
-		sum := (disp + nth(3, ins1))
+		sum := (nth(5, ins) + nth(3, ins1))
 		if (alTruthy(xaBeX64I32Fits(sum)) && (!(((base == 5) || (idx == 5)) && (sum < 0)))) {
 			if (sum == 0) {
 				return []any{sop, r, base, idx}
@@ -7188,6 +7202,309 @@ func xaBeX64FramedRawOpt(ir any, allowP any) any {
 		ix := xaBeX64SpIndexIr(ir4, 0, map[any]any{}, nil)
 		lt4 := xaBeX64PpLblTails(ir4, map[any]any{})
 		return xaBeX64SpPostPolish(alHead(ix), 0, alLen(alHead(ix)), alTail(ix), lt4, bad4, nil)
+	}
+}
+
+// Fold `(23 d s)` (`add d, s`) into a directly following `[d+disp]` load or store as a scale-1 SIB op when `d` and flags die.
+func xaBeX64LvFoldAddSib(d any, s any, o0 any, l0 any) any {
+	if ((d == 4) || (d == 5) || (s == 4) || (s == 5) || (!((l0 & 65536) == 0))) {
+		return nil
+	} else {
+		op0 := alHead(o0)
+		dDead := ((l0 & alWrap(alShl(1, d))) == 0)
+		if (((op0 == 11) || (op0 == 12)) &&
+			(nth(1, o0) == d) &&
+			alTruthy(func() any {
+				dp := func() any { if (op0 == 11) { return nth(2, o0) }; return alWrap((0 - nth(2, o0))) }()
+				return xaBeX64I32Fits(dp)
+			}())) {
+			return []any{
+				148,
+				d,
+				d,
+				s,
+				0,
+				func() any { if (op0 == 11) { return nth(2, o0) }; return alWrap((0 - nth(2, o0))) }(),
+			}
+		} else if ((op0 == 14) &&
+			(nth(2, o0) == d) &&
+			((nth(1, o0) == d) || alTruthy(dDead)) &&
+			(!(nth(1, o0) == 4)) &&
+			(!(nth(1, o0) == 5)) &&
+			alTruthy(xaBeX64I32Fits(nth(3, o0)))) {
+			return []any{148, nth(1, o0), d, s, 0, nth(3, o0)}
+		} else if (((op0 == 2) || (op0 == 38)) &&
+			(nth(2, o0) == d) &&
+			((nth(1, o0) == d) || alTruthy(dDead)) &&
+			alTruthy(xaBeX64I32Fits(nth(3, o0)))) {
+			nop := func() any { if (op0 == 2) { return 187 }; return 40 }()
+			dp := nth(3, o0)
+			if (dp == 0) {
+				return []any{nop, nth(1, o0), d, s}
+			} else {
+				return []any{nop, nth(1, o0), d, s, dp}
+			}
+		} else if (((op0 == 3) || (op0 == 39)) &&
+			(nth(1, o0) == d) &&
+			alTruthy(dDead) &&
+			(!(nth(3, o0) == d)) &&
+			alTruthy(xaBeX64I32Fits(nth(2, o0)))) {
+			nop := func() any { if (op0 == 3) { return 188 }; return 41 }()
+			dp := nth(2, o0)
+			if (dp == 0) {
+				return []any{nop, d, s, nth(3, o0)}
+			} else {
+				return []any{nop, d, s, nth(3, o0), dp}
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Fold `(34 a k)` (k in 1..3) into following `(23 d b)`, `(148 d b i 0 disp)`, or (k=3) `(187/188)` scaled SIB op.
+func xaBeX64LvFoldShlAdd(a any, k any, o0 any, l0 any) any {
+	if ((!numberp(k)) || (k < 1) || (k > 3) || (a == 4) || (a == 5) || (!((l0 & 65536) == 0))) {
+		return nil
+	} else {
+		op0 := alHead(o0)
+		ad := ((l0 & alWrap(alShl(1, a))) == 0)
+		if (op0 == 23) {
+			d := nth(1, o0)
+			b := nth(2, o0)
+			if ((d == 4) || (d == 5) || (b == 4) || (b == 5) || (d == b)) {
+				return nil
+			} else if (d == a) {
+				return []any{148, a, b, a, k, 0}
+			} else if ((b == a) && alTruthy(ad)) {
+				return []any{148, d, d, a, k, 0}
+			} else {
+				return nil
+			}
+		} else if ((op0 == 148) && (nth(4, o0) == 0) && ((nth(1, o0) == a) || alTruthy(ad))) {
+			b := nth(2, o0)
+			ix := nth(3, o0)
+			other := func() any {
+				if ((ix == a) && (!(b == a))) {
+					return b
+				} else if ((b == a) && (!(ix == a))) {
+					return ix
+				} else {
+					return -1
+				}
+			}()
+			if ((other < 0) || (other == 5)) {
+				return nil
+			} else {
+				return []any{148, nth(1, o0), other, a, k, nth(5, o0)}
+			}
+		} else if ((k == 3) && (op0 == 187) && ((nth(1, o0) == a) || alTruthy(ad))) {
+			b := nth(2, o0)
+			ix := nth(3, o0)
+			dp := xaIdxDisp(o0)
+			other := func() any {
+				if ((ix == a) && (!(b == a))) {
+					return b
+				} else if ((b == a) && (!(ix == a))) {
+					return ix
+				} else {
+					return -1
+				}
+			}()
+			if ((other < 0) || (other == 5)) {
+				return nil
+			} else if (dp == 0) {
+				return []any{44, nth(1, o0), other, a}
+			} else {
+				return []any{44, nth(1, o0), other, a, dp}
+			}
+		} else if ((k == 3) && (op0 == 188) && alTruthy(ad) && (!(nth(3, o0) == a))) {
+			b := nth(1, o0)
+			ix := nth(2, o0)
+			dp := xaIdxDisp(o0)
+			other := func() any {
+				if ((ix == a) && (!(b == a))) {
+					return b
+				} else if ((b == a) && (!(ix == a))) {
+					return ix
+				} else {
+					return -1
+				}
+			}()
+			if ((other < 0) || (other == 5)) {
+				return nil
+			} else if (dp == 0) {
+				return []any{45, other, a, nth(3, o0)}
+			} else {
+				return []any{45, other, a, nth(3, o0), dp}
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Fold `(148 d b idx sc disp1)` into a directly following displacement add/lea or matching-scale SIB load/store.
+func xaBeX64LvFoldLeasib(ins any, o0 any, l0 any) any {
+	d := nth(1, ins)
+	b := nth(2, ins)
+	ix := nth(3, ins)
+	sc := nth(4, ins)
+	dp1 := nth(5, ins)
+	op0 := alHead(o0)
+	dDead := ((l0 & alWrap(alShl(1, d))) == 0)
+	if ((b == 5) || (ix == 4) || (ix == 5)) {
+		return nil
+	} else if (((op0 == 11) || (op0 == 12)) && (nth(1, o0) == d) && ((l0 & 65536) == 0)) {
+		sum := (dp1 + func() any { if (op0 == 11) { return nth(2, o0) }; return alWrap((0 - nth(2, o0))) }())
+		if alTruthy(xaBeX64I32Fits(sum)) {
+			return []any{148, d, b, ix, sc, sum}
+		} else {
+			return nil
+		}
+	} else if ((op0 == 14) &&
+		(nth(2, o0) == d) &&
+		((nth(1, o0) == d) || alTruthy(dDead)) &&
+		(!(nth(1, o0) == 4)) &&
+		(!(nth(1, o0) == 5)) &&
+		alTruthy(xaBeX64I32Fits((dp1 + nth(3, o0))))) {
+		return []any{148, nth(1, o0), b, ix, sc, (dp1 + nth(3, o0))}
+	} else if (((op0 == 2) || (op0 == 38) || (op0 == 135)) &&
+		(nth(2, o0) == d) &&
+		((nth(1, o0) == d) || alTruthy(dDead)) &&
+		alTruthy(xaBeX64I32Fits((dp1 + nth(3, o0))))) {
+		sum := (dp1 + nth(3, o0))
+		nop := func() any {
+			if ((op0 == 2) && (sc == 3)) {
+				return 44
+			} else if ((op0 == 2) && (sc == 0)) {
+				return 187
+			} else if ((op0 == 38) && (sc == 0)) {
+				return 40
+			} else if ((op0 == 135) && (sc == 2)) {
+				return 42
+			} else {
+				return 0
+			}
+		}()
+		if (nop == 0) {
+			return nil
+		} else if (sum == 0) {
+			return []any{nop, nth(1, o0), b, ix}
+		} else {
+			return []any{nop, nth(1, o0), b, ix, sum}
+		}
+	} else if (((op0 == 3) || (op0 == 39) || (op0 == 136)) &&
+		(nth(1, o0) == d) &&
+		alTruthy(dDead) &&
+		(!(nth(3, o0) == d)) &&
+		alTruthy(xaBeX64I32Fits((dp1 + nth(2, o0))))) {
+		sum := (dp1 + nth(2, o0))
+		nop := func() any {
+			if ((op0 == 3) && (sc == 3)) {
+				return 45
+			} else if ((op0 == 3) && (sc == 0)) {
+				return 188
+			} else if ((op0 == 39) && (sc == 0)) {
+				return 41
+			} else if ((op0 == 136) && (sc == 2)) {
+				return 43
+			} else {
+				return 0
+			}
+		}()
+		if (nop == 0) {
+			return nil
+		} else if (sum == 0) {
+			return []any{nop, b, ix, nth(3, o0)}
+		} else {
+			return []any{nop, b, ix, nth(3, o0), sum}
+		}
+	} else {
+		return nil
+	}
+}
+
+// Match 1..2 consecutive integer `jcc` ops whose targets keep `r` dead for `shl`+`cmp` chain elision.
+// local
+func xaBeX64LvShlCmpJccs(r any, xs any, ls any, lblToBid any, liveInM any, jn any, acc any) any {
+	if ((jn > 0) &&
+		pairp(xs) &&
+		alTruthy(func() any {
+			x := alHead(xs)
+			return alAnd(
+				((alHead(x) == 5) || (alHead(x) == 6)),
+				func() any {
+					return alAnd(
+						xaBeX64InvertibleCcP(nth(1, x)),
+						func() any {
+							return func() any {
+								tin := xaBeX64LvTgtIn(nth(2, x), lblToBid, liveInM)
+								return ((tin >= 0) && ((tin & alWrap(alShl(1, r))) == 0))
+							}()
+						},
+					)
+				},
+			)
+		}())) {
+		return xaBeX64LvShlCmpJccs(
+			r,
+			alTail(xs),
+			alTail(ls),
+			lblToBid,
+			liveInM,
+			alWrap((jn - 1)),
+			alCons(alHead(xs), acc),
+		)
+	} else {
+		return []any{acc, xs, ls}
+	}
+}
+
+// Match 1..8 `(10 r K_i)` + `jcc` comparisons right after zero-extended load + `shl r, k` (k in 1..3) with `r` dead at
+// every exit, returning `(list rev-rewritten live-after tail-out tail-lives)` or nil.
+func xaBeX64LvShlCmpChain(r any, k any, mask any, xs any, ls any, lblToBid any, liveInM any, n any, acc any) any {
+	if ((n <= 0) || (xs == nil)) {
+		return nil
+	} else {
+		x := alHead(xs)
+		lx := alHead(ls)
+		if ((alHead(x) == 10) &&
+			(nth(1, x) == r) &&
+			alTruthy(func() any {
+				imm := nth(2, x)
+				return (numberp(imm) && (imm >= 0) && ((imm & mask) == 0))
+			}())) {
+			ncmp := []any{10, r, alShr(nth(2, x), k)}
+			if ((lx & alWrap(alShl(1, r))) == 0) {
+				if ((alTail(xs) == nil) ||
+					(!((alHead(alHead(alTail(xs))) == 5) || (alHead(alHead(alTail(xs))) == 6))) ||
+					alTruthy(xaBeX64InvertibleCcP(nth(1, alHead(alTail(xs)))))) {
+					return []any{alCons(ncmp, acc), lx, alTail(xs), alTail(ls)}
+				} else {
+					return nil
+				}
+			} else {
+				jr := xaBeX64LvShlCmpJccs(r, alTail(xs), alTail(ls), lblToBid, liveInM, 2, alCons(ncmp, acc))
+				if alEq(nth(1, jr), alTail(xs)) {
+					return nil
+				} else {
+					return xaBeX64LvShlCmpChain(
+						r,
+						k,
+						mask,
+						nth(1, jr),
+						nth(2, jr),
+						lblToBid,
+						liveInM,
+						alWrap((n - 1)),
+						nth(0, jr),
+					)
+				}
+			}
+		} else {
+			return nil
+		}
 	}
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 167 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 171 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -26,9 +26,7 @@ pub fn xa_be_x64_mv_prescan(xs: Val, cnt: Val) -> Val {
     } else {
         let ins = head(xs);
         let op = head(ins);
-        if ((op == 71) && (nth(1, ins) == 208)) {
-            None
-        } else if ((op == 70) && (nth(2, ins) == 0)) {
+        if (((op == 71) && (nth(1, ins) == 208)) || ((op == 70) && (nth(2, ins) == 0))) {
             None
         } else if ((op == 150) && (nth(1, ins) == 224) && (nth(2, ins) == 0)) {
             xa_be_x64_mv_prescan(tail(xs), al_wrap((cnt + 1)))
@@ -78,8 +76,7 @@ fn xa_be_x64_mv_call_effect(tgt: Val, sv_m: Val) -> Val {
 /// Backward 1-bit `gs:[224]` MV-marker liveness transfer across one instruction (using `sv-m` so known single-value
 /// calls that unconditionally clear `gs:[224]` before returning also kill earlier redundant clears).
 pub fn xa_be_x64_mv_step(ins: Val, live: Val, lbl_to_bid: Val, live_in_m: Val, sv_m: Val) -> Val {
-    let op = head(ins);
-    match op {
+    match head(ins) {
         150 => {
             if ((nth(1, ins) == 224) && (nth(2, ins) == 0)) {
                 None
@@ -144,9 +141,8 @@ fn xa_be_x64_mv_blk_deps(rev_insts: Val, deps: Val, lbl_to_bid: Val, sv_m: Val) 
         deps
     } else {
         let ins = head(rev_insts);
-        let op = head(ins);
         let deps1 = {
-            match op {
+            match head(ins) {
                 150 => {
                     if ((head(tail(ins)) == 224) && (nth(2, ins) == 0)) {
                         None
@@ -486,7 +482,8 @@ pub fn xa_be_x64_peephole_sv_ex(ir_list: Val, fr: Val, has_jtbl_p: Val, has_fp_g
             (if al_truthy(&(has_fp_get_p)) { None } else { safe_slot_min }),
             mv_ret_p
         );
-        let p3 = xa_be_x64_post_lv_br_clean(p2, ref0, cold_first, xa_be_x64_fr_counted_p(fr));
+        let p2o = xa_be_x64_ovf_undo(p2, call_arity_m, mv_ret_p);
+        let p3 = xa_be_x64_post_lv_br_clean(p2o, ref0, cold_first, xa_be_x64_fr_counted_p(fr));
         let p3h = xa_be_x64_steady_peep(p3, fr, has_fp_get_p, call_arity_m, safe_slot_min, cmod_out);
         let p4 = xa_be_x64_dead_mv_clear(p3h, fr, sv_m);
         let p4x = xa_be_x64_xs_peep(p4, fr, has_fp_get_p, safe_slot_min);
@@ -1665,6 +1662,12 @@ pub fn xa_be_x64_sw_prefix_cands(xs: Val, cs_copy_m: Val, forbid_wm: Val, writte
             (!(cs_copy_m.contains_key(nth(1, ins)))) &&
             ((written & al_wrap((1 << (nth(2, ins) & 63)))) == 0)) {
             xa_be_x64_sw_prefix_cands(tail(xs), map_put(cs_copy_m, nth(1, ins), nth(2, ins)), (forbid_wm | al_wrap((1 << (nth(2, ins) & 63)))), written, cand_m)
+        } else if ((op == 3) &&
+            (nth(1, ins) == 5) &&
+            (nth(2, ins) < -8) &&
+            al_truthy(&(xa_be_x64_sw_caller_src_p(nth(3, ins)))) &&
+            ((written & al_wrap((1 << (nth(3, ins) & 63)))) == 0)) {
+            xa_be_x64_sw_prefix_cands(tail(xs), cs_copy_m, (forbid_wm | al_wrap((1 << (nth(3, ins) & 63)))), written, cand_m)
         } else {
             let pi = xa_be_x64_sw_pure_info(ins, None);
             if ((!pi.is_none()) &&
@@ -1783,6 +1786,12 @@ pub fn xa_be_x64_sw_scan_prefix(xs: Val, clean_exits: Val, cs_copy_m: Val, sunk_
             (!(cs_copy_m.contains_key(nth(1, ins)))) &&
             ((written & al_wrap((1 << (nth(2, ins) & 63)))) == 0)) {
             xa_be_x64_sw_scan_prefix(r1, clean_exits, map_put(cs_copy_m, nth(1, ins), nth(2, ins)), cons(ins, sunk_movs), (forbid_wm | al_wrap((1 << (nth(2, ins) & 63)))), written, allow_et, pfx_acc, best)
+        } else if ((op == 3) &&
+            (nth(1, ins) == 5) &&
+            (nth(2, ins) < -8) &&
+            al_truthy(&(xa_be_x64_sw_caller_src_p(nth(3, ins)))) &&
+            ((written & al_wrap((1 << (nth(3, ins) & 63)))) == 0)) {
+            xa_be_x64_sw_scan_prefix(r1, clean_exits, cs_copy_m, cons(ins, sunk_movs), (forbid_wm | al_wrap((1 << (nth(3, ins) & 63)))), written, allow_et, pfx_acc, best)
         } else {
             let pi = xa_be_x64_sw_pure_info(ins, None);
             if ((!pi.is_none()) &&
@@ -2055,6 +2064,17 @@ pub fn xa_be_x64_sw_push_args(args: Val, acc: Val) -> Val {
     }
 }
 
+/// Collect caller-reg bitmask spilled by sunk `(3 5 off caller)` entries in `xs` for mini-frame safety.
+// local
+fn xa_be_x64_sw_sunk_spill_m(xs: Val, m: Val) -> Val {
+    if xs.is_none() {
+        m
+    } else {
+        let x = head(xs);
+        xa_be_x64_sw_sunk_spill_m(tail(xs), (if (head(x) == 3) { (m | al_wrap((1 << (nth(3, x) & 63)))) } else { m }))
+    }
+}
+
 /// Reload each saved argument register in `args` from mini-frame slots `[rbp-16], [rbp-24], ...` on the slow path.
 pub fn xa_be_x64_sw_reload_args(args: Val, idx: Val, acc: Val) -> Val {
     if args.is_none() {
@@ -2098,6 +2118,18 @@ pub fn xa_be_x64_sw_mini_save_args(cs_copy_m: Val, air_l_fn: Val, fr: Val, pro: 
     }
 }
 
+/// Drop redundant `(150 224 0)` clears from a mini-frame fast return whose SV callee already zeroed `gs:[224]`.
+// local
+fn xa_be_x64_sw_drop_mvclr(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if (head(xs) == vec![150, 224, 0]) {
+        xa_be_x64_sw_drop_mvclr(tail(xs), acc)
+    } else {
+        xa_be_x64_sw_drop_mvclr(tail(xs), cons(head(xs), acc))
+    }
+}
+
 /// Materialize hoisted prefix `sw-br` entries into fresh frameless local `.Lsw_` direct or split exit stubs
 /// (outlining eligible single-value 1-call fast-return split continuations into zero-callee-save `.Lswm_` mini-frames).
 pub fn xa_be_x64_sw_rewrite_pfx(xs: Val, pro: Val, rem: Val, air_l_fn: Val, fr: Val, spill_m: Val, sv_m: Val, use_cnt_m: Val, stub_lbl_m: Val, inj_m: Val, cmod: Val, pfx_acc: Val, stubs_acc: Val) -> Val {
@@ -2122,7 +2154,7 @@ pub fn xa_be_x64_sw_rewrite_pfx(xs: Val, pro: Val, rem: Val, air_l_fn: Val, fr: 
                     xa_be_x64_sw_rewrite_pfx(tail(xs), pro, rem, air_l_fn, fr, spill_m, sv_m, use_cnt_m, map_put(stub_lbl_m, lex, cons(slbl, built)), inj_m, cmod1, cons(vec![5, cc, slbl], pfx_acc), st1)
                 } else {
                     let cs_copy_m = nth(7, built);
-                    let save_args = xa_be_x64_sw_mini_save_args(cs_copy_m, air_l_fn, fr, pro, spill_m);
+                    let save_args = xa_be_x64_sw_mini_save_args(cs_copy_m, air_l_fn, fr, pro, xa_be_x64_sw_sunk_spill_m(nth(6, built), spill_m));
                     let no_mv_rx_p = if pairp(save_args) {
                         if (!air_l_fn.is_none()) {
                             if al_truthy(&({
@@ -2172,7 +2204,12 @@ pub fn xa_be_x64_sw_rewrite_pfx(xs: Val, pro: Val, rem: Val, air_l_fn: Val, fr: 
                         let a2 = (if ((k_args & 1) == 0) { cons(vec![12, 4, 8], a1) } else { a1 });
                         let a3 = cons(vec![9, nth(1, fc)], xa_rev_prepend(nth(0, fc), a2));
                         let a4 = cons(vec![5, xa_be_x64_invert_cc(nth(3, fc)), plbl], xa_rev_prepend(nth(2, fc), a3));
-                        let a5 = cons(vec![21], cons(vec![19, 5], cons(vec![1, 4, 5], xa_rev_prepend(nth(4, fc), a4))));
+                        let fc_sv_p = al_or(
+                            xa_be_x64_peep_rt_sv_p(nth(1, fc)),
+                            || ((!sv_m.is_none()) && sv_m.contains_key(nth(1, fc)))
+                        );
+                        let ret_body = (if al_truthy(&(fc_sv_p)) { xa_be_x64_sw_drop_mvclr(nth(4, fc), None) } else { nth(4, fc) });
+                        let a5 = cons(vec![21], cons(vec![19, 5], cons(vec![1, 4, 5], xa_rev_prepend(ret_body, a4))));
                         let a6 = xa_be_x64_sw_reload_args(save_args, 0, cons(vec![0, plbl], a5));
                         let a7 = cons(
                             vec![7, slbl2],
@@ -4495,52 +4532,55 @@ pub fn xa_be_x64_compact_raw_frame(ir: Val, air_fn: Val, fr: Val, noguard_p: Val
     } else {
         ir
     };
-    if (ir1.is_none() ||
-        (!al_truthy(&(noguard_p))) ||
-        al_truthy(&(has_fp_get_p)) ||
-        (xa_be_x64_fr_tier2_out_bytes(fr) > 0) ||
-        al_truthy(&(xa_be_x64_tier2_in_p(air_fn))) ||
-        al_truthy(&(xa_be_x64_fr_counted_p(fr))) ||
-        al_truthy(&(xa_be_x64_fr_frameless_p(fr))) ||
-        (!al_truthy(&(no_tc_p)))) {
+    let res = if (ir1.is_none() ||
+            (!al_truthy(&(noguard_p))) ||
+            al_truthy(&(has_fp_get_p)) ||
+            (xa_be_x64_fr_tier2_out_bytes(fr) > 0) ||
+            al_truthy(&(xa_be_x64_tier2_in_p(air_fn))) ||
+            al_truthy(&(xa_be_x64_fr_counted_p(fr))) ||
+            al_truthy(&(xa_be_x64_fr_frameless_p(fr))) ||
+            (!al_truthy(&(no_tc_p)))) {
         ir1
     } else {
-        let sc = xa_be_x64_crf_scan(ir1, xa_be_x64_crf_lbls(ir1, HashMap::new()), None, None, None, None, 0);
-        if sc.is_none() {
-            xa_be_x64_framed_raw_opt(xa_be_x64_trim_framed_cs(ir1), (!al_truthy(&(is_rt_fn))))
-        } else {
-            let saves = nth(0, sc);
-            let has_ret_call = nth(1, sc);
-            let has_trap_call = nth(2, sc);
-            let has_trap_jmp = nth(3, sc);
-            let used_cs = nth(4, sc);
-            let kept0 = xa_be_x64_crf_filter_saves(saves, used_cs, None);
-            let dem = xa_be_x64_crf_demote_loop(ir1, kept0, xa_be_x64_pp_lbl_tails(ir1, HashMap::new()), None);
-            let ir2 = head(dem);
-            let kept = tail(dem);
-            let k = xa_list_len(kept);
-            let even_k = ((k & 1) == 0);
-            let tail_opt = if (k == 0) {
-                (if al_truthy(&(has_ret_call)) { xa_be_x64_crf_all_tail_p(ir2, saves) } else { None })
+        {
+            let sc = xa_be_x64_crf_scan(ir1, xa_be_x64_crf_lbls(ir1, HashMap::new()), None, None, None, None, 0);
+            if sc.is_none() {
+                xa_be_x64_framed_raw_opt(xa_be_x64_trim_framed_cs(ir1), (!al_truthy(&(is_rt_fn))))
             } else {
-                None
-            };
-            let eff_ret_call = (if al_truthy(&(has_ret_call)) { (!al_truthy(&(tail_opt))) } else { None });
-            let pad8 = (if al_truthy(&(eff_ret_call)) { even_k } else { None });
-            let pad_traps = if (!al_truthy(&(eff_ret_call))) {
-                (if al_truthy(&(has_trap_call)) { even_k } else { None })
-            } else {
-                None
-            };
-            if (al_truthy(&(has_trap_jmp)) && ((!al_truthy(&(even_k))) || al_truthy(&(pad8)))) {
-                xa_be_x64_trim_framed_cs(ir1)
-            } else {
-                let pro_rev = xa_be_x64_crf_push_rev(kept, pad8, None);
-                let epi_rev = xa_be_x64_crf_pop_rev(kept, pad8);
-                xa_be_x64_crf_rewrite(ir2, saves, pro_rev, epi_rev, pad_traps, tail_opt, None, None)
+                let saves = nth(0, sc);
+                let has_ret_call = nth(1, sc);
+                let has_trap_call = nth(2, sc);
+                let has_trap_jmp = nth(3, sc);
+                let used_cs = nth(4, sc);
+                let kept0 = xa_be_x64_crf_filter_saves(saves, used_cs, None);
+                let dem = xa_be_x64_crf_demote_loop(ir1, kept0, xa_be_x64_pp_lbl_tails(ir1, HashMap::new()), None);
+                let ir2 = head(dem);
+                let kept = tail(dem);
+                let k = xa_list_len(kept);
+                let even_k = ((k & 1) == 0);
+                let tail_opt = if (k == 0) {
+                    (if al_truthy(&(has_ret_call)) { xa_be_x64_crf_all_tail_p(ir2, saves) } else { None })
+                } else {
+                    None
+                };
+                let eff_ret_call = (if al_truthy(&(has_ret_call)) { (!al_truthy(&(tail_opt))) } else { None });
+                let pad8 = (if al_truthy(&(eff_ret_call)) { even_k } else { None });
+                let pad_traps = if (!al_truthy(&(eff_ret_call))) {
+                    (if al_truthy(&(has_trap_call)) { even_k } else { None })
+                } else {
+                    None
+                };
+                if (al_truthy(&(has_trap_jmp)) && ((!al_truthy(&(even_k))) || al_truthy(&(pad8)))) {
+                    xa_be_x64_trim_framed_cs(ir1)
+                } else {
+                    let pro_rev = xa_be_x64_crf_push_rev(kept, pad8, None);
+                    let epi_rev = xa_be_x64_crf_pop_rev(kept, pad8);
+                    xa_be_x64_crf_rewrite(ir2, saves, pro_rev, epi_rev, pad_traps, tail_opt, None, None)
+                }
             }
         }
-    }
+    };
+    xa_be_x64_uarch_post(res, fr, has_fp_get_p)
 }
 
 /// Classify an IR opcode for the scalar XMM passes: 0 touches no XMM register, 1 is an allowed scalar (low-lane) XMM
@@ -4814,6 +4854,172 @@ pub fn xa_be_x64_xs_eq_p(m: Val, a: Val, b: Val) -> Val {
         true
     } else {
         xa_be_x64_xs_eq_p(tail(m), a, b)
+    }
+}
+
+/// True when `(3 5 off r)` precedes `ins` within `fuel` flag/branch-only ops (proving `r` still caches `[rbp+off]`).
+// local
+fn xa_be_x64_lv_has_prior_spill_p(r: Val, off: Val, rem: Val, fuel: i64) -> Val {
+    if (rem.is_none() || (fuel <= 0)) {
+        None
+    } else {
+        let x = head(rem);
+        let op = head(x);
+        if ((op == 3) && (nth(1, x) == 5) && (nth(2, x) == off) && (nth(3, x) == r)) {
+            true
+        } else if ((op == 5) || (op == 6) || (op == 10) || (op == 13) || (op == 22) || (op == 28)) {
+            xa_be_x64_lv_has_prior_spill_p(r, off, tail(rem), al_wrap((fuel - 1)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Handle `(14 r base disp)` folds in `lv-rewrite-blk`: preserve cached spill reg across `lea; test; jcc; reload`,
+/// or fold `lea` directly into a following memory/SIB op (at distance 0 or across 1..2 independent pure/load ops).
+pub fn xa_be_x64_lv_rw_lea(ins: Val, rem: Val, o0: Val, o0_op: Val, l0: Val, out: Val, out_lives: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val) -> Val {
+    let r = nth(1, ins);
+    let base = nth(2, ins);
+    let disp = nth(3, ins);
+    let f0 = if al_truthy(&(xa_be_x64_lv_lea_dies_p(r, o0, l0))) {
+        xa_be_x64_lv_fold_lea_mem(r, base, disp, o0)
+    } else {
+        None
+    };
+    if (!f0.is_none()) {
+        vec![
+            rem,
+            xa_be_x64_lv_step(f0, l0, lbl_to_bid, live_in_m, call_arity_m, ret_mask),
+            cons(f0, tail(out)),
+            cons(l0, tail(out_lives))
+        ]
+    } else if ((r == base) &&
+        (!(r == 4)) &&
+        (!(r == 5)) &&
+        (o0_op == 13) &&
+        (nth(1, o0) == r) &&
+        ((l0 & al_wrap((1 << (r & 63)))) == 0) &&
+        pairp(tail(out)) &&
+        pairp(tail(tail(out))) &&
+        al_truthy(&({
+            let o1 = nth(1, out);
+            let o2 = nth(2, out);
+            if ((head(o1) == 5) || (head(o1) == 6)) {
+                if (head(o2) == 2) {
+                    if (nth(2, o2) == 5) {
+                        if (nth(3, o2) < -8) {
+                            if (!(nth(1, o2) == 4)) {
+                                if (!(nth(1, o2) == 5)) {
+                                    xa_be_x64_lv_has_prior_spill_p(r, nth(3, o2), rem, 4)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }))) {
+        let o1 = nth(1, out);
+        let o2 = nth(2, out);
+        let l2 = nth(2, out_lives);
+        let dst = nth(1, o2);
+        let tin = xa_be_x64_lv_tgt_in(nth(2, o1), lbl_to_bid, live_in_m);
+        let tf = if (tin < 0) {
+            -1
+        } else {
+            xa_be_x64_lv_pick_free_sc(
+                -1,
+                (l2 | (tin | (al_wrap((1 << (r & 63))) | al_wrap((1 << (dst & 63)))))),
+                if (numberp(nth(2, o0)) && (nth(2, o0) >= 0) && (nth(2, o0) <= 127)) {
+                    vec![10, 0, 1, 2, 6, 7, 8, 9]
+                } else {
+                    vec![10, 1, 2, 6, 7, 8, 9]
+                }
+            )
+        };
+        if (tf < 0) {
+            None
+        } else {
+            let bseq = vec![o1, vec![13, tf, nth(2, o0)], vec![14, tf, r, disp]];
+            let rev = (if (dst == r) { bseq } else { cons(vec![1, dst, r], bseq) });
+            let res = xa_be_x64_lv_prepend_rewritten(
+                rev,
+                l2,
+                tail(tail(tail(out))),
+                tail(tail(tail(out_lives))),
+                lbl_to_bid,
+                live_in_m,
+                call_arity_m,
+                ret_mask
+            );
+            vec![rem, nth(0, res), nth(1, res), nth(2, res)]
+        }
+    } else if (pairp(tail(out)) &&
+        al_truthy(&(xa_be_x64_lv_lea_dies_p(r, nth(1, out), nth(1, out_lives)))) &&
+        al_truthy(&({
+            let mw = xa_be_x64_lv_straight_rw_mask(o0);
+            (
+                (mw >= 0) &&
+                (
+                    ((mw & (al_wrap((1 << (r & 63))) | al_wrap((1 << (base & 63))))) == 0) &&
+                    (
+                        (!(o0_op == 3)) &&
+                        ((!(o0_op == 39)) && ((!(o0_op == 136)) && ((!(o0_op == 144)) && (!(o0_op == 142)))))
+                    )
+                )
+            )
+        }))) {
+        let f1 = xa_be_x64_lv_fold_lea_mem(r, base, disp, nth(1, out));
+        if f1.is_none() {
+            None
+        } else {
+            let l1 = nth(1, out_lives);
+            let l_mid = xa_be_x64_lv_step(f1, l1, lbl_to_bid, live_in_m, call_arity_m, ret_mask);
+            vec![
+                rem,
+                xa_be_x64_lv_step(o0, l_mid, lbl_to_bid, live_in_m, call_arity_m, ret_mask),
+                cons(o0, cons(f1, tail(tail(out)))),
+                cons(l_mid, cons(l1, tail(tail(out_lives))))
+            ]
+        }
+    } else if (pairp(tail(out)) &&
+        pairp(tail(tail(out))) &&
+        al_truthy(&(xa_be_x64_lv_lea_dies_p(r, nth(2, out), nth(2, out_lives)))) &&
+        al_truthy(&({
+            let m0 = xa_be_x64_lv_straight_rw_mask(o0);
+            let m1 = xa_be_x64_lv_straight_rw_mask(nth(1, out));
+            let rb = (al_wrap((1 << (r & 63))) | al_wrap((1 << (base & 63))));
+            ((m0 >= 0) && ((m1 >= 0) && (((m0 | m1) & rb) == 0)))
+        }))) {
+        let f2 = xa_be_x64_lv_fold_lea_mem(r, base, disp, nth(2, out));
+        if f2.is_none() {
+            None
+        } else {
+            let res = xa_be_x64_lv_prepend_rewritten(
+                vec![f2, nth(1, out), o0],
+                nth(2, out_lives),
+                tail(tail(tail(out))),
+                tail(tail(tail(out_lives))),
+                lbl_to_bid,
+                live_in_m,
+                call_arity_m,
+                ret_mask
+            );
+            vec![rem, nth(0, res), nth(1, res), nth(2, res)]
+        }
+    } else {
+        None
     }
 }
 

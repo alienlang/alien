@@ -3777,6 +3777,18 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 				envS,
 			},
 		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"x64-uarch-codegen",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"x64uarch",
+				xrtAlnScript(repo, "tests/multi_target/x64_uarch_codegen_test.aln", nil),
+				envS,
+			},
+		),
 	}
 }
 

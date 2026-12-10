@@ -3644,6 +3644,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
                 xrt_aln_script(Repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", nil),
                 EnvS
             ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "x64-uarch-codegen",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "x64uarch",
+                xrt_aln_script(Repo, "tests/multi_target/x64_uarch_codegen_test.aln", nil),
+                EnvS
+            ])
         )
     ].
 
