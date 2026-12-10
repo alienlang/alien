@@ -3406,7 +3406,10 @@ xa_be_wasm_emit_tailcall_clo(Tm, Fx, Mc, Acc) ->
 
 %% Map a trap kind to its runtime error routine.
 xa_be_wasm_trap_fn(Kind) ->
-    xa_be_a64_trap_label(Kind).
+    case (Kind =:= "user_str") of
+        true -> "rt_wasm_error_str";
+        false -> xa_be_a64_trap_label(Kind)
+    end.
 
 %% Lower a block's terminator at the outer level of its structured body.
 xa_be_wasm_lower_term(Tm, Bi, Fx, Mc, Acc) ->

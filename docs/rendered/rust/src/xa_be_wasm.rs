@@ -4161,7 +4161,7 @@ pub fn xa_be_wasm_compile_mod_opts(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map
         lmod
     };
     let lmod2a = xa_be_wasm_spec_print_mod(lmod1, data_map);
-    let lmod2 = xa_be_wasm_spec_f64_mod(lmod2a, cmod);
+    let lmod2 = xa_be_wasm_spec_f64_mod(lmod2a, cmod, td);
     let bclo_tbl = xa_air_rt_bclo_table();
     let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod2, cmod);
     let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);

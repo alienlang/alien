@@ -5549,7 +5549,7 @@ func xaBeWasmCompileModOpts(cmod any, lmod any, topFn any, fnLblMap any, dataMap
 	hasFfi := ((!(exps == nil)) || (!(exts == nil)))
 	lmod1 := func() any { if alTruthy(shakeP) { return xaBeWasmShakeUserLmod(lmod, cmod, topFn, fnLblMap, libP, exps) }; return lmod }()
 	lmod2a := xaBeWasmSpecPrintMod(lmod1, dataMap)
-	lmod2 := xaBeWasmSpecF64Mod(lmod2a, cmod)
+	lmod2 := xaBeWasmSpecF64Mod(lmod2a, cmod, td)
 	bcloTbl := xaAirRtBcloTable()
 	bcloRefs0 := xaAirRtCollectBcloRefs(lmod2, cmod)
 	bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
