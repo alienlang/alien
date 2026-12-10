@@ -1,0 +1,25 @@
+;;; AlienDB Mobile `local` profile entry module for native iOS/Android/Linux (--lib) via serve-loop contingency.
+;;; Links strictly local core modules (zero CRDT sync, search, or vector code) and exports adm_serve_loop.
+(import db_mobile.proto :as pr)
+(import db_mobile.step_codec :as sc)
+(import db_mobile.step_local :as loc)
+(import db_mobile.ffi_serve_native :as srv)
+
+;; Initialize one LocalState handle payload for the native serve loop.
+(def- local-init-cb () -> loc/LocalState
+  (loc/local-state-new (pr/ADMP-MAX-HEAP-BYTES)))
+
+;; Step callback bridging LocalState to local-step-raw.
+(def- local-step-cb ((st loc/LocalState) (raw str)) -> (pair loc/LocalState (pair str bool))
+  (let ((out (loc/local-step-raw st raw)))
+    (cons (loc/local-stepout-state out) (cons (loc/local-stepout-resp out) (loc/local-stepout-poisoned out)))))
+
+;; Return the compiled profile level (0 = local).
+(def adm-profile-level () -> i64 (sc/PROFILE-LOCAL))
+
+;; Run the blocking command serve loop on the dedicated DB thread until ADM-CMD-SHUTDOWN.
+(def adm-serve-loop ((ctx int)) -> i64 !ffi
+  (srv/native-adm-serve-loop ctx local-init-cb local-step-cb))
+
+(export-c "adm_profile_level" adm-profile-level () -> i64)
+(export-c "adm_serve_loop" adm-serve-loop ((ctx c-ptr)) -> i64)
