@@ -4969,6 +4969,39 @@
               (run-marker-check repo-dir "gif_oracle aarch64 -O2 (qemu-aarch64)"
                 (list qemu bin "--call" "main-fast") nil "GIF_ORACLE_OK" t1))))))))
 
+;; Reads ALLOC_BYTES of one tests/gif_webp_test.aln allocation case run alone under --gc-stats, or -1 unless the case
+;; exits 0 with its marker.
+(def webp-alloc-bytes (repo-dir bin name) !exec
+  (let* ((result (sh/exec-in-dir repo-dir nil (list bin "--gc-stats" "--call" name) ""))
+         (out (cat (at result 1) (at result 2))))
+    (if (and (fx= (at result 0) 0) (s/contains out "WEBP_ALLOC_CASE_OK")) (stat-figure out "ALLOC_BYTES=") -1)))
+
+;; Checks each (name limit) case: the tight-budget encode may allocate at most limit bytes more than its control.
+(def webp-alloc-checks (repo-dir bin cases tally) (!io !exec)
+  (if (null cases)
+    tally
+    (let* ((nm (car (car cases)))
+           (lim (car (cdr (car cases))))
+           (ctl (webp-alloc-bytes repo-dir bin (cat "webp-alloc-ctl-" nm)))
+           (act (webp-alloc-bytes repo-dir bin (cat "webp-alloc-" nm)))
+           (ok (and (fx> ctl 0) (fx> act 0) (fx<= (fx- act ctl) lim))))
+      (print (cat (if ok "[PASS] " "[FAIL] ") "webp " nm " budget fails closed before post-exhaustion work: control="
+                  (str ctl) ", case=" (str act) " (limit +" (str lim) ")"))
+      (webp-alloc-checks repo-dir bin (cdr cases)
+                         (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))))
+
+;; Pins the webp_encode checkpoints whose only effect is skipped work: palette remap, palette-abort Branch-B handoff and
+;; color-cache rewrite after the budget is gone (results are identical either way, so only allocation can tell).
+(def run-webp-budget-alloc (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "gif_webp_alloc"))
+         (built (run-marker-check repo-dir "gif_webp allocation cases build"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/gif_webp_test.aln"
+                        "--bin" bin)
+                  nil nil tally)))
+    (if (not (sh/file-p bin))
+      built
+      (webp-alloc-checks repo-dir bin (list (list "pal" 400000) (list "abort" 400000) (list "cc" 1750000)) built))))
+
 ;; Section gif: zero-caps strict compiles of all 13 GIF/VP8L/BMP/PNM modules, pure conformance suite,
 ;; crafted hostile bombs + 60,000-mutant fuzzer across all modes and AArch64, and live Go image/gif oracle.
 (def run-gif ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -4979,6 +5012,7 @@
     (run-modes repo-dir alien "gif_webp --strict-types --caps none" "tests/gif_webp_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "gif_webp" "tests/gif_webp_test.aln")
+    (run-webp-budget-alloc repo-dir alien tmp-dir)
     (run-modes repo-dir alien "gif_webp_hostile crafted bombs + 60,000 mutants --strict-types --caps none"
       "tests/gif_webp_hostile_test.aln" (list "--strict-types" "--caps" "none") "IMAGE_FUZZ_OK" (all-modes))
     (run-pure-a64-marker repo-dir alien tmp-dir "gif_webp_hostile" "tests/gif_webp_hostile_test.aln" "IMAGE_FUZZ_OK")
